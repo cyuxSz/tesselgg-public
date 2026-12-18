@@ -1,0 +1,23 @@
+[package]
+name = "tessel-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "tesselgg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tessel-core = { path = "../tessel-core" }
+tessel-handlers = { path = "../tessel-handlers" }
+tessel-input = { path = "../tessel-input" }
+tessel-net = { path = "../tessel-net" }
+tessel-platform = { path = "../tessel-platform" }
+tessel-ui = { path = "../tessel-ui" }
+tessel-web-guest = { path = "../tessel-web-guest" }
+tessel-win32-ffi = { path = "../tessel-win32-ffi" }
