@@ -34,3 +34,48 @@ pub fn build_gamescope_bwrap_plan(spec: &SeatLaunchSpec, use_bwrap: bool) -> Res
 pub fn default_linux_steam_roots(home: &Path) -> Vec<PathBuf> {
     vec![home.join(".local/share/Steam"), home.join(".steam/steam"), home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam")]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> SeatLaunchSpec {
+        SeatLaunchSpec {
+            seat_index: 1,
+            game_exe: PathBuf::from("/fixture/Example Game"),
+            instance_save_dir: PathBuf::from("/fixture/Seat 2"),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            extra_args: vec!["--windowed".into()],
+        }
+    }
+
+    #[test]
+    fn plans_a_single_executable_argument_with_or_without_isolation() -> Result<()> {
+        let spec = fixture();
+        let ordinary = build_gamescope_bwrap_plan(&spec, false)?;
+        let isolated = build_gamescope_bwrap_plan(&spec, true)?;
+        for plan in [&ordinary, &isolated] {
+            assert_eq!(plan.program, "gamescope");
+            assert_eq!(
+                &plan.args[plan.args.len() - 2..],
+                &["/fixture/Example Game", "--windowed"]
+            );
+        }
+        assert!(!ordinary.args.iter().any(|arg| arg == "bwrap"));
+        assert!(isolated.args.windows(3).any(|args| args == [
+            "--bind",
+            "/fixture/Seat 2",
+            "/home/tessel_seat",
+        ]));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_out_of_range_resolution_before_building_a_plan() {
+        let mut spec = fixture();
+        spec.width = 639;
+        assert!(build_gamescope_bwrap_plan(&spec, true).is_err());
+    }
+}
