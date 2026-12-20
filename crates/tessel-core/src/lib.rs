@@ -25,3 +25,8 @@ pub mod steam_remote_play;
 pub mod tessel_doctor;
 pub mod virtual_display;
 pub mod zip_guard;
+pub mod controller_lab;
+pub mod game_night;
+pub mod net_diagnostics;
+pub mod couch_mode;
+pub mod ingame_hud;
