@@ -62,6 +62,7 @@ pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)
 }
 
 pub fn export_tesselprofile_delta(profiles_dir: &Path, profile: &PlayerProfile, out: &Path) -> Result<usize> {
+    validate_profile_metadata(profile)?;
     let pdir = profiles_dir.join(&profile.id);
     let cur = scan_saves_manifest(&profile.id, &pdir.join("saves"))?;
     let base = load_baseline_manifest(&pdir);
@@ -74,10 +75,16 @@ pub fn export_tesselprofile_delta(profiles_dir: &Path, profile: &PlayerProfile, 
 pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore) -> Result<PlayerProfile> {
     let mut archive = ZipArchive::new(File::open(bundle)?)?;
     let mut raw = String::new();
-    { archive.by_name("profile.toml").context("Falta profile.toml")?.take(64 * 1024).read_to_string(&mut raw)?; }
+    {
+        let profile_entry = archive.by_name("profile.toml").context("Falta profile.toml")?;
+        if profile_entry.is_symlink() {
+            bail!("profile.toml no puede ser un enlace simbólico");
+        }
+        profile_entry.take(64 * 1024).read_to_string(&mut raw)?;
+    }
     if raw.is_empty() { bail!("profile.toml vacío"); }
     let profile: PlayerProfile = toml::from_str(&raw)?;
-    validate_profile_id(&profile.id)?;
+    validate_profile_metadata(&profile)?;
     // Storage may not exist on first import. Prepare only the caller's root;
     // check the particular profile and prepare staging after recovery locks it.
     fs::create_dir_all(profiles_dir).context("No se pudo preparar el directorio de perfiles")?;
@@ -102,7 +109,7 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
 
 fn validate_profile_id(id: &str) -> Result<()> {
     // Keep the slug format emitted by PlayerProfile::new, including repeated hyphens.
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         bail!("Identificador de perfil inválido");
     }
     #[cfg(windows)]
@@ -115,6 +122,19 @@ fn validate_profile_id(id: &str) -> Result<()> {
         bail!("Identificador de perfil reservado en Windows");
     }
 
+    Ok(())
+}
+
+fn validate_profile_metadata(profile: &PlayerProfile) -> Result<()> {
+    validate_profile_id(&profile.id)?;
+    let nickname = profile.nickname.trim();
+    if nickname.is_empty() || nickname.len() > 96 || nickname.chars().any(|c| c.is_control()) {
+        bail!("Nombre de perfil inválido");
+    }
+    let controller = profile.preferred_controller.trim();
+    if controller.is_empty() || controller.len() > 64 || controller.chars().any(|c| c.is_control()) {
+        bail!("Controlador de perfil inválido");
+    }
     Ok(())
 }
 
@@ -150,4 +170,33 @@ fn is_local_profile_directory(metadata: &fs::Metadata) -> bool {
         }
     }
     metadata.is_dir()
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn profile_id_and_metadata_validation_blocks_traversal_and_control_chars() {
+        assert!(validate_profile_id("host-p1").is_ok());
+        assert!(validate_profile_id("../escape").is_err());
+        assert!(validate_profile_id("nested/path").is_err());
+        assert!(validate_profile_id(&"a".repeat(65)).is_err());
+
+        let mut p = PlayerProfile::new("Host (P1)", 0);
+        assert!(validate_profile_metadata(&p).is_ok());
+        p.nickname = "Bad\nName".into();
+        assert!(validate_profile_metadata(&p).is_err());
+        p.nickname = "Host (P1)".into();
+        p.preferred_controller = "".into();
+        assert!(validate_profile_metadata(&p).is_err());
+    }
+
+    #[test]
+    fn export_rejects_invalid_profile_id() {
+        let mut p = PlayerProfile::new("Host (P1)", 0);
+        p.id = "../escape".into();
+        let tmp = std::env::temp_dir();
+        assert!(export_tesselprofile_delta(&tmp, &p, &tmp.join("unused.zip")).is_err());
+    }
 }
