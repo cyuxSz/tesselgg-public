@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -19,7 +20,7 @@ pub fn is_safe_executable_name(name: &str) -> bool {
 pub fn is_safe_relative_subpath(rel: &str) -> bool {
     let t = rel.trim();
     if t.is_empty() || t.contains('\0') || t.starts_with('/') || t.starts_with('\\') { return false; }
-    let p = Path::new(t);
+    let p = Path::new(rel);
     if p.is_absolute() { return false; }
     let mut depth = 0i32;
     for comp in p.components() {
@@ -27,7 +28,7 @@ pub fn is_safe_relative_subpath(rel: &str) -> bool {
     }
     depth > 0
 }
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -42,36 +43,58 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     false
 }
 
-pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
-    if !is_safe_relative_subpath(rel) { bail!("Path Traversal bloqueado: '{rel}'"); }
-    let canonical_base = if base_dir.exists() {
-        let base_meta = fs::symlink_metadata(base_dir)
-            .with_context(|| format!("No se pudo inspeccionar base {}", base_dir.display()))?;
-        if is_reparse_or_symlink(&base_meta) {
-            bail!("Enlace simbólico o junction bloqueado en directorio base: '{}'", base_dir.display());
+pub(crate) fn non_link_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                bail!("Enlace simbólico o junction bloqueado en ruta confinada: '{}'", path.display());
+            }
+            Ok(Some(meta))
         }
-        Some(fs::canonicalize(base_dir).with_context(|| format!("No se pudo resolver base {}", base_dir.display()))?)
-    } else {
-        None
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err)
+            .with_context(|| format!("No se pudo inspeccionar {}", path.display())),
+    }
+}
+
+pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
+    if !is_safe_relative_subpath(rel) {
+        bail!("Path Traversal bloqueado: '{rel}'");
+    }
+
+    let canonical_base = match non_link_metadata(base_dir)? {
+        Some(meta) => {
+            if !meta.is_dir() {
+                bail!("La base de la ruta confinada no es un directorio: '{}'", base_dir.display());
+            }
+            Some(fs::canonicalize(base_dir).with_context(|| {
+                format!("No se pudo resolver base {}", base_dir.display())
+            })?)
+        }
+        None => None,
     };
+
     let mut cursor = base_dir.to_path_buf();
+
     for comp in Path::new(rel).components() {
-        if let Component::Normal(seg) = comp {
-            cursor.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&cursor) {
-                if is_reparse_or_symlink(&meta) {
-                    bail!("Enlace simbólico o junction bloqueado en ruta confinada: '{}'", cursor.display());
-                }
-                if let Some(ref cbase) = canonical_base {
-                    let resolved = fs::canonicalize(&cursor)
-                        .with_context(|| format!("No se pudo verificar confinamiento de {}", cursor.display()))?;
-                    if !resolved.starts_with(cbase) {
-                        bail!("Escape de ruta confinada bloqueado: '{rel}'");
-                    }
+        match comp {
+            Component::Normal(seg) => cursor.push(seg),
+            Component::CurDir => continue,
+            _ => bail!("Path Traversal bloqueado: '{rel}'"),
+        }
+
+        if non_link_metadata(&cursor)?.is_some() {
+            if let Some(ref cbase) = canonical_base {
+                let resolved = fs::canonicalize(&cursor)
+                    .with_context(|| format!("No se pudo verificar confinamiento de {}", cursor.display()))?;
+
+                if !resolved.starts_with(cbase) {
+                    bail!("Escape de ruta confinada bloqueado: '{rel}'");
                 }
             }
         }
     }
+
     Ok(cursor)
 }
 pub fn sanitize_launch_args(raw: &[String]) -> Result<Vec<String>> {
@@ -120,4 +143,90 @@ pub fn resolve_tailscale_binary() -> PathBuf {
         PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe")
     }
     #[cfg(not(windows))] { PathBuf::from("tailscale") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+
+            let path = std::env::temp_dir().join(format!(
+                "tessel-security-{}-{nanos}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn confined_path_allows_missing_regular_components() {
+        let temp = TestDir::new();
+
+        assert_eq!(
+            resolve_confined_path(&temp.0, "steam_settings/steam_appid.txt").unwrap(),
+            temp.0.join("steam_settings").join("steam_appid.txt")
+        );
+    }
+
+    #[test]
+    fn confined_path_rejects_regular_file_as_base() {
+        let temp = TestDir::new();
+        let file = temp.0.join("file.txt");
+
+        fs::write(&file, b"test").unwrap();
+
+        assert!(resolve_confined_path(&file, "child.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_path_rejects_dangling_symlink_base() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TestDir::new();
+        let base = temp.0.join("instance");
+        let missing = temp.0.join("missing");
+
+        symlink(&missing, &base).unwrap();
+
+        assert!(resolve_confined_path(&base, "steam_settings").is_err());
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_path_rejects_dangling_settings_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TestDir::new();
+        let settings = temp.0.join("steam_settings");
+        let missing = temp.0.join("missing.txt");
+
+        fs::create_dir(&settings).unwrap();
+        symlink(&missing, settings.join("steam_appid.txt")).unwrap();
+
+        assert!(resolve_confined_path(
+            &temp.0,
+            "steam_settings/steam_appid.txt"
+        ).is_err());
+    }
 }

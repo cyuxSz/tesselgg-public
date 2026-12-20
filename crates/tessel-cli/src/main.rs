@@ -233,22 +233,36 @@ impl LauncherApp {
         }
     }
 
-    fn import_profile_from_dialog(&mut self) {
-        if self.recovery_failed {
-            match ProfileStore::load_after_import_recovery(&self.profiles_dir) {
-                Ok(recovered) => {
-                    self.store = recovered;
-                    self.recovery_failed = false;
-                    self.refresh_occupied_seat_labels();
-                }
-                Err(err) => {
-                    self.profile_status = format!(
-                        "Recuperación de perfiles pendiente: {err}. No se puede importar todavía."
-                    );
-                    return;
-                }
+    fn recover_profiles_for_import(&mut self) -> bool {
+        if !self.recovery_failed {
+            return true;
+        }
+
+        match ProfileStore::load_after_import_recovery(&self.profiles_dir) {
+            Ok(recovered) => {
+                self.store = recovered;
+                self.recovery_failed = false;
+                self.refresh_occupied_seat_labels();
+                self.profile_status = format!(
+                    "Perfiles cargados con verificación de recuperación ({}).",
+                    self.profiles_dir.display()
+                );
+                true
+            }
+            Err(err) => {
+                self.profile_status = format!(
+                    "Recuperación de perfiles pendiente: {err}. No se puede importar todavía."
+                );
+                false
             }
         }
+    }
+
+    fn import_profile_from_dialog(&mut self) {
+        if !self.recover_profiles_for_import() {
+            return;
+        }
+
         let Some(bundle) = rfd::FileDialog::new()
             .set_title("Importar perfil TesselGG (.tesselprofile / .zip)")
             .add_filter("Paquete de perfil", &["tesselprofile", "zip"])
@@ -467,6 +481,36 @@ mod tests {
         let card_r2 = app.current_readiness(&app.games[0]);
         let dock_r2 = app.current_readiness(&app.games[app.selected_game_idx]);
         assert_eq!(card_r2, dock_r2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_recovery_clears_error_before_import_picker() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tesselgg-launcher-recovery-{}-{nanos}",
+            std::process::id()
+        ));
+
+        std::fs::create_dir(&dir).unwrap();
+        let mut app = LauncherApp::new(dir.clone(), None);
+
+        app.recovery_failed = true;
+        app.profile_status = "Recuperación de perfiles pendiente: error anterior.".into();
+
+        assert!(app.recover_profiles_for_import());
+        assert!(!app.recovery_failed);
+        assert_eq!(
+            app.profile_status,
+            format!(
+                "Perfiles cargados con verificación de recuperación ({}).",
+                dir.display()
+            )
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
