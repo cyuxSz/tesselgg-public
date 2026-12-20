@@ -85,8 +85,23 @@ fn mirror_branch(src_dir: &Path, dst_dir: &Path, protected: &[String]) -> Result
     fs::create_dir_all(dst_dir)?;
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?; let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
+        let meta = fs::symlink_metadata(&src)?;
+        let is_reparse = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_type().is_symlink() || (meta.file_attributes() & 0x400 != 0)
+            }
+            #[cfg(not(windows))]
+            {
+                meta.file_type().is_symlink()
+            }
+        };
+        if is_reparse {
+            bail!("Enlace simbólico o junction bloqueado en espejo de instancia: {}", src.display());
+        }
         let head = protected.first().map(|h| h.eq_ignore_ascii_case(&entry.file_name().to_string_lossy())).unwrap_or(false);
-        if src.is_dir() {
+        if meta.is_dir() {
             if head && protected.len() > 1 { mirror_branch(&src, &dst, &protected[1..])?; }
             else if !dst.exists() { mirror_branch(&src, &dst, &[])?; }
         } else {
@@ -116,12 +131,18 @@ pub fn prepare_instance_dir(ws: &Path, game_exe: &Path, handler: &GameHandler, p
         let target_dll = resolve_confined_path(&instance_dir, &handler.network.steam_api_rel_path)?;
         if let Some(p) = target_dll.parent() { fs::create_dir_all(p)?; }
         if gbe_src.exists() { if target_dll.exists() { let _ = fs::remove_file(&target_dll); } fs::copy(&gbe_src, &target_dll)?; }
-        let sdir = target_dll.parent().unwrap_or(&instance_dir).join("steam_settings");
+        let target_parent = target_dll.parent().unwrap_or(&instance_dir);
+        let sdir = resolve_confined_path(target_parent, "steam_settings")?;
         fs::create_dir_all(&sdir)?;
-        fs::write(sdir.join("steam_appid.txt"), handler.network.steam_app_id.to_string())?;
+        let appid_file = resolve_confined_path(&sdir, "steam_appid.txt")?;
+        fs::write(&appid_file, handler.network.steam_app_id.to_string())?;
         let sid = 76561197960287930u64 + u64::from(player_index);
-        fs::write(sdir.join("configs.user.ini"), format!("[user::general]\naccount_name=Player {}\naccount_steamid={}\n", player_index + 1, sid))?;
-        if !peer_ips.is_empty() { fs::write(sdir.join("custom_broadcasts.txt"), peer_ips.join("\n"))?; }
+        let user_ini = resolve_confined_path(&sdir, "configs.user.ini")?;
+        fs::write(&user_ini, format!("[user::general]\naccount_name=Player {}\naccount_steamid={}\n", player_index + 1, sid))?;
+        if !peer_ips.is_empty() {
+            let broadcasts = resolve_confined_path(&sdir, "custom_broadcasts.txt")?;
+            fs::write(&broadcasts, peer_ips.join("\n"))?;
+        }
     }
     Ok(instance_dir.join(game_exe.file_name().context("Exe inválido")?))
 }

@@ -14,9 +14,9 @@ pub fn pick_and_inspect() -> SelectedManifestOutcome {
     inspect_optional_steam_path(choice.as_deref())
 }
 
-pub fn run_standalone_dialog() {
+pub fn run_standalone_dialog() -> Result<(), String> {
     match pick_and_inspect() {
-        SelectedManifestOutcome::Cancelled => {}
+        SelectedManifestOutcome::Cancelled => Ok(()),
         SelectedManifestOutcome::Selected(game) => {
             let desc = format!(
                 "{}\nID de Steam: {}\nEstado: {}\n\nLeído únicamente del manifiesto seleccionado. No se escaneó tu biblioteca ni se inició el juego.",
@@ -29,13 +29,15 @@ pub fn run_standalone_dialog() {
                 .set_description(desc)
                 .set_level(MessageLevel::Info)
                 .show();
+            Ok(())
         }
         SelectedManifestOutcome::Rejected { message, .. } => {
             let _ = MessageDialog::new()
                 .set_title("TesselGG · Manifiesto no válido")
-                .set_description(message)
+                .set_description(&message)
                 .set_level(MessageLevel::Warning)
                 .show();
+            Err(message)
         }
     }
 }

@@ -35,6 +35,7 @@ struct SampleGame {
 struct LauncherApp {
     profiles_dir: PathBuf,
     store: ProfileStore,
+    recovery_failed: bool,
     selected_profile_idx: usize,
     profile_status: String,
     games: Vec<SampleGame>,
@@ -120,6 +121,7 @@ impl LauncherApp {
         Self {
             profiles_dir,
             store,
+            recovery_failed,
             selected_profile_idx: 0,
             profile_status,
             games,
@@ -232,6 +234,21 @@ impl LauncherApp {
     }
 
     fn import_profile_from_dialog(&mut self) {
+        if self.recovery_failed {
+            match ProfileStore::load_after_import_recovery(&self.profiles_dir) {
+                Ok(recovered) => {
+                    self.store = recovered;
+                    self.recovery_failed = false;
+                    self.refresh_occupied_seat_labels();
+                }
+                Err(err) => {
+                    self.profile_status = format!(
+                        "Recuperación de perfiles pendiente: {err}. No se puede importar todavía."
+                    );
+                    return;
+                }
+            }
+        }
         let Some(bundle) = rfd::FileDialog::new()
             .set_title("Importar perfil TesselGG (.tesselprofile / .zip)")
             .add_filter("Paquete de perfil", &["tesselprofile", "zip"])
@@ -357,8 +374,7 @@ fn default_profiles_dir() -> PathBuf {
 fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
     match args.get(1).map(String::as_str) {
         Some("--select-steam-manifest") => {
-            selected_manifest_dialog::run_standalone_dialog();
-            Some(Ok(()))
+            Some(selected_manifest_dialog::run_standalone_dialog())
         }
         Some("--check-profiles-dir") => {
             let dir = args.get(2).map(PathBuf::from).unwrap_or_else(default_profiles_dir);

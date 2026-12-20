@@ -27,9 +27,29 @@ pub fn is_safe_relative_subpath(rel: &str) -> bool {
     }
     depth > 0
 }
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
     if !is_safe_relative_subpath(rel) { bail!("Path Traversal bloqueado: '{rel}'"); }
     let canonical_base = if base_dir.exists() {
+        let base_meta = fs::symlink_metadata(base_dir)
+            .with_context(|| format!("No se pudo inspeccionar base {}", base_dir.display()))?;
+        if is_reparse_or_symlink(&base_meta) {
+            bail!("Enlace simbólico o junction bloqueado en directorio base: '{}'", base_dir.display());
+        }
         Some(fs::canonicalize(base_dir).with_context(|| format!("No se pudo resolver base {}", base_dir.display()))?)
     } else {
         None
@@ -39,8 +59,8 @@ pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
         if let Component::Normal(seg) = comp {
             cursor.push(seg);
             if let Ok(meta) = fs::symlink_metadata(&cursor) {
-                if meta.file_type().is_symlink() {
-                    bail!("Enlace simbólico bloqueado en ruta confinada: '{}'", cursor.display());
+                if is_reparse_or_symlink(&meta) {
+                    bail!("Enlace simbólico o junction bloqueado en ruta confinada: '{}'", cursor.display());
                 }
                 if let Some(ref cbase) = canonical_base {
                     let resolved = fs::canonicalize(&cursor)
