@@ -1,0 +1,17 @@
+[package]
+name = "tessel-u7-preview"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+# Independent of the launcher workspace; no installed games, accounts or game providers.
+[workspace]
+resolver = "3"
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
+
+[profile.dev]
+debug = 0
+incremental = false
