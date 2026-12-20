@@ -1891,6 +1891,7 @@ name = "tessel-u7-preview"
 version = "0.0.0"
 dependencies = [
  "eframe",
+ "egui",
 ]
 
 [[package]]

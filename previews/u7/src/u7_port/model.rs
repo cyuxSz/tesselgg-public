@@ -9,6 +9,10 @@ pub enum Section {
     Collections,
     Couch,
     Devices,
+    Handlers,
+    Mods,
+    Friends,
+    Doctor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +28,9 @@ pub struct Game {
     pub last_played: &'static str,
     pub hours: u32,
     extra_decks: &'static [&'static str],
+    pub max_players: u8,
+    pub stores: &'static [&'static str],
+    pub default_launch: &'static str,
 }
 
 impl Game {
@@ -43,6 +50,150 @@ impl Game {
                 s.eq_ignore_ascii_case("Todos") || self.deck.eq_ignore_ascii_case(s)
             })
     }
+
+    pub fn max_players_label(&self) -> String {
+        if self.max_players <= 1 {
+            "1P".to_owned()
+        } else {
+            format!("1–{}P", self.max_players)
+        }
+    }
+
+    pub fn supports_offline(&self) -> bool {
+        matches!(
+            self.id,
+            "split-horizon"
+                | "valheim"
+                | "minecraft-lan"
+                | "deep-rock"
+                | "cyberpunk"
+                | "overcooked"
+                | "witcher-3"
+                | "circuit-drift"
+        )
+    }
+
+    pub fn has_handler(&self, handlers: &[Handler]) -> bool {
+        handlers.iter().any(|h| h.games.contains(&self.id))
+    }
+
+    pub fn has_mods(&self, mods: &[ModEntry]) -> bool {
+        mods.iter().any(|m| m.game_id == self.id)
+    }
+
+    /// Evaluates compatibility readiness following `ui-proto/catalog.js`.
+    pub fn readiness(&self, count: u8, pads: u8, collection: Option<&str>) -> &'static str {
+        if !self.installed_in(collection) {
+            return "missing";
+        }
+        if count > self.max_players {
+            return "missing";
+        }
+        if count > 1 && matches!(self.id, "deadlock" | "fortnite" | "diablo-iv") {
+            return "unknown";
+        }
+        let supports_kbm = self.id != "circuit-drift";
+        let supports_gamepad = !matches!(self.id, "starcraft-ii" | "minecraft-lan");
+        let required = count.saturating_sub(u8::from(supports_kbm));
+        if required > 0 && !supports_gamepad {
+            return "unknown";
+        }
+        if required > pads {
+            return "missing";
+        }
+        "ready"
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Handler {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub kind: &'static str,
+    pub players: u8,
+    pub status: super::routes::HandlerStatus,
+    pub description: &'static str,
+    pub games: &'static [&'static str],
+}
+
+#[derive(Clone, Debug)]
+pub struct ModEntry {
+    pub game_id: &'static str,
+    pub name: &'static str,
+    pub author: &'static str,
+    pub version: &'static str,
+    pub size_mb: u32,
+    pub enabled: bool,
+    pub description: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FriendStatus {
+    Playing,
+    Online,
+    Offline,
+}
+
+impl FriendStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playing => "Jugando",
+            Self::Online => "En línea",
+            Self::Offline => "Desconectada",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn color(self) -> eframe::egui::Color32 {
+        match self {
+            Self::Playing => eframe::egui::Color32::from_rgb(75, 183, 121),
+            Self::Online => eframe::egui::Color32::from_rgb(82, 151, 221),
+            Self::Offline => eframe::egui::Color32::from_rgb(155, 170, 191),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Friend {
+    pub initials: &'static str,
+    pub name: &'static str,
+    pub status: FriendStatus,
+    pub activity: &'static str,
+    pub invited: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DoctorSeverity {
+    Error,
+    Warn,
+    Ok,
+}
+
+impl DoctorSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Crítico",
+            Self::Warn => "Atención",
+            Self::Ok => "Correcto",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn color(self) -> eframe::egui::Color32 {
+        match self {
+            Self::Error => eframe::egui::Color32::from_rgb(220, 91, 83),
+            Self::Warn => eframe::egui::Color32::from_rgb(225, 171, 71),
+            Self::Ok => eframe::egui::Color32::from_rgb(75, 183, 121),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DoctorFinding {
+    pub title: &'static str,
+    pub description: &'static str,
+    pub severity: DoctorSeverity,
+    pub resolved: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,13 +208,29 @@ pub struct State {
     pub seats: u8,
     pub notice: String,
     pub installed_only: bool,
+    pub handlers: Vec<Handler>,
+    pub mods: Vec<ModEntry>,
+    pub friends: Vec<Friend>,
+    pub doctor_findings: Vec<DoctorFinding>,
 }
 
 impl Default for State {
     fn default() -> Self {
         // Local synthetic metadata: never any credentials, SDK calls, platform IDs,
         // save paths, shell commands, user-specific artwork, installed games or accounts.
-        let inputs: &[(&str, &str, &str, &str, bool, &[&str], &str, u32)] = &[
+        let inputs: &[(
+            &str,
+            &str,
+            &str,
+            &str,
+            bool,
+            &[&str],
+            &str,
+            u32,
+            u8,
+            &[&str],
+            &str,
+        )] = &[
             (
                 "split-horizon",
                 "Split Horizon",
@@ -71,8 +238,11 @@ impl Default for State {
                 "Steam",
                 true,
                 &[],
-                "ayer",
+                "hace 4 días",
                 64,
+                4,
+                &["Steam"],
+                "split-screen",
             ),
             (
                 "valheim",
@@ -81,8 +251,11 @@ impl Default for State {
                 "Steam",
                 true,
                 &[],
-                "ayer",
+                "hace 4 días",
                 142,
+                8,
+                &["Steam"],
+                "multi-instance",
             ),
             (
                 "deadlock",
@@ -91,8 +264,11 @@ impl Default for State {
                 "Steam",
                 true,
                 &[],
-                "hace 3 días",
+                "hace 6 días",
                 39,
+                6,
+                &["Steam"],
+                "coop-stream",
             ),
             (
                 "fortnite",
@@ -101,8 +277,11 @@ impl Default for State {
                 "Epic",
                 true,
                 &[],
-                "hace 5 días",
+                "hace 1 sem.",
                 210,
+                4,
+                &["Epic"],
+                "split-screen",
             ),
             (
                 "minecraft-lan",
@@ -113,6 +292,9 @@ impl Default for State {
                 &[],
                 "hace 1 sem.",
                 175,
+                8,
+                &["Local"],
+                "multi-instance",
             ),
             (
                 "deep-rock",
@@ -123,6 +305,9 @@ impl Default for State {
                 &["Local"],
                 "5 dic. 2026",
                 118,
+                4,
+                &["Steam", "Local"],
+                "multi-instance",
             ),
             (
                 "cyberpunk",
@@ -133,6 +318,9 @@ impl Default for State {
                 &["Steam"],
                 "28 nov. 2026",
                 96,
+                1,
+                &["GOG", "Steam"],
+                "single",
             ),
             (
                 "overcooked",
@@ -143,6 +331,9 @@ impl Default for State {
                 &["Steam"],
                 "20 nov. 2026",
                 34,
+                4,
+                &["Epic", "Steam"],
+                "split-screen",
             ),
             (
                 "diablo-iv",
@@ -153,6 +344,9 @@ impl Default for State {
                 &[],
                 "12 nov. 2026",
                 87,
+                4,
+                &["Battle.net"],
+                "coop-stream",
             ),
             (
                 "starcraft-ii",
@@ -163,6 +357,9 @@ impl Default for State {
                 &[],
                 "30 oct. 2026",
                 53,
+                8,
+                &["Battle.net"],
+                "multi-instance",
             ),
             (
                 "witcher-3",
@@ -173,6 +370,9 @@ impl Default for State {
                 &["Steam"],
                 "18 oct. 2026",
                 124,
+                1,
+                &["GOG", "Steam"],
+                "single",
             ),
             (
                 "circuit-drift",
@@ -183,13 +383,31 @@ impl Default for State {
                 &[],
                 "29 sep. 2026",
                 19,
+                6,
+                &["Local"],
+                "split-screen",
             ),
         ];
         let games = inputs
             .iter()
             .enumerate()
             .map(
-                |(i, &(id, title, genre, deck, installed, extra_decks, last_played, hours))| Game {
+                |(
+                    i,
+                    &(
+                        id,
+                        title,
+                        genre,
+                        deck,
+                        installed,
+                        extra_decks,
+                        last_played,
+                        hours,
+                        max_players,
+                        stores,
+                        default_launch,
+                    ),
+                )| Game {
                     id,
                     title,
                     genre,
@@ -199,6 +417,9 @@ impl Default for State {
                     last_played,
                     hours,
                     extra_decks,
+                    max_players,
+                    stores,
+                    default_launch,
                 },
             )
             .collect();
@@ -213,6 +434,168 @@ impl Default for State {
             seats: 3,
             notice: String::new(),
             installed_only: false,
+            handlers: vec![
+                Handler {
+                    name: "Nucleus Co-Op",
+                    version: "2.4.1",
+                    kind: "Multi-instancia",
+                    players: 8,
+                    status: super::routes::HandlerStatus::Ready,
+                    description: "Traduce el multijugador local del juego a instancias aisladas con mandos virtuales.",
+                    games: &["valheim", "minecraft-lan", "deep-rock", "starcraft-ii"],
+                },
+                Handler {
+                    name: "HIDMaestro",
+                    version: "1.0.7",
+                    kind: "Driver UMDF2",
+                    players: 8,
+                    status: super::routes::HandlerStatus::Ready,
+                    description: "Crea hasta 8 mandos virtuales con perfiles por asiento.",
+                    games: &["valheim", "minecraft-lan", "deadlock", "starcraft-ii"],
+                },
+                Handler {
+                    name: "ViGEmBus",
+                    version: "1.22.0",
+                    kind: "Bus de mandos",
+                    players: 4,
+                    status: super::routes::HandlerStatus::Warn,
+                    description: "Bus heredado de Xbox 360 para juegos que no aceptan HID genérico.",
+                    games: &["fortnite", "overcooked", "circuit-drift"],
+                },
+                Handler {
+                    name: "VIIPER",
+                    version: "0.9.3",
+                    kind: "Puente móvil",
+                    players: 4,
+                    status: super::routes::HandlerStatus::Ready,
+                    description: "Convierte un móvil en mando o pantalla de invitado.",
+                    games: &["split-horizon", "fortnite", "overcooked", "diablo-iv"],
+                },
+                Handler {
+                    name: "ProtoInput",
+                    version: "1.4.0",
+                    kind: "Inyección de entrada",
+                    players: 2,
+                    status: super::routes::HandlerStatus::Idle,
+                    description: "Inyecta teclado y ratón en segundo plano para pantalla dividida.",
+                    games: &["split-horizon", "deadlock"],
+                },
+            ],
+
+            mods: vec![
+                ModEntry {
+                    game_id: "valheim",
+                    name: "Valheim Plus",
+                    author: "Grantapher",
+                    version: "0.9.13",
+                    size_mb: 38,
+                    enabled: true,
+                    description: "Ajustes de cámara, inventario y red.",
+                },
+                ModEntry {
+                    game_id: "valheim",
+                    name: "BepInEx + Harmony",
+                    author: "BepInEx Team",
+                    version: "5.4.22",
+                    size_mb: 12,
+                    enabled: true,
+                    description: "Cargador base para mods de Valheim.",
+                },
+                ModEntry {
+                    game_id: "minecraft-lan",
+                    name: "BambooDL",
+                    author: "Community",
+                    version: "2.1.0",
+                    size_mb: 24,
+                    enabled: true,
+                    description: "Carga mods de cliente compatibles con sesiones LAN.",
+                },
+                ModEntry {
+                    game_id: "deep-rock",
+                    name: "Valve Netsync Fix",
+                    author: "GSG Modders",
+                    version: "1.3.4",
+                    size_mb: 6,
+                    enabled: false,
+                    description: "Corrige la sincronización de plataformas.",
+                },
+                ModEntry {
+                    game_id: "cyberpunk",
+                    name: "Neon LUT Pack",
+                    author: "VegaCL",
+                    version: "3.0.1",
+                    size_mb: 340,
+                    enabled: false,
+                    description: "Corrección de color estilo cine para modo solitario.",
+                },
+                ModEntry {
+                    game_id: "deep-rock",
+                    name: "Co-op Handler Tweak",
+                    author: "Tessel Community",
+                    version: "0.3.0",
+                    size_mb: 3,
+                    enabled: true,
+                    description: "Reduce la latencia de entrada del asiento P4.",
+                },
+            ],
+
+            friends: vec![
+                Friend {
+                    initials: "ML",
+                    name: "Mateo Lara",
+                    status: FriendStatus::Playing,
+                    activity: "Deep Rock Galactic (2/4 en sala)",
+                    invited: false,
+                },
+                Friend {
+                    initials: "SV",
+                    name: "Sofía Vega",
+                    status: FriendStatus::Online,
+                    activity: "Disponible para cooperativo",
+                    invited: false,
+                },
+                Friend {
+                    initials: "DR",
+                    name: "Diego Ríos",
+                    status: FriendStatus::Online,
+                    activity: "En Biblioteca — Windows 11",
+                    invited: false,
+                },
+                Friend {
+                    initials: "CM",
+                    name: "Camila Méndez",
+                    status: FriendStatus::Offline,
+                    activity: "Última vez hace 3 h",
+                    invited: false,
+                },
+            ],
+
+            doctor_findings: vec![
+                DoctorFinding {
+                    title: "Regla de Firewall de Windows incompleta",
+                    description: "El puerto UDP 41820 necesita permiso en redes privadas para descubrimiento LAN.",
+                    severity: DoctorSeverity::Warn,
+                    resolved: false,
+                },
+                DoctorFinding {
+                    title: "Controlador de mandos virtuales sin inicializar",
+                    description: "Los asientos P2 a P8 requieren activar HIDMaestro/ViGEmBus.",
+                    severity: DoctorSeverity::Error,
+                    resolved: false,
+                },
+                DoctorFinding {
+                    title: "Conflicto de superposición en pantalla dividida",
+                    description: "Una superposición de terceros puede bloquear el foco del ratón.",
+                    severity: DoctorSeverity::Warn,
+                    resolved: false,
+                },
+                DoctorFinding {
+                    title: "Bóveda local y firmas SHA-256",
+                    description: "Integridad verificada en todos los perfiles locales.",
+                    severity: DoctorSeverity::Ok,
+                    resolved: true,
+                },
+            ],
         }
     }
 }
@@ -304,5 +687,19 @@ mod tests {
         s.query = "ninguna coincidencia".into();
         assert!(s.visible_indices().is_empty());
         assert!(!s.connected && !s.device_linked);
+    }
+
+    #[test]
+    fn extended_game_fields_are_consistent() {
+        let s = State::default();
+        assert_eq!(s.games[0].max_players, 4);
+        assert_eq!(s.games[0].default_launch, "split-screen");
+        assert_eq!(s.games[5].stores, &["Steam", "Local"]);
+        assert_eq!(s.games[6].max_players_label(), "1P");
+        assert_eq!(s.games[1].max_players_label(), "1–8P");
+        assert!(s.games[0].supports_offline());
+        assert!(!s.games[2].supports_offline());
+
+        s.check_invariants().unwrap();
     }
 }

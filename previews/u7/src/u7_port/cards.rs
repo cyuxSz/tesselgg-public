@@ -2,7 +2,13 @@
 //! No service is queried. Licensed artwork must be supplied explicitly as decoded RGBA.
 use super::model::{Game, State};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Id, Pos2, Rect, Sense, Stroke, Vec2};
-use std::collections::BTreeMap;
+
+#[path = "drag.rs"]
+mod drag;
+#[path = "sobres.rs"]
+mod sobres;
+
+pub(crate) fn board_game_ids(ctx: &egui::Context) -> Vec<String> { drag::board_game_ids(ctx) }
 
 const INK: C = C::from_rgb(233, 237, 242);
 const MUTED: C = C::from_rgb(151, 166, 183);
@@ -219,6 +225,7 @@ fn texture(ctx: &egui::Context, game: &Game) -> egui::TextureHandle {
     if let Some(t) = ctx.data(|d| d.get_temp(key)) {
         return t;
     }
+    // Public fixture uses procedural posters only; no third-party images are bundled.
     const W: usize = 180;
     const H: usize = 225;
     let mut bytes = Vec::with_capacity(W * H * 4);
@@ -394,7 +401,7 @@ fn card(
     text(
         ui,
         label + Vec2::new(0., 16.),
-        game.last_played,
+        &format!("{} · {} h", game.last_played, game.hours),
         10.,
         MUTED,
         r.width() - 13.,
@@ -438,69 +445,612 @@ fn card(
     ));
 }
 fn shelf(ui: &mut egui::Ui, state: &mut State, ids: &[usize], full: bool) {
+    let deal = collection_deal(ui, state.collection, full);
+
     if ids.is_empty() {
         ui.label(egui::RichText::new("No se encontraron juegos.").color(MUTED));
         return;
     }
+
     let width = ui.available_width();
-    let (cols, w, h) = poster_rects(width, ids.len(), width < 340.);
-    let recent = if full { ids.len() } else { ids.len().min(5) };
-    let visible = &ids[..recent];
+    let visible_count = if full { ids.len() } else { ids.len().min(5) };
+    let visible = &ids[..visible_count];
+
+    if !full && width >= 700. {
+        recent_fan(ui, state, visible);
+        return;
+    }
+
+    let (cols, w, h) = poster_rects(width, visible.len(), width < 340.);
     let mut activate = None;
-    // egui owns directional and Tab focus. Moving it again here skips a card.
+    let mut offset = 0usize;
+
     for group in visible.chunks(cols) {
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, h + 14.), Sense::hover());
         let mut paints = Vec::new();
+
         for (slot, &idx) in group.iter().enumerate() {
-            let r = Rect::from_min_size(
+            let base = Rect::from_min_size(
                 row.min + Vec2::new(7. + slot as f32 * w, 6.),
                 Vec2::new(w - 3., h),
             );
             let game = &state.games[idx];
             let id = ui.scope_id().with(("u7_game", game.id));
             let resp = ui
-                .interact(r, id, Sense::click())
+                .interact(base, id, Sense::click_and_drag())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
+
+            let update = drag::update(ui, &resp, game.id);
+            if update.dropped {
+                activate = Some(idx);
+            }
+            if resp.clicked() && !update.suppress_click {
                 resp.request_focus();
                 activate = Some(idx);
             }
+
             let a = if group.len() > 1 {
                 (slot as f32 / (group.len() - 1) as f32 - 0.5) * 0.111
             } else {
                 0.
             };
-            paints.push((idx, r, a, resp));
+
+            let motion = hover_motion(ui, id, resp.hovered() || resp.has_focus());
+            let progress = deal
+                .map(|(elapsed, reduced)| deal_progress(elapsed, offset + slot, reduced))
+                .unwrap_or(1.);
+            let dragging = drag::dragging_game(ui.ctx(), game.id);
+            let r = base.translate(Vec2::new(0., 20. * (1. - progress) - 8. * motion));
+            let angle = a * (1. - motion);
+
+            paints.push((idx, r, angle, resp, progress * if dragging { 0.55 } else { 1. }));
         }
-        paints.sort_by_key(|(idx, _, _, _)| *idx == state.selected);
-        for (idx, r, a, resp) in paints {
+
+        paints.sort_by_key(|(idx, _, _, resp, _)| {
+            (
+                (*idx == state.selected) as u8,
+                (resp.hovered() || resp.has_focus()) as u8,
+            )
+        });
+
+        for (idx, r, a, resp, progress) in paints {
+            ui.scope(|scoped| {
+                scoped.set_opacity(progress);
+                card(
+                    scoped,
+                    r,
+                    &state.games[idx],
+                    state.collection,
+                    idx == state.selected,
+                    a,
+                    &resp,
+                );
+            });
+        }
+
+        offset += group.len();
+    }
+
+    if let Some(i) = activate {
+        pick(ui, state, i);
+    }
+}
+
+fn recent_fan(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
+    let width = ui.available_width();
+    let card_width = 148.;
+    let card_height = 222.;
+    let step = 126.;
+    let count = ids.len().min(5);
+    let fan_width = card_width + step * count.saturating_sub(1) as f32;
+    let (row, _) =
+        ui.allocate_exact_size(Vec2::new(width, card_height + 28.), Sense::hover());
+
+    let mut paints = Vec::new();
+
+    for (slot, &idx) in ids[..count].iter().enumerate() {
+        let x = row.min.x + (width - fan_width) * 0.5 + slot as f32 * step;
+        let base = Rect::from_min_size(
+            Pos2::new(x, row.min.y + 14.),
+            Vec2::new(card_width, card_height),
+        );
+        let game = &state.games[idx];
+        let id = ui.scope_id().with(("u7_game", game.id));
+        let resp = ui
+            .interact(base, id, Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        let angle = if count > 1 {
+            (slot as f32 / (count - 1) as f32 - 0.5) * 0.10471976
+        } else {
+            0.
+        };
+        let motion = hover_motion(ui, id, resp.hovered() || resp.has_focus());
+        let r = base.translate(Vec2::new(0., -8. * motion));
+
+        let update = drag::update(ui, &resp, game.id);
+        let dragging = drag::dragging_game(ui.ctx(), game.id);
+        paints.push((
+            idx,
+            r,
+            angle * (1. - motion),
+            resp,
+            update.suppress_click,
+            update.dropped,
+            dragging,
+        ));
+    }
+
+    paints.sort_by_key(|(_, _, _, resp, _, _, _)| (resp.hovered() || resp.has_focus()) as u8);
+
+    let mut activate = None;
+
+    for (idx, r, angle, resp, suppress, dropped, dragging) in paints {
+        if dropped {
+            activate = Some(idx);
+        }
+        if resp.clicked() && !suppress {
+            resp.request_focus();
+            activate = Some(idx);
+        }
+
+        if dragging {
+            ui.scope(|scoped| {
+                scoped.set_opacity(0.55);
+                card(
+                    scoped,
+                    r,
+                    &state.games[idx],
+                    state.collection,
+                    false,
+                    angle,
+                    &resp,
+                );
+            });
+        } else {
             card(
                 ui,
                 r,
                 &state.games[idx],
                 state.collection,
-                idx == state.selected,
-                a,
+                false,
+                angle,
                 &resp,
             );
         }
     }
+
     if let Some(i) = activate {
         pick(ui, state, i);
     }
 }
-#[derive(Default, Clone)]
-struct Extras {
-    names: BTreeMap<String, Vec<&'static str>>,
-    active: Option<String>,
-    draft: Option<String>,
+
+fn hover_motion(ui: &egui::Ui, id: Id, active: bool) -> f32 {
+    if crate::view::reduced_motion(ui.ctx()) {
+        return 0.;
+    }
+    let raw = ui
+        .ctx()
+        .animate_bool_with_time(id.with("u7-hover"), active, 0.16);
+    crate::view::ease_out(raw)
+}
+
+fn collection_deal(ui: &egui::Ui, collection: Option<&str>, full: bool) -> Option<(f32, bool)> {
+    let start_id = ui.scope_id().with("u7-collection-deal-start");
+    let key_id = ui.scope_id().with("u7-collection-deal-key");
+    let now = ui.ctx().input(|input| input.time);
+    let reduced = crate::view::reduced_motion(ui.ctx());
+
+    if !full {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp::<String>(key_id, String::new());
+            d.insert_temp::<f64>(start_id, now);
+        });
+        return None;
+    }
+
+    let key = collection.unwrap_or("Todos").to_owned();
+    let start = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<String>(key_id);
+
+        if previous.as_deref() != Some(key.as_str()) {
+            d.insert_temp(key_id, key);
+            d.insert_temp(start_id, now);
+            now
+        } else {
+            d.get_temp::<f64>(start_id).unwrap_or_else(|| {
+                d.insert_temp(start_id, now);
+                now
+            })
+        }
+    });
+
+    let elapsed = (now - start).max(0.) as f32;
+
+    if !reduced && elapsed < 0.560 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    Some((elapsed, reduced))
+}
+
+fn deal_progress(elapsed: f32, index: usize, reduced: bool) -> f32 {
+    if reduced || elapsed >= 0.560 {
+        return 1.;
+    }
+
+    let delay = index as f32 * 0.026;
+    if elapsed <= delay {
+        return 0.;
+    }
+
+    let local = ((elapsed - delay) / 0.300).clamp(0., 1.);
+    crate::view::ease_out(local)
+}
+
+const COLLECTION_PALETTE: [(&str, Rgb); 8] = [
+    ("Naranja", [201, 71, 24]),
+    ("Cobalto", [42, 110, 166]),
+    ("Bosque", [38, 134, 90]),
+    ("Ámbar", [158, 118, 34]),
+    ("Cian", [31, 123, 163]),
+    ("Violeta", [123, 75, 183]),
+    ("Carmesí", [184, 50, 79]),
+    ("Acero", [92, 111, 130]),
+];
+
+const COLLECTION_EMBLEMS: [(&str, &str); 6] = [
+    ("custom", "Colección"),
+    ("star", "Favoritos"),
+    ("gamepad", "Mando"),
+    ("bolt", "Rápidos"),
+    ("shield", "Co-op"),
+    ("layers", "Mazo"),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum LibraryView {
+    #[default]
+    Games,
+    Details,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CollectionTab {
+    #[default]
+    All,
+    Stores,
+    Smart,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SortMode {
+    #[default]
+    Recent,
+    Hours,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum InstallFilter {
+    #[default]
+    Any,
+    Installed,
+    NotInstalled,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CompatFilter {
+    #[default]
+    Any,
+    Ready,
+    Missing,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Filters {
+    sort: SortMode,
+    min_players: u8,
+    install: InstallFilter,
+    extra_handler: bool,
+    extra_mods: bool,
+    extra_offline: bool,
+    compat: CompatFilter,
+    open: bool,
+}
+
+impl Filters {
+    fn active_count(&self) -> usize {
+        usize::from(self.sort != SortMode::Recent)
+            + usize::from(self.min_players > 0)
+            + usize::from(self.install != InstallFilter::Any)
+            + usize::from(self.extra_handler)
+            + usize::from(self.extra_mods)
+            + usize::from(self.extra_offline)
+            + usize::from(self.compat != CompatFilter::Any)
+    }
+
+    fn clear(&mut self) {
+        let open = self.open;
+        *self = Self {
+            open,
+            ..Self::default()
+        };
+    }
+
+    fn matches(
+        &self,
+        game: &Game,
+        state: &State,
+        collection: Option<&str>,
+        external_installed_only: bool,
+    ) -> bool {
+        let install = if self.install == InstallFilter::Any && external_installed_only {
+            InstallFilter::Installed
+        } else {
+            self.install
+        };
+        let installed = game.installed_in(collection);
+        match install {
+            InstallFilter::Any => {}
+            InstallFilter::Installed => {
+                if !installed {
+                    return false;
+                }
+            }
+            InstallFilter::NotInstalled => {
+                if installed {
+                    return false;
+                }
+            }
+        }
+        let req_players = if self.min_players == 0 {
+            1
+        } else {
+            self.min_players
+        };
+        if game.max_players < req_players {
+            return false;
+        }
+        if self.extra_handler && !game.has_handler(&state.handlers) {
+            return false;
+        }
+        if self.extra_mods && !game.has_mods(&state.mods) {
+            return false;
+        }
+        if self.extra_offline && !game.supports_offline() {
+            return false;
+        }
+        if self.compat != CompatFilter::Any {
+            let status = game.readiness(req_players, 0, collection);
+            let expected = match self.compat {
+                CompatFilter::Ready => "ready",
+                CompatFilter::Missing => "missing",
+                CompatFilter::Unknown => "unknown",
+                CompatFilter::Any => "ready",
+            };
+            if status != expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CustomCollection {
+    id: String,
+    name: String,
+    tag: String,
+    accent: Rgb,
+    emblem: &'static str,
+    game_ids: Vec<&'static str>,
+    smart_rule: Option<Filters>,
+}
+
+impl CustomCollection {
+    fn is_smart(&self) -> bool {
+        self.smart_rule.is_some()
+    }
+
+    fn matches(&self, game: &Game, state: &State) -> bool {
+        if let Some(rule) = &self.smart_rule {
+            rule.matches(game, state, None, false)
+        } else {
+            self.game_ids.contains(&game.id)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CollectionDraft {
+    editing_id: Option<String>,
+    smart: bool,
+    name: String,
+    tag: String,
+    accent: Rgb,
+    emblem: &'static str,
     chosen: Vec<&'static str>,
+    rule: Filters,
+    confirm_delete: bool,
+}
+
+#[derive(Clone)]
+struct Extras {
+    collections: Vec<CustomCollection>,
+    active_id: Option<String>,
+    view: LibraryView,
+    col_tab: CollectionTab,
+    filters: Filters,
+    draft: Option<CollectionDraft>,
+    next_seq: usize,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self {
+            collections: default_smart_collections(),
+            active_id: None,
+            view: LibraryView::Games,
+            col_tab: CollectionTab::All,
+            filters: Filters::default(),
+            draft: None,
+            next_seq: 1,
+        }
+    }
+}
+
+fn default_smart_collections() -> Vec<CustomCollection> {
+    vec![
+        CustomCollection {
+            id: "smart-recientes".to_owned(),
+            name: "Recientes".to_owned(),
+            tag: "REC".to_owned(),
+            accent: [201, 71, 24],
+            emblem: "bolt",
+            game_ids: Vec::new(),
+            smart_rule: Some(Filters {
+                sort: SortMode::Recent,
+                ..Filters::default()
+            }),
+        },
+        CustomCollection {
+            id: "smart-mas-horas".to_owned(),
+            name: "Más horas".to_owned(),
+            tag: "HOR".to_owned(),
+            accent: [158, 118, 34],
+            emblem: "star",
+            game_ids: Vec::new(),
+            smart_rule: Some(Filters {
+                sort: SortMode::Hours,
+                ..Filters::default()
+            }),
+        },
+        CustomCollection {
+            id: "smart-sin-instalar".to_owned(),
+            name: "Sin instalar".to_owned(),
+            tag: "PEND".to_owned(),
+            accent: [92, 111, 130],
+            emblem: "layers",
+            game_ids: Vec::new(),
+            smart_rule: Some(Filters {
+                install: InstallFilter::NotInstalled,
+                ..Filters::default()
+            }),
+        },
+        CustomCollection {
+            id: "smart-multijugador".to_owned(),
+            name: "Multijugador".to_owned(),
+            tag: "COOP".to_owned(),
+            accent: [38, 134, 90],
+            emblem: "gamepad",
+            game_ids: Vec::new(),
+            smart_rule: Some(Filters {
+                min_players: 2,
+                ..Filters::default()
+            }),
+        },
+    ]
+}
+
+fn sanitize_tag(raw: &str, fallback_name: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(5)
+        .collect();
+    if !clean.is_empty() {
+        return clean;
+    }
+    let words: Vec<&str> = fallback_name.split_whitespace().collect();
+    if words.len() >= 2 {
+        let abbr: String = words
+            .iter()
+            .filter_map(|w| w.chars().find(|c| c.is_ascii_alphanumeric()))
+            .map(|c| c.to_ascii_uppercase())
+            .take(4)
+            .collect();
+        if !abbr.is_empty() {
+            return abbr;
+        }
+    }
+    let single: String = fallback_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(3)
+        .collect();
+    if single.is_empty() {
+        "COL".to_owned()
+    } else {
+        single
+    }
+}
+
+fn filter_and_sort_indices(state: &State, x: &Extras) -> Vec<usize> {
+    let active_col = x
+        .active_id
+        .as_deref()
+        .and_then(|id| x.collections.iter().find(|c| c.id == id));
+    let query = state.query.trim().to_lowercase();
+    let mut ids: Vec<usize> = state
+        .games
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| {
+            let store_ok = if active_col.is_some() {
+                true
+            } else {
+                state.collection.is_none_or(|s| g.in_collection(s))
+            };
+            let col_ok = active_col.is_none_or(|c| c.matches(g, state));
+            let query_ok = query.is_empty()
+                || [g.title, g.genre, g.deck]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query));
+            let ext_installed = active_col.is_none() && state.installed_only;
+            let filters_ok = x
+                .filters
+                .matches(g, state, state.collection, ext_installed);
+            (store_ok && col_ok && query_ok && filters_ok).then_some(idx)
+        })
+        .collect();
+
+    let sort = if x.filters.sort == SortMode::Recent {
+        active_col
+            .and_then(|c| c.smart_rule.as_ref())
+            .map(|r| r.sort)
+            .unwrap_or(SortMode::Recent)
+    } else {
+        x.filters.sort
+    };
+
+    match sort {
+        SortMode::Recent => {}
+        SortMode::Hours => {
+            ids.sort_by(|&a, &b| state.games[b].hours.cmp(&state.games[a].hours));
+        }
+        SortMode::All => {
+            ids.sort_by(|&a, &b| {
+                let ia = state.games[a].installed_in(state.collection);
+                let ib = state.games[b].installed_in(state.collection);
+                ib.cmp(&ia)
+                    .then_with(|| state.games[b].hours.cmp(&state.games[a].hours))
+            });
+        }
+    }
+    ids
 }
 fn collection_card(
     ui: &mut egui::Ui,
     r: Rect,
     name: &str,
     abbr: &str,
+    emblem: &str,
     accent: Rgb,
     count: usize,
     active: bool,
@@ -571,7 +1121,7 @@ fn collection_card(
     let icon = Pos2::new(r.center().x, r.center().y + 1.);
     let iconc = rgb(mix(accent, [230, 234, 222], 0.26));
     let pen = Stroke::new(2.5, iconc);
-    match abbr {
+    match emblem {
         "HUB" => {
             for dx in [-7., 7.] {
                 painter.rect_stroke(
@@ -607,6 +1157,66 @@ fn collection_card(
         "BNET" => {
             painter.circle_stroke(icon - Vec2::new(7., 0.), 6., pen);
             painter.circle_stroke(icon + Vec2::new(7., 0.), 6., pen);
+        }
+        "star" => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.;
+                    let rad = if i % 2 == 0 { 12. } else { 5. };
+                    icon + Vec2::new(a.cos() * rad, a.sin() * rad)
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(pts, pen));
+        }
+        "gamepad" => {
+            painter.rect_stroke(
+                Rect::from_center_size(icon, Vec2::new(26., 13.)),
+                6,
+                pen,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([icon + Vec2::new(-8., 0.), icon + Vec2::new(-4., 0.)], pen);
+            painter.line_segment([icon + Vec2::new(-6., -2.), icon + Vec2::new(-6., 2.)], pen);
+            painter.circle_filled(icon + Vec2::new(6., -1.), 1.6, iconc);
+            painter.circle_filled(icon + Vec2::new(9., 1.5), 1.6, iconc);
+        }
+        "bolt" => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    icon + Vec2::new(2., -12.),
+                    icon + Vec2::new(-8., 2.),
+                    icon + Vec2::new(0., 2.),
+                    icon + Vec2::new(-2., 12.),
+                    icon + Vec2::new(8., -2.),
+                    icon + Vec2::new(0., -2.),
+                ],
+                pen,
+            ));
+        }
+        "shield" => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    icon + Vec2::new(0., -12.),
+                    icon + Vec2::new(10., -7.),
+                    icon + Vec2::new(8., 5.),
+                    icon + Vec2::new(0., 12.),
+                    icon + Vec2::new(-8., 5.),
+                    icon + Vec2::new(-10., -7.),
+                ],
+                pen,
+            ));
+        }
+        "layers" => {
+            for dy in [-6., 0., 6.] {
+                painter.line_segment(
+                    [icon + Vec2::new(-11., dy), icon + Vec2::new(0., dy - 3.)],
+                    pen,
+                );
+                painter.line_segment(
+                    [icon + Vec2::new(0., dy - 3.), icon + Vec2::new(11., dy)],
+                    pen,
+                );
+            }
         }
         _ => {
             painter.rect_stroke(
@@ -660,152 +1270,727 @@ fn collection_card(
             format!("Colección {name}, {count} juegos"),
         )
     });
-    response.clicked()
+    let zip_key = ui.scope_id().with(("u7-pack-state", name));
+    let mut zip = ui
+        .ctx()
+        .data(|d| d.get_temp::<sobres::ZipPack>(zip_key))
+        .unwrap_or_default();
+    let reduced = crate::view::reduced_motion(ui.ctx());
+    let zip_rect = Rect::from_min_size(r.min, Vec2::new(r.width(), head));
+    let outcome = zip.show(
+        ui,
+        name,
+        r,
+        zip_rect,
+        sobres::ZipStyle {
+            accent: rgb(accent),
+            ..Default::default()
+        },
+        reduced,
+        response.clicked(),
+    );
+    ui.ctx().data_mut(|d| d.insert_temp(zip_key, zip));
+    outcome.opened
 }
+
+fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
+    if ids.is_empty() {
+        ui.label(
+            egui::RichText::new("No hay juegos con el filtro actual.").color(MUTED),
+        );
+        return;
+    }
+    let installed = ids
+        .iter()
+        .filter(|&&i| state.games[i].installed_in(state.collection))
+        .count();
+    let total_hours: u32 = ids.iter().map(|&i| state.games[i].hours).sum();
+    let max_players = ids
+        .iter()
+        .map(|&i| state.games[i].max_players)
+        .max()
+        .unwrap_or(1);
+    let with_mods = ids
+        .iter()
+        .filter(|&&i| state.games[i].has_mods(&state.mods))
+        .count();
+
+    ui.horizontal_wrapped(|ui| {
+        for (val, label) in [
+            (ids.len().to_string(), "juegos"),
+            (installed.to_string(), "instalados"),
+            (format!("{total_hours} h"), "acumuladas"),
+            (format!("{max_players}P"), "máx."),
+            (with_mods.to_string(), "con mods"),
+        ] {
+            egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1., BORDER))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.label(egui::RichText::new(val).strong().size(11.5).color(INK));
+                        ui.label(egui::RichText::new(label).size(11.).color(MUTED));
+                    });
+                });
+        }
+    });
+    ui.add_space(8.);
+
+    let mut activate = None;
+    egui::Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1., BORDER))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("u7-details-table-scroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("u7-details-table")
+                        .num_columns(6)
+                        .spacing([14., 8.])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in [
+                                "Juego",
+                                "Tienda",
+                                "Estado",
+                                "Horas",
+                                "Jugadores",
+                                "Acción",
+                            ] {
+                                ui.label(egui::RichText::new(h).strong().size(11.).color(MUTED));
+                            }
+                            ui.end_row();
+                            for &idx in ids {
+                                let g = &state.games[idx];
+                                let is_installed = g.installed_in(state.collection);
+                                ui.label(egui::RichText::new(g.title).strong().size(11.5).color(INK));
+                                ui.label(egui::RichText::new(g.deck).size(11.).color(MUTED));
+                                ui.label(
+                                    egui::RichText::new(if is_installed {
+                                        "Instalado"
+                                    } else {
+                                        "Disponible"
+                                    })
+                                    .size(11.)
+                                    .color(if is_installed {
+                                        C::from_rgb(75, 183, 121)
+                                    } else {
+                                        MUTED
+                                    }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{} h", g.hours))
+                                        .size(11.)
+                                        .color(INK),
+                                );
+                                ui.label(
+                                    egui::RichText::new(g.max_players_label())
+                                        .size(11.)
+                                        .color(INK),
+                                );
+                                if ui.small_button("Al tablero").clicked() {
+                                    activate = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+
+    if let Some(idx) = activate {
+        pick(ui, state, idx);
+    }
+}
+
+fn subtle_tab(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let text_color = if active { INK } else { MUTED };
+    let fill = if active {
+        C::from_rgba_unmultiplied(201, 71, 24, 34)
+    } else {
+        C::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1., C::from_rgba_unmultiplied(201, 71, 24, 110))
+    } else {
+        Stroke::NONE
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(11.).color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(5)
+            .min_size(Vec2::new(0., 21.)),
+    )
+}
+
+fn filter_drawer(ui: &mut egui::Ui, state: &mut State, x: &mut Extras) {
+    if !x.filters.open {
+        return;
+    }
+
+    ui.add_space(6.);
+    egui::Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1., BORDER))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            filter_rule_controls(ui, &mut x.filters, Some(&mut state.installed_only));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Guardar como dinámica").clicked() {
+                    x.draft = Some(CollectionDraft {
+                        editing_id: None,
+                        smart: true,
+                        name: String::new(),
+                        tag: String::new(),
+                        accent: COLLECTION_PALETTE[2].1,
+                        emblem: "bolt",
+                        chosen: Vec::new(),
+                        rule: Filters {
+                            open: false,
+                            ..x.filters.clone()
+                        },
+                        confirm_delete: false,
+                    });
+                }
+                if ui.small_button("Limpiar filtros").clicked() {
+                    x.filters.clear();
+                    state.installed_only = false;
+                }
+            });
+        });
+}
+
+fn filter_rule_controls(
+    ui: &mut egui::Ui,
+    f: &mut Filters,
+    mut external_installed_only: Option<&mut bool>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Orden:").size(11.).color(MUTED));
+        for (mode, label) in [
+            (SortMode::Recent, "Recientes"),
+            (SortMode::Hours, "Más horas"),
+            (SortMode::All, "Todos"),
+        ] {
+            if ui.selectable_label(f.sort == mode, label).clicked() {
+                f.sort = mode;
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Estado:").size(11.).color(MUTED));
+        let eff_install = if f.install == InstallFilter::Any
+            && external_installed_only.as_deref().copied().unwrap_or(false)
+        {
+            InstallFilter::Installed
+        } else {
+            f.install
+        };
+        for (mode, label) in [
+            (InstallFilter::Any, "Todos"),
+            (InstallFilter::Installed, "Instalados"),
+            (InstallFilter::NotInstalled, "Sin instalar"),
+        ] {
+            if ui.selectable_label(eff_install == mode, label).clicked() {
+                f.install = mode;
+                if let Some(ext) = external_installed_only.as_deref_mut() {
+                    *ext = mode == InstallFilter::Installed;
+                }
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Jugadores:").size(11.).color(MUTED));
+        if ui
+            .selectable_label(f.min_players == 0, "Cualquiera")
+            .clicked()
+        {
+            f.min_players = 0;
+        }
+        for n in 1u8..=8 {
+            let label = if n == 1 {
+                "1P".to_owned()
+            } else {
+                format!("{n}P")
+            };
+            if ui.selectable_label(f.min_players == n, label).clicked() {
+                f.min_players = n;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Extras:").size(11.).color(MUTED));
+        ui.toggle_value(&mut f.extra_handler, "Con handler");
+        ui.toggle_value(&mut f.extra_mods, "Con mods");
+        ui.toggle_value(&mut f.extra_offline, "Sin conexión");
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Compatibilidad:")
+                .size(11.)
+                .color(MUTED),
+        );
+        for (mode, label) in [
+            (CompatFilter::Any, "Cualquiera"),
+            (CompatFilter::Ready, "Jugable ahora"),
+            (CompatFilter::Missing, "Falta algo"),
+            (CompatFilter::Unknown, "Sin verificar"),
+        ] {
+            if ui.selectable_label(f.compat == mode, label).clicked() {
+                f.compat = mode;
+            }
+        }
+    });
+}
+
+fn open_edit_draft(col: &CustomCollection) -> CollectionDraft {
+    CollectionDraft {
+        editing_id: Some(col.id.clone()),
+        smart: col.is_smart(),
+        name: col.name.clone(),
+        tag: col.tag.clone(),
+        accent: col.accent,
+        emblem: col.emblem,
+        chosen: col.game_ids.clone(),
+        rule: col.smart_rule.clone().unwrap_or_default(),
+        confirm_delete: false,
+    }
+}
+
 fn collections(ui: &mut egui::Ui, state: &mut State, x: &mut Extras) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Colecciones").color(INK).strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Colecciones").size(13.5).color(INK).strong());
+        ui.add_space(4.);
+        for (tab, label) in [
+            (CollectionTab::All, "Todas"),
+            (CollectionTab::Stores, "Tiendas"),
+            (CollectionTab::Smart, "Dinámicas"),
+            (CollectionTab::Custom, "Propias"),
+        ] {
+            if subtle_tab(ui, x.col_tab == tab, label).clicked() {
+                x.col_tab = tab;
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("+ Nueva colección").clicked() {
-                x.draft = Some(String::new());
-                x.chosen.clear();
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("+ Nueva colección")
+                            .size(11.5)
+                            .strong()
+                            .color(INK),
+                    )
+                    .fill(C::from_rgb(22, 27, 34))
+                    .stroke(Stroke::new(1., BORDER))
+                    .corner_radius(7)
+                    .min_size(Vec2::new(0., 28.)),
+                )
+                .clicked()
+            {
+                x.draft = Some(CollectionDraft {
+                    editing_id: None,
+                    smart: false,
+                    name: String::new(),
+                    tag: String::new(),
+                    accent: COLLECTION_PALETTE[0].1,
+                    emblem: "custom",
+                    chosen: Vec::new(),
+                    rule: Filters::default(),
+                    confirm_delete: false,
+                });
+            }
+            if let Some(active) = x
+                .active_id
+                .as_deref()
+                .and_then(|id| x.collections.iter().find(|c| c.id == id))
+            {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Editar colección")
+                                .size(11.5)
+                                .color(MUTED),
+                        )
+                        .fill(C::from_rgb(22, 27, 34))
+                        .stroke(Stroke::new(1., BORDER))
+                        .corner_radius(7)
+                        .min_size(Vec2::new(0., 28.)),
+                    )
+                    .clicked()
+                {
+                    x.draft = Some(open_edit_draft(active));
+                }
             }
         });
     });
     ui.add_space(8.);
+
+    enum CardEntry {
+        Store(&'static str, &'static str, Rgb, usize),
+        Extra(usize),
+    }
+
+    let mut entries = Vec::new();
+    if matches!(x.col_tab, CollectionTab::All | CollectionTab::Stores) {
+        for &(name, abbr, color) in &DECKS {
+            let n = state.games.iter().filter(|g| g.in_collection(name)).count();
+            entries.push(CardEntry::Store(name, abbr, color, n));
+        }
+    }
+    for (idx, col) in x.collections.iter().enumerate() {
+        let include = match x.col_tab {
+            CollectionTab::All => true,
+            CollectionTab::Stores => false,
+            CollectionTab::Smart => col.is_smart(),
+            CollectionTab::Custom => !col.is_smart(),
+        };
+        if include {
+            entries.push(CardEntry::Extra(idx));
+        }
+    }
+
+    if entries.is_empty() {
+        ui.label(
+            egui::RichText::new("No hay colecciones en esta pestaña todavía.").color(MUTED),
+        );
+        return;
+    }
+
     let width = ui.available_width();
-    let cols = if width >= 430. {
+    let cols = if width >= 960. {
+        6
+    } else if width >= 720. {
+        4
+    } else if width >= 430. {
         3
     } else if width >= 225. {
         2
     } else {
         1
     };
-    let gap = 10.;
+    let gap = if width >= 960. { 14. } else { 10. };
     let w = ((width - gap * (cols - 1) as f32) / cols as f32).max(1.);
-    let names = x.names.keys().cloned().collect::<Vec<_>>();
-    let total = DECKS.len() + names.len();
+    let total = entries.len();
     for start in (0..total).step_by(cols) {
-        let h = (w * 0.92).clamp(116., 150.);
+        let h = if width >= 720. {
+            (w * 1.50).clamp(205., 262.)
+        } else {
+            (w * 0.92).clamp(116., 150.)
+        };
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
         for idx in start..(start + cols).min(total) {
             let r = Rect::from_min_size(
                 row.min + Vec2::new((idx - start) as f32 * (w + gap), 0.),
                 Vec2::new(w, h),
             );
-            if let Some((name, abbr, color)) = DECKS.get(idx) {
-                let n = state.games.iter().filter(|g| g.in_collection(name)).count();
-                if collection_card(
-                    ui,
-                    r,
-                    name,
-                    abbr,
-                    *color,
-                    n,
-                    x.active.is_none() && state.collection == Some(*name),
-                ) {
-                    x.active = None;
-                    state.collection = Some(name);
-                    state.query.clear();
+            match &entries[idx] {
+                CardEntry::Store(name, abbr, color, n) => {
+                    if collection_card(
+                        ui,
+                        r,
+                        name,
+                        abbr,
+                        abbr,
+                        *color,
+                        *n,
+                        x.active_id.is_none() && state.collection == Some(*name),
+                    ) {
+                        x.active_id = None;
+                        state.collection = Some(name);
+                        state.query.clear();
+                    }
                 }
-            } else {
-                let name = &names[idx - DECKS.len()];
-                if collection_card(
-                    ui,
-                    r,
-                    name,
-                    "USR",
-                    [108, 91, 145],
-                    x.names[name].len(),
-                    x.active.as_deref() == Some(name),
-                ) {
-                    x.active = Some(name.clone());
-                    state.collection = None;
-                    state.query.clear();
+                CardEntry::Extra(extra_idx) => {
+                    let col = &x.collections[*extra_idx];
+                    let count = state.games.iter().filter(|g| col.matches(g, state)).count();
+                    let active = x.active_id.as_deref() == Some(col.id.as_str());
+                    if collection_card(
+                        ui,
+                        r,
+                        &col.name,
+                        &col.tag,
+                        col.emblem,
+                        col.accent,
+                        count,
+                        active,
+                    ) {
+                        x.active_id = Some(col.id.clone());
+                        state.collection = None;
+                        state.query.clear();
+                    }
                 }
             }
         }
-        ui.add_space(5.);
+        ui.add_space(if width >= 720. { 18. } else { 8. });
     }
 }
+
 fn editor(ui: &egui::Ui, state: &State, x: &mut Extras) {
-    if x.draft.is_none() {
+    let Some(mut draft) = x.draft.take() else {
         return;
-    }
+    };
+    let is_editing = draft.editing_id.is_some();
+    let title = if is_editing {
+        "Editar colección"
+    } else {
+        "Nueva colección"
+    };
     let mut open = true;
     let mut saved = false;
-    egui::Window::new("Nueva colección")
+    let mut deleted = false;
+
+    egui::Window::new(title)
         .id(Id::unique("tessel_u7_collection_editor"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            let draft = x.draft.as_mut().unwrap();
-            ui.label("Nombre de la colección");
-            ui.add(
-                egui::TextEdit::singleline(draft)
-                    .char_limit(36)
-                    .desired_width(215.),
-            );
+            if !is_editing {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut draft.smart, false, "Manual");
+                    ui.selectable_value(&mut draft.smart, true, "Dinámica (smart-*)");
+                });
+                ui.add_space(4.);
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label("Nombre");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .char_limit(48)
+                            .desired_width(180.),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label("Tag (5)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.tag)
+                            .char_limit(5)
+                            .desired_width(64.),
+                    );
+                });
+            });
+            ui.add_space(4.);
+            ui.label(egui::RichText::new("Color").size(11.).color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                for &(label, color) in &COLLECTION_PALETTE {
+                    let selected = draft.accent == color;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::splat(20.), Sense::click());
+                    ui.painter().rect_filled(rect, 4, rgb(color));
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            4,
+                            Stroke::new(2., INK),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if resp.on_hover_text(label).clicked() {
+                        draft.accent = color;
+                    }
+                }
+            });
+            ui.add_space(4.);
+            ui.label(egui::RichText::new("Emblema").size(11.).color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                for &(id, label) in &COLLECTION_EMBLEMS {
+                    if ui.selectable_label(draft.emblem == id, label).clicked() {
+                        draft.emblem = id;
+                    }
+                }
+            });
+            ui.add_space(6.);
+
+            if draft.smart {
+                ui.label(
+                    egui::RichText::new("Regla dinámica (smart-*)")
+                        .size(11.)
+                        .color(MUTED),
+                );
+                filter_rule_controls(ui, &mut draft.rule, None);
+            } else {
+                ui.label(
+                    egui::RichText::new("Juegos incluidos")
+                        .size(11.)
+                        .color(MUTED),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(180.)
+                    .show(ui, |ui| {
+                        for game in &state.games {
+                            let mut on = draft.chosen.contains(&game.id);
+                            if ui.checkbox(&mut on, game.title).changed() {
+                                if on {
+                                    draft.chosen.push(game.id);
+                                } else {
+                                    draft.chosen.retain(|id| *id != game.id);
+                                }
+                            }
+                        }
+                    });
+            }
+
             ui.label(
                 egui::RichText::new("Solo se guarda durante esta vista previa.")
                     .small()
                     .color(MUTED),
             );
-            egui::ScrollArea::vertical()
-                .max_height(195.)
-                .show(ui, |ui| {
-                    for game in &state.games {
-                        let mut on = x.chosen.contains(&game.id);
-                        if ui.checkbox(&mut on, game.title).changed() {
-                            if on {
-                                x.chosen.push(game.id);
+            ui.add_space(6.);
+
+            let clean_name = draft.name.trim();
+            let collides_store = DECKS
+                .iter()
+                .any(|(base, ..)| base.eq_ignore_ascii_case(clean_name));
+            let collides_other = x.collections.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(clean_name)
+                    && draft.editing_id.as_deref() != Some(c.id.as_str())
+            });
+            let allowed = !clean_name.is_empty() && !collides_store && !collides_other;
+
+            ui.horizontal(|ui| {
+                let save_label = if is_editing {
+                    "Guardar cambios"
+                } else {
+                    "Crear colección"
+                };
+                if ui
+                    .add_enabled(allowed, egui::Button::new(save_label))
+                    .clicked()
+                {
+                    let tag = sanitize_tag(&draft.tag, clean_name);
+                    if let Some(editing_id) = &draft.editing_id {
+                        if let Some(existing) =
+                            x.collections.iter_mut().find(|c| &c.id == editing_id)
+                        {
+                            existing.name = clean_name.to_owned();
+                            existing.tag = tag;
+                            existing.accent = draft.accent;
+                            existing.emblem = draft.emblem;
+                            if draft.smart {
+                                existing.smart_rule = Some(Filters {
+                                    open: false,
+                                    ..draft.rule.clone()
+                                });
                             } else {
-                                x.chosen.retain(|id| *id != game.id);
+                                existing.game_ids = draft.chosen.clone();
                             }
                         }
+                    } else {
+                        let prefix = if draft.smart { "smart" } else { "custom" };
+                        let id = format!("{prefix}-{}", x.next_seq);
+                        x.next_seq += 1;
+                        x.collections.push(CustomCollection {
+                            id: id.clone(),
+                            name: clean_name.to_owned(),
+                            tag,
+                            accent: draft.accent,
+                            emblem: draft.emblem,
+                            game_ids: if draft.smart {
+                                Vec::new()
+                            } else {
+                                draft.chosen.clone()
+                            },
+                            smart_rule: draft.smart.then(|| Filters {
+                                open: false,
+                                ..draft.rule.clone()
+                            }),
+                        });
+                        x.active_id = Some(id);
                     }
-                });
-            let name = draft.trim();
-            let allowed = !name.is_empty()
-                && !DECKS
-                    .iter()
-                    .any(|(base, ..)| base.eq_ignore_ascii_case(name))
-                && !x.names.keys().any(|key| key.eq_ignore_ascii_case(name));
-            if ui
-                .add_enabled(allowed, egui::Button::new("Crear colección"))
-                .clicked()
-            {
-                x.names.insert(name.to_owned(), x.chosen.clone());
-                saved = true;
-            }
+                    saved = true;
+                }
+
+                if is_editing {
+                    let del_label = if draft.confirm_delete {
+                        "Confirmar borrado"
+                    } else {
+                        "Eliminar"
+                    };
+                    if ui.button(del_label).clicked() {
+                        if draft.confirm_delete {
+                            if let Some(editing_id) = &draft.editing_id {
+                                x.collections.retain(|c| &c.id != editing_id);
+                                if x.active_id.as_deref() == Some(editing_id.as_str()) {
+                                    x.active_id = None;
+                                }
+                            }
+                            deleted = true;
+                        } else {
+                            draft.confirm_delete = true;
+                        }
+                    }
+                }
+            });
         });
-    if !open || saved {
-        x.draft = None;
-        x.chosen.clear();
+
+    if open && !saved && !deleted {
+        x.draft = Some(draft);
     }
 }
+
+pub(crate) fn is_filters_open(ctx: &egui::Context) -> bool {
+    let key = Id::unique("tessel_u7_library_extras");
+    ctx.data(|d| d.get_temp::<Extras>(key))
+        .is_some_and(|x| x.filters.open)
+}
+
+pub(crate) fn toggle_filters_open(ctx: &egui::Context) {
+    let key = Id::unique("tessel_u7_library_extras");
+    let mut x = ctx.data(|d| d.get_temp::<Extras>(key)).unwrap_or_default();
+    x.filters.open = !x.filters.open;
+    ctx.data_mut(|d| d.insert_temp(key, x));
+}
+
+pub(crate) fn is_details_view(ctx: &egui::Context) -> bool {
+    let key = Id::unique("tessel_u7_library_extras");
+    ctx.data(|d| d.get_temp::<Extras>(key))
+        .is_some_and(|x| x.view == LibraryView::Details)
+}
+
+pub(crate) fn set_details_view(ctx: &egui::Context, details: bool) {
+    let key = Id::unique("tessel_u7_library_extras");
+    let mut x = ctx.data(|d| d.get_temp::<Extras>(key)).unwrap_or_default();
+    x.view = if details {
+        LibraryView::Details
+    } else {
+        LibraryView::Games
+    };
+    ctx.data_mut(|d| d.insert_temp(key, x));
+}
+
 /// Body below the shell's search / modes / filters header.
 pub fn library(ui: &mut egui::Ui, state: &mut State) {
+    drag::begin_frame(ui.ctx());
     let key = Id::unique("tessel_u7_library_extras");
     let mut x = ui
         .ctx()
         .data(|d| d.get_temp::<Extras>(key))
         .unwrap_or_default();
-    let collection = x.active.as_deref().or(state.collection);
-    let crumb = collection.unwrap_or("Todas").to_owned();
-    ui.horizontal(|ui| {
+    let active_name = x
+        .active_id
+        .as_deref()
+        .and_then(|id| x.collections.iter().find(|c| c.id == id))
+        .map(|c| c.name.as_str());
+    let crumb = active_name.or(state.collection).unwrap_or("Todas").to_owned();
+    ui.horizontal_wrapped(|ui| {
         let home = egui::RichText::new("Bibliotecas")
             .size(11.)
             .strong()
             .color(ACCENT);
         if ui.add(egui::Button::new(home).frame(false)).clicked() {
             state.collection = None;
-            x.active = None;
+            x.active_id = None;
             state.query.clear();
             state.installed_only = false;
+            x.filters.clear();
         }
-        ui.label(egui::RichText::new("/").color(MUTED));
+        ui.label(egui::RichText::new("/").size(11.).color(MUTED));
         ui.label(egui::RichText::new(crumb).size(11.).color(INK));
     });
     ui.label(
@@ -819,11 +2004,14 @@ pub fn library(ui: &mut egui::Ui, state: &mut State) {
             .size(12.)
             .color(MUTED),
     );
-    ui.add_space(10.);
+    let ids = filter_and_sort_indices(state, &x);
+    filter_drawer(ui, state, &mut x);
+    ui.add_space(16.);
     let filtered = state.collection.is_some()
         || !state.query.trim().is_empty()
-        || x.active.is_some()
-        || state.installed_only;
+        || x.active_id.is_some()
+        || state.installed_only
+        || x.filters.active_count() > 0;
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(if filtered { "Juegos" } else { "Recientes" })
@@ -840,20 +2028,17 @@ pub fn library(ui: &mut egui::Ui, state: &mut State) {
             });
         }
     });
-    ui.add_space(8.);
-    let ids = state
-        .visible_indices()
-        .into_iter()
-        .filter(|&i| {
-            x.active.as_ref().is_none_or(|name| {
-                x.names
-                    .get(name)
-                    .is_some_and(|ids| ids.contains(&state.games[i].id))
-            })
-        })
-        .collect::<Vec<_>>();
-    shelf(ui, state, &ids, filtered);
-    ui.add_space(18.);
+    ui.add_space(6.);
+    match x.view {
+        LibraryView::Games => shelf(ui, state, &ids, filtered),
+        LibraryView::Details => details_table(ui, state, &ids),
+    }
+    ui.add_space(if ui.available_width() >= 960. {
+        30.
+    } else {
+        16.
+    });
+    drag::paint_feedback(ui);
     collections(ui, state, &mut x);
     editor(ui, state, &mut x);
     ui.ctx().data_mut(|d| d.insert_temp(key, x));
@@ -911,6 +2096,7 @@ mod library_entrypoint {
         let mut id = Id::NULL;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520., 800.))),
+            time: Some(ctx.input(|i| i.time) + 0.5),
             events,
             ..Default::default()
         };
@@ -993,7 +2179,66 @@ mod library_entrypoint {
             .rect
             .center();
         click(&ctx, &mut s, pos);
+        frame(&ctx, &mut s, vec![]); // finish the tear animation
         assert_eq!(s.collection, Some("Steam"));
         assert_eq!(s.visible_indices().len(), 7);
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn deal_staggers_and_stops_on_time() {
+        assert_eq!(deal_progress(0.025, 1, false), 0.);
+        assert!(deal_progress(0.15, 0, false) > 0.9);
+        assert_eq!(deal_progress(0.3, 0, false), 1.);
+        assert_eq!(deal_progress(0.56, 18, false), 1.);
+        assert_eq!(deal_progress(0., 5, true), 1.);
+    }
+
+    #[test]
+    fn extended_filters_and_smart_collections_work() {
+        let s = State::default();
+        let mut x = Extras::default();
+        assert_eq!(x.collections.len(), 4);
+        assert!(x.collections.iter().all(|c| c.id.starts_with("smart-")));
+
+        x.filters.sort = SortMode::Hours;
+        let by_hours = filter_and_sort_indices(&s, &x);
+        assert_eq!(s.games[by_hours[0]].title, "Fortnite");
+
+        x.filters.clear();
+        x.filters.min_players = 8;
+        let eight_p = filter_and_sort_indices(&s, &x);
+        assert_eq!(eight_p.len(), 3);
+
+        x.filters.clear();
+        x.filters.install = InstallFilter::NotInstalled;
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), 2);
+
+        x.filters.clear();
+        x.filters.extra_mods = true;
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), 4);
+
+        x.filters.clear();
+        x.filters.extra_handler = true;
+        assert!(filter_and_sort_indices(&s, &x).len() >= 8);
+
+        x.filters.clear();
+        x.filters.extra_offline = true;
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), 8);
+
+        x.filters.clear();
+        x.filters.compat = CompatFilter::Missing;
+        // starcraft-ii & witcher-3 (uninstalled) + circuit-drift (requires gamepad, 0 pads)
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), 3);
+
+        x.filters.clear();
+        x.active_id = Some("smart-multijugador".to_owned());
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), 10);
+
+        assert_eq!(sanitize_tag("", "Noche de Sofá"), "NDS");
+        assert_eq!(sanitize_tag("co-op!", "x"), "COOP");
     }
 }
