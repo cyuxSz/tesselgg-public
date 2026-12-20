@@ -11,6 +11,7 @@ pub mod hardware;
 pub mod hot_swap;
 pub mod library;
 pub mod mod_installer;
+pub mod perf_presets;
 pub mod portable_mode;
 pub mod portable_vault;
 pub mod profiles;
