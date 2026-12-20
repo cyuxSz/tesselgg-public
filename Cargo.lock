@@ -5692,7 +5692,6 @@ dependencies = [
  "tessel-net",
  "tessel-platform",
  "tessel-ui",
- "tessel-web-guest",
  "tessel-win32-ffi",
  "tokio",
 ]

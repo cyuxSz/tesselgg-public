@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-pub mod linux_steamos;
 pub mod macos;
 
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,7 @@ pub fn detect_host_platform() -> PlatformCapabilities {
     #[cfg(target_os = "windows")]
     { PlatformCapabilities { platform: HostPlatform::Windows, supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "Win32 Job Objects + CPU Sets + HIDMaestro/ProtoInput" } }
     #[cfg(target_os = "linux")]
-    { PlatformCapabilities { platform: if linux_steamos::is_running_on_steamos() { HostPlatform::SteamOsDeck } else { HostPlatform::LinuxDesktop }, supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "gamescope + bubblewrap (bwrap) + evdev" } }
+    { PlatformCapabilities { platform: HostPlatform::LinuxDesktop, supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "gamescope + bubblewrap (bwrap) + evdev" } }
     #[cfg(target_os = "macos")]
     { PlatformCapabilities { platform: if cfg!(target_arch = "aarch64") { HostPlatform::MacOsAppleSilicon } else { HostPlatform::MacOsIntel }, supports_multi_instance_host: false, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: false, recommended_isolation_engine: "macOS Guest P2P (iroh) + Steam Remote Play / App Launcher" } }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

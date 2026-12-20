@@ -20,5 +20,4 @@ tessel-input = { path = "../tessel-input", version = "=0.0.1" }
 tessel-net = { path = "../tessel-net", version = "=0.0.1" }
 tessel-platform = { path = "../tessel-platform", version = "=0.0.1" }
 tessel-ui = { path = "../tessel-ui", version = "=0.0.1" }
-tessel-web-guest = { path = "../tessel-web-guest", version = "=0.0.1" }
 tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }
