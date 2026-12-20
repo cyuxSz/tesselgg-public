@@ -1,5 +1,8 @@
 //! Offline, deterministic U7 board model. Titles, storefronts and platform counts are
 //! presentation fixtures: they are never used to discover games, open a launcher or log in.
+#[path = "catalog_bridge.rs"]
+pub mod catalog_bridge;
+
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -81,27 +84,36 @@ impl Game {
         mods.iter().any(|m| m.game_id == self.id)
     }
 
-    /// Evaluates compatibility readiness following `ui-proto/catalog.js`.
+    pub fn compat_spec(&self, collection: Option<&str>) -> catalog_bridge::GameCompatSpec {
+        catalog_bridge::GameCompatSpec::from_fixture(
+            self.id,
+            self.title,
+            self.installed_in(collection),
+            self.max_players,
+        )
+    }
+
+    pub fn compat_report(
+        &self,
+        seats: &catalog_bridge::ActiveSeats,
+        collection: Option<&str>,
+    ) -> catalog_bridge::CompatReport {
+        catalog_bridge::evaluate_compatibility(&self.compat_spec(collection), seats)
+    }
+
+    /// Evaluates compatibility readiness following `ui-proto/catalog.js` and `catalog_bridge`.
     pub fn readiness(&self, count: u8, pads: u8, collection: Option<&str>) -> &'static str {
-        if !self.installed_in(collection) {
-            return "missing";
-        }
-        if count > self.max_players {
-            return "missing";
-        }
-        if count > 1 && matches!(self.id, "deadlock" | "fortnite" | "diablo-iv") {
-            return "unknown";
-        }
-        let supports_kbm = self.id != "circuit-drift";
-        let supports_gamepad = !matches!(self.id, "starcraft-ii" | "minecraft-lan");
-        let required = count.saturating_sub(u8::from(supports_kbm));
-        if required > 0 && !supports_gamepad {
-            return "unknown";
-        }
-        if required > pads {
-            return "missing";
-        }
-        "ready"
+        let spec = self.compat_spec(collection);
+        let seats = catalog_bridge::ActiveSeats::new(
+            count,
+            pads,
+            u8::from(spec.supports_kbm && count > 0),
+            0,
+            0,
+        );
+        catalog_bridge::evaluate_compatibility(&spec, &seats)
+            .status
+            .filter_key()
     }
 }
 
@@ -212,6 +224,8 @@ pub struct State {
     pub mods: Vec<ModEntry>,
     pub friends: Vec<Friend>,
     pub doctor_findings: Vec<DoctorFinding>,
+    pub catalog: catalog_bridge::CatalogBridge,
+    pub active_seats: catalog_bridge::ActiveSeats,
 }
 
 impl Default for State {
@@ -434,6 +448,8 @@ impl Default for State {
             seats: 3,
             notice: String::new(),
             installed_only: false,
+            catalog: catalog_bridge::CatalogBridge::default(),
+            active_seats: catalog_bridge::ActiveSeats::default_for_count(3),
             handlers: vec![
                 Handler {
                     name: "Nucleus Co-Op",
@@ -618,6 +634,25 @@ impl State {
             .collect()
     }
 
+    pub fn effective_active_seats(&self) -> catalog_bridge::ActiveSeats {
+        self.active_seats.resized(self.seats)
+    }
+
+    #[allow(dead_code)]
+    pub fn add_synthetic_acf(
+        &mut self,
+        manifest: catalog_bridge::ParsedAcfManifest,
+    ) -> Result<&catalog_bridge::CatalogGame, catalog_bridge::AcfError> {
+        let added = self.catalog.add_from_parsed_acf(manifest)?;
+        self.notice = format!(
+            "Añadido manifiesto sintético: {} (AppID {}, {})",
+            added.title,
+            added.app_id.as_deref().unwrap_or("—"),
+            added.install_state.label()
+        );
+        Ok(added)
+    }
+
     pub fn check_invariants(&self) -> Result<(), String> {
         if self.games.is_empty() || self.selected >= self.games.len() {
             return Err("Selección fuera del catálogo de muestra".into());
@@ -629,6 +664,7 @@ impl State {
         if ids.len() != self.games.len() {
             return Err("Hay IDs repetidos".into());
         }
+        self.catalog.check_invariants()?;
         Ok(())
     }
 }
@@ -700,6 +736,31 @@ mod tests {
         assert!(s.games[0].supports_offline());
         assert!(!s.games[2].supports_offline());
 
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn catalog_bridge_compatibility_and_synthetic_acf_integrate_with_state() {
+        let mut s = State::default();
+        let active = s.effective_active_seats();
+        assert_eq!(active.seat_count, 3);
+        let rep = s.games[0].compat_report(&active, s.collection);
+        assert_eq!(
+            Some(rep),
+            s.catalog.evaluate_for(s.games[0].id, &active)
+        );
+
+        let added = s
+            .add_synthetic_acf(catalog_bridge::ParsedAcfManifest::new(
+                "730",
+                "Counter-Strike 2",
+                Some(4),
+            ))
+            .unwrap();
+        assert_eq!(
+            added.install_state.label(),
+            "Instalado (según manifiesto)"
+        );
         s.check_invariants().unwrap();
     }
 }

@@ -623,6 +623,7 @@ pub(crate) fn reset_defaults(ctx: &egui::Context, s: &mut State) {
     s.device_linked = false;
     s.seats = 3;
     s.selected = 0;
+    s.active_seats = super::model::catalog_bridge::ActiveSeats::default_for_count(s.seats);
     s.notice = "Ajustes predeterminados restablecidos · Tema Oscuro y atmósfera Estándar".into();
 }
 

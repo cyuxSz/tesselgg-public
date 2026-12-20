@@ -7,7 +7,7 @@ mod shell_seats;
 use super::{
     atmosphere::{self, Palette},
     cards, icons,
-    model::{Section, State},
+    model::{Section, State, catalog_bridge::CompatStatus},
     routes, view,
 };
 use eframe::egui::{
@@ -546,18 +546,26 @@ fn devices(ui: &mut Ui, s: &mut State, p: &mut Preferences, pal: &Palette) {
 }
 
 fn status(ui: &mut Ui, s: &State, p: &Preferences, pal: &Palette) {
-    let requires_gamepad = s.games.get(s.selected).is_some_and(|g| g.id == "circuit-drift");
-    let missing = p.seats.needs_attention(s.seats, requires_gamepad);
-    let (title, desc, col) = if missing {
-        (
+    let compat = p.seats.compat_for_selected(s);
+    let (title, desc, col) = match compat.as_ref().map(|c| c.status) {
+        Some(CompatStatus::Missing) => (
             "Falta algo",
-            "Revisa conexión o asignaciones en los asientos",
+            compat
+                .as_ref()
+                .map(|c| c.reason.as_str())
+                .unwrap_or("Revisa conexión o asignaciones en los asientos"),
             pal.danger,
-        )
-    } else if s.connected {
-        ("Sesión de prueba activa", "Todo ocurre en memoria", pal.ok)
-    } else {
-        ("Listo para probar", "Configuración válida en local", pal.warn)
+        ),
+        Some(CompatStatus::Unknown) => (
+            "Sin verificar",
+            compat
+                .as_ref()
+                .map(|c| c.reason.as_str())
+                .unwrap_or("Multijugador pendiente de verificar"),
+            pal.warn,
+        ),
+        _ if s.connected => ("Sesión de prueba activa", "Todo ocurre en memoria", pal.ok),
+        _ => ("Jugable ahora", "Configuración válida en local", pal.ok),
     };
     Frame::new()
         .fill(col.gamma_multiply(0.16))
@@ -649,8 +657,14 @@ fn settings(ui: &mut Ui, s: &mut State, p: &mut Preferences, pal: &Palette) {
 }
 
 fn launch(ui: &mut Ui, s: &mut State, p: &mut Preferences, pal: &Palette) {
-    let requires_gamepad = s.games.get(s.selected).is_some_and(|g| g.id == "circuit-drift");
-    let blocked = p.seats.needs_attention(s.seats, requires_gamepad);
+    let requires_gamepad = s
+        .games
+        .get(s.selected)
+        .is_some_and(|g| !g.compat_spec(s.collection).supports_kbm);
+    let blocked = p.seats.needs_attention(s.seats, requires_gamepad)
+        || p.seats
+            .compat_for_selected(s)
+            .is_some_and(|c| c.status == CompatStatus::Missing);
     let installed = s
         .games
         .get(s.selected)
@@ -1427,6 +1441,7 @@ pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
         .data_mut(|data| data.get_temp::<Preferences>(id_of(PREFS)))
         .unwrap_or_default();
     prefs.seats.sync_legacy_link(s.device_linked);
+    s.active_seats = prefs.seats.to_active_seats(s.seats);
 
     let pal = atmosphere::current_palette(ctx);
     let wide = ui.available_width() >= BREAKPOINT;
@@ -1687,6 +1702,7 @@ pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
         }
     }
 
+    s.active_seats = prefs.seats.to_active_seats(s.seats);
     ctx.data_mut(|data| data.insert_temp(id_of(PREFS), prefs));
 }
 

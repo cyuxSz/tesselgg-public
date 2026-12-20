@@ -3,7 +3,13 @@
 use crate::{
     atmosphere::Palette,
     icons,
-    model::State,
+    model::{
+        State,
+        catalog_bridge::{
+            ActiveSeats, CompatReport, CompatStatus, FpsCap, GamepadLayout, LaunchLanguage,
+            ProfileLaunchPrefs, ResolutionPref,
+        },
+    },
     view,
 };
 use eframe::egui::{
@@ -191,6 +197,7 @@ pub struct SessionSnapshot {
     pub ram: u8,
     pub cpu: u8,
     pub mode: usize,
+    pub launch_prefs: ProfileLaunchPrefs,
     pub configs: Vec<SeatConfig>,
     pub effective: Vec<EffectiveSeat>,
 }
@@ -204,6 +211,7 @@ pub struct SessionProfile {
     pub ram: u8,
     pub cpu: u8,
     pub mode: usize,
+    pub launch_prefs: ProfileLaunchPrefs,
     pub configs: Vec<SeatConfig>,
 }
 
@@ -255,6 +263,7 @@ pub struct SeatState {
     pub split_selected_seat: Option<usize>,
     pub split_live_msg: String,
     pub sofa_mode: bool,
+    pub launch_prefs: ProfileLaunchPrefs,
 }
 
 impl Default for SeatState {
@@ -275,6 +284,7 @@ impl Default for SeatState {
             split_selected_seat: Some(0),
             split_live_msg: String::new(),
             sofa_mode: false,
+            launch_prefs: ProfileLaunchPrefs::default(),
         }
     }
 }
@@ -316,9 +326,48 @@ impl SeatState {
             .any(|e| e.problem.is_some() || e.connection != ConnectionState::Connected)
     }
 
+    pub fn to_active_seats(&self, seat_count: u8) -> ActiveSeats {
+        let count = seat_count.clamp(MIN_SEATS, MAX_SEATS);
+        let resolved = self.resolve(count, false);
+        let mut connected_controllers = 0u8;
+        let mut explicit_keyboard_seats = 0u8;
+        let mut auto_keyboard_seats = 0u8;
+        let mut other_issue_seats = 0u8;
+
+        for (idx, eff) in resolved.iter().enumerate() {
+            let cfg = &self.configs[idx];
+            if eff.problem.is_some() || eff.connection != ConnectionState::Connected {
+                other_issue_seats = other_issue_seats.saturating_add(1);
+            } else if eff.effective_device == SeatDevice::Keyboard {
+                if cfg.device == SeatDevice::Keyboard {
+                    explicit_keyboard_seats = explicit_keyboard_seats.saturating_add(1);
+                } else {
+                    auto_keyboard_seats = auto_keyboard_seats.saturating_add(1);
+                }
+            } else {
+                connected_controllers = connected_controllers.saturating_add(1);
+            }
+        }
+
+        ActiveSeats::new(
+            count,
+            connected_controllers,
+            explicit_keyboard_seats,
+            auto_keyboard_seats,
+            other_issue_seats,
+        )
+    }
+
+    pub fn compat_for_selected(&self, s: &State) -> Option<CompatReport> {
+        let active = self.to_active_seats(s.seats);
+        s.games
+            .get(s.selected)
+            .map(|g| g.compat_report(&active, s.collection))
+    }
+
     pub fn snapshot(&self, s: &State, host: bool, ram: u8, cpu: u8, mode: usize) -> SessionSnapshot {
         let game = s.games.get(s.selected);
-        let requires_gamepad = game.is_some_and(|g| g.id == "circuit-drift");
+        let requires_gamepad = game.is_some_and(|g| !g.compat_spec(s.collection).supports_kbm);
         let count = s.seats.clamp(MIN_SEATS, MAX_SEATS);
         SessionSnapshot {
             game_id: game.map(|g| g.id.to_owned()).unwrap_or_default(),
@@ -328,6 +377,7 @@ impl SeatState {
             ram,
             cpu,
             mode,
+            launch_prefs: self.launch_prefs.clone(),
             configs: self.configs.iter().take(usize::from(count)).cloned().collect(),
             effective: self.resolve(count, requires_gamepad),
         }
@@ -460,6 +510,7 @@ impl SeatState {
             existing.ram = ram;
             existing.cpu = cpu;
             existing.mode = mode;
+            existing.launch_prefs = self.launch_prefs.clone();
             existing.configs = self.configs.clone();
             return Ok(format!("Perfil \"{trimmed}\" actualizado."));
         }
@@ -475,6 +526,7 @@ impl SeatState {
                 ram,
                 cpu,
                 mode,
+                launch_prefs: self.launch_prefs.clone(),
                 configs: self.configs.clone(),
             },
         );
@@ -485,6 +537,7 @@ impl SeatState {
     pub fn apply_profile(&mut self, id: u64) -> Option<(u8, bool, u8, u8, usize, String)> {
         let profile = self.profiles.iter().find(|p| p.id == id)?.clone();
         self.configs = profile.configs;
+        self.launch_prefs = profile.launch_prefs;
         Some((
             profile.seats.clamp(MIN_SEATS, MAX_SEATS),
             profile.host,
@@ -508,6 +561,7 @@ impl SeatState {
                 *slot = cfg.clone();
             }
         }
+        self.launch_prefs = snap.launch_prefs.clone();
         (snap.seats, snap.host, snap.ram, snap.cpu, snap.mode)
     }
 }
@@ -750,6 +804,13 @@ pub fn compute_diff(prev: &SessionSnapshot, curr: &SessionSnapshot) -> SessionDi
             after: format!("{} hilos", curr.cpu),
         });
     }
+    for (label, before, after) in prev.launch_prefs.diff_entries(&curr.launch_prefs) {
+        diff.options.push(DiffEntry {
+            label: label.to_owned(),
+            before,
+            after,
+        });
+    }
     diff
 }
 
@@ -881,12 +942,56 @@ pub fn draw_seat_dock(
     on_open_editor: &mut Option<(usize, bool)>,
 ) -> Rect {
     let count = usize::from(s.seats.clamp(MIN_SEATS, MAX_SEATS));
-    let requires_gamepad = s.games.get(s.selected).is_some_and(|g| g.id == "circuit-drift");
+    s.active_seats = seats.to_active_seats(s.seats);
+    let compat = s
+        .games
+        .get(s.selected)
+        .map(|g| g.compat_report(&s.active_seats, s.collection));
+    let requires_gamepad = s
+        .games
+        .get(s.selected)
+        .is_some_and(|g| !g.compat_spec(s.collection).supports_kbm);
     let resolved = seats.resolve(s.seats, requires_gamepad);
     let cols = count.min(if ui.available_width() < 260.0 { 2 } else { 4 });
     let stride = ui.spacing().item_spacing.x;
     let w = ((ui.available_width() - stride * (cols - 1) as f32) / cols as f32).max(56.0);
     let mut bounds = Rect::NOTHING;
+
+    if let Some(report) = &compat {
+        let (badge_col, badge_tag) = match report.status {
+            CompatStatus::Ready => (pal.ok, "OK"),
+            CompatStatus::Missing => (pal.danger, "!"),
+            CompatStatus::Unknown => (pal.warn, "?"),
+        };
+        let game_title = s
+            .games
+            .get(s.selected)
+            .map(|g| g.title)
+            .unwrap_or("Sesión");
+        let banner_resp = Frame::new()
+            .fill(badge_col.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
+            .corner_radius(6)
+            .inner_margin([8_i8, 5_i8])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("[{badge_tag}] {}", report.label()))
+                            .size(11.5)
+                            .strong()
+                            .color(badge_col),
+                    );
+                    ui.label(
+                        RichText::new(format!("{game_title} · {}P · {}", count, report.reason))
+                            .size(11.0)
+                            .color(pal.ink_muted),
+                    );
+                });
+            });
+        bounds = banner_resp.response.rect;
+        ui.add_space(4.0);
+    }
 
     for first in (0..count).step_by(cols) {
         let row_resp = ui.horizontal(|ui| {
@@ -1327,7 +1432,10 @@ pub fn draw_split_screen_modal(
     let mut open = !clicked_backdrop;
     let now = ctx.input(|i| i.time);
     let count = usize::from(s.seats.clamp(MIN_SEATS, MAX_SEATS));
-    let requires_gamepad = s.games.get(s.selected).is_some_and(|g| g.id == "circuit-drift");
+    let requires_gamepad = s
+        .games
+        .get(s.selected)
+        .is_some_and(|g| !g.compat_spec(s.collection).supports_kbm);
     let resolved = seats.resolve(s.seats, requires_gamepad);
     let title = s
         .games
@@ -1550,7 +1658,7 @@ pub fn draw_profiles_modal(
     pal: &Palette,
 ) -> bool {
     let (clicked_backdrop, _progress, card_rect) =
-        begin_modal_frame(ctx, "profiles", pal, vec2(480.0, 440.0));
+        begin_modal_frame(ctx, "profiles", pal, vec2(500.0, 500.0));
     let mut open = !clicked_backdrop;
     let mut loaded_msg: Option<String> = None;
 
@@ -1626,9 +1734,74 @@ pub fn draw_profiles_modal(
                     }
                     ui.add_space(6.0);
 
+                    Frame::new()
+                        .fill(pal.mat_bg)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(8)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Preferencias de perfil (sin modificar procesos)")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(pal.ink),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt("u7-pref-res")
+                                    .selected_text(seats.launch_prefs.resolution.label())
+                                    .width(105.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in ResolutionPref::ALL {
+                                            ui.selectable_value(
+                                                &mut seats.launch_prefs.resolution,
+                                                opt,
+                                                opt.label(),
+                                            );
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("u7-pref-fps")
+                                    .selected_text(seats.launch_prefs.target_fps.label())
+                                    .width(92.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in FpsCap::ALL {
+                                            ui.selectable_value(
+                                                &mut seats.launch_prefs.target_fps,
+                                                opt,
+                                                opt.label(),
+                                            );
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("u7-pref-pad")
+                                    .selected_text(seats.launch_prefs.gamepad_layout.label())
+                                    .width(102.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in GamepadLayout::ALL {
+                                            ui.selectable_value(
+                                                &mut seats.launch_prefs.gamepad_layout,
+                                                opt,
+                                                opt.label(),
+                                            );
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("u7-pref-lang")
+                                    .selected_text(seats.launch_prefs.language.label())
+                                    .width(95.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in LaunchLanguage::ALL {
+                                            ui.selectable_value(
+                                                &mut seats.launch_prefs.language,
+                                                opt,
+                                                opt.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                    ui.add_space(6.0);
+
                     egui::ScrollArea::vertical()
                         .id_salt("u7-profiles-list")
-                        .max_height((card_rect.height() - 185.0).max(100.0))
+                        .max_height((card_rect.height() - 255.0).max(70.0))
                         .show(ui, |ui| {
                             if seats.profiles.is_empty() {
                                 ui.label(
@@ -1651,10 +1824,11 @@ pub fn draw_profiles_modal(
                                                 p.ram,
                                                 MODES.get(p.mode).copied().unwrap_or("—")
                                             ),
+                                            p.launch_prefs.summary(),
                                         )
                                     })
                                     .collect();
-                                for (id, name, summary) in ids {
+                                for (id, name, summary, prefs_summary) in ids {
                                     Frame::new()
                                         .fill(pal.mat_bg)
                                         .stroke(Stroke::new(1.0, pal.border))
@@ -1670,6 +1844,11 @@ pub fn draw_profiles_modal(
                                                         RichText::new(summary)
                                                             .size(11.5)
                                                             .color(pal.ink_muted),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(prefs_summary)
+                                                            .size(10.5)
+                                                            .color(pal.accent_text),
                                                     );
                                                 });
                                                 ui.with_layout(
@@ -1962,11 +2141,16 @@ mod tests {
         s.seats = 4;
         seats.configs[0].name = "Ana".to_owned();
         seats.set_seat_connection(0, ConnectionState::Reconnecting);
+        seats.launch_prefs.resolution = ResolutionPref::Qhd1440;
         let snap2 = seats.snapshot(&s, false, 16, 8, 1);
         let diff = compute_diff(seats.last_snapshot.as_ref().unwrap(), &snap2);
         assert!(diff.players.len() >= 2);
         assert!(!diff.devices.is_empty());
-        assert!(diff.options.len() >= 3);
+        assert!(diff.options.len() >= 4);
+
+        let dock_compat = seats.compat_for_selected(&s).unwrap();
+        let card_compat = s.games[s.selected].compat_report(&seats.to_active_seats(s.seats), s.collection);
+        assert_eq!(dock_compat, card_compat);
 
         assert!(seats.delete_profile(id).is_some());
         assert!(seats.profiles.is_empty());

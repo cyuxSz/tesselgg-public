@@ -1,6 +1,9 @@
 //! Library of the U7 desktop example. Its procedural posters are original demo art.
 //! No service is queried. Licensed artwork must be supplied explicitly as decoded RGBA.
-use super::model::{Game, State};
+use super::model::{
+    Game, State,
+    catalog_bridge::{CompatReport, CompatStatus},
+};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Id, Pos2, Rect, Sense, Stroke, Vec2};
 
 #[path = "drag.rs"]
@@ -334,11 +337,47 @@ fn pick(ui: &egui::Ui, state: &mut State, i: usize) {
     ui.ctx()
         .data_mut(|d| d.insert_temp(Id::unique("tessel_u7_session_open"), true));
 }
+fn compat_colors(status: CompatStatus) -> (C, C) {
+    match status {
+        CompatStatus::Ready => (C::from_rgb(20, 48, 35), C::from_rgb(75, 183, 121)),
+        CompatStatus::Missing => (C::from_rgb(56, 26, 28), C::from_rgb(220, 91, 83)),
+        CompatStatus::Unknown => (C::from_rgb(52, 40, 20), C::from_rgb(225, 171, 71)),
+    }
+}
+
+fn draw_compat_glyph(painter: &egui::Painter, center: Pos2, status: CompatStatus, color: C) {
+    let pen = Stroke::new(1.3, color);
+    match status {
+        CompatStatus::Ready => {
+            painter.line_segment(
+                [center + Vec2::new(-3.0, 0.2), center + Vec2::new(-0.6, 2.5)],
+                pen,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-0.6, 2.5), center + Vec2::new(3.2, -2.3)],
+                pen,
+            );
+        }
+        CompatStatus::Missing => {
+            painter.line_segment(
+                [center + Vec2::new(0.0, -3.0), center + Vec2::new(0.0, 0.6)],
+                pen,
+            );
+            painter.circle_filled(center + Vec2::new(0.0, 2.5), 0.95, color);
+        }
+        CompatStatus::Unknown => {
+            painter.circle_stroke(center, 2.6, Stroke::new(1.15, color));
+        }
+    }
+}
+
 fn card(
     ui: &mut egui::Ui,
     r: Rect,
     game: &Game,
     collection: Option<&str>,
+    compat: &CompatReport,
+    seat_count: u8,
     selected: bool,
     a: f32,
     resp: &egui::Response,
@@ -428,20 +467,62 @@ fn card(
             Stroke::new(1.2, INK),
         );
     }
+    let (compat_bg, compat_fg) = compat_colors(compat.status);
+    let compat_label = if top.width() >= 96. {
+        compat.status.short_label()
+    } else {
+        compat.status.compact_tag()
+    };
+    let compat_text_w = ui
+        .painter()
+        .layout_no_wrap(compat_label.to_owned(), FontId::proportional(9.5), compat_fg)
+        .size()
+        .x;
+    let right_reserve = if !installed { 22. } else { 8. };
+    let compat_w = (10. + compat_text_w + 11.).min((top.width() - right_reserve - 5.).max(26.));
+    let compat_pos = rot(Pos2::new(top.left() + 5., top.bottom() - 21.), origin, a);
+    let compat_rect = Rect::from_min_size(compat_pos, Vec2::new(compat_w, 16.));
+    ui.painter().rect_filled(compat_rect, 6, compat_bg);
+    ui.painter().rect_stroke(
+        compat_rect,
+        6,
+        Stroke::new(1., compat_fg.gamma_multiply(0.75)),
+        egui::StrokeKind::Inside,
+    );
+    draw_compat_glyph(
+        ui.painter(),
+        Pos2::new(compat_rect.left() + 7., compat_rect.center().y),
+        compat.status,
+        compat_fg,
+    );
+    text(
+        ui,
+        compat_pos + Vec2::new(13., 2.),
+        compat_label,
+        9.5,
+        compat_fg,
+        (compat_rect.width() - 16.).max(4.),
+    );
+
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
             true,
             selected,
             format!(
-                "{} · {} · {} · {}",
-                game.title, deck, data, game.last_played
+                "{} · {} · {} · {} · {}",
+                game.title, deck, data, compat.label(), game.last_played
             ),
         )
     });
     resp.clone().on_hover_text(format!(
-        "{}\n{} · {}\nAbrir tablero de sesión",
-        game.title, deck, data
+        "{}\n{} · {}\nCompatibilidad ({}P): {} ({})\nAbrir tablero de sesión",
+        game.title,
+        deck,
+        data,
+        seat_count,
+        compat.label(),
+        compat.reason
     ));
 }
 fn shelf(ui: &mut egui::Ui, state: &mut State, ids: &[usize], full: bool) {
@@ -513,7 +594,9 @@ fn shelf(ui: &mut egui::Ui, state: &mut State, ids: &[usize], full: bool) {
             )
         });
 
+        let active_seats = state.effective_active_seats();
         for (idx, r, a, resp, progress) in paints {
+            let compat = state.games[idx].compat_report(&active_seats, state.collection);
             ui.scope(|scoped| {
                 scoped.set_opacity(progress);
                 card(
@@ -521,6 +604,8 @@ fn shelf(ui: &mut egui::Ui, state: &mut State, ids: &[usize], full: bool) {
                     r,
                     &state.games[idx],
                     state.collection,
+                    &compat,
+                    active_seats.seat_count,
                     idx == state.selected,
                     a,
                     &resp,
@@ -585,6 +670,7 @@ fn recent_fan(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
 
     let mut activate = None;
 
+    let active_seats = state.effective_active_seats();
     for (idx, r, angle, resp, suppress, dropped, dragging) in paints {
         if dropped {
             activate = Some(idx);
@@ -594,6 +680,7 @@ fn recent_fan(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
             activate = Some(idx);
         }
 
+        let compat = state.games[idx].compat_report(&active_seats, state.collection);
         if dragging {
             ui.scope(|scoped| {
                 scoped.set_opacity(0.55);
@@ -602,6 +689,8 @@ fn recent_fan(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                     r,
                     &state.games[idx],
                     state.collection,
+                    &compat,
+                    active_seats.seat_count,
                     false,
                     angle,
                     &resp,
@@ -613,6 +702,8 @@ fn recent_fan(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                 r,
                 &state.games[idx],
                 state.collection,
+                &compat,
+                active_seats.seat_count,
                 false,
                 angle,
                 &resp,
@@ -1339,6 +1430,7 @@ fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
     });
     ui.add_space(8.);
 
+    let active_seats = state.effective_active_seats();
     let mut activate = None;
     egui::Frame::new()
         .fill(BG)
@@ -1350,7 +1442,7 @@ fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                 .id_salt("u7-details-table-scroll")
                 .show(ui, |ui| {
                     egui::Grid::new("u7-details-table")
-                        .num_columns(6)
+                        .num_columns(7)
                         .spacing([14., 8.])
                         .striped(true)
                         .show(ui, |ui| {
@@ -1358,6 +1450,7 @@ fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                                 "Juego",
                                 "Tienda",
                                 "Estado",
+                                "Compatibilidad",
                                 "Horas",
                                 "Jugadores",
                                 "Acción",
@@ -1368,6 +1461,8 @@ fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                             for &idx in ids {
                                 let g = &state.games[idx];
                                 let is_installed = g.installed_in(state.collection);
+                                let compat = g.compat_report(&active_seats, state.collection);
+                                let (_, compat_fg) = compat_colors(compat.status);
                                 ui.label(egui::RichText::new(g.title).strong().size(11.5).color(INK));
                                 ui.label(egui::RichText::new(g.deck).size(11.).color(MUTED));
                                 ui.label(
@@ -1383,6 +1478,12 @@ fn details_table(ui: &mut egui::Ui, state: &mut State, ids: &[usize]) {
                                         MUTED
                                     }),
                                 );
+                                ui.label(
+                                    egui::RichText::new(compat.label())
+                                        .size(11.)
+                                        .color(compat_fg),
+                                )
+                                .on_hover_text(&compat.reason);
                                 ui.label(
                                     egui::RichText::new(format!("{} h", g.hours))
                                         .size(11.)
@@ -2032,6 +2133,45 @@ pub fn library(ui: &mut egui::Ui, state: &mut State) {
     match x.view {
         LibraryView::Games => shelf(ui, state, &ids, filtered),
         LibraryView::Details => details_table(ui, state, &ids),
+    }
+    if state.catalog.synthetic_games().next().is_some() {
+        let active_seats = state.effective_active_seats();
+        ui.add_space(10.);
+        egui::Frame::new()
+            .fill(BG)
+            .stroke(Stroke::new(1., BORDER))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Manifiestos .acf de prueba")
+                        .strong()
+                        .size(11.5)
+                        .color(INK),
+                );
+                ui.add_space(4.);
+                for entry in state.catalog.synthetic_games() {
+                    let compat = entry.evaluate(&active_seats);
+                    let (_, compat_fg) = compat_colors(compat.status);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(&entry.title).strong().size(11.5).color(INK));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "AppID {} · {}",
+                                entry.app_id.as_deref().unwrap_or("—"),
+                                entry.install_state.label()
+                            ))
+                            .size(11.)
+                            .color(MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{} ({})", compat.label(), compat.reason))
+                                .size(11.)
+                                .color(compat_fg),
+                        );
+                    });
+                }
+            });
     }
     ui.add_space(if ui.available_width() >= 960. {
         30.
