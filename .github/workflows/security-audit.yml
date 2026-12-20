@@ -1,0 +1,81 @@
+name: Security Audit & Windows Workspace CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-audit-and-tests:
+    name: Windows supply-chain audit and workspace tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Rust estable para Windows MSVC
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verificar existencia e integridad básica de Cargo.lock
+        id: lockfile_guard
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) {
+            throw 'Falta Cargo.lock en la raíz del workspace.'
+          }
+          $lock = Get-Content -LiteralPath 'Cargo.lock' -Raw
+          foreach ($blocked in @('event-stream', 'xz-backdoor')) {
+            if ($lock -match ("name\s*=\s*`"" + [regex]::Escape($blocked) + "`"")) {
+              throw "Paquete bloqueado detectado en Cargo.lock: $blocked"
+            }
+          }
+          Write-Output 'Cargo.lock verificado.'
+
+      - name: Ejecutar cargo-deny en Windows (nativo, sin Docker)
+        if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          # La acción Docker de upstream no se ejecuta en el runner Windows.
+          cargo install cargo-deny --version '=0.22.3' --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath 'scripts/ci/deny-licenses.toml' -PathType Leaf) {
+            cargo deny --all-features check --config scripts/ci/deny-licenses.toml
+          } else {
+            cargo deny --all-features check
+          }
+
+      # Los fallos de cargo-deny mantienen el job en rojo, pero no ocultan cargo-audit ni las pruebas.
+      - name: Ejecutar cargo-audit del workspace sin relajar avisos
+        if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo install cargo-audit --version '=0.23.0' --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/ci/audit-workspace.ps1
+
+      - name: Ejecutar pruebas unitarias del workspace
+        if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $perl = Get-Command perl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $perl) {
+            throw 'No se encontró Perl en PATH. OpenSSL para MSVC requiere Perl nativo de Windows.'
+          }
+
+          & $perl.Source -e 'print "Perl: $^O\n"; exit($^O eq "MSWin32" ? 0 : 1)'
+          if ($LASTEXITCODE -ne 0) {
+            throw 'El Perl de PATH no es nativo de Windows (MSWin32) o falló al ejecutarse.'
+          }
+
+          cargo test --workspace --locked --verbose
