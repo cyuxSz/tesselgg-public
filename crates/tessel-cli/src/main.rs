@@ -35,7 +35,6 @@ struct SampleGame {
 struct LauncherApp {
     profiles_dir: PathBuf,
     store: ProfileStore,
-    recovery_failed: bool,
     selected_profile_idx: usize,
     profile_status: String,
     games: Vec<SampleGame>,
@@ -121,7 +120,6 @@ impl LauncherApp {
         Self {
             profiles_dir,
             store,
-            recovery_failed,
             selected_profile_idx: 0,
             profile_status,
             games,
@@ -234,14 +232,9 @@ impl LauncherApp {
     }
 
     fn recover_profiles_for_import(&mut self) -> bool {
-        if !self.recovery_failed {
-            return true;
-        }
-
         match ProfileStore::load_after_import_recovery(&self.profiles_dir) {
             Ok(recovered) => {
                 self.store = recovered;
-                self.recovery_failed = false;
                 self.refresh_occupied_seat_labels();
                 self.profile_status = format!(
                     "Perfiles cargados con verificación de recuperación ({}).",
@@ -259,10 +252,6 @@ impl LauncherApp {
     }
 
     fn import_profile_from_dialog(&mut self) {
-        if !self.recover_profiles_for_import() {
-            return;
-        }
-
         let Some(bundle) = rfd::FileDialog::new()
             .set_title("Importar perfil TesselGG (.tesselprofile / .zip)")
             .add_filter("Paquete de perfil", &["tesselprofile", "zip"])
@@ -270,6 +259,9 @@ impl LauncherApp {
         else {
             return;
         };
+        if !self.recover_profiles_for_import() {
+            return;
+        }
         let previous_selection = self.selected_profile_idx;
         match import_tesselprofile_safe(&self.profiles_dir, &bundle, &mut self.store) {
             Ok(profile) => {
@@ -485,7 +477,26 @@ mod tests {
     }
 
     #[test]
-    fn successful_recovery_clears_error_before_import_picker() {
+    fn import_refreshes_external_profile_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tesselgg-launcher-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut app = LauncherApp::new(dir.clone(), None);
+        let mut external = app.store.clone();
+        external.profiles[0].nickname = "Actualizado".into();
+        external.save(&dir).unwrap();
+
+        assert!(app.recover_profiles_for_import());
+        assert_eq!(app.store.profiles, external.profiles);
+        assert_eq!(app.seats[0].player_name, "Actualizado");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn successful_recovery_clears_error_before_import() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -498,11 +509,12 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let mut app = LauncherApp::new(dir.clone(), None);
 
-        app.recovery_failed = true;
-        app.profile_status = "Recuperación de perfiles pendiente: error anterior.".into();
+        let index = dir.join("profiles.toml");
+        std::fs::write(&index, "[").unwrap();
+        assert!(!app.recover_profiles_for_import());
+        std::fs::remove_file(index).unwrap();
 
         assert!(app.recover_profiles_for_import());
-        assert!(!app.recovery_failed);
         assert_eq!(
             app.profile_status,
             format!(

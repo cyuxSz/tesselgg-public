@@ -82,25 +82,17 @@ impl GameHandler {
 fn copy_new_file(src: &Path, dst: &Path) -> Result<()> {
     let mut source = fs::File::open(src)?;
     let permissions = source.metadata()?.permissions();
-    let mut destination = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
+    publish_new_file(dst, |file| {
+        io::copy(&mut source, file)?;
+        file.set_permissions(permissions)
+    })
+}
 
-    let copied = io::copy(&mut source, &mut destination)
-        .and_then(|_| destination.set_permissions(permissions));
-    drop(destination);
-
-    if let Err(err) = copied {
-        fs::remove_file(dst).with_context(|| {
-            format!(
-                "No se pudo eliminar copia incompleta de {} tras error: {err}",
-                dst.display()
-            )
-        })?;
-        return Err(err.into());
-    }
-
+fn publish_new_file(dst: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> Result<()> {
+    let parent = dst.parent().context("Destino sin carpeta padre")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    write(temp.as_file_mut())?;
+    temp.persist_noclobber(dst)?;
     Ok(())
 }
 
@@ -250,18 +242,19 @@ pub fn prepare_instance_dir(ws: &Path, game_exe: &Path, handler: &GameHandler, p
     mirror_branch(game_dir, &instance_dir, &protected)?;
 
     if handler.network.use_goldberg_lan && !handler.network.steam_api_rel_path.is_empty() {
-        let _ = ToolsChecksums::load(ws).verify_tool(ws, "gbe_fork/steam_api64.dll")?;
         let gbe_src = ws.join("tools").join("gbe_fork").join("steam_api64.dll");
+        if !gbe_src.is_file() {
+            bail!("Falta la DLL de Goldberg: {}", gbe_src.display());
+        }
+        ToolsChecksums::load(ws).verify_tool(ws, "gbe_fork/steam_api64.dll")?;
         let target_dll = resolve_confined_path(&instance_dir, &handler.network.steam_api_rel_path)?;
 
         if let Some(p) = target_dll.parent() {
             fs::create_dir_all(p)?;
         }
 
-        if gbe_src.exists() {
-            unlink_instance_file(&target_dll)?;
-            copy_new_file(&gbe_src, &target_dll)?;
-        }
+        unlink_instance_file(&target_dll)?;
+        copy_new_file(&gbe_src, &target_dll)?;
 
         let target_parent = target_dll.parent().unwrap_or(&instance_dir);
         write_goldberg_settings(
@@ -305,6 +298,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn failed_copy_never_exposes_partial_destination() {
+        let temp = TestDir::new();
+        let dst = temp.0.join("copy.dat");
+        let result = publish_new_file(&dst, |file| {
+            file.write_all(b"partial")?;
+            assert!(!dst.exists());
+            Err(io::Error::other("interrupted"))
+        });
+        assert!(result.is_err());
+        assert!(!dst.exists());
+
+        let src = temp.0.join("source.dat");
+        fs::write(&src, b"complete").unwrap();
+        copy_new_file(&src, &dst).unwrap();
+        fs::write(&src, b"replacement").unwrap();
+        assert!(copy_new_file(&src, &dst).is_err());
+        assert_eq!(fs::read(dst).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn configured_goldberg_requires_dll() {
+        let temp = TestDir::new();
+        let game = temp.0.join("game");
+        fs::create_dir(&game).unwrap();
+        let exe = game.join("Game.exe");
+        fs::write(&exe, b"game").unwrap();
+        let handler = GameHandler::default_sample();
+        let err = prepare_instance_dir(&temp.0, &exe, &handler, 0, &[]).unwrap_err();
+        assert!(err.to_string().contains("Falta la DLL de Goldberg"));
     }
 
     #[test]
