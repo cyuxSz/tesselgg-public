@@ -10,7 +10,7 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Player, Readiness, Seat};
+use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Player, Readiness, Seat};
 use tessel_core::profiles::{import_tesselprofile_safe, ProfileStore};
 use tessel_core::scanners::GameSource;
 use tessel_core::selected_steam::{SelectedManifestOutcome, SelectedSteamGame};
@@ -51,16 +51,24 @@ struct LauncherApp {
 
 impl LauncherApp {
     fn new(profiles_dir: PathBuf, cover_cache: Option<CoverTextureCache>) -> Self {
-        let (store, profile_status) = match ProfileStore::load_after_import_recovery(&profiles_dir) {
-            Ok(store) => (
-                store,
-                format!("Perfiles cargados con verificación de recuperación ({}).", profiles_dir.display()),
-            ),
-            Err(err) => (
-                ProfileStore::load(&profiles_dir),
-                format!("Aviso al recuperar perfiles: {err}"),
-            ),
-        };
+        let (store, profile_status, recovery_failed) =
+            match ProfileStore::load_after_import_recovery(&profiles_dir) {
+                Ok(store) => (
+                    store,
+                    format!(
+                        "Perfiles cargados con verificación de recuperación ({}).",
+                        profiles_dir.display()
+                    ),
+                    false,
+                ),
+                Err(err) => (
+                    ProfileStore::default(),
+                    format!(
+                        "Recuperación de perfiles pendiente: {err}. No se cargaron perfiles de respaldo."
+                    ),
+                    true,
+                ),
+            };
 
         let games = vec![
             SampleGame {
@@ -99,13 +107,15 @@ impl LauncherApp {
             SeatTileInfo::empty(2),
             SeatTileInfo::empty(3),
         ];
-        seats[0].occupied = true;
-        seats[0].player_name = store
-            .profiles
-            .first()
-            .map(|p| p.nickname.clone())
-            .unwrap_or_else(|| "Host (P1)".into());
-        seats[0].device_label = "Teclado + Ratón".into();
+        if !recovery_failed {
+            seats[0].occupied = true;
+            seats[0].player_name = store
+                .profiles
+                .first()
+                .map(|p| p.nickname.clone())
+                .unwrap_or_else(|| "Host (P1)".into());
+            seats[0].device_label = "Teclado + Ratón".into();
+        }
 
         Self {
             profiles_dir,
@@ -127,10 +137,12 @@ impl LauncherApp {
 
     fn current_readiness(&self, game: &SampleGame) -> Readiness {
         let mut eval_seats = Vec::new();
+        let mut visible_seat_numbers = Vec::new();
         for (idx, tile) in self.seats.iter().enumerate() {
             if !tile.occupied {
                 continue;
             }
+            visible_seat_numbers.push(idx + 1);
             let player = match self.store.profiles.get(idx) {
                 Some(profile) => Player::Profile(profile),
                 None => Player::Guest,
@@ -149,7 +161,50 @@ impl LauncherApp {
             supported: SUPPORTED_COOP_LAYOUTS,
             unsupported: &[],
         };
-        assess(&evidence, &eval_seats, Some(&self.connected_inputs))
+        let map_seat = |row: usize| -> usize {
+            visible_seat_numbers
+                .get(row.saturating_sub(1))
+                .copied()
+                .unwrap_or(row)
+        };
+        match assess(&evidence, &eval_seats, Some(&self.connected_inputs)) {
+            Readiness::Missing(Need::SelectPlayer { seat }) => {
+                Readiness::Missing(Need::SelectPlayer { seat: map_seat(seat) })
+            }
+            Readiness::Missing(Need::SelectInput { seat }) => {
+                Readiness::Missing(Need::SelectInput { seat: map_seat(seat) })
+            }
+            Readiness::Missing(Need::AssignDistinctProfile { seat }) => {
+                Readiness::Missing(Need::AssignDistinctProfile { seat: map_seat(seat) })
+            }
+            Readiness::Missing(Need::AssignDistinctInput { seat }) => {
+                Readiness::Missing(Need::AssignDistinctInput { seat: map_seat(seat) })
+            }
+            Readiness::Missing(Need::ReconnectInput { seat }) => {
+                Readiness::Missing(Need::ReconnectInput { seat: map_seat(seat) })
+            }
+            Readiness::Missing(Need::ChangeLayout { alternative }) => {
+                let mapped = alternative.map(|layout| Layout {
+                    keyboard_seat: layout.keyboard_seat.map(map_seat),
+                    gamepads: layout.gamepads,
+                });
+                Readiness::Missing(Need::ChangeLayout { alternative: mapped })
+            }
+            other => other,
+        }
+    }
+
+    fn refresh_occupied_seat_labels(&mut self) {
+        for (idx, tile) in self.seats.iter_mut().enumerate() {
+            if tile.occupied {
+                tile.player_name = self
+                    .store
+                    .profiles
+                    .get(idx)
+                    .map(|p| p.nickname.clone())
+                    .unwrap_or_else(|| format!("Invitado P{}", idx + 1));
+            }
+        }
     }
 
     fn toggle_seat(&mut self, seat_idx: u8) {
@@ -187,11 +242,17 @@ impl LauncherApp {
         let previous_selection = self.selected_profile_idx;
         match import_tesselprofile_safe(&self.profiles_dir, &bundle, &mut self.store) {
             Ok(profile) => {
+                self.refresh_occupied_seat_labels();
                 self.profile_status = format!("Perfil importado correctamente: {}", profile.nickname);
             }
             Err(err) => {
                 self.selected_profile_idx = previous_selection.min(self.store.profiles.len().saturating_sub(1));
-                self.profile_status = format!("Importación rechazada (perfiles intactos): {err}");
+                let msg = err.to_string();
+                if msg.to_lowercase().contains("recuperaci") {
+                    self.profile_status = format!("Importación interrumpida (requiere recuperación): {msg}");
+                } else {
+                    self.profile_status = format!("Importación rechazada: {msg}");
+                }
             }
         }
     }

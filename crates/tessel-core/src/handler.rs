@@ -99,7 +99,7 @@ fn mirror_branch(src_dir: &Path, dst_dir: &Path, protected: &[String]) -> Result
 
 pub fn prepare_instance_dir(ws: &Path, game_exe: &Path, handler: &GameHandler, player_index: u8, peer_ips: &[String]) -> Result<PathBuf> {
     if !is_safe_handler_id(&handler.meta.id) { bail!("Handler ID inseguro"); }
-    if let Some(ac) = inspect_game_dir_for_anticheat(game_exe) {
+    if let Some(ac) = inspect_game_dir_for_anticheat(game_exe)? {
         if handler.network.use_goldberg_lan || handler.input.use_protoinput {
             bail!("Anti-Cheat Guard bloqueó inyección: {}", ac.system_name);
         }

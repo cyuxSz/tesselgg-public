@@ -40,11 +40,16 @@ pub struct UnifiedGameEntry {
 }
 
 pub fn normalize_title_key(title: &str) -> String {
-    title
+    let normalized: String = title
         .to_lowercase()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if !normalized.is_empty() {
+        normalized
+    } else {
+        title.trim().to_lowercase()
+    }
 }
 
 pub fn unify_discovered_games(games: Vec<DiscoveredGame>) -> Vec<UnifiedGameEntry> {
@@ -322,6 +327,12 @@ fn guess_exe(dir: &Path) -> Option<PathBuf> {
         }
         let l = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
         if ["unins", "crash", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b)) {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
             continue;
         }
         let sz = e.metadata().map(|m| m.len()).unwrap_or(0);

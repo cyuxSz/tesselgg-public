@@ -29,7 +29,30 @@ pub fn is_safe_relative_subpath(rel: &str) -> bool {
 }
 pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
     if !is_safe_relative_subpath(rel) { bail!("Path Traversal bloqueado: '{rel}'"); }
-    Ok(base_dir.join(rel))
+    let canonical_base = if base_dir.exists() {
+        Some(fs::canonicalize(base_dir).with_context(|| format!("No se pudo resolver base {}", base_dir.display()))?)
+    } else {
+        None
+    };
+    let mut cursor = base_dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    bail!("Enlace simbólico bloqueado en ruta confinada: '{}'", cursor.display());
+                }
+                if let Some(ref cbase) = canonical_base {
+                    let resolved = fs::canonicalize(&cursor)
+                        .with_context(|| format!("No se pudo verificar confinamiento de {}", cursor.display()))?;
+                    if !resolved.starts_with(cbase) {
+                        bail!("Escape de ruta confinada bloqueado: '{rel}'");
+                    }
+                }
+            }
+        }
+    }
+    Ok(cursor)
 }
 pub fn sanitize_launch_args(raw: &[String]) -> Result<Vec<String>> {
     const BAD: &[char] = &['|', '&', ';', '`', '$', '\n', '\r', '\0'];
