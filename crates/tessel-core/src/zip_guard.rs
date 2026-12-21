@@ -10,6 +10,21 @@ pub struct ZipExtractPolicy { pub max_files: usize, pub max_entry_bytes: u64, pu
 impl ZipExtractPolicy {
     pub const PROFILE_STRICT: Self = Self { max_files: 128, max_entry_bytes: 16 * 1024 * 1024, max_total_bytes: 32 * 1024 * 1024, max_expansion_ratio: 20, required_prefix: Some("saves/") };
     pub const MOD_VERIFIED: Self = Self { max_files: 2_000, max_entry_bytes: 100 * 1024 * 1024, max_total_bytes: 250 * 1024 * 1024, max_expansion_ratio: 25, required_prefix: None };
+    /// Respaldos que crea la propia aplicación: deben poder restaurarse sea cual sea su tamaño.
+    /// Se mantienen las comprobaciones de rutas, enlaces y solapes.
+    pub(crate) const LOCAL_ROLLBACK: Self = Self { max_files: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX, max_expansion_ratio: u64::MAX, required_prefix: Some("saves/") };
+    /// Aplica al exportar los topes que se exigirán al importar. `reserved` cuenta las entradas de metadatos.
+    pub(crate) fn check_fits<'a>(&self, files: impl Iterator<Item = (&'a str, u64)>, reserved: usize) -> Result<()> {
+        let max_files = self.max_files.saturating_sub(reserved);
+        let mut total = 0u64;
+        for (index, (name, size)) in files.enumerate() {
+            if index >= max_files { bail!("No cabe '{name}': el paquete admite como máximo {max_files} archivos de partida"); }
+            if size > self.max_entry_bytes { bail!("No cabe '{name}': ocupa {size} bytes y el máximo por archivo es {}", self.max_entry_bytes); }
+            total = total.saturating_add(size);
+            if total > self.max_total_bytes { bail!("No cabe '{name}': con ese archivo el paquete suma {total} bytes y el máximo total es {}", self.max_total_bytes); }
+        }
+        Ok(())
+    }
     pub(crate) fn exceeds_ratio(&self, uncompressed: u64, compressed: u64) -> bool { compressed > 0 && uncompressed / compressed > self.max_expansion_ratio }
 }
 

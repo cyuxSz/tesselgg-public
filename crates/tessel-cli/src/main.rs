@@ -11,7 +11,12 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Player, Readiness, Seat};
-use tessel_core::profiles::{import_tesselprofile_safe, ProfileStore};
+use tessel_core::portable_mode::{user_data_dir, StoragePaths};
+use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
+use tessel_core::profiles::{
+    import_tesselprofile_safe, list_rollbacks, restore_rollback, ImportChoice, ProfileConflict,
+    ProfileStore,
+};
 use tessel_core::scanners::GameSource;
 use tessel_core::selected_steam::{SelectedManifestOutcome, SelectedSteamGame};
 use tessel_net::lan_consent::LanConsentState;
@@ -32,8 +37,48 @@ struct SampleGame {
     installed: Option<bool>,
 }
 
+/// Importación detenida porque el perfil ya existe, a la espera de una elección.
+struct PendingImport {
+    bundle: PathBuf,
+    nickname: String,
+}
+
+/// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
+/// crea nada en la nueva, para que se pueda repetir.
+fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, String)> {
+    let mut notices = Vec::new();
+    if let Some(old) = legacy {
+        match migrate_legacy_profiles(old, dir)? {
+            LegacyMigration::NotNeeded | LegacyMigration::AlreadyDone => {}
+            LegacyMigration::Copied => notices.push(format!(
+                "Se copiaron los perfiles de {}; el original se conserva.",
+                old.display()
+            )),
+            LegacyMigration::BothHaveData => notices.push(format!(
+                "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
+                old.display()
+            )),
+        }
+    }
+    let loaded = ProfileStore::open(dir)?;
+    if let Some(warning) = loaded.warning {
+        notices.push(format!("Aviso: {warning}"));
+    }
+    let mut status = format!(
+        "Perfiles cargados con verificación de recuperación ({}).",
+        dir.display()
+    );
+    for notice in notices {
+        status.push('\n');
+        status.push_str(&notice);
+    }
+    Ok((loaded.value, status))
+}
+
 struct LauncherApp {
     profiles_dir: PathBuf,
+    legacy_profiles_dir: Option<PathBuf>,
+    pending_import: Option<PendingImport>,
     store: ProfileStore,
     selected_profile_idx: usize,
     profile_status: String,
@@ -50,21 +95,18 @@ struct LauncherApp {
 }
 
 impl LauncherApp {
-    fn new(profiles_dir: PathBuf, cover_cache: Option<CoverTextureCache>) -> Self {
+    fn new(
+        profiles_dir: PathBuf,
+        legacy_profiles_dir: Option<PathBuf>,
+        cover_cache: Option<CoverTextureCache>,
+    ) -> Self {
         let (store, profile_status, recovery_failed) =
-            match ProfileStore::load_after_import_recovery(&profiles_dir) {
-                Ok(store) => (
-                    store,
-                    format!(
-                        "Perfiles cargados con verificación de recuperación ({}).",
-                        profiles_dir.display()
-                    ),
-                    false,
-                ),
+            match open_profiles(&profiles_dir, legacy_profiles_dir.as_deref()) {
+                Ok((store, status)) => (store, status, false),
                 Err(err) => (
                     ProfileStore::default(),
                     format!(
-                        "Recuperación de perfiles pendiente: {err}. No se cargaron perfiles de respaldo."
+                        "Recuperación de perfiles pendiente: {err:#}. No se cargaron perfiles de respaldo."
                     ),
                     true,
                 ),
@@ -119,6 +161,8 @@ impl LauncherApp {
 
         Self {
             profiles_dir,
+            legacy_profiles_dir,
+            pending_import: None,
             store,
             selected_profile_idx: 0,
             profile_status,
@@ -232,23 +276,32 @@ impl LauncherApp {
     }
 
     fn recover_profiles_for_import(&mut self) -> bool {
-        match ProfileStore::load_after_import_recovery(&self.profiles_dir) {
-            Ok(recovered) => {
-                self.store = recovered;
+        let selected_id = self.store.profiles.get(self.selected_profile_idx).map(|p| p.id.clone());
+        // Con la aplicación abierta, un índice ilegible detiene la operación sin apartarlo:
+        // los perfiles en memoria siguen siendo válidos.
+        let reopened = ProfileStore::load_after_import_recovery(&self.profiles_dir)
+            .and_then(|_| open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref()));
+        match reopened {
+            Ok((store, status)) => {
+                self.store = store;
+                self.select_profile(selected_id.as_deref());
                 self.refresh_occupied_seat_labels();
-                self.profile_status = format!(
-                    "Perfiles cargados con verificación de recuperación ({}).",
-                    self.profiles_dir.display()
-                );
+                self.profile_status = status;
                 true
             }
             Err(err) => {
                 self.profile_status = format!(
-                    "Recuperación de perfiles pendiente: {err}. No se puede importar todavía."
+                    "Recuperación de perfiles pendiente: {err:#}. No se puede continuar todavía."
                 );
                 false
             }
         }
+    }
+
+    fn select_profile(&mut self, id: Option<&str>) {
+        self.selected_profile_idx = id
+            .and_then(|id| self.store.profiles.iter().position(|p| p.id == id))
+            .unwrap_or(0);
     }
 
     fn import_profile_from_dialog(&mut self) {
@@ -259,25 +312,97 @@ impl LauncherApp {
         else {
             return;
         };
+        self.import_profile(bundle, None);
+    }
+
+    fn import_profile(&mut self, bundle: PathBuf, choice: Option<ImportChoice>) {
+        self.pending_import = None;
         if !self.recover_profiles_for_import() {
             return;
         }
-        let previous_selection = self.selected_profile_idx;
-        match import_tesselprofile_safe(&self.profiles_dir, &bundle, &mut self.store) {
+        match import_tesselprofile_safe(&self.profiles_dir, &bundle, &mut self.store, choice) {
             Ok(profile) => {
+                self.select_profile(Some(&profile.id));
                 self.refresh_occupied_seat_labels();
                 self.profile_status = format!("Perfil importado correctamente: {}", profile.nickname);
             }
             Err(err) => {
-                self.selected_profile_idx = previous_selection.min(self.store.profiles.len().saturating_sub(1));
                 let msg = err.to_string();
-                if msg.to_lowercase().contains("recuperaci") {
+                if let Some(conflict) = err.downcast_ref::<ProfileConflict>() {
+                    self.pending_import =
+                        Some(PendingImport { bundle, nickname: conflict.nickname.clone() });
+                    self.profile_status = "Importación en espera de tu elección.".into();
+                } else if msg.to_lowercase().contains("recuperaci") {
                     self.profile_status = format!("Importación interrumpida (requiere recuperación): {msg}");
                 } else {
                     self.profile_status = format!("Importación rechazada: {msg}");
                 }
             }
         }
+    }
+
+    /// Restaura el respaldo más reciente del perfil seleccionado.
+    fn restore_selected_profile(&mut self) {
+        let Some(id) = self.store.profiles.get(self.selected_profile_idx).map(|p| p.id.clone())
+        else {
+            self.profile_status = "No hay un perfil seleccionado.".into();
+            return;
+        };
+        if !self.recover_profiles_for_import() {
+            return;
+        }
+        let Some(nickname) =
+            self.store.profiles.iter().find(|p| p.id == id).map(|p| p.nickname.clone())
+        else {
+            self.profile_status = "El perfil seleccionado ya no existe.".into();
+            return;
+        };
+        let restored = list_rollbacks(&self.profiles_dir, &id).and_then(|backups| {
+            let Some(name) = backups.first().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+            else {
+                return Ok(None);
+            };
+            restore_rollback(&self.profiles_dir, &id, name, &self.store).map(Some)
+        });
+        self.profile_status = match restored {
+            Ok(Some(count)) => format!(
+                "Respaldo de {nickname} restaurado: {count} archivo(s) de partida. Las partidas anteriores quedaron en un respaldo nuevo."
+            ),
+            Ok(None) => format!("{nickname} no tiene respaldos para restaurar."),
+            Err(err) => format!("No se restauró el respaldo de {nickname}: {err:#}"),
+        };
+    }
+
+    fn draw_profile_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Perfil:");
+            for (idx, profile) in self.store.profiles.iter().enumerate() {
+                ui.push_id(&profile.id, |ui| {
+                    ui.selectable_value(&mut self.selected_profile_idx, idx, &profile.nickname);
+                });
+            }
+            if ui.button("Restaurar último respaldo").clicked() {
+                self.restore_selected_profile();
+            }
+        });
+        let Some(pending) = &self.pending_import else {
+            return;
+        };
+        let bundle = pending.bundle.clone();
+        ui.label(format!(
+            "El perfil \"{}\" ya existe. ¿Qué quieres hacer con el importado?",
+            pending.nickname
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reemplazar el existente").clicked() {
+                self.import_profile(bundle, Some(ImportChoice::Replace));
+            } else if ui.button("Agregar como nuevo").clicked() {
+                self.import_profile(bundle, Some(ImportChoice::AddAsNew));
+            } else if ui.button("Cancelar").clicked() {
+                self.pending_import = None;
+                self.profile_status = "Importación cancelada.".into();
+            }
+        });
     }
 
     fn inspect_steam_manifest_from_dialog(&mut self) {
@@ -348,6 +473,7 @@ impl eframe::App for LauncherApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.label(&self.profile_status);
+            self.draw_profile_controls(ui);
             ui.label(&self.manifest_status);
             ui.separator();
 
@@ -373,8 +499,16 @@ impl eframe::App for LauncherApp {
     }
 }
 
-fn default_profiles_dir() -> PathBuf {
+/// Carpeta temporal que usaban las versiones anteriores.
+fn legacy_profiles_dir() -> PathBuf {
     std::env::temp_dir().join("tesselgg-public-sandbox-profiles")
+}
+
+fn storage_paths(args: &[String]) -> anyhow::Result<StoragePaths> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().unwrap_or(Path::new("."));
+    let portable = args.iter().skip(1).any(|arg| arg == "--portable");
+    StoragePaths::resolve(exe_dir, portable, user_data_dir().as_deref())
 }
 
 fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
@@ -383,7 +517,13 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             Some(selected_manifest_dialog::run_standalone_dialog())
         }
         Some("--check-profiles-dir") => {
-            let dir = args.get(2).map(PathBuf::from).unwrap_or_else(default_profiles_dir);
+            let dir = match args.get(2).filter(|arg| *arg != "--portable") {
+                Some(dir) => PathBuf::from(dir),
+                None => match storage_paths(args) {
+                    Ok(paths) => paths.profiles_dir,
+                    Err(e) => return Some(Err(format!("RECOVERY_ERR: {e}"))),
+                },
+            };
             match ProfileStore::load_after_import_recovery(&dir) {
                 Ok(store) => {
                     println!("RECOVERY_OK profiles={}", store.profiles.len());
@@ -393,18 +533,23 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             }
         }
         Some("--import-profile-zip") => {
-            let Some(dir) = args.get(2) else {
-                return Some(Err("Uso: --import-profile-zip <dir> <zip>".into()));
+            const USAGE: &str =
+                "Uso: --import-profile-zip <dir> <zip> [--reemplazar | --agregar-como-nuevo]";
+            let (Some(dir), Some(zip_path)) = (args.get(2), args.get(3)) else {
+                return Some(Err(USAGE.into()));
             };
-            let Some(zip_path) = args.get(3) else {
-                return Some(Err("Uso: --import-profile-zip <dir> <zip>".into()));
+            let choice = match args.get(4).map(String::as_str) {
+                None => None,
+                Some("--reemplazar") => Some(ImportChoice::Replace),
+                Some("--agregar-como-nuevo") => Some(ImportChoice::AddAsNew),
+                Some(_) => return Some(Err(USAGE.into())),
             };
             let dir_path = Path::new(dir);
-            let mut store = match ProfileStore::load_after_import_recovery(dir_path) {
-                Ok(s) => s,
+            let mut store = match open_profiles(dir_path, None) {
+                Ok((store, _)) => store,
                 Err(e) => return Some(Err(format!("RECOVERY_ERR: {e}"))),
             };
-            match import_tesselprofile_safe(dir_path, Path::new(zip_path), &mut store) {
+            match import_tesselprofile_safe(dir_path, Path::new(zip_path), &mut store, choice) {
                 Ok(p) => {
                     println!("IMPORT_OK profile={}", p.id);
                     Some(Ok(()))
@@ -426,7 +571,13 @@ fn main() {
         return;
     }
 
-    let profiles_dir = default_profiles_dir();
+    let paths = match storage_paths(&args) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("No se pudo ubicar la carpeta de datos de TesselGG: {err:#}");
+            std::process::exit(1);
+        }
+    };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let handle = rt.handle().clone();
     let options = eframe::NativeOptions {
@@ -440,9 +591,13 @@ fn main() {
         "TesselGG",
         options,
         Box::new(move |cc| {
-            let cache_dir = profiles_dir.join("cover-cache");
+            let cache_dir = paths.cache_dir.join("covers");
             let cache = CoverTextureCache::new(cache_dir, 32, &handle, cc.egui_ctx.clone());
-            Ok(Box::new(LauncherApp::new(profiles_dir, Some(cache))))
+            Ok(Box::new(LauncherApp::new(
+                paths.profiles_dir,
+                Some(legacy_profiles_dir()),
+                Some(cache),
+            )))
         }),
     ) {
         eprintln!("No se pudo iniciar la ventana de TesselGG: {err}");
@@ -460,7 +615,7 @@ mod tests {
             "tesselgg-launcher-unit-{}",
             std::process::id()
         ));
-        let mut app = LauncherApp::new(dir.clone(), None);
+        let mut app = LauncherApp::new(dir.clone(), None, None);
         assert!(!app.lan_consent.is_discovery_allowed(&app.lan_session_id));
 
         let card_r = app.current_readiness(&app.games[0]);
@@ -484,7 +639,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
-        let mut app = LauncherApp::new(dir.clone(), None);
+        let mut app = LauncherApp::new(dir.clone(), None, None);
         let mut external = app.store.clone();
         external.profiles[0].nickname = "Actualizado".into();
         external.save(&dir).unwrap();
@@ -507,7 +662,7 @@ mod tests {
         ));
 
         std::fs::create_dir(&dir).unwrap();
-        let mut app = LauncherApp::new(dir.clone(), None);
+        let mut app = LauncherApp::new(dir.clone(), None, None);
 
         let index = dir.join("profiles.toml");
         std::fs::write(&index, "[").unwrap();
@@ -524,5 +679,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("tesselgg-launcher-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn importar_un_perfil_existente_espera_la_eleccion_y_se_puede_restaurar() {
+        let tmp = TempDir::new("eleccion");
+        let dir = tmp.0.join("perfiles");
+        let bundle = tmp.0.join("p.tesselprofile");
+        let mut app = LauncherApp::new(dir.clone(), None, None);
+        let profile = app.store.profiles[1].clone();
+        let saves = dir.join(&profile.id).join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let slot = saves.join("slot");
+        std::fs::write(&slot, b"importada").unwrap();
+        tessel_core::profiles::export_tesselprofile(&dir, &profile, &bundle).unwrap();
+        std::fs::write(&slot, b"local").unwrap();
+
+        app.import_profile(bundle.clone(), None);
+        assert!(app.pending_import.is_some());
+        assert_eq!(std::fs::read(&slot).unwrap(), b"local");
+
+        app.import_profile(bundle.clone(), Some(ImportChoice::AddAsNew));
+        assert!(app.pending_import.is_none());
+        assert_eq!((app.store.profiles.len(), app.selected_profile_idx), (3, 2));
+        assert_eq!(std::fs::read(&slot).unwrap(), b"local");
+
+        app.import_profile(bundle, Some(ImportChoice::Replace));
+        assert_eq!(app.selected_profile_idx, 1);
+        assert_eq!(std::fs::read(&slot).unwrap(), b"importada");
+        app.restore_selected_profile();
+        assert_eq!(std::fs::read(&slot).unwrap(), b"local", "{}", app.profile_status);
+    }
+
+    #[test]
+    fn si_falla_la_copia_inicial_no_se_crean_perfiles_y_se_puede_repetir() {
+        let tmp = TempDir::new("migracion");
+        let (old, new) = (tmp.0.join("anterior"), tmp.0.join("datos/profiles"));
+        std::fs::create_dir_all(old.join("host--p1-/saves")).unwrap();
+        std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
+        // Un archivo ocupa el lugar de la carpeta de datos.
+        std::fs::write(tmp.0.join("datos"), b"ocupado").unwrap();
+        let mut app = LauncherApp::new(new.clone(), Some(old.clone()), None);
+        assert!(app.store.profiles.is_empty());
+        assert!(!app.recover_profiles_for_import());
+
+        std::fs::remove_file(tmp.0.join("datos")).unwrap();
+        assert!(app.recover_profiles_for_import(), "{}", app.profile_status);
+        assert_eq!(app.store.profiles[0].id, "host--p1-");
+        assert_eq!(std::fs::read(new.join("host--p1-/saves/slot")).unwrap(), b"partida");
+        assert!(old.join("host--p1-/saves/slot").is_file());
     }
 }

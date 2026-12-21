@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-const LOCK: &str = ".tessel-import-v1.lock";
+pub(crate) const LOCK: &str = ".tessel-import-v1.lock";
 const ACTIVE: &str = ".tessel-import-v1.pending";
 const PLAN: &str = "profile-import-v1.toml";
 const BUILD: &str = ".tessel-import-build-";
@@ -20,7 +20,7 @@ const INDEX: &str = "profiles.toml";
 
 // Check ordinary paths without following links/junctions. Never adopt a special file,
 // and never copy anything outside the saved-game tree as part of rollback preparation.
-fn ordinary(path: &Path, directory: bool) -> Result<bool> {
+pub(super) fn ordinary(path: &Path, directory: bool) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -100,21 +100,26 @@ impl Plan {
             return Ok(None);
         };
         // The journal records just the generated filename, not a supplied path.
-        let valid = name
-            .strip_prefix("rollback_")
-            .and_then(|part| part.strip_suffix(".zip"))
-            .and_then(|part| part.split_once('_'))
-            .is_some_and(|(time, nonce)| {
-                !time.is_empty()
-                    && time.bytes().all(|b| b.is_ascii_digit())
-                    && nonce.len() == 16
-                    && nonce
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            });
-        ensure!(valid, "El diario contiene un nombre de respaldo inválido");
+        ensure!(
+            snapshot_time(name).is_some(),
+            "El diario contiene un nombre de respaldo inválido"
+        );
         Ok(Some((next.join(name), live.join(name))))
     }
+}
+
+/// Creation time in a generated backup filename; `None` for any other name.
+pub(super) fn snapshot_time(name: &str) -> Option<u64> {
+    let (time, nonce) = name
+        .strip_prefix("rollback_")?
+        .strip_suffix(".zip")?
+        .split_once('_')?;
+    let valid = time.bytes().all(|b| b.is_ascii_digit())
+        && nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if valid { time.parse().ok() } else { None }
 }
 
 fn new_sibling(root: &Path, label: &str) -> PathBuf {
@@ -126,6 +131,17 @@ fn new_sibling(root: &Path, label: &str) -> PathBuf {
 
 pub(super) fn has_state(root: &Path) -> Result<bool> {
     Ok(ordinary(&root.join(LOCK), false)? || ordinary(&root.join(ACTIVE), true)?)
+}
+
+/// Exclude a running import without recovering or creating anything in `root`.
+pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
+    let path = root.join(LOCK);
+    if !ordinary(&path, false)? {
+        return Ok(None);
+    }
+    let guard = File::options().read(true).write(true).open(path)?;
+    guard.try_lock().context("Hay una importación activa")?;
+    Ok(Some(guard))
 }
 
 pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
@@ -459,7 +475,7 @@ fn recover(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::{PlayerProfile, ProfileStore, import_tesselprofile_safe};
+    use crate::profiles::{ImportChoice, PlayerProfile, ProfileStore, import_tesselprofile_safe};
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::process::{Command, Stdio, exit};
@@ -481,7 +497,7 @@ mod tests {
     }
 
     fn version(old: bool) -> PlayerProfile {
-        let mut p = PlayerProfile::new("local", 1);
+        let mut p = PlayerProfile::with_id("local".into(), "local", 1);
         p.nickname = if old { "antes" } else { "después" }.to_string();
         p
     }
@@ -507,7 +523,7 @@ mod tests {
         fs::create_dir_all(other.join("saves"))?;
         fs::write(other.join("saves/another-slot"), b"partida de otro perfil")?;
         fs::write(other.join("note"), b"archivo no relacionado")?;
-        let mut store = ProfileStore::load(root);
+        let mut store = ProfileStore::load(root)?;
         store.upsert(PlayerProfile::new("Other profile", 9));
         store.save(root)?;
         crate::delta_sync::create_rollback_snapshot(&root.join("local"))?;
@@ -567,9 +583,9 @@ mod tests {
         zip.write_all(b"a normal file with a local directory collision")?;
         zip.finish()?;
         let before = live_image(&f.0)?;
-        let mut store = ProfileStore::load(&f.0);
+        let mut store = ProfileStore::load(&f.0)?;
         let previous = store.clone();
-        assert!(import_tesselprofile_safe(&f.0, &bundle, &mut store).is_err());
+        assert!(import_tesselprofile_safe(&f.0, &bundle, &mut store, Some(ImportChoice::Replace)).is_err());
         assert_eq!(store.profiles, previous.profiles);
         assert!(!f.0.join(ACTIVE).exists());
         ensure!(
@@ -761,7 +777,7 @@ mod tests {
         let run = worker(&f.0, 5)?.output()?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(f.0.join(ACTIVE).is_dir());
-        let mut later = ProfileStore::load(&f.0);
+        let mut later = ProfileStore::load(&f.0)?;
         later.upsert(PlayerProfile::new("Posterior", 3));
         later.save(&f.0)?;
 
@@ -797,7 +813,7 @@ mod tests {
         s.copy_existing_saves()?;
         fs::write(s.next().join("saves/slot"), "nuevo")?;
         fs::write(s.next().join(BASELINE), "nuevo índice de partidas")?;
-        let mut next_store = ProfileStore::load(root);
+        let mut next_store = ProfileStore::load(root)?;
         next_store.upsert(version(false));
         next_store.save(s.next())?;
         Ok(s)
@@ -823,7 +839,7 @@ mod tests {
         if existing {
             assert_eq!(fs::read(live.join("intacto"))?, b"no participa");
         }
-        assert_eq!(ProfileStore::load(root).profiles, vec![version(!committed)]);
+        assert_eq!(ProfileStore::load(root)?.profiles, vec![version(!committed)]);
         assert!(!root.join(ACTIVE).exists());
         Ok(())
     }
@@ -1045,7 +1061,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{e:#}").contains("cambió"));
-        assert_eq!(ProfileStore::load(&f.0).profiles, external.profiles);
+        assert_eq!(ProfileStore::load(&f.0)?.profiles, external.profiles);
         assert_eq!(fs::read(f.0.join("local/saves/slot"))?, b"viejo");
         assert_eq!(fs::read(f.0.join("local").join(BASELINE))?, b"anterior");
         assert!(!f.0.join(ACTIVE).exists());
@@ -1070,6 +1086,51 @@ mod tests {
         fs::write(&note, b"no tocar")?;
         assert!(ProfileStore::load_after_import_recovery(&f.0).is_err());
         assert_eq!(fs::read(note)?, b"no tocar");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_or_interrupted_restore_keeps_the_current_saves() -> Result<()> {
+        // Seis cambios de nombre: partidas (2), inventario (2), respaldo e índice.
+        for fail_at in 1..=6 {
+            for stop in [false, true] {
+                let f = Fixture::new()?;
+                seed_with_history(&f.0)?;
+                let archive = crate::profiles::list_rollbacks(&f.0, "local")?.remove(0);
+                let archive = archive.file_name().unwrap().to_str().unwrap().to_owned();
+                fs::write(f.0.join("local/saves/slot"), b"avance actual")?;
+                let before = live_image(&f.0)?;
+                let store = ProfileStore::load(&f.0)?;
+                {
+                    let _guard = lock_and_recover(&f.0)?;
+                    let (stage, count) =
+                        super::super::prepare_restore(&f.0, "local", &archive, &store)?;
+                    assert_eq!(count, 1);
+                    let mut calls = 0;
+                    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stage.commit_with(|from, to| {
+                            calls += 1;
+                            if calls == fail_at {
+                                // Sin mensaje: simula que el proceso deja de avanzar aquí.
+                                if stop {
+                                    std::panic::resume_unwind(Box::new(()));
+                                }
+                                return Err(ErrorKind::PermissionDenied.into());
+                            }
+                            fs::rename(from, to)
+                        })
+                    }));
+                    assert_eq!(attempt.is_err(), stop);
+                    assert!(attempt.map_or(true, |result| result.is_err()));
+                }
+                assert_eq!(f.0.join(ACTIVE).exists(), stop);
+                assert_eq!(
+                    ProfileStore::load_after_import_recovery(&f.0)?.profiles,
+                    store.profiles
+                );
+                ensure!(live_image(&f.0)? == before, "restore cut {fail_at} changed data");
+            }
+        }
         Ok(())
     }
 }

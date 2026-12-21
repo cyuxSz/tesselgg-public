@@ -151,7 +151,7 @@ fn validate_name(name: &std::ffi::OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn ordinary(path: &Path) -> io::Result<Metadata> {
+pub(crate) fn ordinary(path: &Path) -> io::Result<Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -311,7 +311,18 @@ fn entries(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
-    for name in entries(source)? {
+    copy_tree_except(source, destination, &[])
+}
+
+fn entries_except(path: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut names = entries(path)?;
+    names.retain(|name| !skip.iter().any(|s| name == *s));
+    Ok(names)
+}
+
+/// `skip` names only top-level entries of `source`.
+pub(crate) fn copy_tree_except(source: &Path, destination: &Path, skip: &[&str]) -> io::Result<()> {
+    for name in entries_except(source, skip)? {
         let from = source.join(&name);
         let to = destination.join(name);
         if ordinary(&from)?.is_dir() {
@@ -328,7 +339,11 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn verify_tree(source: &Path, destination: &Path) -> io::Result<()> {
-    let names = entries(source)?;
+    verify_tree_except(source, destination, &[])
+}
+
+pub(crate) fn verify_tree_except(source: &Path, destination: &Path, skip: &[&str]) -> io::Result<()> {
+    let names = entries_except(source, skip)?;
     if names != entries(destination)? {
         return Err(verification_failed());
     }

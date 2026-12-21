@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
+use crate::authorized_backup::ordinary;
+use crate::safe_store::{save_toml, write_atomic_with};
 use crate::zip_guard::ZipExtractPolicy;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
@@ -13,36 +15,45 @@ use zip::{CompressionMethod, ZipWriter};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct SaveFileRecord { pub rel_path: String, pub sha256: String, pub size_bytes: u64 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)] pub struct SaveManifest { pub profile_id: String, pub generated_at_unix: u64, #[serde(default)] pub files: BTreeMap<String, SaveFileRecord> }
-#[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct SaveDeltaSet { pub added: Vec<String>, pub modified: Vec<String>, pub deleted: Vec<String>, pub unchanged: Vec<String> }
-impl SaveDeltaSet { pub fn changed_paths(&self) -> Vec<String> { let mut o = self.added.clone(); o.extend(self.modified.iter().cloned()); o } }
+struct SaveFile { rel: String, path: PathBuf, size: u64 }
 
-pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveManifest> {
-    let mut files = BTreeMap::new();
-    if saves_dir.try_exists()? { walk_m(saves_dir, saves_dir, &mut files)?; }
-    Ok(SaveManifest { profile_id: profile_id.into(), generated_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), files })
+fn unix_now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn record(rel: &str, data: &[u8]) -> SaveFileRecord {
+    let sha256 = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    SaveFileRecord { rel_path: rel.into(), sha256, size_bytes: data.len() as u64 }
 }
-fn walk_m(root: &Path, cur: &Path, out: &mut BTreeMap<String, SaveFileRecord>) -> Result<()> {
-    for ent in fs::read_dir(cur)? {
-        let p = ent?.path();
-        if p.is_dir() { walk_m(root, &p, out)?; } else {
-            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            let data = fs::read(&p)?;
-            let mut h = Sha256::new(); h.update(&data);
-            out.insert(rel.clone(), SaveFileRecord { rel_path: rel, sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), size_bytes: data.len() as u64 });
-        }
+
+/// Lista las partidas en orden y sin seguir enlaces.
+fn list_saves(saves_dir: &Path) -> Result<Vec<SaveFile>> {
+    let mut files = Vec::new();
+    if saves_dir.try_exists()? {
+        ordinary(saves_dir).with_context(|| format!("La carpeta de partidas no es local: {}", saves_dir.display()))?;
+        walk_saves(saves_dir, "", &mut files)?;
+    }
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(files)
+}
+fn walk_saves(dir: &Path, prefix: &str, out: &mut Vec<SaveFile>) -> Result<()> {
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        let path = ent.path();
+        let meta = ordinary(&path).with_context(|| format!("La partida no es un archivo local normal: {}", path.display()))?;
+        let name = ent.file_name();
+        let name = name.to_str().with_context(|| format!("Nombre de partida no compatible: {}", path.display()))?;
+        let rel = format!("{prefix}{name}");
+        if meta.is_dir() { walk_saves(&path, &format!("{rel}/"), out)?; } else { out.push(SaveFile { rel, path, size: meta.len() }); }
     }
     Ok(())
 }
-pub fn compute_save_delta(cur: &SaveManifest, base: &SaveManifest) -> SaveDeltaSet {
-    let mut d = SaveDeltaSet::default();
-    for (rel, c) in &cur.files {
-        match base.files.get(rel) { None => d.added.push(rel.clone()), Some(o) if o.sha256 != c.sha256 => d.modified.push(rel.clone()), Some(_) => d.unchanged.push(rel.clone()) }
-    }
-    for rel in base.files.keys() { if !cur.files.contains_key(rel) { d.deleted.push(rel.clone()); } }
-    d
+
+pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveManifest> {
+    let mut files = BTreeMap::new();
+    for file in list_saves(saves_dir)? { files.insert(file.rel.clone(), record(&file.rel, &fs::read(&file.path)?)); }
+    Ok(SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files })
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-pub fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { fs::create_dir_all(pdir)?; fs::write(pdir.join("last_synced_manifest.toml"), toml::to_string_pretty(m)?)?; Ok(()) }
+pub fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
     create_rollback_snapshot_in(pdir, pdir)
 }
@@ -80,14 +91,28 @@ fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
     let compressed = probe.finish_into_readable()?.by_index(0)?.compressed_size();
     Ok(if ZipExtractPolicy::PROFILE_STRICT.exceeds_ratio(data.len() as u64, compressed) { deflated.compression_method(CompressionMethod::Stored) } else { deflated })
 }
-pub fn write_delta_bundle(pdir: &Path, profile_toml: &str, cur: &SaveManifest, delta: &SaveDeltaSet, force_full: bool, out: &Path) -> Result<usize> {
-    let saves = pdir.join("saves");
-    let mut zip = ZipWriter::new(File::create(out).with_context(|| format!("Creando {}", out.display()))?);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    zip.start_file("profile.toml", opts)?; zip.write_all(profile_toml.as_bytes())?;
-    zip.start_file("manifest.toml", opts)?; zip.write_all(toml::to_string_pretty(cur)?.as_bytes())?;
-    let targets: Vec<String> = if force_full { cur.files.keys().cloned().collect() } else { delta.changed_paths() };
-    let mut n = 0;
-    for rel in targets { let src = saves.join(&rel); if src.is_file() { let data = fs::read(&src)?; zip.start_file(format!("saves/{rel}"), bundle_save_options(&data)?)?; zip.write_all(&data)?; n += 1; } }
-    zip.finish()?; Ok(n)
+/// profile.toml y manifest.toml también cuentan para el tope de entradas del importador.
+const BUNDLE_METADATA_ENTRIES: usize = 2;
+
+/// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla.
+pub fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path) -> Result<usize> {
+    let files = list_saves(&pdir.join("saves"))?;
+    ZipExtractPolicy::PROFILE_STRICT.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), BUNDLE_METADATA_ENTRIES)?;
+    write_atomic_with(out, |file| {
+        let mut manifest = SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files: BTreeMap::new() };
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("profile.toml", opts)?; zip.write_all(profile_toml.as_bytes())?;
+        for SaveFile { rel, path, size } in &files {
+            let mut data = Vec::new();
+            File::open(path)?.take(size.saturating_add(1)).read_to_end(&mut data)?;
+            // Los topes se comprobaron con el tamaño listado.
+            ensure!(data.len() as u64 == *size, "'{rel}' cambió durante la exportación; inténtalo de nuevo");
+            zip.start_file(format!("saves/{rel}"), bundle_save_options(&data)?)?; zip.write_all(&data)?;
+            manifest.files.insert(rel.clone(), record(rel, &data));
+        }
+        zip.start_file("manifest.toml", opts)?; zip.write_all(toml::to_string_pretty(&manifest)?.as_bytes())?;
+        zip.finish()?;
+        Ok(files.len())
+    })
 }

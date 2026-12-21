@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tessel_core::profiles::{
-    PlayerProfile, ProfileStore, export_tesselprofile_delta, import_tesselprofile_safe,
+    ImportChoice, PlayerProfile, ProfileStore, export_tesselprofile, import_tesselprofile_safe,
 };
 use zip::ZipArchive;
 
@@ -25,7 +25,7 @@ impl Fixture {
         fs::create_dir_all(&saves)?;
         fs::write(saves.join("slot.dat"), b"incoming save")?;
         let out = self.0.join("import.tesselprofile");
-        assert_eq!(export_tesselprofile_delta(&source, profile, &out)?, 1);
+        assert_eq!(export_tesselprofile(&source, profile, &out)?, 1);
         Ok(out)
     }
 }
@@ -55,17 +55,17 @@ fn rollbacks(dir: &Path) -> Result<Vec<PathBuf>> {
 fn imports_new_profile_then_backs_up_existing_bytes_before_replacing_them() -> Result<()> {
     let fixture = Fixture::new()?;
     let incoming = PlayerProfile::new("Host (P1)", 1);
-    assert_eq!(incoming.id, "host--p1-");
+    assert_ne!(incoming.id, PlayerProfile::new("Host (P1)", 1).id);
     let bundle = fixture.bundle(&incoming)?;
     let dir = fixture.0.join("destination");
     let local = dir.join(&incoming.id);
     let mut store = ProfileStore::default();
-    import_tesselprofile_safe(&dir, &bundle, &mut store)?;
+    import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace))?;
     assert!(rollbacks(&local)?.is_empty());
     let slot = local.join("saves/slot.dat");
     fs::write(&slot, b"previous save")?;
 
-    import_tesselprofile_safe(&dir, &bundle, &mut store)?;
+    import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace))?;
     let snapshots = rollbacks(&local)?;
     assert_eq!(snapshots.len(), 1);
     let mut zip = ZipArchive::new(File::open(&snapshots[0])?)?;
@@ -76,11 +76,11 @@ fn imports_new_profile_then_backs_up_existing_bytes_before_replacing_them() -> R
     drop(zip);
     let previous_snapshot = fs::read(&snapshots[0])?;
     fs::write(&slot, b"another save")?;
-    import_tesselprofile_safe(&dir, &bundle, &mut store)?;
+    import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace))?;
     assert_eq!(rollbacks(&local)?.len(), 2);
     assert_eq!(fs::read(&snapshots[0])?, previous_snapshot);
     assert_eq!(fs::read(slot)?, b"incoming save");
-    assert_eq!(ProfileStore::load(&dir).profiles, vec![incoming]);
+    assert_eq!(ProfileStore::load(&dir)?.profiles, vec![incoming]);
     Ok(())
 }
 
@@ -96,7 +96,7 @@ fn highly_repetitive_saves_survive_export_and_import() -> Result<()> {
     fs::write(saves.join("zeros.dat"), &zeros)?;
     fs::write(saves.join("text.dat"), &text)?;
     let bundle = fixture.0.join("export.tesselprofile");
-    assert_eq!(export_tesselprofile_delta(&source, &profile, &bundle)?, 2);
+    assert_eq!(export_tesselprofile(&source, &profile, &bundle)?, 2);
     let mut zip = ZipArchive::new(File::open(&bundle)?)?;
     assert_eq!(
         zip.by_name("saves/text.dat")?.compression(),
@@ -104,7 +104,7 @@ fn highly_repetitive_saves_survive_export_and_import() -> Result<()> {
     );
 
     let dir = fixture.0.join("destination");
-    import_tesselprofile_safe(&dir, &bundle, &mut ProfileStore::default())?;
+    import_tesselprofile_safe(&dir, &bundle, &mut ProfileStore::default(), Some(ImportChoice::Replace))?;
     let imported = dir.join(&profile.id).join("saves");
     assert_eq!(fs::read(imported.join("zeros.dat"))?, zeros);
     assert_eq!(fs::read(imported.join("text.dat"))?, text);
@@ -122,7 +122,7 @@ fn a_damaged_save_directory_reports_backup_failure_before_extraction() -> Result
     fs::write(local.join("saves"), b"damaged layout, preserve me")?;
     let mut store = ProfileStore::default();
 
-    let error = import_tesselprofile_safe(&dir, &bundle, &mut store).unwrap_err();
+    let error = import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace)).unwrap_err();
     assert!(error.to_string().contains("respaldo"), "{error:#}");
     assert_eq!(
         fs::read(local.join("saves"))?,
@@ -165,7 +165,7 @@ fn an_unreadable_sibling_save_aborts_before_overwriting_an_unlocked_slot() -> Re
     fs::write(&locked, b"busy slot")?;
     let guard = File::options().read(true).share_mode(0).open(&locked)?;
 
-    let result = import_tesselprofile_safe(&dir, &bundle, &mut store);
+    let result = import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace));
     drop(guard);
     assert!(result.is_err(), "import continued without a rollback");
     assert_eq!(fs::read(saves.join("slot.dat"))?, b"local progress");
@@ -209,7 +209,7 @@ fn assert_invalid_profile_id(id: &str) -> Result<()> {
 
     let dir = fixture.0.join("destination");
     let mut store = ProfileStore::default();
-    let result = import_tesselprofile_safe(&dir, &bundle, &mut store);
+    let result = import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace));
     assert!(
         result
             .unwrap_err()
@@ -233,7 +233,7 @@ fn leaves_existing_non_directory_destination_alone() -> Result<()> {
     fs::write(&file, b"existing fixture")?;
     let mut store = ProfileStore::default();
 
-    let error = import_tesselprofile_safe(&dir, &bundle, &mut store).unwrap_err();
+    let error = import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace)).unwrap_err();
     assert!(
         error.to_string().contains("no es un directorio local"),
         "{error:#}"
@@ -261,7 +261,7 @@ fn inventory_failure_preserves_the_last_index_memory_and_bytes() -> Result<()> {
     // A leftover directory occupies the expected manifest file. This is a local
     // I/O problem, not an invalid archive; the import must refuse to lose data.
     fs::create_dir(live.join("last_synced_manifest.toml"))?;
-    assert!(import_tesselprofile_safe(&dir, &bundle, &mut store).is_err());
+    assert!(import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace)).is_err());
     assert_eq!(fs::read(live.join("saves/slot.dat"))?, b"original");
     assert_eq!(fs::read(dir.join("profiles.toml"))?, before);
     assert_eq!(store.profiles, vec![old]);
@@ -292,7 +292,7 @@ fn a_late_extraction_io_error_does_not_publish_an_earlier_staged_file() -> Resul
         zip.write_all(b"from archive")?;
     }
     zip.finish()?;
-    assert!(import_tesselprofile_safe(&dir, &pkg, &mut store).is_err());
+    assert!(import_tesselprofile_safe(&dir, &pkg, &mut store, Some(ImportChoice::Replace)).is_err());
     assert_eq!(fs::read(saves.join("slot-one"))?, b"leave this alone");
     assert_eq!(fs::read(saves.join("slot-two/old"))?, b"keep directory");
     assert_eq!(fs::read(dir.join("profiles.toml"))?, index_before);
@@ -311,7 +311,7 @@ fn sparse_import_preserves_local_slots_and_profile_files_while_advancing_the_man
     fs::write(live.join("saves/omitted.dat"), b"only local")?;
     fs::write(live.join("note.txt"), b"untouched")?;
     let mut store = ProfileStore::default();
-    assert_eq!(import_tesselprofile_safe(&dir, &bundle, &mut store)?, p);
+    assert_eq!(import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace))?, p);
     assert_eq!(fs::read(live.join("saves/omitted.dat"))?, b"only local");
     assert_eq!(fs::read(live.join("saves/slot.dat"))?, b"incoming save");
     assert_eq!(fs::read(live.join("note.txt"))?, b"untouched");
@@ -353,8 +353,8 @@ fn an_outdated_in_memory_store_cannot_remove_another_saved_profile() -> Result<(
     let disk = ProfileStore { profiles: vec![local.clone(), PlayerProfile::new("Otro", 2)] };
     let dir = f.0.join("dest");
     disk.save(&dir)?;
-    assert!(import_tesselprofile_safe(&dir, &bundle, &mut stale).is_err());
-    assert_eq!(ProfileStore::load(&dir).profiles, disk.profiles);
+    assert!(import_tesselprofile_safe(&dir, &bundle, &mut stale, Some(ImportChoice::Replace)).is_err());
+    assert_eq!(ProfileStore::load(&dir)?.profiles, disk.profiles);
     assert_eq!(stale.profiles, vec![local.clone()]);
     assert!(!dir.join(local.id).exists());
     Ok(())
@@ -372,7 +372,7 @@ fn first_import_creates_the_designated_profiles_root_after_read_only_start() -> 
 
     let mut expected = store.clone();
     expected.upsert(p.clone());
-    assert_eq!(import_tesselprofile_safe(&dir, &bundle, &mut store)?, p);
+    assert_eq!(import_tesselprofile_safe(&dir, &bundle, &mut store, Some(ImportChoice::Replace))?, p);
     let live = dir.join(&p.id);
     assert_eq!(fs::read(live.join("saves/slot.dat"))?, b"incoming save");
     let manifest = tessel_core::delta_sync::load_baseline_manifest(&live);
