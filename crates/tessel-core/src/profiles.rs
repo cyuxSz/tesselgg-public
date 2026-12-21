@@ -107,12 +107,11 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
     Ok(profile)
 }
 
-fn validate_profile_id(id: &str) -> Result<()> {
+pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     // Keep the slug format emitted by PlayerProfile::new, including repeated hyphens.
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         bail!("Identificador de perfil inválido");
     }
-    #[cfg(windows)]
     if matches!(
         id.as_bytes(),
         b"con" | b"prn" | b"aux" | b"nul"
@@ -127,12 +126,13 @@ fn validate_profile_id(id: &str) -> Result<()> {
 
 fn validate_profile_metadata(profile: &PlayerProfile) -> Result<()> {
     validate_profile_id(&profile.id)?;
-    let nickname = profile.nickname.trim();
-    if nickname.is_empty() || nickname.len() > 96 || nickname.chars().any(|c| c.is_control()) {
+    // Check the stored strings themselves; trimming only decides whether they are blank.
+    let nickname = &profile.nickname;
+    if nickname.trim().is_empty() || nickname.len() > 96 || nickname.chars().any(|c| c.is_control()) {
         bail!("Nombre de perfil inválido");
     }
-    let controller = profile.preferred_controller.trim();
-    if controller.is_empty() || controller.len() > 64 || controller.chars().any(|c| c.is_control()) {
+    let controller = &profile.preferred_controller;
+    if controller.trim().is_empty() || controller.len() > 64 || controller.chars().any(|c| c.is_control()) {
         bail!("Controlador de perfil inválido");
     }
     Ok(())
@@ -190,6 +190,18 @@ mod hardening_tests {
         p.nickname = "Host (P1)".into();
         p.preferred_controller = "".into();
         assert!(validate_profile_metadata(&p).is_err());
+    }
+
+    #[test]
+    fn metadata_validation_checks_the_stored_strings_not_the_trimmed_view() {
+        let valid = PlayerProfile::new("Host (P1)", 0);
+        let padding = " ".repeat(100);
+        for bad in ["\nAlice\t".to_string(), format!("Alice{padding}"), padding.clone()] {
+            let p = PlayerProfile { nickname: bad.clone(), ..valid.clone() };
+            assert!(validate_profile_metadata(&p).is_err(), "{bad:?}");
+            let p = PlayerProfile { preferred_controller: bad.clone(), ..valid.clone() };
+            assert!(validate_profile_metadata(&p).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

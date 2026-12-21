@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const LOCK: &str = ".tessel-import-v1.lock";
 const ACTIVE: &str = ".tessel-import-v1.pending";
 const PLAN: &str = "profile-import-v1.toml";
+const BUILD: &str = ".tessel-import-build-";
+const OWNER: &str = "import-build-v1.owner";
 const SAVES: &str = "saves";
 const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
@@ -151,7 +153,41 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
         .try_lock()
         .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
     recover(root)?;
+    reclaim_abandoned_builds(root);
     Ok(guard)
+}
+
+/// Only call while holding the import lock: no live import owns a build directory
+/// then. Best effort, because leftovers must not prevent opening the profiles.
+fn reclaim_abandoned_builds(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let path = entry.path();
+        if name
+            .to_str()
+            .is_some_and(|name| owns_build(&path, name).unwrap_or(false))
+        {
+            // Remove the owner record last, so an incomplete cleanup can be retried.
+            match fs::remove_dir_all(path.join("next")) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {}
+                _ => {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+}
+
+// The record repeats the random directory name; anything else is not ours to delete.
+fn owns_build(path: &Path, name: &str) -> Result<bool> {
+    let owner = path.join(OWNER);
+    Ok(name.starts_with(BUILD)
+        && ordinary(path, true)?
+        && ordinary(&owner, false)?
+        && fs::read(owner)? == name.as_bytes())
 }
 
 pub(super) struct Stage {
@@ -196,6 +232,12 @@ impl Stage {
             original_index,
             moved: false,
         };
+        let name = stage
+            .scratch
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Falta el nombre del directorio de preparación")?;
+        fs::write(stage.scratch.join(OWNER), name)?;
         fs::create_dir(stage.next())?;
         Ok(stage)
     }
@@ -247,7 +289,22 @@ impl Stage {
         self.commit_with(|from, to| fs::rename(from, to))
     }
 
+    // The rename that commits the index also publishes the staged file's mode.
+    #[cfg(unix)]
+    fn restrict_staged_index(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = if self.original_index.is_some() {
+            fs::metadata(self.root.join(INDEX))?.permissions()
+        } else {
+            fs::Permissions::from_mode(0o600)
+        };
+        fs::set_permissions(self.next.join(INDEX), permissions)?;
+        Ok(())
+    }
+
     fn install_journal(&mut self) -> Result<PathBuf> {
+        #[cfg(unix)]
+        self.restrict_staged_index()?;
         fs::copy(self.next.join(INDEX), self.scratch.join("expected-index"))?;
         fs::write(self.scratch.join(PLAN), toml::to_string(&self.plan)?)?;
         let active = self.root.join(ACTIVE);
@@ -389,9 +446,11 @@ fn recover(root: &Path) -> Result<()> {
                 "El respaldo confirmado está incompleto"
             );
         }
+        // The live index may already hold later profile changes, so do not compare
+        // its contents: the consumed staged index is what proves the commit.
         ensure!(
-            fs::read(root.join(INDEX))? == fs::read(active.join("expected-index"))?,
-            "El índice confirmado cambió; se conserva el diario"
+            ordinary(&active.join("expected-index"), false)?,
+            "Falta el comprobante de la importación confirmada"
         );
     }
     retire(root)
@@ -654,11 +713,82 @@ mod tests {
             .output()?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(!f.0.join(ACTIVE).exists());
+        assert_eq!(builds(&f.0)?.len(), 1);
         after_child_exits(|| ProfileStore::load_after_import_recovery(&f.0))?;
         ensure!(
             live_image(&f.0)? == before,
             "live tree changed before installing the journal"
         );
+        assert!(builds(&f.0)?.is_empty(), "abandoned preparation was kept");
+        Ok(())
+    }
+
+    fn builds(root: &Path) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(BUILD) {
+                found.push(entry.path());
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    #[test]
+    fn unknown_preparation_directories_are_not_deleted() -> Result<()> {
+        let f = Fixture::new()?;
+        let unmarked = new_sibling(&f.0, "build");
+        let foreign = new_sibling(&f.0, "build");
+        for dir in [&unmarked, &foreign] {
+            fs::create_dir_all(dir.join("next"))?;
+            fs::write(dir.join("next/note"), b"no tocar")?;
+        }
+        fs::write(foreign.join(OWNER), b"another directory")?;
+        lock_and_recover(&f.0)?;
+        for dir in [unmarked, foreign] {
+            assert_eq!(fs::read(dir.join("next/note"))?, b"no tocar");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn profile_changes_after_a_commit_survive_the_pending_retirement() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        fs::write(f.0.join("synthetic-test"), b"test")?;
+        // Stop right after the commit point, as if retiring the journal had failed.
+        let run = worker(&f.0, 5)?.output()?;
+        assert_eq!(run.status.code(), Some(77), "{run:?}");
+        assert!(f.0.join(ACTIVE).is_dir());
+        let mut later = ProfileStore::load(&f.0);
+        later.upsert(PlayerProfile::new("Posterior", 3));
+        later.save(&f.0)?;
+
+        let reopened = after_child_exits(|| ProfileStore::load_after_import_recovery(&f.0))?;
+        assert_eq!(reopened.profiles, later.profiles);
+        assert_eq!(fs::read(f.0.join("local/saves/slot"))?, b"nuevo");
+        assert!(!f.0.join(ACTIVE).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_keeps_the_index_mode_and_creates_new_indexes_private() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for (existing, expected) in [(Some(0o600), 0o600), (Some(0o640), 0o640), (None, 0o600)] {
+            let f = Fixture::new()?;
+            let index = f.0.join(INDEX);
+            if let Some(mode) = existing {
+                seed(&f.0, true)?;
+                fs::set_permissions(&index, fs::Permissions::from_mode(mode))?;
+            }
+            let stage = prepare(&f.0)?;
+            // Independent of the umask of whoever runs the tests.
+            fs::set_permissions(stage.next().join(INDEX), fs::Permissions::from_mode(0o644))?;
+            stage.commit()?;
+            assert_eq!(fs::metadata(&index)?.permissions().mode() & 0o777, expected);
+        }
         Ok(())
     }
 

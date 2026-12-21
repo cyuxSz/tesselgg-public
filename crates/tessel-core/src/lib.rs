@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod anticheat_guard;
+pub mod authorized_backup;
 pub mod config;
 pub mod delta_sync;
 pub mod handler;
 pub mod hardware;
 pub mod library;
+pub mod operation_cancel;
 pub mod playability;
 pub mod portable_mode;
 pub mod portable_vault;
