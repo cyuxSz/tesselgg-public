@@ -36,6 +36,8 @@ pub struct ModesState {
     pub votes: Vec<usize>,
     pub runoff_games: Option<Vec<usize>>,
     pub tie_winner: Option<usize>,
+    /// Jugadores y juegos candidatos con los que se calcularon los resultados.
+    pub pool_key: Option<(u8, Vec<usize>)>,
 }
 
 impl Default for ModesState {
@@ -56,6 +58,7 @@ impl Default for ModesState {
             votes: Vec::new(),
             runoff_games: None,
             tie_winner: None,
+            pool_key: None,
         }
     }
 }
@@ -80,6 +83,38 @@ impl ModesState {
                 (g.installed_in(s.collection) && g.max_players >= count).then_some(idx)
             })
             .collect()
+    }
+
+    /// Prepara el modal para los puestos actuales de la sesión.
+    pub fn open_for_seats(&mut self, s: &State, now: f64, reduced_motion: bool) {
+        self.player_count = s.seats.clamp(MIN_SEATS, MAX_SEATS);
+        self.sync_pool(s, now, reduced_motion);
+    }
+
+    pub fn set_player_count(&mut self, count: u8, s: &State, now: f64, reduced_motion: bool) {
+        self.player_count = count.clamp(MIN_SEATS, MAX_SEATS);
+        self.pool_key = None;
+        self.sync_pool(s, now, reduced_motion);
+    }
+
+    /// Descarta votos y sorteos si cambian los jugadores o los juegos candidatos.
+    pub fn sync_pool(&mut self, s: &State, now: f64, reduced_motion: bool) {
+        let key = (self.player_count, self.compatible_games(s));
+        if self.pool_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.pool_key = Some(key);
+        self.reset_vote();
+        if self.tab == ModesTab::Vote && self.player_count < 2 {
+            self.tab = ModesTab::Surprise;
+        }
+        if self.tab == ModesTab::Surprise {
+            self.start_roll(s, now, reduced_motion);
+        } else {
+            self.rolling = false;
+            self.target_game = None;
+            self.revealed_game = None;
+        }
     }
 
     pub fn start_roll(&mut self, s: &State, now: f64, reduced_motion: bool) {
@@ -272,6 +307,7 @@ pub fn draw_modes_modal(
     let now = ctx.input(|i| i.time);
     let reduced = view::reduced_motion(ctx);
 
+    modes.sync_pool(s, now, reduced);
     if modes.tick_roll(now) {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -348,14 +384,7 @@ pub fn draw_modes_modal(
                                 )
                                 .clicked()
                             {
-                                modes.player_count = n;
-                                modes.reset_vote();
-                                if modes.tab == ModesTab::Vote && n < 2 {
-                                    modes.tab = ModesTab::Surprise;
-                                }
-                                if modes.tab == ModesTab::Surprise {
-                                    modes.start_roll(s, now, reduced);
-                                }
+                                modes.set_player_count(n, s, now, reduced);
                             }
                         }
                         ui.add_space(6.0);
@@ -438,8 +467,12 @@ pub fn draw_modes_modal(
                                     ))
                                     .clicked()
                             {
-                                modes.player_count -= 1;
-                                modes.reset_vote();
+                                modes.set_player_count(
+                                    modes.player_count - 1,
+                                    s,
+                                    now,
+                                    reduced,
+                                );
                             }
                         });
                         return;
@@ -1151,6 +1184,35 @@ mod tests {
         assert_eq!(tally[0].0, 0);
         assert_eq!(tally[0].1, 2);
         assert_eq!(tally[0].2, vec![1, 2]);
+    }
+
+    #[test]
+    fn results_are_discarded_when_players_or_candidates_change() {
+        let mut s = State::default();
+        let mut m = ModesState::default();
+        m.tab = ModesTab::Vote;
+        m.open_for_seats(&s, 0.0, true);
+        for _ in 0..3 {
+            m.cast_vote(0);
+        }
+        m.runoff_games = Some(vec![0]);
+        m.revealed_game = Some(0);
+
+        // Reabrir sin cambios conserva la votación.
+        m.open_for_seats(&s, 1.0, true);
+        assert!(m.vote_results);
+
+        s.seats = 8;
+        m.open_for_seats(&s, 2.0, true);
+        assert!(!m.vote_results && m.votes.is_empty() && m.runoff_games.is_none());
+        assert_eq!(m.revealed_game, None);
+
+        // Con otros candidatos, Sorpresa vuelve a sortear entre los nuevos.
+        m.tab = ModesTab::Surprise;
+        m.revealed_game = Some(0);
+        s.collection = Some("Steam");
+        m.open_for_seats(&s, 3.0, true);
+        assert!(m.compatible_games(&s).contains(&m.revealed_game.unwrap()));
     }
 
     #[test]

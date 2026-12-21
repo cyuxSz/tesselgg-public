@@ -100,21 +100,6 @@ impl Game {
     ) -> catalog_bridge::CompatReport {
         catalog_bridge::evaluate_compatibility(&self.compat_spec(collection), seats)
     }
-
-    /// Evaluates compatibility readiness following `ui-proto/catalog.js` and `catalog_bridge`.
-    pub fn readiness(&self, count: u8, pads: u8, collection: Option<&str>) -> &'static str {
-        let spec = self.compat_spec(collection);
-        let seats = catalog_bridge::ActiveSeats::new(
-            count,
-            pads,
-            u8::from(spec.supports_kbm && count > 0),
-            0,
-            0,
-        );
-        catalog_bridge::evaluate_compatibility(&spec, &seats)
-            .status
-            .filter_key()
-    }
 }
 
 #[derive(Clone, Debug)]

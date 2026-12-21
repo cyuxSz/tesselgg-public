@@ -264,6 +264,8 @@ pub struct SeatState {
     pub split_live_msg: String,
     pub sofa_mode: bool,
     pub launch_prefs: ProfileLaunchPrefs,
+    /// Último `State::device_linked` atendido, para reaccionar solo a sus cambios.
+    pub legacy_linked: bool,
 }
 
 impl Default for SeatState {
@@ -285,6 +287,7 @@ impl Default for SeatState {
             split_live_msg: String::new(),
             sofa_mode: false,
             launch_prefs: ProfileLaunchPrefs::default(),
+            legacy_linked: false,
         }
     }
 }
@@ -292,8 +295,15 @@ impl Default for SeatState {
 impl SeatState {
     /// Syncs seat 2 (P2) when `state.device_linked` is toggled externally.
     pub fn sync_legacy_link(&mut self, device_linked: bool) {
-        if let Some(p2) = self.configs.get_mut(1) {
-            if device_linked && p2.device == SeatDevice::Gamepad && p2.binding.is_none() {
+        let changed = device_linked != self.legacy_linked;
+        self.legacy_linked = device_linked;
+        if let Some(p2) = self
+            .configs
+            .get_mut(1)
+            .filter(|p2| p2.device == SeatDevice::Gamepad)
+        {
+            let connected = p2.connection == ConnectionState::Connected;
+            if device_linked && p2.binding.is_none() && (changed || connected) {
                 let pad = PadBinding {
                     index: 0,
                     name: "Mando demo".to_owned(),
@@ -303,8 +313,8 @@ impl SeatState {
                 }
                 p2.binding = Some(pad);
                 p2.connection = ConnectionState::Connected;
-            } else if !device_linked && p2.device == SeatDevice::Gamepad {
-                p2.connection = ConnectionState::Disconnected;
+            } else if changed && !device_linked && connected {
+                self.set_seat_connection(1, ConnectionState::Disconnected);
             }
         }
     }
@@ -399,7 +409,8 @@ impl SeatState {
         });
     }
 
-    pub fn link_simulated_pad(&mut self, seat: usize) -> PadBinding {
+    /// Propone el siguiente mando virtual libre; se registra al guardar el asiento.
+    pub fn link_simulated_pad(&self, seat: usize) -> PadBinding {
         let mut next_index = 0u8;
         while self
             .configs
@@ -409,15 +420,28 @@ impl SeatState {
         {
             next_index = next_index.saturating_add(1);
         }
-        let pad = PadBinding {
+        PadBinding {
             index: next_index,
             name: format!("Mando virtual {}", next_index + 1),
-        };
-        if !self.connected_pads.iter().any(|p| p.index == pad.index) {
-            self.connected_pads.push(pad.clone());
-            self.connected_pads.sort_by_key(|p| p.index);
         }
-        pad
+    }
+
+    /// Ajusta la conexión de los asientos restaurados a los mandos presentes ahora.
+    fn reconcile_restored_seats(&mut self) {
+        for cfg in &mut self.configs {
+            let Some(binding) = &cfg.binding else {
+                continue;
+            };
+            if self.connected_pads.iter().any(|p| p.index == binding.index) {
+                cfg.connection = ConnectionState::Connected;
+            } else if cfg.connection == ConnectionState::Connected {
+                cfg.connection = ConnectionState::Disconnected;
+            }
+        }
+        self.legacy_linked = self
+            .configs
+            .get(1)
+            .is_some_and(|p2| p2.connection == ConnectionState::Connected);
     }
 
     pub fn set_seat_connection(&mut self, seat: usize, state: ConnectionState) {
@@ -538,6 +562,7 @@ impl SeatState {
         let profile = self.profiles.iter().find(|p| p.id == id)?.clone();
         self.configs = profile.configs;
         self.launch_prefs = profile.launch_prefs;
+        self.reconcile_restored_seats();
         Some((
             profile.seats.clamp(MIN_SEATS, MAX_SEATS),
             profile.host,
@@ -562,6 +587,7 @@ impl SeatState {
             }
         }
         self.launch_prefs = snap.launch_prefs.clone();
+        self.reconcile_restored_seats();
         (snap.seats, snap.host, snap.ram, snap.cpu, snap.mode)
     }
 }
@@ -1288,7 +1314,7 @@ pub fn draw_seat_editor_modal(
                                 draft.listening = false;
                                 draft.error.clear();
                                 s.notice = format!(
-                                    "P{} vinculado a {}.",
+                                    "P{} se vinculará a {} al guardar.",
                                     draft.seat + 1,
                                     pad.display_label()
                                 );
@@ -1893,6 +1919,8 @@ pub fn draw_profiles_modal(
                                                                 seats.apply_profile(id)
                                                             {
                                                                 s.seats = n;
+                                                                s.device_linked =
+                                                                    seats.legacy_linked;
                                                                 *host = h;
                                                                 *ram = r;
                                                                 *cpu = c;
@@ -2083,6 +2111,7 @@ pub fn draw_diff_modal(
         if let Some(prev) = seats.last_snapshot.clone() {
             let (n, h, r, c, m) = seats.apply_snapshot(&prev);
             s.seats = n;
+            s.device_linked = seats.legacy_linked;
             *host = h;
             *ram = r;
             *cpu = c;
@@ -2154,6 +2183,61 @@ mod tests {
 
         assert!(seats.delete_profile(id).is_some());
         assert!(seats.profiles.is_empty());
+    }
+
+    #[test]
+    fn restored_seats_follow_the_current_pad_inventory() {
+        let s = State::default();
+        let mut seats = SeatState::default();
+        let pad = seats.link_simulated_pad(0);
+        seats.configs[0].device = SeatDevice::Gamepad;
+        seats.configs[0].binding = Some(pad);
+        seats.set_seat_connection(0, ConnectionState::Connected);
+        seats.save_profile("Mando", 3, true, 8, 6, 0).unwrap();
+        let id = seats.profiles[0].id;
+        let snap = seats.snapshot(&s, true, 8, 6, 0);
+
+        for connected in [false, true] {
+            for from_profile in [true, false] {
+                let expected = if connected {
+                    ConnectionState::Connected
+                } else {
+                    ConnectionState::Disconnected
+                };
+                seats.set_seat_connection(0, expected);
+                if from_profile {
+                    seats.apply_profile(id).unwrap();
+                } else {
+                    seats.apply_snapshot(&snap);
+                }
+                assert_eq!(seats.configs[0].connection, expected);
+                assert_eq!(seats.resolve(1, false)[0].problem.is_none(), connected);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_link_only_reacts_to_changes() {
+        let mut seats = SeatState::default();
+        seats.set_seat_connection(1, ConnectionState::Reconnecting);
+        seats.save_profile("P2", 2, true, 8, 6, 0).unwrap();
+        let id = seats.profiles[0].id;
+        seats.sync_legacy_link(false);
+        assert_eq!(seats.configs[1].connection, ConnectionState::Reconnecting);
+
+        seats.sync_legacy_link(true);
+        assert_eq!(seats.configs[1].connection, ConnectionState::Connected);
+        assert!(seats.configs[1].binding.is_some());
+
+        // El estado restaurado de P2 no lo pisa el enlace anterior.
+        seats.apply_profile(id).unwrap();
+        seats.sync_legacy_link(seats.legacy_linked);
+        assert_eq!(seats.configs[1].connection, ConnectionState::Reconnecting);
+
+        seats.sync_legacy_link(true);
+        seats.sync_legacy_link(false);
+        assert_eq!(seats.configs[1].connection, ConnectionState::Disconnected);
+        assert!(seats.connected_pads.is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use eframe::egui::{self, Color32, Context, Id, Pos2, Rect, Response, Stroke, Ui}
 
 const STATE_ID: &str = "u7-card-drag-state";
 const BOARD_RECT_ID: &str = "u7-board-drop-rect";
+const BOARD_PASS_ID: &str = "u7-board-drop-pass";
 const BOARD_IDS_ID: &str = "u7-board-dropped-game-ids";
 const FEEDBACK_LAYER_ID: &str = "u7-card-drag-feedback";
 
@@ -24,6 +25,29 @@ fn state_id() -> Id {
 
 fn board_rect(context: &Context) -> Option<Rect> {
     context.data(|data| data.get_temp::<Rect>(Id::unique(BOARD_RECT_ID)))
+}
+
+/// Registra el tablero dibujado en esta pasada como destino para soltar.
+pub(crate) fn set_board_rect(context: &Context, rect: Rect) {
+    let pass = context.cumulative_pass_nr();
+    context.data_mut(|data| {
+        data.insert_temp(Id::unique(BOARD_RECT_ID), rect);
+        data.insert_temp(Id::unique(BOARD_PASS_ID), pass);
+    });
+}
+
+/// Cierra el fotograma: olvida un tablero que ya no se dibuja y cancela un
+/// arrastre cuya tarjeta no estaba presente para recibir la suelta.
+pub(crate) fn end_frame(context: &Context) {
+    let pass = context.cumulative_pass_nr();
+    context.data_mut(|data| {
+        if data.get_temp::<u64>(Id::unique(BOARD_PASS_ID)) != Some(pass) {
+            data.remove::<Rect>(Id::unique(BOARD_RECT_ID));
+        }
+    });
+    if !context.input(|input| input.pointer.any_down()) {
+        clear_drag(context);
+    }
 }
 
 fn valid_drop(rect: Option<Rect>, pointer: Option<Pos2>) -> bool {
@@ -259,5 +283,36 @@ mod tests {
             insert_unique(&mut ids, "valheim");
         }
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn closed_compact_board_is_no_longer_a_drop_target() {
+        let mut d = crate::ui_driver::Driver::new(375., 812.);
+        d.click("Sesión");
+        let board = board_rect(&d.ctx).expect("tablero visible");
+        d.click("×");
+        let card = d.find("Valheim").expect("tarjeta visible");
+        d.press(card);
+        d.move_to(card + egui::vec2(20., 20.));
+        assert!(dragging_game(&d.ctx, "valheim"));
+        d.move_to(board.center());
+        d.release(board.center());
+        assert!(board_game_ids(&d.ctx).is_empty());
+        assert_eq!(board_rect(&d.ctx), None);
+    }
+
+    #[test]
+    fn drag_is_cancelled_when_its_card_misses_the_release() {
+        let mut d = crate::ui_driver::Driver::new(1280., 800.);
+        d.click("Tablero");
+        let card = d.find("Valheim").expect("tarjeta visible");
+        d.press(card);
+        d.move_to(card + egui::vec2(20., 20.));
+        assert!(dragging_game(&d.ctx, "valheim"));
+        d.size = egui::vec2(375., 812.);
+        d.frame(vec![]);
+        assert!(dragging_game(&d.ctx, "valheim"), "sigue pulsado");
+        d.release(card);
+        assert!(!dragging_game(&d.ctx, "valheim"));
     }
 }

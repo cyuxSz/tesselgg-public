@@ -619,6 +619,7 @@ pub(crate) fn reset_defaults(ctx: &egui::Context, s: &mut State) {
     s.collection = None;
     s.query.clear();
     s.installed_only = false;
+    super::cards::reset_transient_filters(ctx);
     s.connected = false;
     s.device_linked = false;
     s.seats = 3;

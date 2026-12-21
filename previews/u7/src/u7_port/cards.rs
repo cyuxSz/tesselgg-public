@@ -12,6 +12,8 @@ mod drag;
 mod sobres;
 
 pub(crate) fn board_game_ids(ctx: &egui::Context) -> Vec<String> { drag::board_game_ids(ctx) }
+pub(crate) fn set_board_rect(ctx: &egui::Context, rect: Rect) { drag::set_board_rect(ctx, rect) }
+pub(crate) fn end_drag_frame(ctx: &egui::Context) { drag::end_frame(ctx) }
 
 const INK: C = C::from_rgb(233, 237, 242);
 const MUTED: C = C::from_rgb(151, 166, 183);
@@ -916,7 +918,10 @@ impl Filters {
             return false;
         }
         if self.compat != CompatFilter::Any {
-            let status = game.readiness(req_players, 0, collection);
+            let status = game
+                .compat_report(&state.effective_active_seats(), collection)
+                .status
+                .filter_key();
             let expected = match self.compat {
                 CompatFilter::Ready => "ready",
                 CompatFilter::Missing => "missing",
@@ -1831,7 +1836,7 @@ fn collections(ui: &mut egui::Ui, state: &mut State, x: &mut Extras) {
     }
 }
 
-fn editor(ui: &egui::Ui, state: &State, x: &mut Extras) {
+fn editor(ui: &egui::Ui, state: &mut State, x: &mut Extras) {
     let Some(mut draft) = x.draft.take() else {
         return;
     };
@@ -2003,6 +2008,7 @@ fn editor(ui: &egui::Ui, state: &State, x: &mut Extras) {
                             }),
                         });
                         x.active_id = Some(id);
+                        state.collection = None;
                     }
                     saved = true;
                 }
@@ -2063,6 +2069,42 @@ pub(crate) fn set_details_view(ctx: &egui::Context, details: bool) {
         LibraryView::Games
     };
     ctx.data_mut(|d| d.insert_temp(key, x));
+}
+
+fn update_extras(ctx: &egui::Context, change: impl FnOnce(&mut Extras)) {
+    let key = Id::unique("tessel_u7_library_extras");
+    let mut x = ctx.data(|d| d.get_temp::<Extras>(key)).unwrap_or_default();
+    change(&mut x);
+    ctx.data_mut(|d| d.insert_temp(key, x));
+}
+
+/// Traslada «Solo instalados» de la cabecera al filtro de instalación avanzado.
+pub(crate) fn set_installed_filter(ctx: &egui::Context, installed_only: bool) {
+    update_extras(ctx, |x| {
+        x.filters.install = if installed_only {
+            InstallFilter::Installed
+        } else {
+            InstallFilter::Any
+        };
+    });
+}
+
+/// Elige una tienda (o todas) y desactiva la colección propia que estuviera activa.
+pub(crate) fn select_storefront(
+    ctx: &egui::Context,
+    state: &mut State,
+    collection: Option<&'static str>,
+) {
+    state.collection = collection;
+    update_extras(ctx, |x| x.active_id = None);
+}
+
+/// Limpia los filtros y la colección activa sin borrar las colecciones guardadas.
+pub(crate) fn reset_transient_filters(ctx: &egui::Context) {
+    update_extras(ctx, |x| {
+        x.filters.clear();
+        x.active_id = None;
+    });
 }
 
 /// Body below the shell's search / modes / filters header.
@@ -2371,8 +2413,12 @@ mod motion_tests {
 
         x.filters.clear();
         x.filters.compat = CompatFilter::Missing;
-        // starcraft-ii & witcher-3 (uninstalled) + circuit-drift (requires gamepad, 0 pads)
-        assert_eq!(filter_and_sort_indices(&s, &x).len(), 3);
+        // One keyboard player: starcraft-ii & witcher-3 (uninstalled) + circuit-drift
+        // (requires gamepad, 0 pads)
+        let mut solo = s.clone();
+        solo.seats = 1;
+        solo.active_seats = crate::model::catalog_bridge::ActiveSeats::new(1, 0, 1, 0, 0);
+        assert_eq!(filter_and_sort_indices(&solo, &x).len(), 3);
 
         x.filters.clear();
         x.active_id = Some("smart-multijugador".to_owned());
@@ -2380,5 +2426,117 @@ mod motion_tests {
 
         assert_eq!(sanitize_tag("", "Noche de Sofá"), "NDS");
         assert_eq!(sanitize_tag("co-op!", "x"), "COOP");
+    }
+
+    #[test]
+    fn compatibility_filter_agrees_with_the_cards_for_the_active_seats() {
+        let mut s = State::default();
+        let mut x = Extras::default();
+        x.collections.push(CustomCollection {
+            id: "smart-listos".to_owned(),
+            smart_rule: Some(Filters {
+                compat: CompatFilter::Ready,
+                ..Filters::default()
+            }),
+            ..x.collections[0].clone()
+        });
+        let ready = |s: &State| -> Vec<usize> {
+            let seats = s.effective_active_seats();
+            (0..s.games.len())
+                .filter(|&i| s.games[i].compat_report(&seats, None).status == CompatStatus::Ready)
+                .collect()
+        };
+        for healthy in [false, true] {
+            if healthy {
+                s.active_seats = crate::model::catalog_bridge::ActiveSeats::all_ready(3, true);
+            }
+            // P2 desconectado: Split Horizon muestra «Falta algo» y no es jugable.
+            assert_eq!(ready(&s).contains(&0), healthy);
+            x.active_id = None;
+            x.filters.compat = CompatFilter::Ready;
+            assert_eq!(filter_and_sort_indices(&s, &x), ready(&s));
+            x.filters.compat = CompatFilter::Any;
+            x.active_id = Some("smart-listos".to_owned());
+            assert_eq!(filter_and_sort_indices(&s, &x), ready(&s));
+        }
+    }
+
+    fn extras(ctx: &egui::Context) -> Extras {
+        ctx.data(|d| d.get_temp(Id::unique("tessel_u7_library_extras")))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn header_and_drawer_install_filters_stay_in_sync() {
+        let mut d = crate::ui_driver::Driver::new(1280., 800.);
+        let shown = |d: &crate::ui_driver::Driver| {
+            filter_and_sort_indices(&d.state, &extras(&d.ctx)).len()
+        };
+        toggle_filters_open(&d.ctx);
+        d.click("Instalados");
+        assert_eq!((d.state.installed_only, shown(&d)), (true, 10));
+        d.click("Filtros");
+        d.click("Solo instalados");
+        assert_eq!((d.state.installed_only, shown(&d)), (false, 12));
+        d.key(egui::Key::Escape);
+        d.click("Sin instalar");
+        assert_eq!((d.state.installed_only, shown(&d)), (false, 2));
+        d.click("Filtros");
+        d.click("Solo instalados");
+        assert_eq!((d.state.installed_only, shown(&d)), (true, 10));
+    }
+
+    #[test]
+    fn storefront_and_custom_collection_are_mutually_exclusive() {
+        let mut d = crate::ui_driver::Driver::new(1280., 1600.);
+        d.state.collection = Some("Steam");
+        update_extras(&d.ctx, |x| {
+            x.draft = Some(CollectionDraft {
+                editing_id: None,
+                smart: false,
+                name: "Noche".to_owned(),
+                chosen: vec!["cyberpunk"],
+                ..open_edit_draft(&x.collections[0])
+            });
+        });
+        d.click("Crear colección");
+        let id = extras(&d.ctx).active_id.expect("colección activa");
+        assert_eq!(d.state.collection, None);
+        assert!(d.state.games[6].installed_in(d.state.collection));
+
+        d.click("Filtros");
+        d.click("GOG");
+        assert_eq!(d.state.collection, Some("GOG"));
+        assert_eq!(extras(&d.ctx).active_id, None);
+
+        update_extras(&d.ctx, |x| x.active_id = Some(id.clone()));
+        d.click("Filtros");
+        d.click("Todos los juegos");
+        assert_eq!(d.state.collection, None);
+        assert_eq!(extras(&d.ctx).active_id, None);
+
+        update_extras(&d.ctx, |x| x.active_id = Some(id.clone()));
+        d.state.section = crate::model::Section::Collections;
+        d.click("Steam   ·   7 juegos");
+        assert_eq!(d.state.collection, Some("Steam"));
+        assert_eq!(extras(&d.ctx).active_id, None);
+    }
+
+    #[test]
+    fn doctor_reset_clears_advanced_filters_but_keeps_collections() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        update_extras(&ctx, |x| {
+            x.filters.min_players = 8;
+            x.active_id = Some("smart-sin-instalar".to_owned());
+            x.collections.push(CustomCollection {
+                id: "custom-1".to_owned(),
+                ..x.collections[0].clone()
+            });
+        });
+        crate::routes::reset_defaults(&ctx, &mut s);
+        let x = extras(&ctx);
+        assert_eq!(filter_and_sort_indices(&s, &x).len(), s.games.len());
+        assert_eq!(x.collections.len(), 5);
     }
 }

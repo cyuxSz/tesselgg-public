@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use shell_modes::{ModesState, ModesTab, PaletteAction, PaletteState};
+use shell_modes::{ModesState, PaletteAction, PaletteState};
 use shell_seats::{
     ConnectionState, MAX_SEATS, MIN_SEATS, MODES, SeatState, clear_modal_anim, draw_diff_modal,
     draw_profiles_modal, draw_seat_dock, draw_seat_editor_modal, draw_split_screen_modal,
@@ -34,6 +34,15 @@ const PROFILES_OPEN: &str = "u7-profiles-open";
 const DIFF_OPEN: &str = "u7-diff-open";
 const SEAT_EDITOR_OPEN: &str = "u7-seat-editor-open";
 const DRAWER_ANIM: &str = "u7-drawer-anim";
+/// Modales en primer plano, con la clave de su animación de entrada.
+const MODALS: [(&str, &str); 6] = [
+    (SEAT_EDITOR_OPEN, "seat-editor"),
+    (SPLIT_OPEN, "split-screen"),
+    (PROFILES_OPEN, "profiles"),
+    (DIFF_OPEN, "diff"),
+    (MODES_OPEN, "modes"),
+    (PALETTE_OPEN, "palette"),
+];
 
 #[derive(Clone)]
 struct Preferences {
@@ -115,7 +124,7 @@ fn open(ctx: &egui::Context, value: bool) {
 fn navigate(state: &mut State, ctx: &egui::Context, section: Section) {
     state.section = section;
     if section == Section::Library {
-        state.collection = None;
+        cards::select_storefront(ctx, state, None);
     }
     open(ctx, section == Section::Couch);
 }
@@ -171,7 +180,11 @@ fn hover_time(ctx: &egui::Context) -> f32 {
 }
 
 fn skin(ui: &mut Ui, pal: &Palette) {
-    let vis = ui.visuals_mut();
+    skin_visuals(ui.visuals_mut(), pal);
+    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+}
+
+fn skin_visuals(vis: &mut egui::Visuals, pal: &Palette) {
     vis.override_text_color = Some(pal.ink);
     vis.panel_fill = pal.bg;
     vis.window_fill = pal.surface;
@@ -183,7 +196,24 @@ fn skin(ui: &mut Ui, pal: &Palette) {
     vis.widgets.hovered.bg_fill = pal.surface_2;
     vis.widgets.inactive.bg_fill = pal.surface_2;
     vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
-    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+}
+
+/// Estilo de las ventanas de egui, que se dibujan fuera del `skin` del panel.
+fn window_style(ctx: &egui::Context, pal: &Palette) -> egui::Style {
+    let mut style = (*ctx.global_style()).clone();
+    style.visuals = if atmosphere::current_theme(ctx).is_light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    skin_visuals(&mut style.visuals, pal);
+    style.visuals.window_stroke = Stroke::new(1.0, pal.border);
+    let widgets = &mut style.visuals.widgets;
+    for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.open] {
+        widget.weak_bg_fill = pal.surface_2;
+        widget.fg_stroke.color = pal.ink;
+    }
+    style
 }
 
 /// The 6 rail items aligned with `ui-proto/index.html`:
@@ -434,6 +464,32 @@ fn seat_controls(ui: &mut Ui, s: &mut State, pal: &Palette) {
     });
 }
 
+/// Abre el editor de un asiento como lo hace la interfaz, con su borrador.
+pub(crate) fn open_seat_editor_at(ctx: &egui::Context, seat: usize) {
+    let mut prefs = ctx
+        .data(|d| d.get_temp::<Preferences>(id_of(PREFS)))
+        .unwrap_or_default();
+    open_seat_editor(ctx, &mut prefs, seat, false);
+    ctx.data_mut(|d| d.insert_temp(id_of(PREFS), prefs));
+}
+
+/// Asiento cuyo borrador está abierto en el editor, si lo hay.
+pub(crate) fn open_seat_draft(ctx: &egui::Context) -> Option<usize> {
+    if !is_overlay_open(ctx, SEAT_EDITOR_OPEN) {
+        return None;
+    }
+    ctx.data(|d| d.get_temp::<Preferences>(id_of(PREFS)))?
+        .seats
+        .editor
+        .map(|draft| draft.seat)
+}
+
+fn open_modes(ctx: &egui::Context, s: &State, p: &mut Preferences) {
+    let now = ctx.input(|i| i.time);
+    p.modes.open_for_seats(s, now, view::reduced_motion(ctx));
+    set_overlay(ctx, MODES_OPEN, true);
+}
+
 fn open_seat_editor(ctx: &egui::Context, p: &mut Preferences, seat: usize, sequential: bool) {
     p.seats.open_editor(seat, sequential);
     set_overlay(ctx, SEAT_EDITOR_OPEN, true);
@@ -669,12 +725,12 @@ fn launch(ui: &mut Ui, s: &mut State, p: &mut Preferences, pal: &Palette) {
         .games
         .get(s.selected)
         .is_some_and(|g| g.installed_in(s.collection));
-    let name = if !installed {
+    let name = if s.connected {
+        "Terminar prueba"
+    } else if !installed {
         "Ver disponibilidad"
     } else if blocked {
         "Revisar dispositivos"
-    } else if s.connected {
-        "Terminar prueba"
     } else {
         "Jugar"
     };
@@ -688,24 +744,20 @@ fn launch(ui: &mut Ui, s: &mut State, p: &mut Preferences, pal: &Palette) {
         .on_hover_text("Simulación: no abre ni instala juegos")
         .clicked()
     {
-        if !installed {
+        if s.connected {
+            s.connected = false;
+            s.notice = "Sesión simulada terminada.".to_owned();
+        } else if !installed {
             s.notice =
                 "No instalado en esta colección de prueba. Esta demo no descarga ni abre tiendas."
                     .to_owned();
         } else if blocked {
             navigate(s, ui.ctx(), Section::Devices);
         } else {
-            s.connected = !s.connected;
-            if s.connected {
-                p.last_game = Some(s.selected);
-                p.seats.last_snapshot = Some(p.seats.snapshot(s, p.host, p.ram, p.cpu, p.mode));
-            }
-            s.notice = if s.connected {
-                "Sesión simulada. No se ha iniciado el juego."
-            } else {
-                "Sesión simulada terminada."
-            }
-            .to_owned();
+            s.connected = true;
+            p.last_game = Some(s.selected);
+            p.seats.last_snapshot = Some(p.seats.snapshot(s, p.host, p.ram, p.cpu, p.mode));
+            s.notice = "Sesión simulada. No se ha iniciado el juego.".to_owned();
         }
     }
 }
@@ -827,6 +879,7 @@ fn session_panel(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool,
                             }
                             let (n, h, r, c, m) = p.seats.apply_snapshot(&snap);
                             s.seats = n;
+                            s.device_linked = p.seats.legacy_linked;
                             p.host = h;
                             p.ram = r;
                             p.cpu = c;
@@ -868,8 +921,7 @@ fn session_panel(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool,
                 if let Some((seat, seq)) = editor_req {
                     open_seat_editor(ui.ctx(), p, seat, seq);
                 }
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(id_of("u7-board-drop-rect"), board));
+                cards::set_board_rect(ui.ctx(), board);
                 ui.label(muted(
                     "Demo local · perfiles, mandos y recursos simulados.",
                     pal,
@@ -1065,13 +1117,18 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
             .on_hover_text("Filtros de biblioteca");
         egui::Popup::menu(&resp).show(|ui| {
             ui.set_min_width(180.0);
-            ui.checkbox(&mut s.installed_only, "Solo instalados");
+            if ui
+                .checkbox(&mut s.installed_only, "Solo instalados")
+                .changed()
+            {
+                cards::set_installed_filter(ui.ctx(), s.installed_only);
+            }
             ui.separator();
             if ui
                 .selectable_label(s.collection.is_none(), "Todos los juegos")
                 .clicked()
             {
-                s.collection = None;
+                cards::select_storefront(ui.ctx(), s, None);
                 ui.close();
             }
             let mut decks: Vec<&'static str> = s.games.iter().map(|game| game.deck).collect();
@@ -1082,7 +1139,7 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
                     .selectable_label(s.collection == Some(deck), deck)
                     .clicked()
                 {
-                    s.collection = Some(deck);
+                    cards::select_storefront(ui.ctx(), s, Some(deck));
                     ui.close();
                 }
             }
@@ -1118,18 +1175,6 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
         });
     };
 
-    let open_modes_action = |ctx: &egui::Context, s: &State, p: &mut Preferences| {
-        p.modes.player_count = s.seats.clamp(MIN_SEATS, MAX_SEATS);
-        if p.modes.tab == ModesTab::Vote && p.modes.player_count < 2 {
-            p.modes.tab = ModesTab::Surprise;
-        }
-        let now = ctx.input(|i| i.time);
-        if p.modes.revealed_game.is_none() {
-            p.modes.start_roll(s, now, view::reduced_motion(ctx));
-        }
-        set_overlay(ctx, MODES_OPEN, true);
-    };
-
     if compact {
         ui.horizontal_wrapped(|ui| {
             let search_width = ui.available_width().min(260.0).max(160.0);
@@ -1145,7 +1190,7 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
             .on_hover_text("Sorpresa y votación por turnos")
             .clicked()
             {
-                open_modes_action(ui.ctx(), s, p);
+                open_modes(ui.ctx(), s, p);
             }
             draw_filters(ui, s, 34.0);
 
@@ -1195,7 +1240,7 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
             .on_hover_text("Abrir Sorpresa (dado) y Votación por turnos")
             .clicked()
             {
-                open_modes_action(ui.ctx(), s, p);
+                open_modes(ui.ctx(), s, p);
             }
         });
     });
@@ -1204,8 +1249,7 @@ fn toolbar(ui: &mut Ui, s: &mut State, p: &mut Preferences, compact: bool, pal: 
 fn u7_session_dock(ui: &mut Ui, pal: &Palette) {
     let (rect, response) =
         ui.allocate_exact_size(vec2(64.0, ui.available_height()), Sense::click());
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(id_of("u7-board-drop-rect"), rect));
+    cards::set_board_rect(ui.ctx(), rect);
     let hover = ui.ctx().animate_bool_with_time(
         Id::unique("tessel-u7-session-dock"),
         response.hovered(),
@@ -1290,7 +1334,7 @@ fn u7_library_content(
                     )
                     .clicked()
                     {
-                        s.collection = Some(deck);
+                        cards::select_storefront(ui.ctx(), s, Some(deck));
                         s.section = Section::Library;
                     }
                 }
@@ -1332,14 +1376,7 @@ fn execute_palette_action(
             }
         }
         PaletteAction::Navigate(section) => navigate(s, ctx, section),
-        PaletteAction::OpenModes => {
-            p.modes.player_count = s.seats.clamp(MIN_SEATS, MAX_SEATS);
-            let now = ctx.input(|i| i.time);
-            if p.modes.revealed_game.is_none() {
-                p.modes.start_roll(s, now, view::reduced_motion(ctx));
-            }
-            set_overlay(ctx, MODES_OPEN, true);
-        }
+        PaletteAction::OpenModes => open_modes(ctx, s, p),
         PaletteAction::OpenSettings => set_overlay(ctx, SETTINGS, true),
         PaletteAction::OpenSplit => set_overlay(ctx, SPLIT_OPEN, true),
         PaletteAction::OpenProfiles => set_overlay(ctx, PROFILES_OPEN, true),
@@ -1360,35 +1397,24 @@ fn execute_palette_action(
 
 /// Closes the topmost open overlay and restores focus to its trigger.
 fn close_top_overlay(ctx: &egui::Context, s: &mut State, p: &mut Preferences) -> bool {
-    if is_overlay_open(ctx, SEAT_EDITOR_OPEN) {
-        p.seats.editor = None;
-        clear_modal_anim(ctx, "seat-editor");
-        set_overlay(ctx, SEAT_EDITOR_OPEN, false);
-        return true;
-    }
-    if is_overlay_open(ctx, SPLIT_OPEN) {
-        clear_modal_anim(ctx, "split-screen");
-        set_overlay(ctx, SPLIT_OPEN, false);
-        return true;
-    }
-    if is_overlay_open(ctx, PROFILES_OPEN) {
-        clear_modal_anim(ctx, "profiles");
-        set_overlay(ctx, PROFILES_OPEN, false);
-        return true;
-    }
-    if is_overlay_open(ctx, DIFF_OPEN) {
-        clear_modal_anim(ctx, "diff");
-        set_overlay(ctx, DIFF_OPEN, false);
-        return true;
-    }
-    if is_overlay_open(ctx, MODES_OPEN) {
-        clear_modal_anim(ctx, "modes");
-        set_overlay(ctx, MODES_OPEN, false);
-        return true;
-    }
-    if is_overlay_open(ctx, PALETTE_OPEN) {
-        clear_modal_anim(ctx, "palette");
-        set_overlay(ctx, PALETTE_OPEN, false);
+    // Los modales se apilan en el orden en que se abren; Ajustes y el tablero quedan
+    // siempre por debajo. Sin registro en la pila se usa el orden fijo de MODALS.
+    let stack = ctx
+        .data(|d| d.get_temp::<Vec<(String, Option<Id>)>>(id_of(FOCUS_STACK)))
+        .unwrap_or_default();
+    let is_open_modal = |(name, _): &&(&str, &str)| is_overlay_open(ctx, name);
+    let top = stack
+        .iter()
+        .rev()
+        .filter_map(|(entry, _)| MODALS.iter().find(|(name, _)| entry == name))
+        .find(is_open_modal)
+        .or_else(|| MODALS.iter().find(is_open_modal));
+    if let Some(&(name, anim)) = top {
+        if name == SEAT_EDITOR_OPEN {
+            p.seats.editor = None;
+        }
+        clear_modal_anim(ctx, anim);
+        set_overlay(ctx, name, false);
         return true;
     }
     if is_overlay_open(ctx, SETTINGS) {
@@ -1409,31 +1435,39 @@ fn close_top_overlay(ctx: &egui::Context, s: &mut State, p: &mut Preferences) ->
 fn drawer_progress(ctx: &egui::Context, panel_open: bool) -> f32 {
     let key = id_of(DRAWER_ANIM);
     let now = ctx.input(|i| i.time);
-    let (current, target, started) = ctx
-        .data(|d| d.get_temp::<(bool, f32, f64)>(key))
-        .unwrap_or((panel_open, if panel_open { 1.0 } else { 0.0 }, now));
+    let endpoint = |open: bool| if open { 1.0 } else { 0.0 };
+    let end = endpoint(panel_open);
+    let stored = ctx.data(|d| d.get_temp::<(bool, f32, f64)>(key));
 
-    if view::reduced_motion(ctx) {
-        let v = if panel_open { 1.0 } else { 0.0 };
-        ctx.data_mut(|d| d.insert_temp(key, (panel_open, v, now)));
-        return v;
-    }
-
-    let (from, start_t) = if current != panel_open {
-        ctx.data_mut(|d| d.insert_temp(key, (panel_open, target, now)));
-        (target, now)
-    } else {
-        (target, started)
+    let (current, from, started) = match stored {
+        Some(stored) if !view::reduced_motion(ctx) => stored,
+        _ => {
+            ctx.data_mut(|d| d.insert_temp(key, (panel_open, end, now)));
+            return end;
+        }
     };
-    let end = if panel_open { 1.0 } else { 0.0 };
-    let t = ((now - start_t) as f32 / 0.24).clamp(0.0, 1.0);
-    let eased = from + (end - from) * view::ease_drawer(t);
-    if t < 1.0 {
-        ctx.request_repaint_after(Duration::from_millis(16));
+
+    let position = |from: f32, to: f32, started: f64| {
+        let t = (now - started) as f32 / 0.24;
+        if t >= 1.0 {
+            to
+        } else {
+            from + (to - from) * view::ease_drawer(t)
+        }
+    };
+    let (from, started) = if current != panel_open {
+        // Un cambio a mitad de la animación continúa desde la posición visible.
+        let from = position(from, endpoint(current), started);
+        ctx.data_mut(|d| d.insert_temp(key, (panel_open, from, now)));
+        (from, now)
     } else {
-        ctx.data_mut(|d| d.insert_temp(key, (panel_open, end, start_t)));
+        (from, started)
+    };
+    let value = position(from, end, started);
+    if value != end {
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
-    eased
+    value
 }
 
 pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
@@ -1599,11 +1633,15 @@ pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
     // Settings popover window
     let mut show_settings = is_overlay_open(ctx, SETTINGS);
     if show_settings {
+        // La barra de título, el marco y los desplegables toman el estilo del contexto.
+        let previous_style = ctx.global_style();
+        ctx.set_global_style(window_style(ctx, &pal));
         let window = egui::Window::new("Ajustes")
             .open(&mut show_settings)
             .default_width(340.0)
             .vscroll(true)
             .show(ctx, |ui| settings(ui, s, &mut prefs, &pal));
+        ctx.set_global_style(previous_style);
         let previous_rect = ctx.data(|d| d.get_temp::<egui::Rect>(id_of(SETTINGS_RECT)));
         let click = ctx.input(|i| {
             if i.pointer.primary_clicked() {
@@ -1702,6 +1740,7 @@ pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
         }
     }
 
+    cards::end_drag_frame(ctx);
     s.active_seats = prefs.seats.to_active_seats(s.seats);
     ctx.data_mut(|data| data.insert_temp(id_of(PREFS), prefs));
 }
@@ -1709,6 +1748,7 @@ pub fn dashboard(ctx: &egui::Context, ui: &mut Ui, s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_driver::Driver;
 
     #[test]
     fn navigation_can_open_and_close_session_without_losing_fixture_selection() {
@@ -1849,6 +1889,209 @@ mod tests {
         view::set_reduced_motion(&ctx, true);
         assert_eq!(drawer_progress(&ctx, true), 1.0);
         assert_eq!(drawer_progress(&ctx, false), 0.0);
+    }
+
+    #[test]
+    fn drawer_animates_between_endpoints_and_rests_when_idle() {
+        let ctx = egui::Context::default();
+        let step = |time: f64, open: bool| {
+            let mut value = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| value = drawer_progress(&ctx, open),
+            );
+            out.textures_delta.clear();
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (value, delay <= Duration::from_millis(16))
+        };
+        // Los primeros fotogramas de egui piden repintado por su cuenta.
+        for i in 0..4 {
+            assert_eq!(step(i as f64 * 0.01, false).0, 0.0);
+        }
+        assert_eq!(step(0.05, false), (0.0, false));
+
+        assert_eq!(step(1.0, true), (0.0, true));
+        let (half, repaint) = step(1.05, true);
+        assert!(half > 0.0 && half < 1.0 && repaint);
+        // Cerrar a mitad parte de la posición visible.
+        assert_eq!(step(1.05, false).0, half);
+        let (closing, _) = step(1.1, false);
+        assert!(closing > 0.0 && closing < half);
+        assert_eq!(step(2.0, false), (0.0, false));
+        step(3.0, true);
+        assert_eq!(step(4.0, true), (1.0, false));
+    }
+
+    fn prefs(d: &Driver) -> Preferences {
+        d.ctx
+            .data(|data| data.get_temp::<Preferences>(id_of(PREFS)))
+            .unwrap_or_default()
+    }
+
+    fn edit_prefs(d: &Driver, change: impl FnOnce(&mut Preferences)) {
+        let mut p = prefs(d);
+        change(&mut p);
+        d.ctx.data_mut(|data| data.insert_temp(id_of(PREFS), p));
+    }
+
+    #[test]
+    fn escape_closes_the_palette_opened_over_modes() {
+        let mut d = Driver::new(1280., 800.);
+        d.click("Modos");
+        assert!(is_overlay_open(&d.ctx, MODES_OPEN));
+        set_overlay(&d.ctx, PALETTE_OPEN, true);
+        // Ajustes se dibuja bajo los modales aunque se abra después.
+        set_overlay(&d.ctx, SETTINGS, true);
+        d.frame(vec![]);
+        d.key(Key::Escape);
+        assert!(!is_overlay_open(&d.ctx, PALETTE_OPEN));
+        assert!(is_overlay_open(&d.ctx, MODES_OPEN));
+        d.key(Key::Escape);
+        assert!(!is_overlay_open(&d.ctx, MODES_OPEN));
+        assert!(is_overlay_open(&d.ctx, SETTINGS));
+        d.key(Key::Escape);
+        assert!(!is_overlay_open(&d.ctx, SETTINGS));
+    }
+
+    #[test]
+    fn active_session_can_end_after_losing_a_device() {
+        let mut d = Driver::new(1280., 800.);
+        d.state.seats = 1;
+        d.click("Tablero");
+        d.click("Jugar");
+        assert!(d.state.connected);
+        edit_prefs(&d, |p| {
+            p.seats.set_seat_connection(0, ConnectionState::Disconnected);
+        });
+        d.click("Terminar prueba");
+        assert!(!d.state.connected);
+        assert!(d.state.section == Section::Library);
+        // Sin sesión activa, los requisitos siguen bloqueando el inicio.
+        d.click("Revisar dispositivos");
+        assert!(!d.state.connected);
+        assert!(d.state.section == Section::Devices);
+    }
+
+    #[test]
+    fn p2_can_finish_reconnecting_from_devices() {
+        let mut d = Driver::new(1280., 800.);
+        d.state.seats = 2;
+        d.state.section = Section::Devices;
+        d.click("Reconectar");
+        d.frame(vec![]);
+        assert_eq!(prefs(&d).seats.configs[1].connection, ConnectionState::Reconnecting);
+        d.click("Completar");
+        d.frame(vec![]);
+        assert_eq!(prefs(&d).seats.configs[1].connection, ConnectionState::Connected);
+        assert!(d.state.device_linked);
+    }
+
+    #[test]
+    fn virtual_pad_is_registered_only_when_the_editor_saves() {
+        for finish in ["Cancelar", "×", "Esc", "fondo", "Guardar"] {
+            let mut d = Driver::new(1280., 800.);
+            d.state.seats = 1;
+            edit_prefs(&d, |p| {
+                p.seats.configs[0].device = shell_seats::SeatDevice::Auto;
+            });
+            open_seat_editor_at(&d.ctx, 0);
+            d.click("Vincular mando virtual");
+            assert!(prefs(&d).seats.connected_pads.is_empty());
+            match finish {
+                "Esc" => d.key(Key::Escape),
+                "fondo" => {
+                    d.press(pos2(5.0, 795.0));
+                    d.release(pos2(5.0, 795.0));
+                }
+                label => d.click(label),
+            }
+            assert_eq!(open_seat_draft(&d.ctx), None, "{finish}");
+            let seats = prefs(&d).seats;
+            let saved = finish == "Guardar";
+            assert_eq!(seats.connected_pads.len(), usize::from(saved), "{finish}");
+            assert_eq!(seats.resolve(1, false)[0].pad_index.is_some(), saved, "{finish}");
+        }
+    }
+
+    #[test]
+    fn vote_fallback_to_one_player_returns_to_surprise() {
+        let mut d = Driver::new(1280., 800.);
+        d.state.seats = 2;
+        d.state.collection = Some("GOG");
+        d.click("Modos");
+        d.click("Votación por turnos");
+        assert_eq!(prefs(&d).modes.tab, shell_modes::ModesTab::Vote);
+        d.click("Probar con 1 jugadores");
+        let modes = prefs(&d).modes;
+        assert_eq!((modes.player_count, modes.tab), (1, shell_modes::ModesTab::Surprise));
+        assert_eq!(modes.revealed_game, Some(6));
+    }
+
+    #[test]
+    fn both_modes_entry_points_discard_results_for_another_player_count() {
+        for from_palette in [false, true] {
+            let mut d = Driver::new(1280., 800.);
+            d.click("Modos");
+            d.click("Votación por turnos");
+            edit_prefs(&d, |p| (0..3).for_each(|_| p.modes.cast_vote(0)));
+            d.frame(vec![]);
+            assert!(d.find("Elegir ganador").is_some());
+            d.key(Key::Escape);
+            d.state.seats = 8;
+            if from_palette {
+                edit_prefs(&d, |p| p.palette.query = "abrir modos".to_owned());
+                set_overlay(&d.ctx, PALETTE_OPEN, true);
+                d.click("Abrir Modos (Sorpresa / Votación)");
+            } else {
+                d.click("Modos");
+            }
+            d.frame(vec![]);
+            assert!(is_overlay_open(&d.ctx, MODES_OPEN));
+            assert_eq!(prefs(&d).modes.player_count, 8);
+            assert!(!prefs(&d).modes.vote_results);
+            assert!(d.find("Elegir ganador").is_none());
+        }
+    }
+
+    #[test]
+    fn settings_window_uses_the_active_palette() {
+        let contrast = |a: Color32, b: Color32| {
+            let [a, b] = [a, b].map(|c| egui::Rgba::from(c).intensity() + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for theme in atmosphere::Theme::ALL {
+            let mut d = Driver::new(1280., 800.);
+            atmosphere::set_theme(&d.ctx, theme);
+            let pal = atmosphere::current_palette(&d.ctx);
+            let style_before = d.ctx.global_style();
+            set_overlay(&d.ctx, SETTINGS, true);
+            d.frame(vec![]);
+            d.frame(vec![]);
+            let window = d
+                .ctx
+                .data(|data| data.get_temp::<egui::Rect>(id_of(SETTINGS_RECT)))
+                .unwrap();
+            assert!(
+                d.rects().iter().any(|r| r.fill == pal.surface
+                    && r.rect.width() > window.width() - 4.0
+                    && r.rect.height() > window.height() - 4.0
+                    && window.expand(2.0).contains_rect(r.rect)),
+                "{theme:?}: marco sin la paleta"
+            );
+            // Título, etiqueta y desplegable legibles sobre los fondos de la ventana.
+            for label in ["Ajustes", "Intensidad", "Estándar"] {
+                let color = d
+                    .text_color(label)
+                    .unwrap_or_else(|| panic!("falta {label}"));
+                assert!(contrast(color, pal.surface) > 4.5, "{theme:?} {label}");
+            }
+            let widgets = window_style(&d.ctx, &pal).visuals.widgets;
+            assert!(contrast(pal.ink, widgets.inactive.weak_bg_fill) > 4.5);
+            assert_eq!(style_before.visuals, d.ctx.global_style().visuals);
+        }
     }
 
     #[test]

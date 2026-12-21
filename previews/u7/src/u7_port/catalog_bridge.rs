@@ -376,8 +376,8 @@ pub fn parse_acf_manifest(raw: &str) -> Result<ParsedAcfManifest, AcfError> {
     while idx < tokens.len() {
         match &tokens[idx] {
             KvToken::BraceOpen => {
-                depth += 1;
-                idx += 1;
+                // Los objetos con clave consumen su llave junto a la clave.
+                return Err(AcfError::MalformedKeyValues("llave de apertura sin clave"));
             }
             KvToken::BraceClose => {
                 if depth == 0 {
@@ -1079,6 +1079,15 @@ mod tests {
             parse_acf_manifest(r#""AppState" { "appid" "123""#),
             Err(AcfError::MalformedKeyValues(_))
         ));
+        for unkeyed in [
+            r#""AppState" { "appid" "730" "name" "Demo" {} }"#,
+            r#"{ "AppState" { "appid" "730" "name" "Demo" } }"#,
+        ] {
+            assert_eq!(
+                parse_acf_manifest(unkeyed),
+                Err(AcfError::MalformedKeyValues("llave de apertura sin clave"))
+            );
+        }
     }
 
     #[test]

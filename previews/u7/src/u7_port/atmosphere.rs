@@ -906,6 +906,22 @@ fn radial_glow(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Cinta de altura constante triangulada por tramos: sus bordes ondulados forman
+/// un polígono cóncavo que un abanico de triángulos rellenaría con solapes.
+fn ribbon(top: &[Pos2], height: f32, color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for point in top {
+        mesh.colored_vertex(*point, color);
+        mesh.colored_vertex(Pos2::new(point.x, point.y + height), color);
+    }
+    for step in 1..top.len() as u32 {
+        let i = step * 2;
+        mesh.add_triangle(i - 2, i - 1, i);
+        mesh.add_triangle(i - 1, i + 1, i);
+    }
+    mesh
+}
+
 fn standard(painter: &egui::Painter, rect: Rect, intensity: f32, light: bool) {
     let alpha_scale = if light { 0.45 } else { 1.0 };
     let max_dim = rect.width().max(rect.height());
@@ -975,18 +991,11 @@ fn retro_tv(painter: &egui::Painter, rect: Rect, phase: f32, intensity: f32, lig
                 Pos2::new(x, yy)
             })
             .collect::<Vec<_>>();
-        let mut polygon = points.clone();
-        polygon.extend(
-            points
-                .iter()
-                .rev()
-                .map(|point| Pos2::new(point.x, point.y + rect.height() * 0.09)),
-        );
-        painter.add(Shape::convex_polygon(
-            polygon,
+        painter.add(Shape::mesh(ribbon(
+            &points,
+            rect.height() * 0.09,
             rgba(color, 0.42, scale),
-            Stroke::NONE,
-        ));
+        )));
     }
 
     let spacing = 5.0;
@@ -1761,6 +1770,42 @@ mod tests {
         for i in 0..100 {
             let value = wave(i as f32 / 100.0);
             assert!((0.0..=1.0).contains(&value));
+        }
+    }
+
+    #[test]
+    fn retro_ribbons_cover_their_band_without_overlapping_triangles() {
+        let ctx = egui::Context::default();
+        set_ambient(&ctx, Ambient::RetroTv);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                ..Default::default()
+            },
+            |ui| paint(ui),
+        );
+        out.textures_delta.clear();
+        let ribbons: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Mesh(mesh) if mesh.vertices.len() == 26 => Some(mesh),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ribbons.len(), 4);
+        for mesh in ribbons {
+            let area: f32 = mesh
+                .indices
+                .chunks(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].pos);
+                    ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() * 0.5
+                })
+                .sum();
+            let width = mesh.vertices[24].pos.x - mesh.vertices[0].pos.x;
+            let height = mesh.vertices[1].pos.y - mesh.vertices[0].pos.y;
+            assert!((area - width * height).abs() < 1.0, "{area} != {width}×{height}");
         }
     }
 

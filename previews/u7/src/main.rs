@@ -180,11 +180,12 @@ fn self_test() -> Result<(), String> {
             d.insert_temp(modes_key, true);
         });
         run_frame(&ctx, &mut state, w, h, vec![], 0.3)?;
-        ctx.data_mut(|d| {
-            d.insert_temp(modes_key, false);
-            d.insert_temp(seat_editor_key, true);
-        });
+        ctx.data_mut(|d| d.insert_temp(modes_key, false));
+        shell::open_seat_editor_at(&ctx, 7);
         run_frame(&ctx, &mut state, w, h, vec![], 0.35)?;
+        if shell::open_seat_draft(&ctx) != Some(7) {
+            return Err(format!("El editor de P8 no permaneció abierto en {w}×{h}"));
+        }
         ctx.data_mut(|d| {
             d.insert_temp(seat_editor_key, false);
             d.insert_temp(split_key, true);
@@ -252,6 +253,150 @@ fn main() -> eframe::Result<()> {
         opts,
         Box::new(|_| Ok(Box::new(U7::default()))),
     )
+}
+
+/// Maneja la vista completa con eventos reales, localizando controles por su texto.
+#[cfg(test)]
+mod ui_driver {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Shape, epaint};
+
+    pub struct Driver {
+        pub ctx: egui::Context,
+        pub state: State,
+        pub size: egui::Vec2,
+        time: f64,
+        shapes: Vec<epaint::ClippedShape>,
+    }
+
+    impl Driver {
+        pub fn new(w: f32, h: f32) -> Self {
+            let ctx = egui::Context::default();
+            view::set_reduced_motion(&ctx, true);
+            let mut driver = Self {
+                ctx,
+                state: State::default(),
+                size: egui::vec2(w, h),
+                time: 0.0,
+                shapes: Vec::new(),
+            };
+            driver.frame(vec![]);
+            driver
+        }
+
+        pub fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| view::draw(ui, &mut self.state));
+            out.textures_delta.clear();
+            self.shapes = std::mem::take(&mut out.shapes);
+        }
+
+        fn flat(&self) -> Vec<(egui::Rect, &Shape)> {
+            fn walk<'a>(clip: egui::Rect, shape: &'a Shape, out: &mut Vec<(egui::Rect, &'a Shape)>) {
+                if let Shape::Vec(shapes) = shape {
+                    shapes.iter().for_each(|shape| walk(clip, shape, out));
+                } else {
+                    out.push((clip, shape));
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &self.shapes {
+                walk(clipped.clip_rect, &clipped.shape, &mut out);
+            }
+            out
+        }
+
+        /// El texto visible más próximo al frente que coincide con `label`.
+        fn text(&self, label: &str) -> Option<(Pos2, &epaint::TextShape)> {
+            self.flat().into_iter().rev().find_map(|(clip, shape)| match shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    let center = text.visual_bounding_rect().center();
+                    clip.contains(center).then_some((center, text))
+                }
+                _ => None,
+            })
+        }
+
+        pub fn find(&self, label: &str) -> Option<Pos2> {
+            self.text(label).map(|(center, _)| center)
+        }
+
+        pub fn text_color(&self, label: &str) -> Option<egui::Color32> {
+            let (_, text) = self.text(label)?;
+            let color = text.galley.job.sections[0].format.color;
+            Some(text.override_text_color.unwrap_or(
+                if color == egui::Color32::PLACEHOLDER {
+                    text.fallback_color
+                } else {
+                    color
+                },
+            ))
+        }
+
+        pub fn rects(&self) -> Vec<&epaint::RectShape> {
+            self.flat()
+                .into_iter()
+                .filter_map(|(_, shape)| match shape {
+                    Shape::Rect(rect) => Some(rect),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+
+        pub fn press(&mut self, pos: Pos2) {
+            self.button(pos, true);
+        }
+
+        pub fn release(&mut self, pos: Pos2) {
+            self.button(pos, false);
+        }
+
+        pub fn move_to(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+        }
+
+        pub fn click(&mut self, label: &str) {
+            // Las ventanas emergentes necesitan un par de pasadas para fijar su tamaño.
+            self.frame(vec![]);
+            self.frame(vec![]);
+            let pos = self
+                .find(label)
+                .unwrap_or_else(|| panic!("no se ve «{label}»"));
+            self.press(pos);
+            self.release(pos);
+            self.frame(vec![]);
+        }
+
+        pub fn key(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -331,11 +476,11 @@ mod tests {
             state.seats = seats;
             ctx.data_mut(|d| d.insert_temp(Id::unique("u7-modes-open"), true));
             run_frame(&ctx, &mut state, 1280., 800., vec![], 0.2).unwrap();
-            ctx.data_mut(|d| {
-                d.insert_temp(Id::unique("u7-modes-open"), false);
-                d.insert_temp(Id::unique("u7-seat-editor-open"), true);
-            });
+            ctx.data_mut(|d| d.insert_temp(Id::unique("u7-modes-open"), false));
+            let seat = usize::from(seats) - 1;
+            shell::open_seat_editor_at(&ctx, seat);
             run_frame(&ctx, &mut state, 1280., 800., vec![], 0.25).unwrap();
+            assert_eq!(shell::open_seat_draft(&ctx), Some(seat));
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("u7-seat-editor-open"), false);
                 d.insert_temp(Id::unique("u7-split-open"), true);
