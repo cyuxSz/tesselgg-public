@@ -112,6 +112,7 @@ pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         bail!("Identificador de perfil inválido");
     }
+    #[cfg(windows)]
     if matches!(
         id.as_bytes(),
         b"con" | b"prn" | b"aux" | b"nul"
