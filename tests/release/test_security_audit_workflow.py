@@ -15,16 +15,17 @@ class SecurityAuditWorkflowContractTest(unittest.TestCase):
         self.assertIn("runs-on: windows-latest", self.text)
         self.assertNotIn("EmbarkStudios/cargo-deny-action", self.text)
         self.assertIn("cargo install cargo-deny --version '=0.22.3' --locked", self.text)
-        self.assertIn("cargo deny --all-features check", self.text)
+        self.assertIn("cargo deny --all-features --config scripts/ci/deny-licenses.toml check", self.text)
 
     def test_lockfile_guard_gates_audit_and_tests_without_masking_results(self) -> None:
         self.assertIn("id: lockfile_guard", self.text)
         condition = "if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}"
-        self.assertGreaterEqual(
-            self.text.count(condition),
-            2,
-            "Both cargo-audit and workspace tests must run whenever lockfile_guard succeeds.",
-        )
+        for step_name in (
+            "Ejecutar cargo-audit del workspace sin relajar avisos",
+            "Ejecutar pruebas unitarias del workspace",
+        ):
+            step = self.text.split(f"- name: {step_name}", 1)[1].split("\n      - name:", 1)[0]
+            self.assertIn(condition, step, f"{step_name} must be gated by lockfile_guard.")
 
     def test_invokes_workspace_audit_helper_and_mswin32_perl_check(self) -> None:
         self.assertIn("cargo install cargo-audit --version '=0.23.0' --locked", self.text)

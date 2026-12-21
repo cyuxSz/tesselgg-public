@@ -50,7 +50,7 @@ jobs:
           cargo install cargo-deny --version '=0.22.3' --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path -LiteralPath 'scripts/ci/deny-licenses.toml' -PathType Leaf) {
-            cargo deny --all-features check --config scripts/ci/deny-licenses.toml
+            cargo deny --all-features --config scripts/ci/deny-licenses.toml check
           } else {
             cargo deny --all-features check
           }

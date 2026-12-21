@@ -24,7 +24,7 @@ jobs:
         include:
           - language: rust
             os: ubuntu-latest
-            build-mode: autobuild
+            build-mode: none
           - language: python
             os: ubuntu-latest
             build-mode: none
