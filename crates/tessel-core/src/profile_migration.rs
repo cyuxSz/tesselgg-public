@@ -65,12 +65,12 @@ fn is_ours(_path: &Path, _whole: bool) -> Result<bool> {
 }
 
 // No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
-// se admite porque muchas distribuciones la dan por defecto a un grupo propio de cada cuenta.
+// tampoco se admite: el propietario y el modo no revelan si otra cuenta de ese grupo cambió algo.
 #[cfg(unix)]
 fn only_written_by(path: &Path, uid: u32, whole: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
-    if meta.uid() != uid || (!meta.is_symlink() && meta.mode() & 0o002 != 0) {
+    if meta.uid() != uid || (!meta.is_symlink() && meta.mode() & 0o022 != 0) {
         return Ok(false);
     }
     if whole && meta.is_dir() {
@@ -163,6 +163,19 @@ mod tests {
         new: PathBuf,
     }
 
+    // Los permisos de la prueba no deben depender del umask de quien la ejecuta.
+    #[cfg(unix)]
+    fn make_private(path: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        if path.is_dir() {
+            for entry in fs::read_dir(path)? {
+                make_private(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
     // Una versión anterior podía tener partidas sin haber escrito el índice.
     fn fixture() -> Result<Fixture> {
         let dir = tempfile::tempdir()?;
@@ -174,6 +187,8 @@ mod tests {
         fs::create_dir(old.join("cover-cache"))?;
         fs::write(old.join("cover-cache/a.webp"), b"miniatura")?;
         fs::write(old.join(IMPORT_LOCK), b"")?;
+        #[cfg(unix)]
+        make_private(&old)?;
         Ok(Fixture { _dir: dir, old, new })
     }
 
@@ -251,12 +266,23 @@ mod tests {
     fn no_copia_datos_que_otra_cuenta_pudo_escribir() -> Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
         let f = fixture()?;
-        for path in [f.old.clone(), f.old.join("host--p1-/saves"), f.old.join(SLOT)] {
-            let original = fs::metadata(&path)?.permissions();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
-            assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted);
+        let saves = f.old.join("host--p1-/saves");
+        let slot = f.old.join(SLOT);
+        // Escritura solo del grupo y solo de las demás cuentas.
+        for (path, mode) in [
+            (&f.old, 0o775),
+            (&saves, 0o775),
+            (&slot, 0o664),
+            (&f.old, 0o757),
+            (&saves, 0o757),
+            (&slot, 0o646),
+        ] {
+            let original = fs::metadata(path)?.permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            let result = migrate_legacy_profiles(&f.old, &f.new)?;
+            assert_eq!(result, LegacyMigration::Untrusted, "{} {mode:o}", path.display());
             assert!(!f.new.exists());
-            fs::set_permissions(&path, original)?;
+            fs::set_permissions(path, original)?;
         }
 
         // Sin privilegios no se puede cambiar el propietario: se compara con otra cuenta.

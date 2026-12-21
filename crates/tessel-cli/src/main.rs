@@ -740,6 +740,13 @@ mod tests {
         let (old, new) = (tmp.0.join("anterior"), tmp.0.join("datos/profiles"));
         std::fs::create_dir_all(old.join("host--p1-/saves")).unwrap();
         std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
+        // Con un umask que permita escribir al grupo, la copia se rechazaría.
+        #[cfg(unix)]
+        for path in ["", "host--p1-", "host--p1-/saves", "host--p1-/saves/slot"] {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(old.join(path), private).unwrap();
+        }
         // Un archivo ocupa el lugar de la carpeta de datos.
         std::fs::write(tmp.0.join("datos"), b"ocupado").unwrap();
         let mut app = LauncherApp::new(new.clone(), Some(old.clone()), None);
