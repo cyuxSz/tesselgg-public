@@ -47,7 +47,7 @@ fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
 }
 
 /// Indica si solo la cuenta actual pudo escribir en `path` y, con `whole`, en todo su contenido.
-/// En Unix la carpeta temporal es común a todas las cuentas; en Windows cada una tiene la suya.
+/// En Unix la carpeta temporal es común a todas las cuentas; en Windows debe estar en la carpeta personal.
 #[cfg(unix)]
 fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -59,9 +59,23 @@ fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     Ok(only_written_by(path, uid, whole)?)
 }
 
+// La carpeta temporal se puede redirigir a una ubicación compartida: solo se acepta dentro de la
+// carpeta personal, donde Windows impide escribir a las demás cuentas sin privilegios.
 #[cfg(not(unix))]
-fn is_ours(_path: &Path, _whole: bool) -> Result<bool> {
-    Ok(true)
+fn is_ours(path: &Path, _whole: bool) -> Result<bool> {
+    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Ok(true);
+    }
+    Ok(std::env::home_dir().is_some_and(|home| inside(path, &home)))
+}
+
+// Compara las rutas reales: un enlace que sale de `root` queda fuera.
+#[cfg(not(unix))]
+fn inside(path: &Path, root: &Path) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(root)) {
+        (Ok(path), Ok(root)) => path != root && path.starts_with(root),
+        _ => false,
+    }
 }
 
 // No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
@@ -173,6 +187,28 @@ mod tests {
                 make_private(&entry?.path())?;
             }
         }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn en_windows_solo_se_acepta_la_carpeta_personal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (home, shared) = (dir.path().join("ana"), dir.path().join("ana-compartida"));
+        fs::create_dir_all(home.join("temp/perfiles"))?;
+        fs::create_dir_all(shared.join("perfiles"))?;
+        assert!(inside(&home.join("temp/perfiles"), &home));
+        assert!(!inside(&shared.join("perfiles"), &home));
+        assert!(!inside(&home.join("temp/../../ana-compartida/perfiles"), &home));
+        assert!(!inside(&home, &home));
+        assert!(!inside(&home.join("no-existe"), &home));
+
+        // Una carpeta real fuera de la carpeta personal no se copia.
+        let windows = std::env::var_os("SystemRoot").context("Falta SystemRoot")?;
+        let new = dir.path().join("nuevos");
+        let result = migrate_legacy_profiles(Path::new(&windows), &new)?;
+        assert_eq!(result, LegacyMigration::Untrusted);
+        assert!(!new.exists());
         Ok(())
     }
 

@@ -60,27 +60,29 @@ pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
 
 pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path) -> Result<Option<PathBuf>> {
     let saves = pdir.join("saves");
-    let m = scan_saves_manifest("rollback", &saves)?;
-    if m.files.is_empty() { return Ok(None); }
-    // Un respaldo que después no se pudiera restaurar no protege nada.
-    ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(m.files.iter().map(|(rel, f)| (rel.as_str(), f.size_bytes)), 0)?;
+    let files = list_saves(&saves)?;
+    if files.is_empty() { return Ok(None); }
+    // Un respaldo que después no se pudiera restaurar no protege nada. Se comprueba antes de leer.
+    ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), 0)?;
 
     // Two imports in the same second must not replace the earlier recovery point.
-    let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", m.generated_at_unix, rand::random::<u64>()));
+    let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", unix_now(), rand::random::<u64>()));
     let file = File::create_new(&zpath)?;
-    if let Err(error) = write_rollback(file, &saves, &m) {
+    if let Err(error) = write_rollback(file, &files) {
         let _ = fs::remove_file(&zpath);
         return Err(error);
     }
     Ok(Some(zpath))
 }
 
-fn write_rollback(file: File, saves: &Path, manifest: &SaveManifest) -> Result<()> {
+// Copia por partes: una partida grande no se carga completa en memoria.
+fn write_rollback(file: File, files: &[SaveFile]) -> Result<()> {
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for rel in manifest.files.keys() {
-        zip.start_file(format!("saves/{rel}"), opts)?;
-        zip.write_all(&fs::read(saves.join(rel))?)?;
+    for SaveFile { rel, path, size } in files {
+        zip.start_file(format!("saves/{rel}"), opts.large_file(*size >= u64::from(u32::MAX)))?;
+        let copied = std::io::copy(&mut File::open(path)?.take(size.saturating_add(1)), &mut zip)?;
+        ensure!(copied == *size, "'{rel}' cambió durante el respaldo; inténtalo de nuevo");
     }
     zip.finish()?.sync_all()?;
     Ok(())
