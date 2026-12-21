@@ -3,7 +3,6 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "security-audit.yml"
-CODEQL_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
 
 
 class SecurityAuditWorkflowContractTest(unittest.TestCase):
@@ -34,14 +33,10 @@ class SecurityAuditWorkflowContractTest(unittest.TestCase):
         self.assertIn('MSWin32', self.text)
         self.assertIn("cargo test --workspace --locked --verbose", self.text)
 
-    def test_codeql_workflow_covers_rust_and_python(self) -> None:
-        self.assertTrue(CODEQL_WORKFLOW.is_file(), f"Missing workflow: {CODEQL_WORKFLOW}")
-        text = CODEQL_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("github/codeql-action/init@v3", text)
-        self.assertIn("github/codeql-action/analyze@v3", text)
-        self.assertIn("language: rust", text)
-        self.assertIn("language: python", text)
-        self.assertIn("security-events: write", text)
+    def test_codeql_uses_only_the_repository_default_setup(self) -> None:
+        # GitHub rechaza los resultados de un workflow propio mientras la configuración predeterminada está activa.
+        for path in WORKFLOW.parent.glob("*.y*ml"):
+            self.assertNotIn("github/codeql-action", path.read_text(encoding="utf-8"), path.name)
 
 
 if __name__ == "__main__":
