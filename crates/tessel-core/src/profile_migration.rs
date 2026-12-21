@@ -23,6 +23,8 @@ pub enum LegacyMigration {
     Copied,
     /// Hay datos en ambas ubicaciones: no se tocó ninguna.
     BothHaveData,
+    /// Otra cuenta del equipo pudo crear o modificar los datos anteriores: no se copió nada.
+    Untrusted,
 }
 
 pub fn migrate_legacy_profiles(old: &Path, new: &Path) -> Result<LegacyMigration> {
@@ -44,12 +46,53 @@ fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
     Ok(false)
 }
 
+/// Indica si solo la cuenta actual pudo escribir en `path` y, con `whole`, en todo su contenido.
+/// En Unix la carpeta temporal es común a todas las cuentas; en Windows cada una tiene la suya.
+#[cfg(unix)]
+fn is_ours(path: &Path, whole: bool) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Ok(true);
+    }
+    // Un archivo recién creado pertenece a la cuenta actual.
+    let uid = tempfile::tempfile()?.metadata()?.uid();
+    Ok(only_written_by(path, uid, whole)?)
+}
+
+#[cfg(not(unix))]
+fn is_ours(_path: &Path, _whole: bool) -> Result<bool> {
+    Ok(true)
+}
+
+// No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
+// se admite porque muchas distribuciones la dan por defecto a un grupo propio de cada cuenta.
+#[cfg(unix)]
+fn only_written_by(path: &Path, uid: u32, whole: bool) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.uid() != uid || (!meta.is_symlink() && meta.mode() & 0o002 != 0) {
+        return Ok(false);
+    }
+    if whole && meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if !only_written_by(&entry?.path(), uid, true)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 // El cambio de nombre se puede sustituir para simular un corte al publicar.
 fn migrate_with(
     old: &Path,
     new: &Path,
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<LegacyMigration> {
+    // Antes de leerla: una carpeta ajena no debe impedir que se abra la aplicación.
+    if !is_ours(old, false)? {
+        return Ok(LegacyMigration::Untrusted);
+    }
     if !has_entries(old, SKIP)? {
         return Ok(LegacyMigration::NotNeeded);
     }
@@ -68,6 +111,9 @@ fn migrate_with(
     }
     if has_entries(new, &[])? {
         return Ok(LegacyMigration::BothHaveData);
+    }
+    if !is_ours(old, true)? {
+        return Ok(LegacyMigration::Untrusted);
     }
 
     ensure!(
@@ -197,6 +243,32 @@ mod tests {
         assert!(!f.new.exists());
         drop(held);
         assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_copia_datos_que_otra_cuenta_pudo_escribir() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let f = fixture()?;
+        for path in [f.old.clone(), f.old.join("host--p1-/saves"), f.old.join(SLOT)] {
+            let original = fs::metadata(&path)?.permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
+            assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted);
+            assert!(!f.new.exists());
+            fs::set_permissions(&path, original)?;
+        }
+
+        // Sin privilegios no se puede cambiar el propietario: se compara con otra cuenta.
+        let uid = fs::metadata(&f.old)?.uid();
+        assert!(only_written_by(&f.old, uid, true)?);
+        assert!(!only_written_by(&f.old, uid + 1, false)?);
+        let link = f.old.with_file_name("enlace");
+        symlink(&f.old, &link)?;
+        assert!(!only_written_by(&link, uid + 1, false)?);
+
+        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         Ok(())
     }
 }

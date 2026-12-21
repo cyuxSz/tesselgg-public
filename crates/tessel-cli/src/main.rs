@@ -58,6 +58,10 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
                 "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
                 old.display()
             )),
+            LegacyMigration::Untrusted => notices.push(format!(
+                "Aviso: no se copiaron los perfiles de {} porque otra cuenta del equipo pudo crearlos o modificarlos.",
+                old.display()
+            )),
         }
     }
     let loaded = ProfileStore::open(dir)?;

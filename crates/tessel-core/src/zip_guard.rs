@@ -10,9 +10,9 @@ pub struct ZipExtractPolicy { pub max_files: usize, pub max_entry_bytes: u64, pu
 impl ZipExtractPolicy {
     pub const PROFILE_STRICT: Self = Self { max_files: 128, max_entry_bytes: 16 * 1024 * 1024, max_total_bytes: 32 * 1024 * 1024, max_expansion_ratio: 20, required_prefix: Some("saves/") };
     pub const MOD_VERIFIED: Self = Self { max_files: 2_000, max_entry_bytes: 100 * 1024 * 1024, max_total_bytes: 250 * 1024 * 1024, max_expansion_ratio: 25, required_prefix: None };
-    /// Respaldos que crea la propia aplicación: deben poder restaurarse sea cual sea su tamaño.
-    /// Se mantienen las comprobaciones de rutas, enlaces y solapes.
-    pub(crate) const LOCAL_ROLLBACK: Self = Self { max_files: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX, max_expansion_ratio: u64::MAX, required_prefix: Some("saves/") };
+    /// Respaldos que crea la propia aplicación. Se exigen también al crearlos, para que todos se puedan
+    /// restaurar: 4 GiB es lo máximo que se escribe por entrada y 1032:1 lo máximo que comprime Deflate.
+    pub(crate) const LOCAL_ROLLBACK: Self = Self { max_files: 1_000_000, max_entry_bytes: 4 << 30, max_total_bytes: 64 << 30, max_expansion_ratio: 1032, required_prefix: Some("saves/") };
     /// Aplica al exportar los topes que se exigirán al importar. `reserved` cuenta las entradas de metadatos.
     pub(crate) fn check_fits<'a>(&self, files: impl Iterator<Item = (&'a str, u64)>, reserved: usize) -> Result<()> {
         let max_files = self.max_files.saturating_sub(reserved);
@@ -84,6 +84,36 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(saved, b"guardado ficticio");
         Ok(())
+    }
+
+    #[test]
+    fn un_respaldo_local_admite_la_compresion_maxima_y_rechaza_la_imposible() -> Result<()> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("saves/ceros.dat", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+        let zeros = vec![0u8; 8 * 1024 * 1024];
+        writer.write_all(&zeros)?;
+        let mut bytes = writer.finish()?.into_inner();
+        let dir = tempfile::tempdir()?;
+        let policy = ZipExtractPolicy::LOCAL_ROLLBACK;
+        extract_archive_safely(&mut ZipArchive::new(Cursor::new(bytes.clone()))?, &dir.path().join("bien"), policy)?;
+        assert!(fs::read(dir.path().join("bien/saves/ceros.dat"))? == zeros);
+
+        // El directorio central declara casi 4 GiB para los mismos datos comprimidos.
+        let central = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").context("falta el directorio central")?;
+        bytes[central + 24..central + 28].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        let error = extract_archive_safely(&mut ZipArchive::new(Cursor::new(bytes))?, &dir.path().join("mal"), policy).unwrap_err();
+        assert!(error.to_string().contains("Zip Bomb"), "{error:#}");
+        assert!(!dir.path().join("mal/saves").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn un_respaldo_local_tiene_topes_de_entradas_y_tamano() {
+        let policy = ZipExtractPolicy::LOCAL_ROLLBACK;
+        let fits = |count, size| policy.check_fits(std::iter::repeat_n(("slot.dat", size), count), 0).is_ok();
+        assert!(fits(1_000_000, 1) && !fits(1_000_001, 1));
+        assert!(fits(16, 4 << 30) && !fits(17, 4 << 30));
+        assert!(!fits(1, (4 << 30) + 1));
     }
 
     #[test]

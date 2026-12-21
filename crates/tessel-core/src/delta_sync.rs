@@ -62,6 +62,8 @@ pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path) -> Res
     let saves = pdir.join("saves");
     let m = scan_saves_manifest("rollback", &saves)?;
     if m.files.is_empty() { return Ok(None); }
+    // Un respaldo que después no se pudiera restaurar no protege nada.
+    ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(m.files.iter().map(|(rel, f)| (rel.as_str(), f.size_bytes)), 0)?;
 
     // Two imports in the same second must not replace the earlier recovery point.
     let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", m.generated_at_unix, rand::random::<u64>()));
