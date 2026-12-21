@@ -85,6 +85,33 @@ fn imports_new_profile_then_backs_up_existing_bytes_before_replacing_them() -> R
 }
 
 #[test]
+fn highly_repetitive_saves_survive_export_and_import() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let profile = PlayerProfile::new("Local", 1);
+    let source = fixture.0.join("source");
+    let saves = source.join(&profile.id).join("saves");
+    fs::create_dir_all(&saves)?;
+    let zeros = vec![0u8; 64 * 1024];
+    let text = b"a normal save compresses a little, a little, a little".repeat(4);
+    fs::write(saves.join("zeros.dat"), &zeros)?;
+    fs::write(saves.join("text.dat"), &text)?;
+    let bundle = fixture.0.join("export.tesselprofile");
+    assert_eq!(export_tesselprofile_delta(&source, &profile, &bundle)?, 2);
+    let mut zip = ZipArchive::new(File::open(&bundle)?)?;
+    assert_eq!(
+        zip.by_name("saves/text.dat")?.compression(),
+        zip::CompressionMethod::Deflated
+    );
+
+    let dir = fixture.0.join("destination");
+    import_tesselprofile_safe(&dir, &bundle, &mut ProfileStore::default())?;
+    let imported = dir.join(&profile.id).join("saves");
+    assert_eq!(fs::read(imported.join("zeros.dat"))?, zeros);
+    assert_eq!(fs::read(imported.join("text.dat"))?, text);
+    Ok(())
+}
+
+#[test]
 fn a_damaged_save_directory_reports_backup_failure_before_extraction() -> Result<()> {
     let fixture = Fixture::new()?;
     let incoming = PlayerProfile::new("Local", 1);

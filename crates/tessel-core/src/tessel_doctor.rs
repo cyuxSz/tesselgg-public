@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::profiles::validate_profile_id;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -76,7 +77,7 @@ pub fn diagnose(input: &DoctorInput) -> DoctorReport {
 
     let ids: BTreeSet<_> = input.profiles.ids.iter().collect();
     let profiles = if ids.len() != input.profiles.ids.len()
-        || ids.iter().any(|id| id.trim().is_empty())
+        || ids.iter().any(|id| validate_profile_id(id).is_err())
         || input
             .profiles
             .active_id
@@ -244,6 +245,26 @@ mod tests {
             let mut input = input();
             input.profiles = profiles;
             assert_eq!(diagnose(&input).checks[0].status, DoctorStatus::Error);
+        }
+    }
+
+    #[test]
+    fn rejects_identifiers_that_profile_operations_reject() {
+        let mut invalid = vec!["../escape".to_string(), "Uppercase".into(), "a".repeat(65)];
+        if cfg!(windows) {
+            invalid.push("con".into());
+        }
+        for id in invalid {
+            let mut input = input();
+            input.profiles = ProfileState {
+                ids: vec![id.clone()],
+                active_id: Some(id.clone()),
+            };
+            assert_eq!(
+                diagnose(&input).checks[0].status,
+                DoctorStatus::Error,
+                "{id}"
+            );
         }
     }
 

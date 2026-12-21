@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
+use crate::zip_guard::ZipExtractPolicy;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
@@ -71,6 +72,14 @@ fn write_rollback(file: File, saves: &Path, manifest: &SaveManifest) -> Result<(
     zip.finish()?.sync_all()?;
     Ok(())
 }
+/// The importer rejects entries above its expansion ratio, so store those saves uncompressed.
+fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut probe = ZipWriter::new(Cursor::new(Vec::new()));
+    probe.start_file("probe", deflated)?; probe.write_all(data)?;
+    let compressed = probe.finish_into_readable()?.by_index(0)?.compressed_size();
+    Ok(if ZipExtractPolicy::PROFILE_STRICT.exceeds_ratio(data.len() as u64, compressed) { deflated.compression_method(CompressionMethod::Stored) } else { deflated })
+}
 pub fn write_delta_bundle(pdir: &Path, profile_toml: &str, cur: &SaveManifest, delta: &SaveDeltaSet, force_full: bool, out: &Path) -> Result<usize> {
     let saves = pdir.join("saves");
     let mut zip = ZipWriter::new(File::create(out).with_context(|| format!("Creando {}", out.display()))?);
@@ -79,6 +88,6 @@ pub fn write_delta_bundle(pdir: &Path, profile_toml: &str, cur: &SaveManifest, d
     zip.start_file("manifest.toml", opts)?; zip.write_all(toml::to_string_pretty(cur)?.as_bytes())?;
     let targets: Vec<String> = if force_full { cur.files.keys().cloned().collect() } else { delta.changed_paths() };
     let mut n = 0;
-    for rel in targets { let src = saves.join(&rel); if src.is_file() { zip.start_file(format!("saves/{rel}"), opts)?; zip.write_all(&fs::read(&src)?)?; n += 1; } }
+    for rel in targets { let src = saves.join(&rel); if src.is_file() { let data = fs::read(&src)?; zip.start_file(format!("saves/{rel}"), bundle_save_options(&data)?)?; zip.write_all(&data)?; n += 1; } }
     zip.finish()?; Ok(n)
 }

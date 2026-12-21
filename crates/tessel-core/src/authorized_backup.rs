@@ -244,16 +244,22 @@ struct Stage {
 }
 
 impl Stage {
+    /// `target` is a child of `parent`. On case-insensitive storage a name that
+    /// differs only in ASCII case is the same entry, so it cannot be the stage.
+    fn candidate(parent: &Path, target: &Path, number: u64) -> Option<PathBuf> {
+        let name = format!(".tessel-backup-{}-{number}", std::process::id());
+        let taken = target
+            .file_name()
+            .is_some_and(|target| target.eq_ignore_ascii_case(&name));
+        (!taken).then(|| parent.join(name))
+    }
+
     fn new(parent: &Path, target: &Path) -> io::Result<Self> {
         loop {
-            let path = parent.join(format!(
-                ".tessel-backup-{}-{}",
-                std::process::id(),
-                NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-            ));
-            if path == target {
+            let number = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = Self::candidate(parent, target, number) else {
                 continue;
-            }
+            };
             let builder = fs::DirBuilder::new();
             #[cfg(unix)]
             let builder = {
@@ -542,6 +548,17 @@ mod tests {
             verify_tree(&original, &copy).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn stage_name_never_aliases_the_destination() {
+        let parent = Path::new("parent");
+        let name = format!(".tessel-backup-{}-7", std::process::id());
+        for target in [name.clone(), name.to_ascii_uppercase()] {
+            let target = parent.join(target);
+            assert_eq!(Stage::candidate(parent, &target, 7), None);
+            assert!(Stage::candidate(parent, &target, 8).is_some());
+        }
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl CancellableStage {
             ));
         }
         ensure_absent(destination)?;
-        let mut stage = Self::create(parent, token)?;
+        let mut stage = Self::create(parent, destination, token)?;
 
         let result = (|| {
             token.check()?;
@@ -114,14 +114,23 @@ impl CancellableStage {
         }
     }
 
-    fn create(parent: &Path, token: &CancellationToken) -> io::Result<Self> {
+    /// The destination name is not reserved: skip it, including the ASCII case
+    /// variants which name the same entry on case-insensitive storage.
+    fn candidate(parent: &Path, destination: &Path, number: u64) -> Option<PathBuf> {
+        let name = format!(".tessel-stage-{}-{number}", std::process::id());
+        let taken = destination
+            .file_name()
+            .is_some_and(|destination| destination.eq_ignore_ascii_case(&name));
+        (!taken).then(|| parent.join(name))
+    }
+
+    fn create(parent: &Path, destination: &Path, token: &CancellationToken) -> io::Result<Self> {
         loop {
             token.check()?;
-            let path = parent.join(format!(
-                ".tessel-stage-{}-{}",
-                std::process::id(),
-                NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-            ));
+            let number = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = Self::candidate(parent, destination, number) else {
+                continue;
+            };
             match fs::create_dir(&path) {
                 Ok(()) => {
                     return Ok(Self {
@@ -137,6 +146,8 @@ impl CancellableStage {
 
     fn cleanup(&mut self) -> io::Result<()> {
         if !self.published {
+            #[cfg(unix)]
+            make_removable(&self.path)?;
             fs::remove_dir_all(&self.path)?;
             self.published = true;
         }
@@ -148,6 +159,21 @@ impl Drop for CancellableStage {
     fn drop(&mut self) {
         let _ = self.cleanup();
     }
+}
+
+/// Deleting an entry needs access to its directory, which the callback may have
+/// restricted. Links are not followed: only directories inside the stage change.
+#[cfg(unix)]
+fn make_removable(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_removable(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_absent(path: &Path) -> io::Result<()> {
@@ -265,6 +291,55 @@ mod tests {
         let panic = std::panic::catch_unwind(|| {
             CancellableStage::run::<()>(&token, &destination, |path, _| {
                 fs::write(path.join("partial"), b"partial").unwrap();
+                panic!("failure")
+            })
+        });
+        assert!(panic.is_err());
+        assert!(root.is_empty());
+    }
+
+    #[test]
+    fn stage_name_never_aliases_the_destination() {
+        let parent = Path::new("parent");
+        let name = format!(".tessel-stage-{}-7", std::process::id());
+        for destination in [name.clone(), name.to_ascii_uppercase()] {
+            let destination = parent.join(destination);
+            assert_eq!(CancellableStage::candidate(parent, &destination, 7), None);
+            assert!(CancellableStage::candidate(parent, &destination, 8).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricted_directories_are_removed_on_cancel_error_and_unwind() {
+        use std::os::unix::fs::PermissionsExt;
+        fn restricted(path: &Path) {
+            let nested = path.join("nested");
+            fs::create_dir(&nested).unwrap();
+            fs::write(nested.join("partial"), b"partial").unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let root = TestDir::new();
+        let destination = root.0.join("result");
+        let cancelled =
+            CancellableStage::run(&CancellationToken::new(), &destination, |path, token| {
+                restricted(path);
+                token.cancel();
+                Ok(())
+            });
+        assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(root.is_empty());
+        let token = CancellationToken::new();
+        let failed = CancellableStage::run::<()>(&token, &destination, |path, _| {
+            restricted(path);
+            Err(io::Error::other("failure"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "failure");
+        assert!(root.is_empty());
+        let panic = std::panic::catch_unwind(|| {
+            CancellableStage::run::<()>(&token, &destination, |path, _| {
+                restricted(path);
                 panic!("failure")
             })
         });
