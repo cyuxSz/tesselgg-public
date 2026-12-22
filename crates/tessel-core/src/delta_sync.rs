@@ -53,7 +53,7 @@ pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveMan
     Ok(SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files })
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-pub fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
+pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
     create_rollback_snapshot_in(pdir, pdir)
 }

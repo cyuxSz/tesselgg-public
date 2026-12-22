@@ -323,7 +323,10 @@ pub(super) fn dismiss_recovered(root: &Path, saves: &Path) -> Result<()> {
     if left.is_empty() {
         fs::remove_file(notice)?;
     } else {
-        fs::write(notice, left.join("\n"))?;
+        // Atomic: a failed write must not lose the other entries.
+        crate::safe_store::write_atomic_with(&notice, |out| {
+            Ok(std::io::Write::write_all(out, left.join("\n").as_bytes())?)
+        })?;
     }
     Ok(())
 }
@@ -928,6 +931,16 @@ mod tests {
             for kept in kept {
                 assert_eq!(fs::read(kept.join("slot"))?, b"progress in the new tree");
                 assert!(ProfileStore::dismiss_recovered_save(&f.0, &live).is_err());
+                // Dismissing one entry keeps the others of the same import.
+                let retired = kept.parent().and_then(Path::parent).unwrap();
+                let other = retired.join("conflict-9").join(SAVES);
+                fs::create_dir_all(&other)?;
+                let listed = fs::read_to_string(retired.join(NOTICE))?;
+                fs::write(retired.join(NOTICE), format!("{}\nconflict-9", listed.trim_end()))?;
+                after_child_exits(|| ProfileStore::dismiss_recovered_save(&f.0, &other))?;
+                let (_, left) =
+                    after_child_exits(|| ProfileStore::load_with_recovered_saves(&f.0))?;
+                assert_eq!(left, [kept.clone()]);
                 after_child_exits(|| ProfileStore::dismiss_recovered_save(&f.0, &kept))?;
                 assert!(kept.join("slot").is_file());
             }
