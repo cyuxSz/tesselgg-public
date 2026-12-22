@@ -42,7 +42,7 @@ pub fn compute_save_delta(cur: &SaveManifest, base: &SaveManifest) -> SaveDeltaS
     d
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-pub fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { fs::create_dir_all(pdir)?; fs::write(pdir.join("last_synced_manifest.toml"), toml::to_string_pretty(m)?)?; Ok(()) }
+pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { fs::create_dir_all(pdir)?; fs::write(pdir.join("last_synced_manifest.toml"), toml::to_string_pretty(m)?)?; Ok(()) }
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
     create_rollback_snapshot_in(pdir, pdir)
 }
@@ -88,7 +88,7 @@ fn read_bundle_saves(saves: &Path, targets: Vec<String>) -> Result<Vec<(String, 
     let (mut files, mut total) = (Vec::new(), 0u64);
     for rel in targets {
         let src = saves.join(&rel);
-        if !src.is_file() { continue; }
+        ensure!(src.is_file(), "La partida {rel} ya no existe; repita la exportación");
         ensure!(fs::metadata(&src)?.len() <= limits.max_entry_bytes, "La partida {rel} es demasiado grande para exportarla");
         let data = fs::read(&src)?;
         total += data.len() as u64;

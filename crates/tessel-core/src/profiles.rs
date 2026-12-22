@@ -4,6 +4,7 @@ use crate::zip_guard::{extract_archive_safely, ZipExtractPolicy};
 use anyhow::{bail, Context, Result};
 use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -14,12 +15,20 @@ mod import_tx;
 
 const MAX_PROFILE_ID: usize = 64;
 
+/// Long nicknames keep a hash of their full ID, so two of them never share a profile.
+fn bounded_profile_id(id: String) -> String {
+    if id.len() <= MAX_PROFILE_ID { return id; }
+    let hash: String = Sha256::digest(&id).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{}-{hash}", &id[..MAX_PROFILE_ID - hash.len() - 1])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlayerProfile { pub id: String, pub nickname: String, pub avatar_rgb: [u8; 3], pub steam_id: u64, pub preferred_controller: String, pub swap_nintendo_abxy: bool }
 impl PlayerProfile {
     pub fn new(nick: impl Into<String>, seed: u64) -> Self {
         let nickname = nick.into();
-        let id: String = nickname.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(MAX_PROFILE_ID).collect();
+        let id: String = nickname.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let id = bounded_profile_id(id);
         let pal = [[0, 113, 227], [48, 209, 88], [255, 159, 10], [191, 90, 242]];
         Self { id, nickname, avatar_rgb: pal[(seed as usize) % 4], steam_id: 76561197960287930u64 + seed * 17, preferred_controller: "Xbox".into(), swap_nintendo_abxy: true }
     }
@@ -235,6 +244,9 @@ mod hardening_tests {
     #[test]
     fn a_long_nickname_still_gets_an_id_that_can_be_exported() {
         assert!(validate_profile_metadata(&PlayerProfile::new("a".repeat(65), 0)).is_ok());
+        assert_eq!(PlayerProfile::new("a".repeat(64), 0).id, "a".repeat(64));
+        let ids = ["", "b", "c"].map(|end| PlayerProfile::new("a".repeat(64) + end, 0).id);
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
     }
 
     #[test]
