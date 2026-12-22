@@ -25,10 +25,17 @@ pub enum LegacyMigration {
     BothHaveData,
     /// Otra cuenta del equipo pudo crear o modificar los datos anteriores: no se copió nada.
     Untrusted,
+    /// No se pudo acreditar quién escribió los datos anteriores: hace falta que la persona lo pida.
+    NeedsConfirmation,
 }
 
 pub fn migrate_legacy_profiles(old: &Path, new: &Path) -> Result<LegacyMigration> {
-    migrate_with(old, new, |from, to| fs::rename(from, to))
+    migrate_with(old, new, false, |from, to| fs::rename(from, to))
+}
+
+/// Copia los perfiles anteriores porque la persona lo pidió. En Unix no omite la comprobación de permisos.
+pub fn migrate_legacy_profiles_confirmed(old: &Path, new: &Path) -> Result<LegacyMigration> {
+    migrate_with(old, new, true, |from, to| fs::rename(from, to))
 }
 
 fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
@@ -47,7 +54,7 @@ fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
 }
 
 /// Indica si solo la cuenta actual pudo escribir en `path` y, con `whole`, en todo su contenido.
-/// En Unix la carpeta temporal es común a todas las cuentas; en Windows debe estar en la carpeta personal.
+/// En Unix la carpeta temporal es común a todas las cuentas; en Windows no se puede acreditar.
 #[cfg(unix)]
 fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -59,23 +66,10 @@ fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     Ok(only_written_by(path, uid, whole)?)
 }
 
-// La carpeta temporal se puede redirigir a una ubicación compartida: solo se acepta dentro de la
-// carpeta personal, donde Windows impide escribir a las demás cuentas sin privilegios.
+// Fuera de Unix no se comprueban el propietario ni los permisos: solo se admite con confirmación.
 #[cfg(not(unix))]
-fn is_ours(path: &Path, _whole: bool) -> Result<bool> {
-    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
-        return Ok(true);
-    }
-    Ok(std::env::home_dir().is_some_and(|home| inside(path, &home)))
-}
-
-// Compara las rutas reales: un enlace que sale de `root` queda fuera.
-#[cfg(not(unix))]
-fn inside(path: &Path, root: &Path) -> bool {
-    match (fs::canonicalize(path), fs::canonicalize(root)) {
-        (Ok(path), Ok(root)) => path != root && path.starts_with(root),
-        _ => false,
-    }
+fn is_ours(_path: &Path, whole: bool) -> Result<bool> {
+    Ok(!whole)
 }
 
 // No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
@@ -101,6 +95,7 @@ fn only_written_by(path: &Path, uid: u32, whole: bool) -> std::io::Result<bool> 
 fn migrate_with(
     old: &Path,
     new: &Path,
+    confirmed: bool,
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<LegacyMigration> {
     // Antes de leerla: una carpeta ajena no debe impedir que se abra la aplicación.
@@ -126,8 +121,12 @@ fn migrate_with(
     if has_entries(new, &[])? {
         return Ok(LegacyMigration::BothHaveData);
     }
-    if !is_ours(old, true)? {
-        return Ok(LegacyMigration::Untrusted);
+    if !is_ours(old, true)? && !(confirmed && cfg!(not(unix))) {
+        return Ok(if cfg!(unix) {
+            LegacyMigration::Untrusted
+        } else {
+            LegacyMigration::NeedsConfirmation
+        });
     }
 
     ensure!(
@@ -192,23 +191,12 @@ mod tests {
 
     #[cfg(not(unix))]
     #[test]
-    fn en_windows_solo_se_acepta_la_carpeta_personal() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (home, shared) = (dir.path().join("ana"), dir.path().join("ana-compartida"));
-        fs::create_dir_all(home.join("temp/perfiles"))?;
-        fs::create_dir_all(shared.join("perfiles"))?;
-        assert!(inside(&home.join("temp/perfiles"), &home));
-        assert!(!inside(&shared.join("perfiles"), &home));
-        assert!(!inside(&home.join("temp/../../ana-compartida/perfiles"), &home));
-        assert!(!inside(&home, &home));
-        assert!(!inside(&home.join("no-existe"), &home));
-
-        // Una carpeta real fuera de la carpeta personal no se copia.
-        let windows = std::env::var_os("SystemRoot").context("Falta SystemRoot")?;
-        let new = dir.path().join("nuevos");
-        let result = migrate_legacy_profiles(Path::new(&windows), &new)?;
-        assert_eq!(result, LegacyMigration::Untrusted);
-        assert!(!new.exists());
+    fn en_windows_solo_se_copia_si_la_persona_lo_pide() -> Result<()> {
+        let f = fixture()?;
+        assert_eq!(super::migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::NeedsConfirmation);
+        assert!(!f.new.exists());
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(super::migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::AlreadyDone);
         Ok(())
     }
 
@@ -233,7 +221,7 @@ mod tests {
     #[test]
     fn copia_una_vez_conserva_el_original_y_el_identificador() -> Result<()> {
         let f = fixture()?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
         assert!(!f.new.join("cover-cache").exists());
@@ -242,7 +230,7 @@ mod tests {
         assert_eq!(store.value.profiles[0].nickname, "Host (P1)");
 
         fs::write(f.new.join(SLOT), b"avance nuevo")?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::AlreadyDone);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::AlreadyDone);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"avance nuevo");
         Ok(())
     }
@@ -253,12 +241,12 @@ mod tests {
         let partial = f.new.parent().unwrap().join(PARTIAL);
         fs::create_dir_all(partial.join("host--p1-/saves"))?;
         fs::write(partial.join("host--p1-/saves/resto"), b"a medias")?;
-        let cut = migrate_with(&f.old, &f.new, |_, _| Err(ErrorKind::PermissionDenied.into()));
+        let cut = migrate_with(&f.old, &f.new, true, |_, _| Err(ErrorKind::PermissionDenied.into()));
         assert!(cut.is_err());
         assert!(!f.new.exists() && partial.is_dir());
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
 
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         assert!(!f.new.join("host--p1-/saves/resto").exists());
         assert!(!partial.exists());
@@ -270,7 +258,7 @@ mod tests {
         let f = fixture()?;
         fs::create_dir_all(&f.new)?;
         fs::write(f.new.join("profiles.toml"), b"profiles = []")?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::BothHaveData);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::BothHaveData);
         assert_eq!(fs::read(f.new.join("profiles.toml"))?, b"profiles = []");
         assert_eq!(fs::read_dir(&f.new)?.count(), 1);
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
@@ -281,7 +269,7 @@ mod tests {
     fn sin_datos_anteriores_no_crea_nada() -> Result<()> {
         let f = fixture()?;
         fs::remove_dir_all(f.old.join("host--p1-"))?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::NotNeeded);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::NotNeeded);
         assert!(!f.new.parent().unwrap().exists());
         Ok(())
     }
@@ -290,10 +278,10 @@ mod tests {
     fn no_copia_mientras_otra_ventana_usa_el_origen() -> Result<()> {
         let f = fixture()?;
         let held = lock_without_recovery(&f.old)?.context("falta el bloqueo de prueba")?;
-        assert!(migrate_legacy_profiles(&f.old, &f.new).is_err());
+        assert!(migrate_legacy_profiles_confirmed(&f.old, &f.new).is_err());
         assert!(!f.new.exists());
         drop(held);
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::Copied);
         Ok(())
     }
 
@@ -315,7 +303,7 @@ mod tests {
         ] {
             let original = fs::metadata(path)?.permissions();
             fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-            let result = migrate_legacy_profiles(&f.old, &f.new)?;
+            let result = migrate_legacy_profiles_confirmed(&f.old, &f.new)?;
             assert_eq!(result, LegacyMigration::Untrusted, "{} {mode:o}", path.display());
             assert!(!f.new.exists());
             fs::set_permissions(path, original)?;
@@ -329,7 +317,7 @@ mod tests {
         symlink(&f.old, &link)?;
         assert!(!only_written_by(&link, uid + 1, false)?);
 
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate_legacy_profiles_confirmed(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         Ok(())
     }

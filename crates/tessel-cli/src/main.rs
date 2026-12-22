@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Player, Readiness, Seat};
 use tessel_core::portable_mode::{user_data_dir, StoragePaths};
-use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
+use tessel_core::profile_migration::{
+    migrate_legacy_profiles, migrate_legacy_profiles_confirmed, LegacyMigration,
+};
 use tessel_core::profiles::{
     import_tesselprofile_safe, list_rollbacks, restore_rollback, ImportChoice, ProfileConflict,
     ProfileStore,
@@ -62,6 +64,11 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
                 "Aviso: no se copiaron los perfiles de {} porque otra cuenta del equipo pudo crearlos o modificarlos.",
                 old.display()
             )),
+            // Sin elección no se crea nada: unos perfiles nuevos impedirían la copia.
+            LegacyMigration::NeedsConfirmation => anyhow::bail!(
+                "hay perfiles de una versión anterior en {}. Elige si copiarlos",
+                old.display()
+            ),
         }
     }
     let loaded = ProfileStore::open(dir)?;
@@ -79,10 +86,18 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
     Ok((loaded.value, status))
 }
 
+/// Indica si hay perfiles anteriores cuyo origen no se pudo acreditar y falta la elección.
+fn needs_legacy_choice(dir: &Path, legacy: Option<&Path>) -> bool {
+    legacy.is_some_and(|old| {
+        matches!(migrate_legacy_profiles(old, dir), Ok(LegacyMigration::NeedsConfirmation))
+    })
+}
+
 struct LauncherApp {
     profiles_dir: PathBuf,
     legacy_profiles_dir: Option<PathBuf>,
     pending_import: Option<PendingImport>,
+    pending_legacy_choice: bool,
     store: ProfileStore,
     selected_profile_idx: usize,
     profile_status: String,
@@ -115,6 +130,9 @@ impl LauncherApp {
                     true,
                 ),
             };
+
+        let pending_legacy_choice =
+            recovery_failed && needs_legacy_choice(&profiles_dir, legacy_profiles_dir.as_deref());
 
         let games = vec![
             SampleGame {
@@ -167,6 +185,7 @@ impl LauncherApp {
             profiles_dir,
             legacy_profiles_dir,
             pending_import: None,
+            pending_legacy_choice,
             store,
             selected_profile_idx: 0,
             profile_status,
@@ -302,6 +321,22 @@ impl LauncherApp {
         }
     }
 
+    fn resolve_legacy_choice(&mut self, copy: bool) {
+        if copy {
+            if let Some(old) = &self.legacy_profiles_dir
+                && let Err(err) = migrate_legacy_profiles_confirmed(old, &self.profiles_dir)
+            {
+                self.profile_status = format!("No se copiaron los perfiles: {err:#}.");
+                return;
+            }
+        } else {
+            self.legacy_profiles_dir = None;
+        }
+        self.recover_profiles_for_import();
+        self.pending_legacy_choice =
+            needs_legacy_choice(&self.profiles_dir, self.legacy_profiles_dir.as_deref());
+    }
+
     fn select_profile(&mut self, id: Option<&str>) {
         self.selected_profile_idx = id
             .and_then(|id| self.store.profiles.iter().position(|p| p.id == id))
@@ -389,6 +424,16 @@ impl LauncherApp {
                 self.restore_selected_profile();
             }
         });
+        if self.pending_legacy_choice {
+            ui.label("Encontramos perfiles de una versión anterior. Cópialos solo si son tuyos.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copiar mis perfiles").clicked() {
+                    self.resolve_legacy_choice(true);
+                } else if ui.button("Empezar sin ellos").clicked() {
+                    self.resolve_legacy_choice(false);
+                }
+            });
+        }
         let Some(pending) = &self.pending_import else {
             return;
         };
@@ -734,6 +779,20 @@ mod tests {
         assert_eq!(std::fs::read(&slot).unwrap(), b"local", "{}", app.profile_status);
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn se_puede_empezar_sin_los_perfiles_anteriores() {
+        let tmp = TempDir::new("sin-anteriores");
+        let (old, new) = (tmp.0.join("anterior"), tmp.0.join("datos/profiles"));
+        std::fs::create_dir_all(old.join("ajeno/saves")).unwrap();
+        std::fs::write(old.join("ajeno/saves/slot"), b"ajena").unwrap();
+        let mut app = LauncherApp::new(new.clone(), Some(old.clone()), None);
+        assert!(app.pending_legacy_choice && app.store.profiles.is_empty());
+        app.resolve_legacy_choice(false);
+        assert!(!app.pending_legacy_choice && !app.store.profiles.is_empty());
+        assert!(!new.join("ajeno").exists() && old.join("ajeno/saves/slot").is_file());
+    }
+
     #[test]
     fn si_falla_la_copia_inicial_no_se_crean_perfiles_y_se_puede_repetir() {
         let tmp = TempDir::new("migracion");
@@ -754,6 +813,14 @@ mod tests {
         assert!(!app.recover_profiles_for_import());
 
         std::fs::remove_file(tmp.0.join("datos")).unwrap();
+        #[cfg(not(unix))]
+        {
+            // Mientras no se elige, no se crean perfiles que impidan la copia.
+            assert!(!app.recover_profiles_for_import());
+            assert!(app.pending_legacy_choice && !new.exists());
+            app.resolve_legacy_choice(true);
+            assert!(!app.pending_legacy_choice);
+        }
         assert!(app.recover_profiles_for_import(), "{}", app.profile_status);
         assert_eq!(app.store.profiles[0].id, "host--p1-");
         assert_eq!(std::fs::read(new.join("host--p1-/saves/slot")).unwrap(), b"partida");
