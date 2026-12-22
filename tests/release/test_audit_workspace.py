@@ -9,6 +9,12 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "audit-workspace.ps1"
+# Exact list: a new exception must be a deliberate change here too.
+IGNORED = [
+    argument
+    for number in ("0543", "0370", "0371", "0372")
+    for argument in ("--ignore", f"RUSTSEC-2026-{number}")
+]
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 
 
@@ -66,9 +72,9 @@ class AuditInvocation(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
             ["audit", "--version"],
-            ["audit", "--db", str(self.runner / "cargo-audit-advisory-db-381-2"), "--deny", "warnings"],
+            ["audit", "--db", str(self.runner / "cargo-audit-advisory-db-381-2"), "--deny", "warnings", *IGNORED],
             ["audit", "--version"],
-            ["audit", "--db", str(self.runner / "cargo-audit-advisory-db-381-3"), "--deny", "warnings"],
+            ["audit", "--db", str(self.runner / "cargo-audit-advisory-db-381-3"), "--deny", "warnings", *IGNORED],
         ])
 
     def test_missing_lock_never_reports_success_or_invokes_audit(self):

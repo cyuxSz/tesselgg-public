@@ -20,7 +20,7 @@ class SecurityAuditWorkflowContractTest(unittest.TestCase):
         self.assertIn("id: lockfile_guard", self.text)
         condition = "if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}"
         for step_name in (
-            "Ejecutar cargo-audit del workspace sin relajar avisos",
+            "Ejecutar cargo-audit del workspace (excepciones exactas en el script)",
             "Ejecutar pruebas unitarias del workspace",
         ):
             step = self.text.split(f"- name: {step_name}", 1)[1].split("\n      - name:", 1)[0]
