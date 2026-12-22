@@ -18,6 +18,7 @@ use crate::{
     StartupView,
 };
 
+use super::sofa::{self, SofaTarget};
 use super::{
     artwork::line_icon, color_alpha, modes_modal::PLAYER_COLORS, sections::scroll_indicator,
     theme::ThemePalette,
@@ -215,6 +216,7 @@ impl TesoView {
         let vista = vista.clone();
         div()
             .id("navrail-teso")
+            .sofa()
             .p(px(2.))
             .rounded(px(13.))
             .border_2()
@@ -234,6 +236,23 @@ impl TesoView {
         self.aviso = None;
         self.enfocar = true;
         cx.notify();
+    }
+
+    /// «Volver» del modo sofá: suelta el adorno elegido o cierra sin guardar, como Escape.
+    pub(super) fn volver(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.modo == Modo::Cerrado {
+            return false;
+        }
+        if self.modo == Modo::Editor && self.editor.elegido().is_some() {
+            self.editar(cx, |e| e.elegir(None));
+        } else {
+            self.cerrar(window, cx);
+        }
+        true
+    }
+
+    pub(super) fn abierto(&self) -> bool {
+        self.modo != Modo::Cerrado
     }
 
     fn cerrar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,6 +456,7 @@ impl TesoView {
     ) -> Stateful<Div> {
         div()
             .id(id)
+            .sofa()
             .flex()
             .flex_col()
             .items_center()
@@ -493,6 +513,7 @@ impl TesoView {
             let elegido = usize::from(actual) == i;
             div()
                 .id((id, i))
+                .sofa()
                 .p(px(3.))
                 .rounded_full()
                 .border_2()
@@ -1015,6 +1036,7 @@ fn caja(p: ThemePalette) -> Div {
 fn boton(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .sofa()
         .flex()
         .items_center()
         .justify_center()
@@ -1084,6 +1106,7 @@ impl Render for TesoView {
             .items_center()
             .justify_center()
             .bg(rgba(0x06080CE0))
+            .child(sofa::only_from_here())
             .on_key_down(cx.listener(Self::tecla))
             .on_mouse_move(cx.listener(|este, ev: &MouseMoveEvent, _, cx| {
                 if ev.dragging() {

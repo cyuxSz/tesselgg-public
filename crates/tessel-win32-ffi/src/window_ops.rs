@@ -97,15 +97,6 @@ pub fn is_hidhide_installed() -> bool {
     #[cfg(not(windows))] { false }
 }
 
-#[cfg(windows)]
-pub fn poll_xinput_slot(slot: u32) -> Option<(u16, u8, u8)> {
-    use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
-    let mut st = XINPUT_STATE::default();
-    if unsafe { XInputGetState(slot, &mut st) } == 0 { Some((st.Gamepad.wButtons.0, st.Gamepad.bLeftTrigger, st.Gamepad.bRightTrigger)) } else { None }
-}
-#[cfg(not(windows))]
-pub fn poll_xinput_slot(_slot: u32) -> Option<(u16, u8, u8)> { None }
-
 /// Converts `0x00RRGGBB` into Win32 `COLORREF` (`0x00BBGGRR`).
 #[inline]
 pub const fn rgb_to_colorref(rgb: u32) -> u32 {

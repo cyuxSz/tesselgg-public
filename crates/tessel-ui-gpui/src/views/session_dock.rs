@@ -27,6 +27,7 @@ pub use motion::{
     MultiExpandMotion, SeatsMotion,
 };
 pub(super) use layout::cover_spot;
+pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD};
 use widgets::table_shape;
 
 /// Decide si las utilidades (Perfiles, Repetir última) van una por fila para no recortar textos.
@@ -159,7 +160,6 @@ pub struct SessionDockView {
     /// Adonde vuelve el teclado al cerrar el tablero.
     home_focus: Option<FocusHandle>,
     previous: Option<LastSession>,
-    seat_uses_gamepad: [bool; 8],
     pub role: SessionRole,
     pub launch_mode: LaunchMode,
     pub ram_gb: u8,
@@ -211,7 +211,6 @@ impl SessionDockView {
             menu_focus: stop(cx),
             home_focus: None,
             previous: None,
-            seat_uses_gamepad: std::array::from_fn(|i| i != 0),
             role: SessionRole::Host,
             launch_mode: LaunchMode::MultiInstance,
             ram_gb: 8,
@@ -221,6 +220,11 @@ impl SessionDockView {
 
     pub(super) fn set_home_focus(&mut self, focus: FocusHandle) {
         self.home_focus = Some(focus);
+    }
+
+    /// Tras elegir una carta con el mando, lo siguiente es jugar.
+    pub(super) fn focus_play(&self, window: &mut Window, cx: &mut App) {
+        self.play_focus.focus(window, cx);
     }
 
     fn palette(&self, cx: &Context<Self>) -> ThemePalette {
@@ -323,6 +327,10 @@ impl SessionDockView {
         });
 
         if result.is_ok() {
+            // Desde aquí los mandos son del juego.
+            self.stores
+                .controller
+                .update(cx, |controller, _| controller.game_launched());
             let s = self.stores.session.read(cx);
             self.previous = Some((
                 self.ram_gb,
@@ -428,13 +436,6 @@ impl SessionDockView {
         });
     }
 
-    fn toggle_seat_device(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(uses_gamepad) = self.seat_uses_gamepad.get_mut(index) {
-            *uses_gamepad = !*uses_gamepad;
-            cx.notify();
-        }
-    }
-
     fn repeat_last(&mut self, cx: &mut Context<Self>) {
         let Some((ram, cpu, mode, count, host)) = self.previous else {
             return;
@@ -537,11 +538,13 @@ impl Render for SessionDockView {
             .flex()
             .flex_col()
             .opacity(((settled - 0.3) / 0.7).clamp(0., 1.))
+            .child(super::sofa::leaving(!state.is_open()))
             .child(if full {
                 self.render_full(style, target, multi, multi_p, p, cx)
             } else {
                 self.render_small(style, target, multi, p, cx)
-            });
+            })
+            .child(super::sofa::leaving(false));
 
         let shell = div()
             .id("session-dock")
@@ -592,6 +595,7 @@ impl Render for SessionDockView {
                         .absolute()
                         .inset_0()
                         .occlude()
+                        .child(super::sofa::only_from_here())
                         .bg(color_alpha(0x0A0716, (140. * size * open) as u8))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_state(DockState::Pequeno, cx);

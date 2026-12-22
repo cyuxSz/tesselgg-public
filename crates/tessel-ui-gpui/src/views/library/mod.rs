@@ -1,5 +1,7 @@
 mod cards;
+use super::sofa::{self, SofaTarget};
 use super::theme::{ease, ease_out, mix};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
@@ -317,6 +319,10 @@ pub struct LibraryView {
     pull: f32,
     hovered: Option<String>,
     pressed: Option<String>,
+    /// Cartas del abanico, de izquierda a derecha.
+    fan_ids: RefCell<Vec<String>>,
+    /// La última carta se eligió con teclas o mando.
+    pub(super) chosen_by_key: bool,
     motions: std::collections::HashMap<String, cards::Motion>,
     dealing: bool,
     deal_start: Option<Instant>,
@@ -343,6 +349,8 @@ impl LibraryView {
             pull: 0.,
             hovered: None,
             pressed: None,
+            fan_ids: RefCell::default(),
+            chosen_by_key: false,
             motions: Default::default(),
             dealing: false,
             deal_start: None,
@@ -398,6 +406,37 @@ impl LibraryView {
             cx.emit(CardChosen { from, game: game.clone() });
         }
         self.select_game(game.canonical_id.clone(), cx);
+    }
+
+    /// El mando llegó a un control: si es una carta, se levanta como con el ratón encima.
+    pub(super) fn sofa_focus(&mut self, id: &ElementId, cx: &mut Context<Self>) {
+        let key = id.to_string();
+        if let Some(i) = self.fan_ids.borrow().iter().position(|fan| *fan == key) {
+            self.focused_index = i;
+        }
+        let card = ["recent-", "fan-", "grid-", "pack-"]
+            .iter()
+            .any(|mode| key.starts_with(mode));
+        self.hovered = card.then_some(key);
+        cx.notify();
+    }
+
+    pub(super) fn collection_open(&self) -> bool {
+        self.open_collection.is_some()
+    }
+
+    /// De una colección a la portada. Falso si ya estaba en ella.
+    pub(super) fn close_collection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.open_collection.take().is_none() {
+            return false;
+        }
+        self.scroll.set_offset(Point::default());
+        self.dealing = false;
+        self.fan_center.set(None);
+        self.focused_index = 0;
+        self.hovered = None;
+        cx.notify();
+        true
     }
 
     fn in_fan(&self, cx: &App) -> bool {
@@ -686,6 +725,7 @@ impl LibraryView {
             );
         let mut wrap = div()
             .id(SharedString::from(key.clone()))
+            .sofa()
             .relative()
             .flex_shrink_0()
             .w(px(width))
@@ -787,7 +827,11 @@ impl LibraryView {
         }
         for (i, e, active, _) in order {
             let (tilt, dip, _) = cards::pose(i, n, None);
-            let focus = couch_mode && i == 0 && (!dock.open || selected.is_none());
+            // Mientras el mando mueve el foco, el borde ya dice dónde está.
+            let focus = couch_mode
+                && !sofa::in_use()
+                && i == 0
+                && (!dock.open || selected.is_none());
             let card = self.card(
                 &e,
                 "recent",
@@ -956,6 +1000,7 @@ impl LibraryView {
                 el.child(
                     div()
                         .id("home-scan")
+                        .sofa()
                         .mt(px(8.))
                         .px(px(20.))
                         .py(px(10.))
@@ -1034,6 +1079,7 @@ impl LibraryView {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("collection-tab-{}", tab.code())))
+                    .sofa()
                     .h(px(36.0))
                     .px(px(if self.compact { 10.0 } else { 14.0 }))
                     .flex()
@@ -1092,6 +1138,7 @@ impl LibraryView {
             let active = (i == 1) == second;
             let element = div()
                 .id(id)
+                .sofa()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(if self.narrow {
@@ -1174,6 +1221,8 @@ impl LibraryView {
     ) -> Stateful<Div> {
         let visible: Vec<&CollectionEntry> = entries.iter().take(7).collect();
         let n = visible.len();
+        self.fan_ids
+            .replace(visible.iter().map(|entry| format!("fan-{}", entry.id)).collect());
         if n == 0 {
             return div()
                 .id("fan-stage-empty")
@@ -1659,6 +1708,7 @@ impl LibraryView {
                 .child(
                     div()
                         .id(SharedString::from(format!("collection-row-pick-{id_btn}")))
+                        .sofa()
                         .w(px(106.0))
                         .h(px(30.0))
                         .px(px(10.0))
@@ -1719,15 +1769,11 @@ impl LibraryView {
             .child(
                 div()
                     .id("collection-crumb-home")
+                    .sofa()
                     .cursor_pointer()
                     .text_color(rgb(palette.accent_text))
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.open_collection = None;
-                        this.scroll.set_offset(Point::default());
-                        this.dealing = false;
-                        this.fan_center.set(None);
-                        this.focused_index = 0;
-                        cx.notify();
+                        this.close_collection(cx);
                     }))
                     .child("Bibliotecas"),
             )
@@ -1740,6 +1786,7 @@ impl LibraryView {
         let hover_ink = palette.ink;
         div()
             .id("collection-back")
+            .sofa()
             .h(px(38.0))
             .px(px(12.0))
             .rounded(px(shape::CONTROL))
@@ -1755,12 +1802,7 @@ impl LibraryView {
             .font_weight(FontWeight::SEMIBOLD)
             .hover(move |s| s.border_color(rgb(hover_border)).text_color(rgb(hover_ink)))
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.open_collection = None;
-                this.scroll.set_offset(Point::default());
-                this.dealing = false;
-                this.fan_center.set(None);
-                this.focused_index = 0;
-                cx.notify();
+                this.close_collection(cx);
             }))
             .child(super::artwork::line_icon(
                 r#"<path d="M15 18l-6-6 6-6"/>"#,
@@ -1783,6 +1825,7 @@ impl LibraryView {
         let arrow_btn = |id: &'static str, path: &'static str| {
             div()
                 .id(id)
+                .sofa()
                 .size(px(36.0))
                 .rounded(px(shape::CONTROL))
                 .bg(rgb(palette.surface))
@@ -1947,6 +1990,7 @@ impl LibraryView {
             header_row = header_row.child(
                 div()
                     .id("collection-toggle-all")
+                    .sofa()
                     .h(px(38.0))
                     .px(px(16.0))
                     .rounded(px(shape::CONTROL))
@@ -2198,6 +2242,7 @@ impl LibraryView {
                     div().w_full().flex().justify_center().child(
                         div()
                             .id("collection-fan-view-all")
+                            .sofa()
                             .px(px(20.0))
                             .py(px(10.0))
                             .rounded(px(shape::CONTROL))
@@ -2343,6 +2388,7 @@ impl LibraryView {
                         };
                         let element=div()
                             .id(id)
+                            .sofa()
                             .h(px(32.0))
                             .px(px(11.0))
                             .rounded(px(shape::CHIP))
@@ -2595,7 +2641,9 @@ impl Render for LibraryView {
             .px(px(24.0))
             .pt(px(18.0))
             .pb(px(18.0 + dock.bottom - dock.clip))
+            .child(sofa::scroll_area(Some((self.scroll.clone(), px(dock.bottom - dock.clip)))))
             .child(content)
+            .child(sofa::scroll_area(None))
     }
 }
 

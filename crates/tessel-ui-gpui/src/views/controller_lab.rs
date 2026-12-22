@@ -1,16 +1,20 @@
 #![forbid(unsafe_code)]
 
+mod cover;
+
 use std::collections::HashMap;
 
 use super::{
     artwork::{line_icon, vector},
     color_alpha,
+    sofa::SofaTarget,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
-use crate::state::{ControllerStore, GlyphScheme};
+use crate::state::{AppStores, DeviceKind, GlyphScheme, Remaps};
 use crate::views::theme::{ThemePalette, shape};
+use tessel_input::{controller_profiles::NormalizedPadState, gamepad::{RumbleStatus, stick_position}};
 
 const QUICK_ACTIONS: [&str; 7] = [
     "Confirmar",
@@ -28,6 +32,71 @@ enum InputLayout {
     KeyboardMouse,
     Mobile,
     Generic,
+}
+
+/// Cómo se dibuja un dispositivo. Sin dispositivo se enseña un mando tipo Xbox.
+fn look(kind: Option<DeviceKind>) -> (InputLayout, GlyphScheme, PadBody) {
+    use InputLayout::Controller;
+    match kind {
+        None | Some(DeviceKind::Xbox) => (Controller, GlyphScheme::Xbox, PadBody::Standard),
+        Some(DeviceKind::PlayStation) => (Controller, GlyphScheme::PlayStation, PadBody::Standard),
+        Some(DeviceKind::Nintendo) => (Controller, GlyphScheme::Nintendo, PadBody::Standard),
+        Some(DeviceKind::JoyConPair) => (Controller, GlyphScheme::Nintendo, PadBody::Pair),
+        Some(DeviceKind::Handheld) => (Controller, GlyphScheme::Xbox, PadBody::Handheld),
+        Some(DeviceKind::KeyboardMouse) => {
+            (InputLayout::KeyboardMouse, GlyphScheme::Xbox, PadBody::Standard)
+        }
+        Some(DeviceKind::Phone) => (InputLayout::Mobile, GlyphScheme::Xbox, PadBody::Standard),
+        Some(DeviceKind::Generic) => {
+            (InputLayout::Generic, GlyphScheme::Generic, PadBody::Standard)
+        }
+    }
+}
+
+/// Lo que se mueve en el dibujo de un control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Live {
+    Button(bool),
+    /// De 0 a 1.
+    Trigger(f32),
+    /// De -1 a 1 con `y` hacia abajo, y si está hundida.
+    Stick(f32, f32, bool),
+}
+
+impl Live {
+    fn active(self) -> bool {
+        match self {
+            Self::Button(on) => on,
+            Self::Trigger(depth) => depth > 0.1,
+            Self::Stick(x, y, down) => down || x != 0. || y != 0.,
+        }
+    }
+}
+
+fn live_control(pad: &NormalizedPadState, id: &str) -> Option<Live> {
+    let stick = |x, y, down| {
+        let (x, y) = stick_position(x, y);
+        Live::Stick(x, -y, down)
+    };
+    Some(match id {
+        "A" => Live::Button(pad.south),
+        "B" => Live::Button(pad.east),
+        "X" => Live::Button(pad.west),
+        "Y" => Live::Button(pad.north),
+        "LB" => Live::Button(pad.lb),
+        "RB" => Live::Button(pad.rb),
+        "View" => Live::Button(pad.back),
+        "Menu" => Live::Button(pad.start),
+        "DPad Up" => Live::Button(pad.dpad_up),
+        "DPad Down" => Live::Button(pad.dpad_down),
+        "DPad Left" => Live::Button(pad.dpad_left),
+        "DPad Right" => Live::Button(pad.dpad_right),
+        "LT" => Live::Trigger(f32::from(pad.left_trigger) / 255.),
+        "RT" => Live::Trigger(f32::from(pad.right_trigger) / 255.),
+        "LS" => stick(pad.thumb_lx, pad.thumb_ly, pad.l3),
+        "RS" => stick(pad.thumb_rx, pad.thumb_ry, pad.r3),
+        _ => return None,
+    })
 }
 
 pub fn face_button_labels(scheme: GlyphScheme, swap_abxy: bool) -> Vec<String> {
@@ -300,13 +369,23 @@ impl Diagram {
     }
 }
 
+/// «Volver al tablero».
+pub struct BackToBoard;
+
+impl EventEmitter<BackToBoard> for ControllerLabView {}
+
+/// La sección Mandos: la portada, o el Controller Lab de un asiento.
 pub struct ControllerLabView {
-    pub controller: ControllerStore,
+    stores: AppStores,
+    /// Asiento abierto. `None`: la portada.
+    seat: Option<usize>,
     palette: ThemePalette,
-    remaps: HashMap<String, String>,
-    poll_task: Option<Task<()>>,
-    back_requested: bool,
-    haptic_feedback: bool,
+    glyph_scheme: GlyphScheme,
+    swap_abxy: bool,
+    selected_button: Option<String>,
+    /// Mapeo del asiento abierto, copiado en cada dibujado.
+    remaps: Remaps,
+    live: Option<NormalizedPadState>,
     layout: InputLayout,
     no_gyro_layer: bool,
     body: PadBody,
@@ -315,14 +394,26 @@ pub struct ControllerLabView {
 }
 
 impl ControllerLabView {
-    pub fn new(controller: ControllerStore) -> Self {
+    pub fn new(stores: AppStores, palette: ThemePalette, cx: &mut Context<Self>) -> Self {
+        cx.observe(&stores.controller, |this, _, cx| {
+            // La portada no enseña nada que cambie a cada lectura.
+            if this.seat.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&stores.session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.theme_atmosphere, |_, _, cx| cx.notify())
+            .detach();
         Self {
-            controller,
-            palette: ThemePalette::for_preset(Default::default(), true),
-            remaps: HashMap::new(),
-            poll_task: None,
-            back_requested: false,
-            haptic_feedback: false,
+            stores,
+            seat: None,
+            palette,
+            glyph_scheme: GlyphScheme::Xbox,
+            swap_abxy: false,
+            selected_button: None,
+            remaps: Remaps::new(),
+            live: None,
             layout: InputLayout::Controller,
             no_gyro_layer: false,
             body: PadBody::Standard,
@@ -331,55 +422,100 @@ impl ControllerLabView {
         }
     }
 
-    pub fn with_palette(mut self, palette: ThemePalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
     pub fn set_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
         self.palette = palette;
         cx.notify();
     }
 
-    pub fn set_polling_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.controller.active_polling = active;
-
-        if !active {
-            self.poll_task.take();
-        }
-
+    fn open_seat(&mut self, seat: usize, cx: &mut Context<Self>) {
+        self.seat = Some(seat);
+        self.selected_button = None;
         cx.notify();
     }
 
-    pub fn take_back_request(&mut self) -> bool {
-        let requested = self.back_requested;
-        self.back_requested = false;
-        requested
+    pub fn is_open(&self) -> bool {
+        self.seat.is_some()
     }
 
-    pub fn remaps(&self) -> &HashMap<String, String> {
-        &self.remaps
+    /// Vuelve a la portada. Falso si ya estaba en ella.
+    pub fn close_seat(&mut self, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.seat.take().is_some()
+    }
+
+    /// El dibujo, el mapeo y lo que está pulsado salen del dispositivo de ese asiento.
+    fn follow_seat(&mut self, seat: usize, cx: &App) {
+        let device = self.stores.session.read(cx).device(seat);
+        let (layout, scheme, body) = look(device.map(|device| device.kind));
+        if self.layout != layout {
+            // El control elegido puede no existir en el otro dibujo.
+            self.selected_button = None;
+        }
+        (self.layout, self.glyph_scheme, self.body) = (layout, scheme, body);
+        self.remaps = self
+            .stores
+            .theme_atmosphere
+            .read(cx)
+            .seat_profile(seat)
+            .remaps(layout == InputLayout::KeyboardMouse)
+            .clone();
+        self.live = device
+            .filter(|device| device.connected)
+            .and_then(|device| self.stores.controller.read(cx).live[device.pad?]);
+    }
+
+    fn change_remaps(&self, change: impl FnOnce(&mut Remaps), cx: &mut Context<Self>) {
+        let Some(seat) = self.seat else {
+            return;
+        };
+        let keyboard = self.layout == InputLayout::KeyboardMouse;
+        self.stores.theme_atmosphere.update(cx, |theme, cx| {
+            change(theme.seat_profile_mut(seat).remaps_mut(keyboard));
+            cx.notify();
+        });
+    }
+
+    fn test_rumble(&self, cx: &mut Context<Self>) {
+        let device = self.seat.and_then(|seat| self.stores.session.read(cx).device(seat));
+        self.stores.controller.update(cx, |controller, cx| {
+            if controller.rumble_blocked(device).is_none()
+                && let Some(pad) = device.and_then(|device| device.pad)
+            {
+                let sent = controller.reader.as_ref().is_some_and(|reader| reader.rumble(pad));
+                controller.rumble[pad] = (!sent).then_some(RumbleStatus::Failed);
+            }
+            cx.notify();
+        });
     }
 
     fn select_button(&mut self, button: &str, cx: &mut Context<Self>) {
-        self.controller.selected_button = Some(button.to_owned());
+        self.selected_button = Some(button.to_owned());
         cx.notify();
     }
 
     fn remap_selected(&mut self, action: &str, cx: &mut Context<Self>) {
         let button = self.selected().to_owned();
-        remap_button(&mut self.remaps, button, action);
-        cx.notify();
+        self.change_remaps(|remaps| remap_button(remaps, button, action), cx);
     }
 
     fn reset_selected(&mut self, cx: &mut Context<Self>) {
         let button = self.selected().to_owned();
-        self.remaps.remove(&button);
-        cx.notify();
+        self.change_remaps(
+            |remaps| {
+                remaps.remove(&button);
+            },
+            cx,
+        );
     }
 
     fn selected(&self) -> &str {
-        self.controller.selected_button.as_deref().unwrap_or("A")
+        self.selected_button.as_deref().unwrap_or(
+            if self.layout == InputLayout::KeyboardMouse {
+                "W"
+            } else {
+                "A"
+            },
+        )
     }
 
     fn action(&self, key: &str) -> &str {
@@ -404,6 +540,7 @@ impl ControllerLabView {
         let accent = p.accent_text;
         div()
             .id(SharedString::from(format!("controller-layer-{button}")))
+            .sofa()
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -437,6 +574,7 @@ impl ControllerLabView {
         let border = p.ink_muted;
         div()
             .id(SharedString::from(id))
+            .sofa()
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -454,81 +592,25 @@ impl ControllerLabView {
             .child(label.to_owned())
     }
 
-    fn scheme_button(
-        &self,
-        scheme: GlyphScheme,
-        body: PadBody,
-        label: &str,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let selected = self.controller.glyph_scheme == scheme && self.body == body;
-        Self::pill(format!("glyph-scheme-{label}"), label, selected, p).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.controller.glyph_scheme = scheme.clone();
-                this.body = body;
-                cx.notify();
-            },
-        ))
-    }
-
-    fn layout_button(
-        &self,
-        layout: InputLayout,
-        label: &str,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        Self::pill(
-            format!("input-layout-{label}"),
-            label,
-            self.layout == layout,
-            p,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if this.layout != layout {
-                this.layout = layout;
-                this.select_button(
-                    if layout == InputLayout::KeyboardMouse {
-                        "W"
-                    } else {
-                        "A"
-                    },
-                    cx,
-                );
-            }
-        }))
-    }
-
     fn render_header(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let polling = self.controller.active_polling;
+        let seat = self.seat.unwrap_or(0);
+        let device = self.stores.session.read(cx).device(seat);
+        let (status, alert) = cover::seat_status(device);
         let row = || div().flex().items_center().flex_wrap().gap(px(7.));
         let mut options = row();
-        if self.layout == InputLayout::Controller {
-            for (scheme, body, label) in [
-                (GlyphScheme::Xbox, PadBody::Standard, "Xbox"),
-                (GlyphScheme::PlayStation, PadBody::Standard, "PlayStation"),
-                (GlyphScheme::Nintendo, PadBody::Standard, "Nintendo Pro"),
-                (GlyphScheme::Nintendo, PadBody::Pair, "Joy-Con · Par"),
-                (GlyphScheme::Xbox, PadBody::Handheld, "Portátil"),
-                (GlyphScheme::Generic, PadBody::Standard, "Genérico"),
-            ] {
-                options = options.child(self.scheme_button(scheme, body, label, p, cx));
-            }
-            if self.controller.glyph_scheme == GlyphScheme::Nintendo {
-                options = options.child(
-                    Self::pill(
-                        "controller-lab-swap".into(),
-                        "Intercambiar ABXY",
-                        self.controller.swap_abxy,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.controller.swap_abxy = !this.controller.swap_abxy;
-                        cx.notify();
-                    })),
-                );
-            }
+        if self.glyph_scheme == GlyphScheme::Nintendo {
+            options = options.child(
+                Self::pill(
+                    "controller-lab-swap".into(),
+                    "Intercambiar ABXY",
+                    self.swap_abxy,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.swap_abxy = !this.swap_abxy;
+                    cx.notify();
+                })),
+            );
         }
         let layer = if self.no_gyro_layer {
             "Capa · Sin giroscopio"
@@ -573,46 +655,47 @@ impl ControllerLabView {
                                     false,
                                     p,
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.back_requested = true;
-                                        cx.notify();
-                                    },
-                                )),
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(BackToBoard))),
+                            )
+                            .child(
+                                Self::pill(
+                                    "controller-lab-cover".into(),
+                                    "Todos los mandos",
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_seat(cx);
+                                })),
                             )
                             .child(
                                 div()
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Controller Lab"),
+                                    .child(format!("Controller Lab · P{}", seat + 1)),
                             ),
                     )
                     .child(
                         row()
-                            .child(self.layout_button(InputLayout::Controller, "Mando", p, cx))
-                            .child(self.layout_button(
-                                InputLayout::KeyboardMouse,
-                                "Teclado + ratón",
-                                p,
-                                cx,
-                            ))
-                            .child(self.layout_button(InputLayout::Mobile, "Móvil", p, cx))
-                            .child(self.layout_button(InputLayout::Generic, "Genérico", p, cx)),
-                    )
-                    .child(
-                        Self::pill(
-                            "controller-lab-polling".into(),
-                            if polling {
-                                "Detener sondeo · 60 Hz"
-                            } else {
-                                "Activar sondeo · 60 Hz"
-                            },
-                            polling,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_polling_active(!this.controller.active_polling, cx)
-                        })),
+                            .gap(px(10.))
+                            .when_some(device, |el, device| {
+                                el.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(device.kind.label()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(match device {
+                                        None => p.ink_muted,
+                                        Some(_) if alert => p.warn,
+                                        Some(_) => p.ok,
+                                    }))
+                                    .child(status),
+                            )
+                            .child(self.device_buttons(seat, p, cx)),
                     ),
             )
             .child(row().justify_center().child(options).child(layer_toggle))
@@ -674,11 +757,12 @@ impl ControllerLabView {
         let hover = p.surface_2;
         div()
             .id(SharedString::from(format!("layout-key-{button}")))
+            .sofa()
             .h(px(27.))
             .rounded(px(5.))
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(hover)))
-            .child(self.key_cap(label, action, self.selected() == button, right, p))
+            .child(self.key_cap(label, action, self.selected() == button || self.pressed(button), right, p))
             .on_click(cx.listener(move |this, _, _, cx| this.select_button(&name, cx)))
     }
 
@@ -717,13 +801,75 @@ impl ControllerLabView {
             .h(px(if compact { 24. } else { 34. }))
     }
 
+    fn live_control(&self, button: &str) -> Option<Live> {
+        live_control(self.live.as_ref()?, button)
+    }
+
+    fn pressed(&self, button: &str) -> bool {
+        self.live_control(button).is_some_and(Live::active)
+    }
+
+    /// Lo que el mando mueve encima del dibujo fijo.
+    fn live_mark(&self, id: &str, width: f32, round: bool, p: &ThemePalette) -> Option<Div> {
+        let accent = color_alpha(p.accent, 170);
+        match self.live_control(id)? {
+            Live::Button(false) => None,
+            Live::Button(true) => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(4.))
+                    .when(round, |el| el.rounded_full())
+                    .bg(accent),
+            ),
+            Live::Trigger(depth) => (depth > 0.).then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .h(relative(depth))
+                    .rounded(px(4.))
+                    .bg(accent)
+            }),
+            Live::Stick(x, y, down) => {
+                // Un disco tapa la palanca dibujada y otro es la que se mueve.
+                let disc = |size: f32, dx: f32, dy: f32| {
+                    div()
+                        .absolute()
+                        .left(px((width - size) / 2. + dx))
+                        .top(px((width - size) / 2. + dy))
+                        .size(px(size))
+                        .rounded_full()
+                };
+                let (cap, reach) = (width * 0.7, width * 0.2);
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(disc(width * 0.9, 0., 0.).bg(rgb(0x0d141d)))
+                        .child(
+                            disc(cap, x * reach, y * reach)
+                                .border_2()
+                                .border_color(rgb(if x != 0. || y != 0. || down {
+                                    p.accent_text
+                                } else {
+                                    0x738398
+                                }))
+                                .bg(rgb(if down { p.accent } else { 0x16202c })),
+                        ),
+                )
+            }
+        }
+    }
+
     fn labels(&self) -> Vec<String> {
         let scheme = match self.layout {
-            InputLayout::Controller => self.controller.glyph_scheme.clone(),
+            InputLayout::Controller => self.glyph_scheme.clone(),
             InputLayout::Generic => GlyphScheme::Generic,
             _ => GlyphScheme::Xbox,
         };
-        face_button_labels(scheme, self.controller.swap_abxy)
+        face_button_labels(scheme, self.swap_abxy)
     }
 
     fn diagram(
@@ -764,7 +910,7 @@ impl ControllerLabView {
                         PadBody::Pair => (120., 55.),
                         PadBody::Handheld => (49., 80.),
                         PadBody::Standard
-                            if self.controller.glyph_scheme == GlyphScheme::Generic =>
+                            if self.glyph_scheme == GlyphScheme::Generic =>
                         {
                             (98., 68.)
                         }
@@ -788,7 +934,7 @@ impl ControllerLabView {
                             }
                         }
                         PadBody::Standard
-                            if self.controller.glyph_scheme == GlyphScheme::PlayStation =>
+                            if self.glyph_scheme == GlyphScheme::PlayStation =>
                         {
                             if right { "L443 72" } else { "L57 72" }
                         }
@@ -824,22 +970,21 @@ impl ControllerLabView {
         stage = stage.child(div().absolute().inset_0().child(vector(w, h, svg)));
         for (id, x, y, width, height) in art.hits {
             let (left, top) = ((250. + x - width * 0.5) * k, (y - height * 0.5) * k);
-            stage = stage.child(
-                if width == height
-                    && !id.starts_with("DPad")
-                    && self.layout != InputLayout::KeyboardMouse
-                {
-                    self.circle_control(id, left, top, width * k, p, cx)
-                } else {
-                    self.control_button(id, left, top, width * k, height * k, p, cx)
-                },
-            );
+            let round = width == height
+                && !id.starts_with("DPad")
+                && self.layout != InputLayout::KeyboardMouse;
+            let control = if round {
+                self.circle_control(id, left, top, width * k, p, cx)
+            } else {
+                self.control_button(id, left, top, width * k, height * k, p, cx)
+            };
+            stage = stage.child(control.children(self.live_mark(id, width * k, round, p)));
         }
         div().flex_shrink_0().child(stage)
     }
 
     fn render_controller(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let scheme = &self.controller.glyph_scheme;
+        let scheme = &self.glyph_scheme;
         let geo = geometry(self.body, scheme);
         let mut art = Diagram::new(geo.shell);
         art.stick("LS", geo.left, geo.size);
@@ -1084,7 +1229,7 @@ impl ControllerLabView {
                 let gyro = !self.no_gyro_layer
                     && (layout == InputLayout::Mobile
                         || matches!(
-                            self.controller.glyph_scheme,
+                            self.glyph_scheme,
                             GlyphScheme::Nintendo | GlyphScheme::PlayStation
                         )
                         || self.body == PadBody::Handheld);
@@ -1140,6 +1285,7 @@ impl ControllerLabView {
             actions = actions.child(
                 div()
                     .id(SharedString::from(format!("remap-action-{action}")))
+                    .sofa()
                     .h(px(30.))
                     .px(px(9.))
                     .flex()
@@ -1173,11 +1319,10 @@ impl ControllerLabView {
                 .unwrap_or(selected)
                 .to_owned()
         };
-        let feedback = if self.haptic_feedback {
-            "Pulso enviado o simulado si no hay mando XInput."
-        } else {
-            "Comprueba la conexión del mando."
-        };
+        let device = self.seat.and_then(|seat| self.stores.session.read(cx).device(seat));
+        let controller = self.stores.controller.read(cx);
+        let can_rumble = controller.rumble_blocked(device).is_none();
+        let feedback = controller.rumble_text(device);
         let label = |s: &'static str| {
             div()
                 .font_weight(FontWeight::BOLD)
@@ -1233,14 +1378,12 @@ impl ControllerLabView {
                 Self::pill(
                     "controller-test-haptics".into(),
                     "Probar vibración",
-                    true,
+                    can_rumble,
                     p,
                 )
                 .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.haptic_feedback = true;
-                    cx.notify();
-                })),
+                .when(!can_rumble, |el| el.opacity(0.6))
+                .on_click(cx.listener(|this, _, _, cx| this.test_rumble(cx))),
             )
             .child(
                 div()
@@ -1255,6 +1398,9 @@ impl ControllerLabView {
 impl Render for ControllerLabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        if let Some(seat) = self.seat {
+            self.follow_seat(seat, cx);
+        }
         let measured = self.available_width.clone();
         let width = measured
             .get()
@@ -1272,7 +1418,7 @@ impl Render for ControllerLabView {
                     }
                 }
             })
-            .child(div().id("controller-lab-scroll").size_full().overflow_y_scroll()
+            .child(if self.seat.is_none() { self.render_cover(&p,cx) } else { div().id("controller-lab-scroll").size_full().overflow_y_scroll()
                 .child(self.render_header(&p,cx))
                 .child(div().flex().p(px(18.)).gap(px(18.)).items_center()
                     .when(stacked,|e|e.flex_col().items_stretch())
@@ -1280,14 +1426,7 @@ impl Render for ControllerLabView {
                     .child(self.render_inspector(&p,cx).when(stacked,|e|e.w_full())))
                 .child(div().px(px(18.)).py(px(9.)).border_t_2().border_color(rgb(p.border))
                     .text_size(px(12.)).text_color(rgb(p.ink_muted))
-                    .child("Selecciona un control en el diagrama o en la lista para cambiar su asignación.")))
-    }
-}
-
-impl Drop for ControllerLabView {
-    fn drop(&mut self) {
-        self.controller.active_polling = false;
-        self.poll_task.take();
+                    .child("Selecciona un control en el diagrama o en la lista para cambiar su asignación.")) })
     }
 }
 
@@ -1324,6 +1463,56 @@ mod tests {
             );
             assert!(resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).is_ok());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_drawing_follows_the_detected_device() {
+        let pad = InputLayout::Controller;
+        let standard = PadBody::Standard;
+        for (kind, expected) in [
+            (None, (pad, GlyphScheme::Xbox, standard)),
+            (Some(DeviceKind::Xbox), (pad, GlyphScheme::Xbox, standard)),
+            (Some(DeviceKind::PlayStation), (pad, GlyphScheme::PlayStation, standard)),
+            (Some(DeviceKind::Nintendo), (pad, GlyphScheme::Nintendo, standard)),
+            (Some(DeviceKind::JoyConPair), (pad, GlyphScheme::Nintendo, PadBody::Pair)),
+            (Some(DeviceKind::Handheld), (pad, GlyphScheme::Xbox, PadBody::Handheld)),
+            (
+                Some(DeviceKind::KeyboardMouse),
+                (InputLayout::KeyboardMouse, GlyphScheme::Xbox, standard),
+            ),
+            (Some(DeviceKind::Phone), (InputLayout::Mobile, GlyphScheme::Xbox, standard)),
+            (Some(DeviceKind::Generic), (InputLayout::Generic, GlyphScheme::Generic, standard)),
+        ] {
+            assert_eq!(look(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_control_of_the_pad_moves_on_its_own() {
+        let controls = [
+            "A", "B", "X", "Y", "LB", "RB", "View", "Menu", "DPad Up", "DPad Down", "DPad Left",
+            "DPad Right", "LT", "RT", "LS", "RS",
+        ];
+        let rest = NormalizedPadState::default();
+        for id in controls {
+            assert!(!live_control(&rest, id).unwrap().active(), "{id}");
+        }
+        assert_eq!(live_control(&rest, "W"), None);
+        let bits = [
+            0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0001, 0x0002, 0x0004,
+            0x0008,
+        ];
+        for (bit, id) in bits.into_iter().zip(controls) {
+            let pad = NormalizedPadState::from_xinput(bit, (0, 0), (0, 0), (0, 0));
+            for other in controls {
+                assert_eq!(live_control(&pad, other).unwrap().active(), other == id, "{id} {other}");
+            }
+        }
+        // En pantalla la palanca hacia arriba sube, y la deriva no la mueve.
+        let pad = NormalizedPadState::from_xinput(0, (255, 0), (0, i16::MAX), (900, -700));
+        assert_eq!(live_control(&pad, "LT"), Some(Live::Trigger(1.)));
+        assert_eq!(live_control(&pad, "LS"), Some(Live::Stick(0., -1., false)));
+        assert_eq!(live_control(&pad, "RS"), Some(Live::Stick(0., 0., false)));
     }
 
     #[::core::prelude::v1::test]

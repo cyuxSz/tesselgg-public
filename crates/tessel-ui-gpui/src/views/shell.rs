@@ -1,3 +1,5 @@
+mod pads;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -10,9 +12,9 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use super::theme::{ease, ease_out, mix, shape, Transition};
 use crate::bridge::BackendCommand;
 use crate::state::{
-    AppStores, AtmospherePreset, CardWidth, CollectionStyle, DockState, DockStyle, NavSection,
+    AppStores, AtmospherePreset, CardWidth, CollectionStyle, ControllerStore, DockState, DockStyle, NavSection,
 };
-use crate::views::controller_lab::ControllerLabView;
+use crate::views::controller_lab::{BackToBoard, ControllerLabView};
 use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
@@ -23,6 +25,7 @@ use crate::views::sections::{bezier, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, SessionDockView,
 };
+use crate::views::sofa::{self, SofaTarget};
 use crate::views::teso::{asiento, TesoView};
 use crate::views::theme::ThemePalette;
 use crate::StartupView;
@@ -315,7 +318,6 @@ impl MainWindow {
         let settings_popover = SettingsPopoverLayer::default();
         settings_popover.show_atmospheres(startup == StartupView::AjustesAmbientes);
 
-        let controller = stores.controller.read(cx).clone();
         let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
 
         let theme = stores.theme_atmosphere.read(cx);
@@ -326,7 +328,16 @@ impl MainWindow {
         super::artwork::set_static_mode_hint(static_mode);
         super::artwork::set_dark_mode_hint(dark_mode);
         let palette = ThemePalette::for_preset(atmosphere.clone(), dark_mode);
-        let controller_lab = cx.new(|_| ControllerLabView::new(controller).with_palette(palette));
+        let controller_lab = cx.new(|cx| ControllerLabView::new(stores.clone(), palette, cx));
+        cx.subscribe(&controller_lab, |this, _, _: &BackToBoard, cx| {
+            this.section = NavSection::Bibliotecas;
+            this.stores.session.update(cx, |session, cx| {
+                session.show_dock();
+                cx.notify();
+            });
+            cx.notify();
+        })
+        .detach();
 
         if demo && startup == StartupView::BibliotecaCargando {
             for sample in super::u7_data::recent_games().into_iter().take(3) {
@@ -487,6 +498,15 @@ impl MainWindow {
         }
     }
 
+    /// Olvida lo buscado y cierra la barra.
+    fn leave_search(&mut self, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.sync_search_query(cx);
+        }
+        self.collapse_search(cx);
+    }
+
     fn section_button(
         &self,
         label: &'static str,
@@ -498,6 +518,7 @@ impl MainWindow {
 
         let element = div()
             .id(SharedString::from(format!("navrail-{label}")))
+            .sofa()
             .w(px(48.0))
             .h(px(48.0))
             .flex()
@@ -515,10 +536,10 @@ impl MainWindow {
                     this.sections
                         .update(cx, |view, cx| view.set_section(page, cx));
                 }
-                let polling_active = section == NavSection::Mandos;
-                this.controller_lab.update(cx, |controller, cx| {
-                    controller.set_polling_active(polling_active, cx);
-                });
+                if section == NavSection::Mandos {
+                    // El icono siempre lleva a la portada.
+                    this.controller_lab.update(cx, |lab, cx| lab.close_seat(cx));
+                }
                 cx.notify();
             }))
             .child(Self::section_icon(
@@ -612,6 +633,7 @@ impl MainWindow {
             .child(
                 div()
                     .id("navrail-settings")
+                    .sofa()
                     .w(px(52.0))
                     .h(px(42.0))
                     .flex()
@@ -665,7 +687,10 @@ impl MainWindow {
         let vw = f32::from(window.viewport_size().width);
         let bar_w = vw - 64. - WINDOW_CONTROLS_WIDTH;
         let compact = bar_w < 580.;
-        let hints = sofa_mode && bar_w > 960.;
+        // Sin mandos no hay botones que explicar.
+        let hints =
+            sofa_mode && bar_w > 960. && self.stores.session.read(cx).connected_pads() > 0;
+        let can_go_back = self.can_go_back(cx);
         let (pill, pill_w) = match self.board_pill(bar_w, cx) {
             Some((pill, width)) => (Some(pill), width),
             None => (None, 0.),
@@ -869,6 +894,7 @@ impl MainWindow {
                     .child(
                         div()
                             .id("sofa-toggle")
+                            .sofa()
                             .size(px(sofa_size))
                             .rounded(px(shape::CONTROL))
                             .flex()
@@ -926,7 +952,10 @@ impl MainWindow {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.muted_color())
                         .child(key("A", 0x39c87c, "Elegir"))
-                        .child(key("B", 0xff7c97, "Volver")),
+                        .child(
+                            key("B", 0xff7c97, "Volver")
+                                .when(!can_go_back, |el| el.opacity(0.35)),
+                        ),
                 )
             })
             // Solo el hueco libre arrastra la ventana, para no robar clics a los botones.
@@ -992,6 +1021,7 @@ impl MainWindow {
             + if with_title { 98. } else { 0. };
         let pill = div()
             .id("topbar-board")
+            .sofa()
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -1047,6 +1077,7 @@ impl MainWindow {
 
         let element=div()
             .id(SharedString::from(format!("topbar-button-{label}")))
+            .sofa()
             .h(px(32.0))
             .px(px(12.0))
             .flex()
@@ -1358,6 +1389,7 @@ impl Render for MainWindow {
             self.first_frame_scheduled = true;
             // Sin foco inicial no llegan Ctrl+K ni el texto de la búsqueda.
             self.focus_handle.focus(window, cx);
+            self.start_pads(window, cx);
             let revealed = Arc::clone(&self.window_revealed);
             let fallback_revealed = Arc::clone(&self.window_revealed);
             let fallback_hwnd = crate::window_hwnd(window);
@@ -1394,6 +1426,7 @@ impl Render for MainWindow {
         }
 
         let theme = self.stores.theme_atmosphere.read(cx).clone();
+        sofa::begin_frame(theme.couch_mode, cx);
         let immediate = theme.reduce_motion || cx.reduce_motion();
         let still_background = theme.still_background(cx.reduce_motion());
         let intensity =
@@ -1438,6 +1471,15 @@ impl Render for MainWindow {
             .font_family(crate::fonts::family())
             .text_color(self.palette.ink_color())
             .track_focus(&self.focus_handle)
+            .child(sofa::only_from_here())
+            // Quien usa el ratón o el teclado aquí ya volvió del juego.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                sofa::rest();
+                this.controller(cx, ControllerStore::back_from_game);
+            }))
+            .capture_key_down(cx.listener(|this, _, _, cx| {
+                this.controller(cx, ControllerStore::back_from_game);
+            }))
             .on_drag_move::<DraggedGame>(cx.listener(|this, _, _, cx| {
                 if !this.dragging_card {
                     this.dragging_card = true;
@@ -1470,11 +1512,7 @@ impl Render for MainWindow {
                     return;
                 }
                 if ks.key == "escape" {
-                    if !this.query.is_empty() {
-                        this.query.clear();
-                        this.sync_search_query(cx);
-                    }
-                    this.collapse_search(cx);
+                    this.leave_search(cx);
                     cx.stop_propagation();
                 } else if ks.key == "backspace" {
                     if this.query.pop().is_some() {
@@ -1582,6 +1620,7 @@ impl Render for MainWindow {
                         .child(
                             div()
                                 .id("app-notice-close")
+                                .sofa()
                                 .cursor_pointer()
                                 .font_weight(FontWeight::BOLD)
                                 .child("Entendido")
@@ -1608,6 +1647,7 @@ impl Render for MainWindow {
             // Al final: se puede cerrar la ventana aunque haya un panel abierto.
             .child(self.render_window_controls(window))
             .children(retro_lines)
+            .child(sofa::ring(self.palette.warn))
     }
 }
 

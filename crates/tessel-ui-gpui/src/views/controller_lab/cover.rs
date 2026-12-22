@@ -1,0 +1,234 @@
+//! Portada de Mandos: una tarjeta por jugador. La tarjeta abre su Controller Lab; los botones de
+//! dispositivo, no.
+
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use super::ControllerLabView;
+use crate::{
+    state::{DeviceKind, LINK_HINT, PADS_UNAVAILABLE, RECONNECT_HINT, SeatDevice},
+    views::{
+        artwork::line_icon,
+        color_alpha,
+        modes_modal::PLAYER_COLORS,
+        session_dock::{ICON_KEYBOARD, ICON_PAD},
+        sofa::SofaTarget,
+        teso::asiento,
+        theme::{ThemePalette, shape},
+    },
+};
+
+const CARD_WIDTH: f32 = 236.;
+
+/// Texto de estado de un asiento y si necesita atención.
+pub(super) fn seat_status(device: Option<SeatDevice>) -> (&'static str, bool) {
+    match device {
+        None => (LINK_HINT, false),
+        Some(device) if !device.connected => (RECONNECT_HINT, true),
+        Some(_) => ("Listo", false),
+    }
+}
+
+impl ControllerLabView {
+    fn small_button(id: impl Into<ElementId>, label: String, p: &ThemePalette) -> Stateful<Div> {
+        let hover = p.ink_muted;
+        div()
+            .id(id)
+            .sofa()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(shape::CHIP))
+            .border_2()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(hover)))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .child(label)
+    }
+
+    /// Elegir o soltar el dispositivo de un asiento. Nunca abre el Controller Lab.
+    pub(super) fn device_buttons(
+        &self,
+        seat: usize,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let session = self.stores.session.read(cx);
+        let device = session.device(seat);
+        let loose = session.loose_pads();
+        let row = div().flex().flex_wrap().justify_center().gap(px(6.));
+        if device.is_some() {
+            return row.child(
+                Self::small_button(("seat-unlink", seat), "Desvincular".to_owned(), p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stores.unlink_seat(seat, cx);
+                    }),
+                ),
+            );
+        }
+        row.child(
+            Self::small_button(
+                ("seat-keyboard", seat),
+                "Usar teclado y ratón".to_owned(),
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.stores.choose_keyboard(seat, cx);
+            })),
+        )
+        .children(loose.into_iter().map(|pad| {
+            let id = SharedString::from(format!("seat-{seat}-pad-{pad}"));
+            Self::small_button(id, format!("Usar mando {}", pad + 1), p).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stores.session.update(cx, |session, cx| {
+                        session.link_pad_to(seat, pad);
+                        cx.notify();
+                    });
+                },
+            ))
+        }))
+    }
+
+    fn seat_card(&self, seat: usize, p: &ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let device = self.stores.session.read(cx).device(seat);
+        let theme = self.stores.theme_atmosphere.read(cx);
+        let (teso, profile) = (theme.teso.clone(), theme.seat_profile(seat));
+        let (status, alert) = seat_status(device);
+        let free = device.is_none();
+        let color = PLAYER_COLORS[seat];
+        let hover = if free { p.ink_muted } else { color };
+        let line = |text: String, color: u32| {
+            div()
+                .text_center()
+                .text_size(px(12.5))
+                .line_height(px(17.))
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let avatar = asiento(seat, 96., &teso, device.map(|d| d.kind.mando()));
+        div()
+            .id(("pad-card", seat))
+            .sofa()
+            .role(Role::Button)
+            .aria_label(format!("P{}, {status}", seat + 1))
+            .w(px(CARD_WIDTH))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .p(px(16.))
+            .rounded(px(shape::CARD))
+            .border_2()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(hover)))
+            .when(free, |el| {
+                el.border_dashed()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.surface_2))
+                    .text_color(rgb(p.ink_muted))
+            })
+            .when(!free, |el| {
+                el.border_color(color_alpha(color, 150)).bg(rgb(p.surface))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.open_seat(seat, cx)))
+            .child(avatar.when(free || alert, |el| el.opacity(0.45)))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("P{}", seat + 1)),
+            )
+            .when_some(device, |el, device| {
+                let icon = if device.kind == DeviceKind::KeyboardMouse {
+                    ICON_KEYBOARD
+                } else {
+                    ICON_PAD
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(line_icon(icon, p.ink_muted, 18))
+                        .child(device.kind.label()),
+                )
+            })
+            .child(line(
+                status.to_owned(),
+                if free {
+                    p.ink_muted
+                } else if alert {
+                    p.warn
+                } else {
+                    p.ok
+                },
+            ))
+            .child(line(profile.label(), p.ink_muted))
+            .child(self.device_buttons(seat, p, cx).mt_auto().pt(px(4.)))
+    }
+
+    pub(super) fn render_cover(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let seats = self.stores.session.read(cx).shown_seats();
+        let available = tessel_win32_ffi::xinput::AVAILABLE;
+        div()
+            .id("controller-cover-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p(px(22.))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(30.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Mandos"),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .mb(px(18.))
+                    .text_color(rgb(p.ink_muted))
+                    .child(if available {
+                        "Pulsa cualquier botón de un mando para sentarlo. \
+                         Abre una tarjeta para probarlo y cambiar su mapeo."
+                    } else {
+                        PADS_UNAVAILABLE
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_stretch()
+                    .gap(px(14.))
+                    .children((0..seats).map(|seat| self.seat_card(seat, p, cx))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn every_seat_says_what_it_needs() {
+        let device = |connected| {
+            Some(SeatDevice {
+                kind: DeviceKind::Xbox,
+                pad: Some(0),
+                connected,
+            })
+        };
+        assert_eq!(seat_status(None), ("Toca para vincular el dispositivo", false));
+        assert_eq!(seat_status(device(false)), ("Reconecta el mando", true));
+        assert_eq!(seat_status(device(true)), ("Listo", false));
+    }
+}
