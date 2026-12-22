@@ -7,7 +7,7 @@ use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek};
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -173,9 +173,10 @@ pub fn import_tesselprofile_confirmed(profiles_dir: &Path, bundle: &Path, store:
 }
 
 fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: Option<ImportChoice>, shown: Option<&ProfileConflict>) -> Result<PlayerProfile> {
-    let mut file = open_bundle(bundle)?;
-    let bundle_sha256 = file_sha256(&mut file)?;
-    let mut archive = ZipArchive::new(file.try_clone()?)?;
+    // Se lee una sola vez: lo que se comprueba es exactamente lo que se importa.
+    let bytes = read_bundle(bundle)?;
+    let bundle_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut raw = String::new();
     {
         let profile_entry = archive.by_name("profile.toml").context("Falta profile.toml")?;
@@ -225,28 +226,20 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
     next_store.save(stage.next())?;
-    // Fuera de Windows otro programa pudo escribir en el paquete mientras se leía.
-    ensure!(file_sha256(&mut file)? == bundle_sha256, "El paquete cambió mientras se leía. No se importó nada.");
     stage.commit()?;
     *store = next_store;
     Ok(profile)
 }
 
-/// En Windows nadie más puede escribir ni borrar el paquete mientras está abierto.
-fn open_bundle(path: &Path) -> std::io::Result<File> {
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1); // FILE_SHARE_READ
-    options.open(path)
-}
+/// Lo máximo que puede ocupar un paquete válido, con margen para sus cabeceras.
+const MAX_BUNDLE_BYTES: u64 = ZipExtractPolicy::PROFILE_STRICT.max_total_bytes + 1024 * 1024;
 
-fn file_sha256(file: &mut File) -> std::io::Result<[u8; 32]> {
-    file.rewind()?;
-    let mut hash = Sha256::new();
-    std::io::copy(file, &mut hash)?;
-    file.rewind()?;
-    Ok(hash.finalize().into())
+fn read_bundle(path: &Path) -> Result<Vec<u8>> {
+    ensure!(fs::metadata(path)?.is_file(), "El paquete no es un archivo");
+    let mut bytes = Vec::new();
+    File::open(path)?.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_BUNDLE_BYTES, "El paquete es demasiado grande para ser un perfil");
+    Ok(bytes)
 }
 
 /// Respaldos previos a importaciones o restauraciones, del más reciente al más antiguo.

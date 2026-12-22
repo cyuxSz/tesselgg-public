@@ -241,3 +241,16 @@ fn un_indice_danado_se_aparta_y_las_partidas_siguen_accesibles() -> Result<()> {
     assert_eq!(again.value.profiles, loaded.value.profiles);
     Ok(())
 }
+
+#[test]
+fn un_paquete_enorme_o_que_no_es_archivo_se_rechaza_sin_leerlo_entero() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (dir, big) = (tmp.path().join("destino"), tmp.path().join("grande.tesselprofile"));
+    fs::File::create(&big)?.set_len(8 << 30)?;
+    for bundle in [big.as_path(), tmp.path()] {
+        let mut store = ProfileStore::default();
+        assert!(import_tesselprofile_safe(&dir, bundle, &mut store, None).is_err());
+        assert!(!dir.exists());
+    }
+    Ok(())
+}
