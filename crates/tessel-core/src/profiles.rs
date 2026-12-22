@@ -28,16 +28,22 @@ pub struct ProfileStore { #[serde(default)] pub profiles: Vec<PlayerProfile> }
 impl ProfileStore {
     /// The desktop must finish a prior interrupted import before exposing the store.
     pub fn load_after_import_recovery(dir: &Path) -> Result<Self> {
+        Ok(Self::load_with_recovered_saves(dir)?.0)
+    }
+    /// Also returns where recovery kept a save that the game wrote during the interrupted
+    /// import: the desktop must tell the user, because the profile goes back to the older one.
+    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Option<PathBuf>)> {
         // Reading an installation with no import state must not create a lock or a directory.
-        let _guard = if import_tx::has_state(dir)? {
-            Some(import_tx::lock_and_recover(&dir.canonicalize()?)?)
-        } else { None };
+        let (_guard, kept) = if import_tx::has_state(dir)? {
+            let (guard, kept) = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+            (Some(guard), kept)
+        } else { (None, None) };
         let saved = match fs::read_to_string(dir.join("profiles.toml")) {
             Ok(raw) => toml::from_str(&raw).context("El índice de perfiles no se puede interpretar")?,
             Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).context("No se puede leer el índice de perfiles"),
         };
-        Ok(saved.with_initial_profiles())
+        Ok((saved.with_initial_profiles(), kept))
     }
     pub fn load(dir: &Path) -> Self {
         fs::read_to_string(dir.join("profiles.toml")).ok()
