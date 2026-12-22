@@ -2,7 +2,9 @@
 pub mod audio_mixer;
 pub mod cpu_sets;
 pub mod dpi_geometry;
+pub mod exe_icon;
 pub mod hotkeys;
 pub mod job_guard;
+pub mod registry;
 pub mod selected_file;
 pub mod window_ops;

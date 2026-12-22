@@ -25,6 +25,8 @@ pub struct DraggedGame {
     pub source: GameSource,
     pub source_label: String,
     pub cover_path: Option<PathBuf>,
+    /// Juego de muestra: su dibujo no lleva título.
+    pub sample: bool,
 }
 
 pub struct DraggedCardPreview {
@@ -71,6 +73,7 @@ impl Render for DraggedCardPreview {
             crate::views::artwork::CoverSpec {
                 game_id: &self.dragged.canonical_id,
                 reference,
+                title: (!self.dragged.sample).then_some(&self.dragged.title),
                 thumbnail_path: self.dragged.cover_path.as_deref(),
                 installed: true,
                 radius: 0.0,
@@ -99,7 +102,7 @@ impl Render for DraggedCardPreview {
                     .absolute()
                     .top(px(6.0))
                     .left(px(6.0))
-                    .child(crate::views::artwork::store_badge(&self.dragged.source_label)),
+                    .child(crate::views::store_logo::store_badge(&self.dragged.source_label)),
             )
             .child(
                 div()
@@ -583,6 +586,8 @@ impl LibraryView {
                     .font_weight(FontWeight::BOLD)
                     .child(count.to_string()),
             );
+        // Con el logo real, el sobre no repite la sigla ni el nombre de la tienda.
+        let logo_only = super::store_logo::has_logo(code);
         let body = div()
             .absolute()
             .inset(px(press * width * 0.015))
@@ -632,24 +637,27 @@ impl LibraryView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(
-                        div()
-                            .border_2()
-                            .rounded(px(5.))
-                            .border_color(color_alpha(accent, 150))
-                            .px(px(6.))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(tint))
-                            .child(code),
-                    )
-                    .child(
-                        div()
-                            .w(px(2.))
-                            .h(px(height * 0.5 - 86.))
-                            .bg(color_alpha(accent, 68)),
-                    )
-                    .child(super::artwork::render_store_icon(code, tint)),
+                    .when(logo_only, |el| el.child(div().h(px(height * 0.5 - 64.))))
+                    .when(!logo_only, |el| {
+                        el.child(
+                            div()
+                                .border_2()
+                                .rounded(px(5.))
+                                .border_color(color_alpha(accent, 150))
+                                .px(px(6.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(tint))
+                                .child(code),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(px(height * 0.5 - 86.))
+                                .bg(color_alpha(accent, 68)),
+                        )
+                    })
+                    .child(super::store_logo::store_logo(code, name, tint, 66)),
             )
             .child(
                 div()
@@ -660,13 +668,15 @@ impl LibraryView {
                     .flex_col()
                     .items_center()
                     .gap(px(3.))
-                    .child(
-                        div()
-                            .text_color(rgb(p.ink))
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(name),
-                    )
+                    .when(!logo_only, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(p.ink))
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(name),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(rgb(p.ink_muted))
@@ -1579,6 +1589,7 @@ impl LibraryView {
                 super::artwork::CoverSpec {
                     game_id: &entry.id,
                     reference: entry.reference,
+                    title: None,
                     thumbnail_path: cover_path,
                     installed: entry.installed,
                     radius: 5.0,

@@ -1247,6 +1247,7 @@ impl ModesModalView {
         let spec = super::artwork::CoverSpec {
             game_id: &game.id,
             reference: u7_data::art_for(&game.id),
+            title: (!game.sample).then_some(&game.title),
             thumbnail_path: None,
             installed: game.installed,
             radius: r as f32,
