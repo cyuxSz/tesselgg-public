@@ -304,6 +304,8 @@ impl LauncherApp {
         // los perfiles en memoria siguen siendo válidos.
         let reopened = ProfileStore::load_after_import_recovery(&self.profiles_dir)
             .and_then(|_| open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref()));
+        self.pending_legacy_choice = reopened.is_err()
+            && needs_legacy_choice(&self.profiles_dir, self.legacy_profiles_dir.as_deref());
         match reopened {
             Ok((store, status)) => {
                 self.store = store;
@@ -333,8 +335,6 @@ impl LauncherApp {
             self.legacy_profiles_dir = None;
         }
         self.recover_profiles_for_import();
-        self.pending_legacy_choice =
-            needs_legacy_choice(&self.profiles_dir, self.legacy_profiles_dir.as_deref());
     }
 
     fn select_profile(&mut self, id: Option<&str>) {
@@ -817,7 +817,8 @@ mod tests {
         {
             // Mientras no se elige, no se crean perfiles que impidan la copia.
             assert!(!app.recover_profiles_for_import());
-            assert!(app.pending_legacy_choice && !new.exists());
+            assert!(app.pending_legacy_choice, "{}", app.profile_status);
+            assert!(!new.join("profiles.toml").exists());
             app.resolve_legacy_choice(true);
             assert!(!app.pending_legacy_choice);
         }
