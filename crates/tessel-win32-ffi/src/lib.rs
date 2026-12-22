@@ -8,3 +8,4 @@ pub mod job_guard;
 pub mod registry;
 pub mod selected_file;
 pub mod window_ops;
+pub mod xinput;

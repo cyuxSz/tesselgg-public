@@ -1,8 +1,12 @@
+mod mandos;
+
 use std::path::PathBuf;
 
 use gpui_kit::{App, Entity};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
+
+pub use mandos::*;
 
 use crate::teso::Teso;
 use crate::views::{
@@ -305,7 +309,8 @@ impl CatalogStore {
 pub struct SeatSlot {
     pub slot: u8,
     pub label: String,
-    pub occupied: bool,
+    /// `None`: asiento libre.
+    pub device: Option<SeatDevice>,
 }
 
 impl SeatSlot {
@@ -313,7 +318,7 @@ impl SeatSlot {
         Self {
             slot,
             label: format!("P{slot}"),
-            occupied: false,
+            device: None,
         }
     }
 }
@@ -372,6 +377,8 @@ pub struct SessionStore {
     pub player_count: u8,
     pub is_host: bool,
     pub seats: Vec<SeatSlot>,
+    /// Mandos conectados, por hueco.
+    pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     pub lan_enabled: bool,
     pub last_launch: Option<LaunchStatus>,
     /// Aviso general de la app, por ejemplo un archivo de ajustes dañado.
@@ -386,6 +393,7 @@ impl Default for SessionStore {
             player_count: 1,
             is_host: true,
             seats: (1..=8).map(SeatSlot::new).collect(),
+            pads: Default::default(),
             lan_enabled: false,
             last_launch: None,
             notice: None,
@@ -419,10 +427,6 @@ impl SessionStore {
         } else {
             1
         }
-    }
-
-    pub fn connected_pads(&self) -> usize {
-        self.seats.iter().filter(|seat| seat.occupied).count()
     }
 
     pub fn set_launch(&mut self, game_id: &str, state: LaunchState, message: String, retry: bool) {
@@ -488,27 +492,6 @@ pub enum GlyphScheme {
     PlayStation,
     Nintendo,
     Generic,
-}
-
-#[derive(Clone, Debug)]
-pub struct ControllerStore {
-    pub active_polling: bool,
-    pub glyph_scheme: GlyphScheme,
-    pub swap_abxy: bool,
-    pub pressed_buttons: Vec<String>,
-    pub selected_button: Option<String>,
-}
-
-impl Default for ControllerStore {
-    fn default() -> Self {
-        Self {
-            active_polling: false,
-            glyph_scheme: GlyphScheme::Xbox,
-            swap_abxy: false,
-            pressed_buttons: Vec::new(),
-            selected_button: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +620,9 @@ pub struct ThemeAtmosphereStore {
     /// La mascota del usuario; se guarda como su código para compartir.
     #[serde(deserialize_with = "known_or_default")]
     pub teso: Teso,
+    /// Mapeo de cada jugador, por asiento.
+    #[serde(deserialize_with = "saved_profiles")]
+    pub seat_profiles: Vec<SeatProfile>,
 }
 
 impl Default for ThemeAtmosphereStore {
@@ -655,11 +641,23 @@ impl Default for ThemeAtmosphereStore {
             reduce_motion: false,
             fetch_store_covers: true,
             teso: Teso::default(),
+            seat_profiles: Vec::new(),
         }
     }
 }
 
 impl ThemeAtmosphereStore {
+    pub fn seat_profile(&self, seat: usize) -> SeatProfile {
+        self.seat_profiles.get(seat).cloned().unwrap_or_default()
+    }
+
+    pub fn seat_profile_mut(&mut self, seat: usize) -> &mut SeatProfile {
+        if self.seat_profiles.len() <= seat {
+            self.seat_profiles.resize_with(seat + 1, Default::default);
+        }
+        &mut self.seat_profiles[seat]
+    }
+
     pub fn set_intensity(&mut self, intensity_pct: u8) {
         self.intensity_pct = intensity_pct.min(100);
     }
@@ -712,6 +710,23 @@ impl AppStores {
         });
         self.session.update(cx, |session, cx| {
             session.show_dock();
+            cx.notify();
+        });
+    }
+
+    /// Sienta al teclado y ratón, porque el usuario lo eligió. Si no se puede, lo explica.
+    pub fn choose_keyboard(&self, seat: usize, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            if let Err(why) = session.link_keyboard(seat) {
+                session.notice = Some(why);
+            }
+            cx.notify();
+        });
+    }
+
+    pub fn unlink_seat(&self, seat: usize, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            session.unlink(seat);
             cx.notify();
         });
     }

@@ -9,6 +9,7 @@ use std::{
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::bridge::BackendCommand;
+use crate::views::sofa::{self, SofaTarget};
 use crate::state::{
     AppStores, AtmospherePreset, CardWidth, CollectionStyle, DockStyle, RETRO_LEVELS,
 };
@@ -1355,6 +1356,7 @@ impl SettingsPopoverLayer {
         let control = |id: &'static str| {
             div()
                 .id(id)
+                .sofa()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1378,6 +1380,7 @@ impl SettingsPopoverLayer {
         let segment = |id: SharedString, label: String, active: bool| {
             div()
                 .id(id)
+                .sofa()
                 .flex()
                 .flex_1()
                 .items_center()
@@ -1433,6 +1436,7 @@ impl SettingsPopoverLayer {
             let knob = tracks[1].sample(target, 160., super::theme::ease_out, instant, window);
             div()
                 .id(id)
+                .sofa()
                 .relative()
                 .w(px(44.0))
                 .h(px(24.0))
@@ -1768,6 +1772,7 @@ impl SettingsPopoverLayer {
             .when(demo, |el| el.child(
                 div()
                     .id("settings-advanced")
+                    .sofa()
                     .border_t_1()
                     .border_color(rgb(p.border))
                     .pt(px(10.0))
@@ -1862,6 +1867,7 @@ impl SettingsPopoverLayer {
         div()
             .absolute()
             .inset_0()
+            .when(open, |el| el.child(sofa::only_from_here()))
             .child(panel)
             .children(picker)
             .into_any_element()
@@ -1900,6 +1906,7 @@ impl SettingsPopoverLayer {
                 row = row.child(
                     div()
                         .id(info.label)
+                        .sofa()
                         .role(Role::Button)
                         .aria_label(info.label)
                         .w(px(tile_w))
@@ -1962,6 +1969,7 @@ impl SettingsPopoverLayer {
             .overflow_hidden()
             .occlude()
             .text_color(rgb(p.ink))
+            .when(self.atmospheres.get(), |el| el.child(sofa::only_from_here()))
             .child(
                 div()
                     .id("atmosphere-picker")
@@ -1985,6 +1993,7 @@ impl SettingsPopoverLayer {
                             .child(
                                 div()
                                     .id("close-atmosphere-picker")
+                                    .sofa()
                                     .role(Role::Button)
                                     .aria_label("Cerrar el selector")
                                     .size(px(36.0))

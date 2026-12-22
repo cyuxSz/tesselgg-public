@@ -11,7 +11,7 @@ use std::{
 
 use flume::{Receiver, Sender};
 
-use crate::state::ThemeAtmosphereStore;
+use crate::state::{ThemeAtmosphereStore, read_profiles};
 
 pub const SETTINGS_FILE: &str = "ajustes.json";
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,18 +42,19 @@ pub fn load(dir: &Path) -> Loaded {
     };
     if let Ok(mut theme) = serde_json::from_slice::<ThemeAtmosphereStore>(&bytes) {
         theme.intensity_pct = theme.intensity_pct.min(100);
+        let (notice, writable) = if profiles_were_damaged(&bytes) {
+            keep_damaged_copy(dir, &path)
+        } else {
+            (None, true)
+        };
         return Loaded {
             theme,
-            notice: None,
-            writable: true,
+            notice,
+            writable,
         };
     }
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let aside = format!("ajustes.danado-{stamp}.json");
+    let aside = damaged_name();
     match fs::rename(&path, dir.join(&aside)) {
         Ok(()) => defaults(
             Some(format!(
@@ -64,6 +65,48 @@ pub fn load(dir: &Path) -> Loaded {
         Err(error) => defaults(
             Some(format!(
                 "Los ajustes están dañados y no se pudieron apartar: {error}"
+            )),
+            false,
+        ),
+    }
+}
+
+fn damaged_name() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("ajustes.danado-{stamp}.json")
+}
+
+/// Si al leer el mapeo de los mandos hubo que descartar algo.
+fn profiles_were_damaged(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|json| json.get("seat_profiles").is_some_and(|saved| read_profiles(saved).1))
+}
+
+/// Guarda el original antes de que el próximo cambio lo pise. Sin copia, no se escribe encima.
+fn keep_damaged_copy(dir: &Path, path: &Path) -> (Option<String>, bool) {
+    let aside = damaged_name();
+    // `create_new` no pisa otro archivo ni sigue un enlace que ya estuviera ahí.
+    let copied = fs::File::open(path).and_then(|mut from| {
+        let mut to = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&aside))?;
+        io::copy(&mut from, &mut to)?;
+        to.sync_all()
+    });
+    match copied {
+        Ok(_) => (
+            Some(format!(
+                "Una parte del mapeo de los mandos estaba dañada y no se usó.                  El archivo original quedó en «{aside}»."
+            )),
+            true,
+        ),
+        Err(error) => (
+            Some(format!(
+                "Una parte del mapeo de los mandos está dañada y no se pudo copiar el archivo:                  {error}. Los ajustes no se guardarán en esta sesión."
             )),
             false,
         ),
@@ -158,7 +201,7 @@ impl SettingsWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AtmospherePreset, CardWidth, CollectionStyle, DockStyle};
+    use crate::state::{AtmospherePreset, CardWidth, CollectionStyle, DockStyle, SeatProfile};
     use crate::teso::{modelo::ANIMALES, Teso};
 
     fn custom() -> ThemeAtmosphereStore {
@@ -177,6 +220,13 @@ mod tests {
             fetch_store_covers: false,
             // Un animal que no se ofrece: lo guardado no se pierde.
             teso: ANIMALES[3].clone(),
+            seat_profiles: vec![
+                SeatProfile::default(),
+                SeatProfile {
+                    pad: [("X".to_owned(), "Confirmar".to_owned())].into(),
+                    keyboard: [("W".to_owned(), "Saltar".to_owned())].into(),
+                },
+            ],
         }
     }
 
@@ -268,6 +318,7 @@ mod tests {
                 retro_lines_pct: 15,
                 animated_background: false,
                 teso: Teso::default(),
+                seat_profiles: Vec::new(),
                 ..custom()
             }
         );
@@ -337,6 +388,28 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_damaged_mapping_keeps_the_rest_and_a_copy_of_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut json = serde_json::to_value(custom()).unwrap();
+        json["seat_profiles"][0] = "roto".into();
+        fs::write(dir.path().join(SETTINGS_FILE), json.to_string()).unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.writable);
+        // El otro jugador conserva su mapeo y su lugar.
+        assert_eq!(loaded.theme, custom());
+        let names = files(dir.path());
+        assert_eq!(names.len(), 2);
+        let copy = names.iter().find(|name| *name != SETTINGS_FILE).unwrap();
+        assert!(copy.starts_with("ajustes.danado-") && loaded.notice.unwrap().contains(copy));
+        assert_eq!(fs::read_to_string(dir.path().join(copy)).unwrap(), json.to_string());
+
+        // Ya guardado limpio, no vuelve a avisar.
+        save(dir.path(), &loaded.theme).unwrap();
+        assert!(load(dir.path()).notice.is_none());
+        assert_eq!(files(dir.path()).len(), 2);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use super::artwork::{line_icon, vector};
 use super::sections::bezier;
+use super::sofa::{self, SofaTarget};
 use super::u7_data::{self, GAMES, Game};
 use crate::state::GameCardModel;
 use super::{
@@ -1153,6 +1154,7 @@ impl ModesModalView {
         let color = if primary { p.on_accent() } else { p.ink };
         div()
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .justify_center()
@@ -1274,7 +1276,7 @@ impl ModesModalView {
                 .child(line_icon(r#"<rect x="3" y="3" width="11" height="11" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M14 8h5q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-5"/>"#,p.on_accent(),24)))
             .child(div().flex_1().flex().flex_col().gap(px(3.)).child(div().text_size(px(22.)).line_height(px(25.)).font_weight(FontWeight::BOLD).child("¿Qué jugamos?"))
                 .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(rgb(p.ink_muted)).child("Elige cuántos van a jugar.")))
-            .child(self.panel(p.surface_2).id("u7-modes-close").size(px(38.)).flex().items_center().justify_center().cursor_pointer()
+            .child(self.panel(p.surface_2).id("u7-modes-close").sofa().size(px(38.)).flex().items_center().justify_center().cursor_pointer()
                 .focusable().focus_visible(move |s|s.border_2().border_color(rgb(p.accent)))
                 .hover(move |s|s.border_color(rgb(p.accent))).child(line_icon(r#"<path d="M5 5l14 14M5 19L19 5"/>"#,p.ink_muted,16))
                 .on_click(cx.listener(|this,_,_,cx|this.close(cx))))
@@ -1295,6 +1297,7 @@ impl ModesModalView {
         let color = if active { p.ink } else { p.ink_muted };
         self.panel(p.surface)
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1358,6 +1361,7 @@ impl ModesModalView {
             let mut pill = self
                 .panel(p.surface)
                 .id(("u7-player-count", n as usize))
+                .sofa()
                 .focusable()
                 .flex_1()
                 .h(px(46.))
@@ -1402,7 +1406,7 @@ impl ModesModalView {
                 }));
             if selected {
                 if let Some(f) = &self.player_focus {
-                    pill = pill.track_focus(f);
+                    pill = pill.sofa_focus(f);
                 }
             }
             pill
@@ -1558,6 +1562,7 @@ impl ModesModalView {
             .child(
                 self.die()
                     .id("u7-die")
+                    .sofa()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.roll();
@@ -1622,7 +1627,7 @@ impl ModesModalView {
             .flex_grow(1.25)
             .when(self.dialog_width < 415., |e| e.flex_none());
         if let Some(f) = &self.choose_focus {
-            choose = choose.track_focus(f);
+            choose = choose.sofa_focus(f);
         }
         buttons = buttons
             .child(
@@ -1725,6 +1730,7 @@ impl ModesModalView {
         let w = self.vote_width;
         self.panel(p.surface_2)
             .id(("u7-vote-game", index))
+            .sofa()
             .w(px(w + 20.))
             .h(px((w * 1.25).round() + 68.))
             .rounded(px(shape::CARD))
@@ -2091,7 +2097,7 @@ impl ModesModalView {
         if let Some(index) = self.winner {
             footer = footer.child(
                 self.button("u7-choose-winner", "Elegir ganador", true)
-                    .when_some(self.choose_focus.as_ref(), |e, f| e.track_focus(f))
+                    .when_some(self.choose_focus.as_ref(), |e, f| e.sofa_focus(f))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.choose(index, cx);
                     })),
@@ -2249,6 +2255,7 @@ impl Render for ModesModalView {
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.close(cx);
             }))
+            .child(sofa::only_from_here())
             .child(
                 div()
                     .absolute()

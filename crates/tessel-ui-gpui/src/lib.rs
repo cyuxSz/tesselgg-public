@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod bridge;
 pub mod fonts;
+mod mandos;
 pub mod perf;
 pub mod settings;
 pub mod state;
@@ -282,10 +283,21 @@ fn catalog_for_startup(demo: bool) -> CatalogStore {
     catalog
 }
 
+/// Los mandos y jugadores de muestra solo existen con `--demo`. Una `--vista` puede traer
+/// juegos de muestra, pero nunca mandos que no están conectados.
+fn session_for_startup(explicit_demo: bool) -> SessionStore {
+    let mut session = SessionStore::default();
+    if explicit_demo {
+        session.seat_samples();
+    }
+    session
+}
+
 pub fn run_app() {
     perf::init_process_start();
     let startup_view = startup_view_from_process();
-    let demo = startup_view.needs_samples() || std::env::args().any(|arg| arg == "--demo");
+    let explicit_demo = std::env::args().any(|arg| arg == "--demo");
+    let demo = startup_view.needs_samples() || explicit_demo;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -296,9 +308,10 @@ pub fn run_app() {
                 open_storage(resolve_user_storage_dirs(), &std::env::temp_dir());
 
             let catalog = cx.new(|_| catalog_for_startup(demo));
-            let session = cx.new(|_| SessionStore {
-                notice: settings.notice,
-                ..Default::default()
+            let session = cx.new(|_| {
+                let mut session = session_for_startup(explicit_demo);
+                session.notice = settings.notice;
+                session
             });
             let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
             let controller = cx.new(|_| ControllerStore::default());
@@ -314,11 +327,19 @@ pub fn run_app() {
                 None => (None, None),
             };
 
+            // Al cerrar se espera al hilo de los mandos, que detiene toda vibración.
+            let closing = controller.clone();
+            cx.on_app_quit(move |cx| {
+                closing.update(cx, |controller, _| controller.reader = None);
+                async {}
+            })
+            .detach();
+
             let stores = AppStores {
                 catalog: catalog.clone(),
                 session: session.clone(),
                 audio_privacy: audio_privacy.clone(),
-                controller,
+                controller: controller.clone(),
                 theme_atmosphere,
                 nav_section: startup_view.nav_section(demo),
             };
@@ -441,6 +462,9 @@ pub fn run_app() {
                             ok,
                             message,
                         } => {
+                            if !ok {
+                                controller.update(app, |controller, _| controller.back_from_game());
+                            }
                             let selected = catalog.read(app).selected_game_id.clone();
                             session.update(app, |session, cx| {
                                 session.finish_launch(selected.as_deref(), &game_id, ok, message);
@@ -587,6 +611,17 @@ mod tests {
         let demo = catalog_for_startup(true);
         assert_eq!(demo.games.len(), 14);
         assert!(!demo.is_scanning && demo.demo);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_view_without_demo_never_invents_controllers() {
+        assert!(StartupView::from_name("tablero-mesa-completo-4").needs_samples());
+        let seated = |demo| {
+            let session = session_for_startup(demo);
+            session.seats.iter().filter(|seat| seat.device.is_some()).count()
+        };
+        assert_eq!(seated(false), 0);
+        assert!(seated(true) > 0);
     }
 
     #[::core::prelude::v1::test]

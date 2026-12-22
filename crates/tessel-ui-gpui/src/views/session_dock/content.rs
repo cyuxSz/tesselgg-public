@@ -3,12 +3,16 @@
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
-    state::{DockState, DockStyle, GameCardModel, LaunchState, LaunchStatus, SessionStore},
-    teso::{Mando, Teso},
+    state::{
+        DeviceKind, DockState, DockStyle, GameCardModel, LINK_HINT, LaunchState, LaunchStatus,
+        RECONNECT_HINT, SessionStore,
+    },
+    teso::Teso,
     views::{
         artwork::{cover_for_model, line_icon},
         color_alpha,
         modes_modal::PLAYER_COLORS,
+        sofa::SofaTarget,
         teso::asiento,
         theme::{ThemePalette, shape},
         u7_data::art_for,
@@ -22,6 +26,7 @@ use super::{
     widgets::*,
 };
 
+const LINK_TIP: &str = "Pulsa un botón del mando, o haz clic para usar teclado y ratón";
 const SOLO_ONLY: &str = "Este juego solo admite un jugador";
 
 /// Datos que comparten todas las piezas durante un dibujado.
@@ -68,6 +73,10 @@ fn launch_text(message: &str, failed: bool) -> String {
     } else {
         message.to_owned()
     }
+}
+
+fn device_icon(kind: DeviceKind) -> &'static str {
+    if kind == DeviceKind::KeyboardMouse { KB } else { PAD }
 }
 
 impl SessionDockView {
@@ -218,7 +227,7 @@ impl SessionDockView {
         };
         let game = scene.game.clone();
         base_control(p, "dock-play")
-            .track_focus(&self.play_focus)
+            .sofa_focus(&self.play_focus)
             .flex_shrink_0()
             .h(px(40.))
             .px(px(12.))
@@ -376,7 +385,6 @@ impl SessionDockView {
                 let [left, right] = layout::seat_groups(scene.players);
                 let (size, across) = if many { (32., 2.) } else { (46., 1.) };
                 let side = || row().justify_center().w(px(74.));
-                let device = if self.seat_uses_gamepad[0] { PAD } else { KB };
                 column()
                     .size_full()
                     .items_center()
@@ -387,7 +395,7 @@ impl SessionDockView {
                             .child(side().child(group(&left, size, across)))
                             .child(self.cover(&scene, 94.))
                             .child(if right.is_empty() {
-                                side().child(line_icon(device, p.ink_muted, 34))
+                                side().child(self.solo_device(&scene, cx))
                             } else {
                                 side().child(group(&right, size, across))
                             }),
@@ -991,7 +999,11 @@ impl SessionDockView {
                                 .text_size(px(11.))
                                 .line_height(px(14.))
                                 .text_color(rgb(p.ink_muted))
-                                .child(format!("{pads} mandos conectados")),
+                                .child(if pads == 1 {
+                                    "1 mando conectado".to_owned()
+                                } else {
+                                    format!("{pads} mandos conectados")
+                                }),
                         )
                     }),
             )
@@ -1035,14 +1047,13 @@ impl SessionDockView {
         let compact = scene.players > 4;
         let alone = scene.players == 1;
         let look = layout::seat_look(scene.players);
-        let pad = self.seat_uses_gamepad[seat];
-        let connected = scene.session.seats.get(seat).is_some_and(|s| s.occupied);
-        let pending = pad && !connected;
-        // Todavía no se detecta el modelo del mando.
-        let mando = if pad { Mando::Generico } else { Mando::Teclado };
-        let teso = asiento(seat, look.avatar, &scene.teso, Some(mando));
+        let Some(device) = scene.session.device(seat) else {
+            return self.free_seat(scene, seat, cx);
+        };
+        let waiting = !device.connected;
+        let teso = asiento(seat, look.avatar, &scene.teso, Some(device.kind.mando()));
         let color = PLAYER_COLORS[seat];
-        let device = control(p, ("seat-device", seat))
+        let unlink = control(p, ("seat-device", seat))
             .w_full()
             .min_w(px(0.))
             .h(px(if compact { 24. } else { 28. }))
@@ -1050,17 +1061,21 @@ impl SessionDockView {
             .gap(px(4.))
             .bg(rgb(p.surface))
             .text_size(px(if compact { 11. } else { 12. }))
-            .tooltip(dock_tooltip("Cambiar entre teclado y mando", p))
+            .aria_label(format!("Desvincular {}", device.kind.label()))
+            .tooltip(dock_tooltip(
+                format!("{} · Clic para desvincular", device.kind.label()),
+                p,
+            ))
             .when(!compact, |el| {
-                el.child(line_icon(if pad { PAD } else { KB }, p.ink_muted, 16))
+                el.child(line_icon(device_icon(device.kind), p.ink_muted, 16))
             })
-            .child(if pad { "Mando" } else { "Teclado" })
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_seat_device(seat, cx)));
+            .child("Quitar")
+            .on_click(cx.listener(move |this, _, _, cx| this.stores.unlink_seat(seat, cx)));
         let state = div()
-            .text_size(px(11.))
-            .line_height(px(14.))
-            .text_color(rgb(if pending { p.accent_text } else { p.ok }))
-            .child(if pending { "Revisar" } else { "Listo" });
+            .text_size(px(if compact { 10. } else { 11. }))
+            .line_height(px(if compact { 12. } else { 14. }))
+            .text_color(rgb(if waiting { p.warn } else { p.ok }))
+            .child(if waiting { RECONNECT_HINT } else { "Listo" });
         let name = div()
             .text_size(px(if compact { 12. } else { 13. }))
             .line_height(px(16.))
@@ -1074,7 +1089,7 @@ impl SessionDockView {
             .rounded(px(10.))
             .border_1()
             .border_color(color_alpha(color, 150))
-            .when(pending, |el| el.border_dashed())
+            .when(waiting, |el| el.border_dashed())
             .bg(rgb(p.surface_2))
             .gap(px(look.gap))
             .px(px(look.pad))
@@ -1083,7 +1098,8 @@ impl SessionDockView {
             card.flex_col()
                 .child(teso)
                 .child(name)
-                .child(device)
+                .when(waiting, |el| el.child(state.text_center()))
+                .child(unlink)
         } else {
             card.when(alone, |el| el.py(px(18.)))
                 .child(teso)
@@ -1093,9 +1109,79 @@ impl SessionDockView {
                         .gap(px(3.))
                         .child(name)
                         .child(state)
-                        .child(device),
+                        .child(unlink),
                 )
         }
+    }
+
+    /// Tarjeta gris de un asiento libre. Pulsar un botón del mando lo toma; un clic sienta al
+    /// teclado y ratón, que es con lo que se hizo.
+    fn free_seat(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
+        let p = scene.p;
+        let compact = scene.players > 4;
+        div().flex().min_w(px(0.)).child(
+            control(p, ("seat-free", seat))
+                .size_full()
+                .min_h(px(if compact { 92. } else { 78. }))
+                .flex_col()
+                .gap(px(3.))
+                .px(px(if compact { 3. } else { 8. }))
+                .py(px(6.))
+                .rounded(px(10.))
+                .border_dashed()
+                .bg(rgb(p.surface_2))
+                .text_color(rgb(p.ink_muted))
+                .text_center()
+                .aria_label(format!("P{}: {LINK_HINT}", seat + 1))
+                .tooltip(dock_tooltip(LINK_TIP, p))
+                .child(
+                    div()
+                        .text_size(px(if compact { 12. } else { 13. }))
+                        .line_height(px(16.))
+                        .child(format!("P{}", seat + 1)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(if compact { 9.5 } else { 12. }))
+                        .line_height(px(if compact { 12. } else { 15. }))
+                        .child(LINK_HINT),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.stores.choose_keyboard(seat, cx))),
+        )
+    }
+
+    /// Dispositivo de quien juega solo, en el tablero pequeño.
+    fn solo_device(&self, scene: &Scene, cx: &mut Context<Self>) -> AnyElement {
+        let p = scene.p;
+        let Some(device) = scene.session.device(0) else {
+            return control(p, "dock-link")
+                .w_full()
+                .h(px(74.))
+                .px(px(4.))
+                .border_dashed()
+                .bg(rgb(p.surface_2))
+                .text_center()
+                .text_size(px(10.5))
+                .line_height(px(13.))
+                .text_color(rgb(p.ink_muted))
+                .tooltip(dock_tooltip(LINK_TIP, p))
+                .child(div().w_full().child(LINK_HINT))
+                .on_click(cx.listener(|this, _, _, cx| this.stores.choose_keyboard(0, cx)))
+                .into_any_element();
+        };
+        let color = if device.connected { p.ink_muted } else { p.warn };
+        column()
+            .items_center()
+            .child(line_icon(device_icon(device.kind), color, 34))
+            .when(!device.connected, |el| {
+                el.text_center()
+                    .text_size(px(10.5))
+                    .line_height(px(13.))
+                    .text_color(rgb(p.warn))
+                    .child(RECONNECT_HINT)
+            })
+            .into_any_element()
     }
 
     fn session_section(&self, scene: &Scene, cx: &mut Context<Self>) -> Div {
@@ -1146,7 +1232,7 @@ impl SessionDockView {
             .child(field(p, "Tipo de lanzamiento"))
             .child(
                 control(p, "launch-mode")
-                    .track_focus(&self.menu_focus)
+                    .sofa_focus(&self.menu_focus)
                     .justify_between()
                     .px(px(10.))
                     .h(px(36.))

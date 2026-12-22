@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::teso::Teso;
 
+use super::sofa::SofaTarget;
 use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
 use super::{
     color_alpha,
@@ -534,6 +535,7 @@ impl SectionsView {
 
         div()
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .justify_center()
@@ -705,6 +707,7 @@ impl SectionsView {
 
             let switch = toggle(p, enabled, self.switches[index])
                 .id(("u7-mod-switch", index))
+                .sofa()
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_mod(index, cx)));
 
             // Two rounded surfaces keep the accent within the curved left edge.

@@ -347,6 +347,7 @@ impl LibraryView {
         }
         let hit = div()
             .id(SharedString::from(key.clone()))
+            .sofa()
             .relative()
             .flex_shrink_0()
             .w(px(width))
@@ -360,6 +361,7 @@ impl LibraryView {
                 if mode == "fan" {
                     this.focused_index = index;
                 }
+                this.chosen_by_key = matches!(ev, ClickEvent::Keyboard(_));
                 this.choose_card(&chosen, ev.position(), cx);
             }))
             .on_drag(dragged, move |dragged, offset, _, cx| {

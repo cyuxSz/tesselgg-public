@@ -12,6 +12,7 @@ use crate::state::{AppStores, CatalogStore, GameCardModel, GameSource};
 use crate::views::artwork::line_icon;
 use crate::views::color_alpha;
 use crate::views::sections::bezier;
+use crate::views::sofa::{self, SofaTarget};
 use crate::views::store_logo::store_image;
 use crate::views::theme::{ThemePalette, hint, shape};
 use crate::views::u7_data::{HANDLERS, MODS};
@@ -624,6 +625,7 @@ impl FiltersPopoverView {
     fn chip_frame(p: ThemePalette, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         div()
             .id(id)
+            .sofa()
             .h(px(32.0))
             .px(px(11.0))
             .flex()
@@ -919,6 +921,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filter-device-select")
+                            .sofa()
                             .h(px(34.0))
                             .px(px(10.0))
                             .flex()
@@ -956,6 +959,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filter-compat-select")
+                            .sofa()
                             .h(px(34.0))
                             .px(px(10.0))
                             .flex()
@@ -1052,6 +1056,7 @@ impl FiltersPopoverView {
                         .child(
                             div()
                                 .id("smart-save-cancel")
+                                .sofa()
                                 .h(px(30.0))
                                 .px(px(10.0))
                                 .flex()
@@ -1073,6 +1078,7 @@ impl FiltersPopoverView {
                         .child(
                             div()
                                 .id("smart-save-confirm")
+                                .sofa()
                                 .h(px(30.0))
                                 .px(px(12.0))
                                 .flex()
@@ -1121,6 +1127,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id(("apply-smart-col", idx))
+                            .sofa()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
@@ -1165,6 +1172,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id(("delete-smart-col", idx))
+                            .sofa()
                             .h(px(24.0))
                             .px(px(if confirming { 7.0 } else { 5.0 }))
                             .flex()
@@ -1297,6 +1305,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filters-close-btn")
+                            .sofa()
                             .size(px(34.0))
                             .flex()
                             .items_center()
@@ -1350,6 +1359,7 @@ impl FiltersPopoverView {
                             .child(
                                 div()
                                     .id("filters-save-smart")
+                                    .sofa()
                                     .h(px(32.0))
                                     .px(px(10.0))
                                     .flex()
@@ -1374,6 +1384,7 @@ impl FiltersPopoverView {
                             .child(
                                 div()
                                     .id("filters-clear-btn")
+                                    .sofa()
                                     .h(px(32.0))
                                     .px(px(10.0))
                                     .flex()
@@ -1399,6 +1410,7 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filters-scan-btn")
+                            .sofa()
                             .h(px(36.0))
                             .px(px(14.0))
                             .flex()
@@ -1472,6 +1484,7 @@ impl FiltersPopoverView {
             .shadow(p.drop_shadow(shape::DROP))
             .opacity(progress)
             .overflow_hidden()
+            .when(open, |el| el.child(sofa::only_from_here()))
             .child(body)
             .into_any_element()
     }
