@@ -20,7 +20,7 @@ Lanzador nativo en Rust (`eframe` / `egui`) para sesiones de juego cooperativo l
 
 - **LAN apagada por defecto:** el descubrimiento en red local exige consentimiento explícito por sesión y puede revocarse al instante sin heredarse entre sesiones.
 - **Importación transaccional de perfiles:** las importaciones `.tesselprofile`/`.zip` validan límites y rutas antes de extraer, crean respaldo previo y ejecutan recuperación automática al iniciar si una importación previa se interrumpió.
-- **Datos del usuario:** los perfiles se guardan en `%APPDATA%\TesselGG`, o en `TesselGG_Data` junto al ejecutable en modo portable (archivo `tesselgg.portable` u opción `--portable`). Los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez y el original se conserva; en Windows la app pregunta antes de copiarlos.
+- **Datos del usuario:** los perfiles se guardan en `%APPDATA%\TesselGG`, o en `TesselGG_Data` junto al ejecutable en modo portable (archivo `tesselgg.portable` u opción `--portable`). Los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez y el original se conserva; no se copian si otra cuenta del equipo pudo modificarlos.
 - **Lectura explícita de manifiestos Steam:** el selector `.acf` opera únicamente sobre el archivo elegido por el usuario en una unidad local, en modo solo lectura, sin escanear bibliotecas completas ni ejecutar juegos.
 - **Sin intervención no autorizada:** el lanzador respeta sistemas anti-cheat detectados y no incluye mecanismos de inyección ni modificación de procesos ajenos.
 
