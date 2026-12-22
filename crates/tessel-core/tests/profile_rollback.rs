@@ -384,3 +384,24 @@ fn first_import_creates_the_designated_profiles_root_after_read_only_start() -> 
     );
     Ok(())
 }
+
+#[test]
+fn export_refuses_what_the_importer_rejects_and_keeps_the_earlier_bundle_and_baseline() -> Result<()> {
+    const MIB: usize = 1024 * 1024;
+    for (files, size) in [(127, 1), (1, 16 * MIB + 1), (3, 11 * MIB)] {
+        let f = Fixture::new()?;
+        let p = PlayerProfile::new("Local", 1);
+        let saves = f.0.join(&p.id).join("saves");
+        fs::create_dir_all(&saves)?;
+        for n in 0..files {
+            fs::write(saves.join(format!("slot-{n}")), vec![7; size])?;
+        }
+        let out = f.0.join("out.tesselprofile");
+        fs::write(&out, b"earlier bundle")?;
+        assert!(export_tesselprofile_delta(&f.0, &p, &out).is_err());
+        assert_eq!(fs::read(&out)?, b"earlier bundle");
+        let baseline = tessel_core::delta_sync::load_baseline_manifest(&f.0.join(&p.id));
+        assert!(baseline.files.is_empty());
+    }
+    Ok(())
+}

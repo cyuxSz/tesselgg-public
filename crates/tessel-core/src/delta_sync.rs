@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::zip_guard::ZipExtractPolicy;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -80,14 +80,31 @@ fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
     let compressed = probe.finish_into_readable()?.by_index(0)?.compressed_size();
     Ok(if ZipExtractPolicy::PROFILE_STRICT.exceeds_ratio(data.len() as u64, compressed) { deflated.compression_method(CompressionMethod::Stored) } else { deflated })
 }
+/// Read the saves to send, or fail if the importer would reject a bundle with them.
+fn read_bundle_saves(saves: &Path, targets: Vec<String>) -> Result<Vec<(String, Vec<u8>)>> {
+    const METADATA_ENTRIES: usize = 2;
+    let limits = ZipExtractPolicy::PROFILE_STRICT;
+    ensure!(targets.len() + METADATA_ENTRIES <= limits.max_files, "Demasiados archivos de partida para un solo paquete: {}", targets.len());
+    let (mut files, mut total) = (Vec::new(), 0u64);
+    for rel in targets {
+        let src = saves.join(&rel);
+        if !src.is_file() { continue; }
+        ensure!(fs::metadata(&src)?.len() <= limits.max_entry_bytes, "La partida {rel} es demasiado grande para exportarla");
+        let data = fs::read(&src)?;
+        total += data.len() as u64;
+        ensure!(data.len() as u64 <= limits.max_entry_bytes && total <= limits.max_total_bytes, "Las partidas son demasiado grandes para un solo paquete");
+        files.push((rel, data));
+    }
+    Ok(files)
+}
 pub fn write_delta_bundle(pdir: &Path, profile_toml: &str, cur: &SaveManifest, delta: &SaveDeltaSet, force_full: bool, out: &Path) -> Result<usize> {
-    let saves = pdir.join("saves");
+    let targets: Vec<String> = if force_full { cur.files.keys().cloned().collect() } else { delta.changed_paths() };
+    // Before creating the output, so a refused export does not replace an earlier bundle.
+    let files = read_bundle_saves(&pdir.join("saves"), targets)?;
     let mut zip = ZipWriter::new(File::create(out).with_context(|| format!("Creando {}", out.display()))?);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file("profile.toml", opts)?; zip.write_all(profile_toml.as_bytes())?;
     zip.start_file("manifest.toml", opts)?; zip.write_all(toml::to_string_pretty(cur)?.as_bytes())?;
-    let targets: Vec<String> = if force_full { cur.files.keys().cloned().collect() } else { delta.changed_paths() };
-    let mut n = 0;
-    for rel in targets { let src = saves.join(&rel); if src.is_file() { let data = fs::read(&src)?; zip.start_file(format!("saves/{rel}"), bundle_save_options(&data)?)?; zip.write_all(&data)?; n += 1; } }
-    zip.finish()?; Ok(n)
+    for (rel, data) in &files { zip.start_file(format!("saves/{rel}"), bundle_save_options(data)?)?; zip.write_all(data)?; }
+    zip.finish()?; Ok(files.len())
 }

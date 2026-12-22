@@ -12,12 +12,14 @@ use zip::ZipArchive;
 #[path = "profile_import_tx.rs"]
 mod import_tx;
 
+const MAX_PROFILE_ID: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlayerProfile { pub id: String, pub nickname: String, pub avatar_rgb: [u8; 3], pub steam_id: u64, pub preferred_controller: String, pub swap_nintendo_abxy: bool }
 impl PlayerProfile {
     pub fn new(nick: impl Into<String>, seed: u64) -> Self {
         let nickname = nick.into();
-        let id: String = nickname.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let id: String = nickname.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(MAX_PROFILE_ID).collect();
         let pal = [[0, 113, 227], [48, 209, 88], [255, 159, 10], [191, 90, 242]];
         Self { id, nickname, avatar_rgb: pal[(seed as usize) % 4], steam_id: 76561197960287930u64 + seed * 17, preferred_controller: "Xbox".into(), swap_nintendo_abxy: true }
     }
@@ -27,23 +29,33 @@ impl PlayerProfile {
 pub struct ProfileStore { #[serde(default)] pub profiles: Vec<PlayerProfile> }
 impl ProfileStore {
     /// The desktop must finish a prior interrupted import before exposing the store.
+    /// Saves set aside meanwhile stay available through `load_with_recovered_saves`.
     pub fn load_after_import_recovery(dir: &Path) -> Result<Self> {
         Ok(Self::load_with_recovered_saves(dir)?.0)
     }
-    /// Also returns where recovery kept a save that the game wrote during the interrupted
+    /// Also returns where recovery kept the saves that the game wrote during an interrupted
     /// import: the desktop must tell the user, because the profile goes back to the older one.
-    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Option<PathBuf>)> {
+    /// Every load returns them until `dismiss_recovered_save`.
+    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Vec<PathBuf>)> {
         // Reading an installation with no import state must not create a lock or a directory.
         let (_guard, kept) = if import_tx::has_state(dir)? {
-            let (guard, kept) = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+            let root = dir.canonicalize()?;
+            let guard = import_tx::lock_and_recover(&root)?;
+            let kept = import_tx::recovered_saves(&root)?;
             (Some(guard), kept)
-        } else { (None, None) };
+        } else { (None, Vec::new()) };
         let saved = match fs::read_to_string(dir.join("profiles.toml")) {
             Ok(raw) => toml::from_str(&raw).context("El índice de perfiles no se puede interpretar")?,
             Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).context("No se puede leer el índice de perfiles"),
         };
         Ok((saved.with_initial_profiles(), kept))
+    }
+    /// Call once the user knows where `saves` is. It is no longer reported, but never deleted.
+    pub fn dismiss_recovered_save(dir: &Path, saves: &Path) -> Result<()> {
+        let root = dir.canonicalize()?;
+        let _guard = import_tx::lock_and_recover(&root)?;
+        import_tx::dismiss_recovered(&root, saves)
     }
     pub fn load(dir: &Path) -> Self {
         fs::read_to_string(dir.join("profiles.toml")).ok()
@@ -57,7 +69,13 @@ impl ProfileStore {
         }
         self
     }
-    pub fn save(&self, dir: &Path) -> Result<()> { fs::create_dir_all(dir)?; fs::write(dir.join("profiles.toml"), toml::to_string_pretty(self)?)?; Ok(()) }
+    /// Fails while an import is running: its staged index would replace this change.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let _guard = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+        self.write_index(dir)
+    }
+    fn write_index(&self, dir: &Path) -> Result<()> { fs::write(dir.join("profiles.toml"), toml::to_string_pretty(self)?)?; Ok(()) }
     pub fn upsert(&mut self, p: PlayerProfile) { if let Some(e) = self.profiles.iter_mut().find(|x| x.id == p.id) { *e = p; } else { self.profiles.push(p); } }
 }
 
@@ -69,6 +87,9 @@ pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)
 
 pub fn export_tesselprofile_delta(profiles_dir: &Path, profile: &PlayerProfile, out: &Path) -> Result<usize> {
     validate_profile_metadata(profile)?;
+    // An unfinished import may have published saves that recovery takes back.
+    fs::create_dir_all(profiles_dir)?;
+    let _guard = import_tx::lock_and_recover(&profiles_dir.canonicalize()?)?;
     let pdir = profiles_dir.join(&profile.id);
     let cur = scan_saves_manifest(&profile.id, &pdir.join("saves"))?;
     let base = load_baseline_manifest(&pdir);
@@ -107,7 +128,7 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
     extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::PROFILE_STRICT)?;
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
-    next_store.save(stage.next())?;
+    next_store.write_index(stage.next())?;
     stage.commit()?;
     *store = next_store;
     Ok(profile)
@@ -115,7 +136,7 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
 
 pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     // Keep the slug format emitted by PlayerProfile::new, including repeated hyphens.
-    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if id.is_empty() || id.len() > MAX_PROFILE_ID || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         bail!("Identificador de perfil inválido");
     }
     #[cfg(windows)]
@@ -209,6 +230,11 @@ mod hardening_tests {
             let p = PlayerProfile { preferred_controller: bad.clone(), ..valid.clone() };
             assert!(validate_profile_metadata(&p).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_long_nickname_still_gets_an_id_that_can_be_exported() {
+        assert!(validate_profile_metadata(&PlayerProfile::new("a".repeat(65), 0)).is_ok());
     }
 
     #[test]
