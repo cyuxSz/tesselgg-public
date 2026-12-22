@@ -9,17 +9,19 @@ use std::time::{Duration, Instant};
 use flume::Sender;
 use gpui_kit::{prelude::FluentBuilder, *};
 
+use super::ambiente;
 use super::theme::{ease, ease_out, mix, shape, Transition};
+use crate::ambientes::{AmbienteId, Fondo};
 use crate::bridge::BackendCommand;
 use crate::state::{
-    AppStores, AtmospherePreset, CardWidth, CollectionStyle, ControllerStore, DockState, DockStyle, NavSection,
+    AppStores, CardWidth, CollectionStyle, ControllerStore, DockState, DockStyle, NavSection,
 };
 use crate::views::controller_lab::{BackToBoard, ControllerLabView};
 use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{
-    render_atmosphere_backdrop, render_retro_lines, SettingsPopoverLayer,
+    SettingsPopoverLayer,
 };
 use crate::views::sections::{bezier, Section, SectionsView};
 use crate::views::session_dock::{
@@ -256,18 +258,18 @@ impl MainWindow {
         match startup {
             StartupView::AmbienteAurora => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::AuroraBoreal;
+                    theme.atmosphere = AmbienteId::AURORA_BOREAL;
                     theme.intensity_pct = 90;
                 });
             }
             StartupView::AmbienteRetro => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::RetroTv;
+                    theme.atmosphere = AmbienteId::RETRO_TV;
                 });
             }
             StartupView::AmbienteVaporwave => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::Vaporwave;
+                    theme.atmosphere = AmbienteId::VAPORWAVE;
                     theme.intensity_pct = 90;
                 });
             }
@@ -321,13 +323,11 @@ impl MainWindow {
         let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
 
         let theme = stores.theme_atmosphere.read(cx);
-        let atmosphere = theme.atmosphere.clone();
-
         let static_mode = theme.reduce_motion || cx.reduce_motion();
         let dark_mode = theme.dark_mode;
         super::artwork::set_static_mode_hint(static_mode);
         super::artwork::set_dark_mode_hint(dark_mode);
-        let palette = ThemePalette::for_preset(atmosphere.clone(), dark_mode);
+        let palette = theme.palette();
         let controller_lab = cx.new(|cx| ControllerLabView::new(stores.clone(), palette, cx));
         cx.subscribe(&controller_lab, |this, _, _: &BackToBoard, cx| {
             this.section = NavSection::Bibliotecas;
@@ -390,7 +390,7 @@ impl MainWindow {
             let teso = theme.teso.clone();
             super::artwork::set_static_mode_hint(static_mode);
             super::artwork::set_dark_mode_hint(theme.dark_mode);
-            this.palette = ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode);
+            this.palette = theme.palette();
             let palette = this.palette;
             this.session_dock.update(cx, |_, cx| cx.notify());
             this.sections.update(cx, |view, cx| {
@@ -525,7 +525,7 @@ impl MainWindow {
             .flex_col()
             .items_center()
             .justify_center()
-            .rounded(px(14.0))
+            .rounded(px(palette.radio(14.0)))
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(label)
@@ -594,6 +594,7 @@ impl MainWindow {
             .bg(palette.surface_color())
             .border_color(palette.border_color())
             .border_r_2()
+            .child(ambiente::barra(palette, palette.surface, false))
             .child(
                 div()
                     .w(px(64.0))
@@ -641,7 +642,7 @@ impl MainWindow {
                     .items_center()
                     .justify_center()
                     .gap(px(3.0))
-                    .rounded(px(14.0))
+                    .rounded(px(palette.radio(14.0)))
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label("Ajustes")
@@ -734,7 +735,7 @@ impl MainWindow {
             .relative()
             .w(px(cur_w))
             .h(px(SEARCH_COLLAPSED_HEIGHT))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .overflow_hidden()
             .cursor_pointer()
             .role(Role::SearchInput)
@@ -866,7 +867,7 @@ impl MainWindow {
             .gap(px(16.0))
             .px(px(18.0))
             .bg(
-                if self.stores.theme_atmosphere.read(cx).atmosphere == AtmospherePreset::Estandar {
+                if palette.estilo.fondo == Fondo::Liso {
                     palette.bg_color()
                 } else {
                     super::color_alpha(palette.bg, 214)
@@ -874,6 +875,7 @@ impl MainWindow {
             )
             .border_color(palette.border_color())
             .border_b_2()
+            .child(ambiente::barra(palette, palette.bg, true))
             .child(
                 div()
                     .w(px(cur_w))
@@ -896,7 +898,7 @@ impl MainWindow {
                             .id("sofa-toggle")
                             .sofa()
                             .size(px(sofa_size))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1029,7 +1031,7 @@ impl MainWindow {
             .w(px(width))
             .h(px(40.))
             .gap(px(3.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.surface))
@@ -1082,7 +1084,7 @@ impl MainWindow {
             .px(px(12.0))
             .flex()
             .items_center()
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .cursor_pointer()
             .text_size(px(13.0))
             .text_color(if active {
@@ -1243,7 +1245,7 @@ impl MainWindow {
             .map(|el| match style {
                 DockStyle::Mesa => el.rounded_t(px(44.)),
                 DockStyle::Lateral => el,
-                DockStyle::Bandeja | DockStyle::Libro => el.rounded(px(shape::PANEL)),
+                DockStyle::Bandeja | DockStyle::Libro => el.rounded(px(p.radio(shape::PANEL))),
             })
             .border_2()
             .border_color(rgb(accent))
@@ -1431,7 +1433,7 @@ impl Render for MainWindow {
         let still_background = theme.still_background(cx.reduce_motion());
         let intensity =
             self.intensity
-                .sample(theme.intensity_pct as f32, 140., ease, immediate, window);
+                .sample(theme.background_pct() as f32, 140., ease, immediate, window);
         if !cx.has_active_drag() {
             self.dragging_card = false;
         }
@@ -1458,9 +1460,6 @@ impl Render for MainWindow {
         let drop_target = self
             .dragging_card
             .then(|| self.render_drop_target(window, cx));
-        let retro_lines = (theme.atmosphere == AtmospherePreset::RetroTv
-            && theme.retro_lines_pct > 0)
-            .then(|| render_retro_lines(theme.retro_lines_pct, theme.dark_mode));
 
         div()
             .relative()
@@ -1531,12 +1530,7 @@ impl Render for MainWindow {
                     }
                 }
             }))
-            .child(div().absolute().inset_0().child(render_atmosphere_backdrop(
-                theme.atmosphere,
-                intensity.round() as u8,
-                still_background,
-                theme.dark_mode,
-            )))
+            .child(ambiente::fondo(self.palette, intensity.round() as u8, still_background))
             .child(
                 div()
                     .relative()
@@ -1583,7 +1577,7 @@ impl Render for MainWindow {
                         .left(px(84.))
                         .bottom(px(8. + 10. * v + covered))
                         .opacity(v)
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(self.palette.radio(shape::CONTROL)))
                         .shadow(self.palette.drop_shadow((5., 6.)))
                         .bg(self.palette.surface_2_color())
                         .border_2()
@@ -1609,7 +1603,7 @@ impl Render for MainWindow {
                         .gap(px(12.))
                         .px(px(14.))
                         .py(px(10.))
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(self.palette.radio(shape::CONTROL)))
                         .shadow(self.palette.drop_shadow((5., 6.)))
                         .occlude()
                         .bg(self.palette.surface_2_color())
@@ -1646,7 +1640,6 @@ impl Render for MainWindow {
             .child(self.teso.clone())
             // Al final: se puede cerrar la ventana aunque haya un panel abierto.
             .child(self.render_window_controls(window))
-            .children(retro_lines)
             .child(sofa::ring(self.palette.warn))
     }
 }

@@ -1,0 +1,35 @@
+formato = 1
+id = "FosforoVerde"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Green Phosphor"
+es = "Fósforo verde"
+
+[estilo]
+trazo = "liso"
+grosor = 1.5
+esquinas = "rectas"
+sombra = "ninguna"
+textura = "barrido"
+textura_pct = 40
+adorno = "caracteres"
+fondo = "terminal"
+fondo_pct = 80
+movimiento = "quieto"
+movimiento_s = 40
+
+[oscuro]
+bg = "#030E08"
+surface = "#06170D"
+surface_2 = "#0B2415"
+mat_bg = "#05130A"
+border = "#2B8A50"
+ink = "#C9FFD9"
+ink_muted = "#8ADBA5"
+accent = "#3CF083"
+accent_text = "#7DFFAC"
+ok = "#4DF08E"
+warn = "#B6FF7A"
+danger = "#DCFFE6"

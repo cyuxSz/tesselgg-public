@@ -105,7 +105,7 @@ impl Default for SectionsView {
     fn default() -> Self {
         Self::new(
             Section::Handlers,
-            Palette::for_preset(Default::default(), true),
+            Palette::for_preset(&Default::default(), true),
         )
     }
 }
@@ -224,7 +224,7 @@ impl SectionsView {
             .items_center()
             .h(px(42.0))
             .px(px(13.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(if focused { p.accent } else { p.border }))
             .bg(rgb(p.surface_2))
@@ -473,8 +473,9 @@ impl SectionsView {
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .overflow_hidden()
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::CARD)))
     }
 
     fn pill(&self, label: &'static str, color: u32) -> Div {
@@ -507,7 +508,7 @@ impl SectionsView {
             .gap(px(6.0))
             .px(px(12.0))
             .h(px(40.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(p.border))
             .child(
@@ -542,7 +543,7 @@ impl SectionsView {
             .flex_shrink_0()
             .h(px(40.0))
             .px(px(14.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(if primary { p.accent } else { p.border }))
@@ -712,7 +713,7 @@ impl SectionsView {
 
             // Two rounded surfaces keep the accent within the curved left edge.
             div()
-                .rounded(px(shape::CARD))
+                .rounded(px(p.radio(shape::CARD)))
                 .overflow_hidden()
                 .when(enabled, |row| row.bg(rgb(p.accent)).pl(px(5.)))
                 .child(
@@ -1295,6 +1296,7 @@ impl Render for SectionsView {
         };
         let p = self.palette;
         div().relative().size_full().overflow_hidden().bg(rgb(p.bg)).font_family(crate::fonts::family())
+            .child(super::ambiente::textura(p, p.bg))
             .when(p.bg==0x141315,|e|e.child(super::artwork::vector(640,360,r##"
                 <defs>
                   <radialGradient id="red"><stop stop-color="#b83528" stop-opacity=".09"/><stop offset="1" stop-color="#b83528" stop-opacity="0"/></radialGradient>

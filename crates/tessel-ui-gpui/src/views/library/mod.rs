@@ -559,7 +559,7 @@ impl LibraryView {
             0.
         };
         // Curva interior del sobre: la exterior menos el borde.
-        let corner = shape::CARD - shape::LINE;
+        let corner = (p.radio(shape::CARD) - shape::LINE).max(0.);
         let handle = div()
             .absolute()
             .top(px(4.))
@@ -630,7 +630,7 @@ impl LibraryView {
         let body = div()
             .absolute()
             .inset(px(press * width * 0.015))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .overflow_hidden()
             .when(tear.is_none(), |el| el.bg(rgb(paper)))
             .border_2()
@@ -955,7 +955,7 @@ impl LibraryView {
                         div()
                             .border_2()
                             .border_color(rgb(palette.border))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .bg(rgb(palette.surface))
                             .px(px(14.))
                             .py(px(8.))
@@ -1004,7 +1004,7 @@ impl LibraryView {
                         .mt(px(8.))
                         .px(px(20.))
                         .py(px(10.))
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(p.radio(shape::CONTROL)))
                         .bg(rgb(p.accent))
                         .text_color(rgb(p.on_accent()))
                         .text_size(px(14.))
@@ -1085,7 +1085,7 @@ impl LibraryView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .rounded(px(shape::CONTROL))
+                    .rounded(px(palette.radio(shape::CONTROL)))
                     .border_2()
                     .border_color(rgb(if active { accent } else { palette.border }))
                     .bg(rgb(if active {
@@ -1130,7 +1130,7 @@ impl LibraryView {
             .items_center()
             .p(px(3.))
             .gap(px(4.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border));
@@ -1408,7 +1408,7 @@ impl LibraryView {
                 .gap(px(6.0))
                 .px(px(12.0))
                 .py(px(7.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(palette.radio(shape::CONTROL)))
                 .bg(rgb(palette.surface))
                 .border_2()
                 .border_color(rgb(palette.border))
@@ -1437,7 +1437,7 @@ impl LibraryView {
                     div()
                         .px(px(12.0))
                         .py(px(9.0))
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(palette.radio(shape::CONTROL)))
                         .bg(rgb(palette.surface))
                         .border_2()
                         .border_color(rgb(palette.border))
@@ -1466,11 +1466,12 @@ impl LibraryView {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(shape::CARD))
+            .rounded(px(palette.radio(shape::CARD)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface));
+            .bg(rgb(palette.surface))
+            .child(super::ambiente::panel(*palette, palette.surface, palette.radio(shape::CARD)));
 
         table = table.child(
             div()
@@ -1712,7 +1713,7 @@ impl LibraryView {
                         .w(px(106.0))
                         .h(px(30.0))
                         .px(px(10.0))
-                        .rounded(px(shape::CHIP))
+                        .rounded(px(palette.radio(shape::CHIP)))
                         .bg(rgb(palette.surface_2))
                         .border_2()
                         .border_color(rgb(palette.border))
@@ -1789,7 +1790,7 @@ impl LibraryView {
             .sofa()
             .h(px(38.0))
             .px(px(12.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .bg(rgb(palette.surface))
             .border_2()
             .border_color(rgb(palette.border))
@@ -1827,7 +1828,7 @@ impl LibraryView {
                 .id(id)
                 .sofa()
                 .size(px(36.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(palette.radio(shape::CONTROL)))
                 .bg(rgb(palette.surface))
                 .border_2()
                 .border_color(rgb(palette.border))
@@ -1993,7 +1994,7 @@ impl LibraryView {
                     .sofa()
                     .h(px(38.0))
                     .px(px(16.0))
-                    .rounded(px(shape::CONTROL))
+                    .rounded(px(palette.radio(shape::CONTROL)))
                     .bg(rgb(palette.surface))
                     .border_2()
                     .border_color(rgb(palette.border))
@@ -2107,7 +2108,7 @@ impl LibraryView {
             .relative()
             .w_full()
             .h(px(84.0))
-            .rounded_t(px(shape::CARD))
+            .rounded_t(px(palette.radio(shape::CARD)))
             .overflow_hidden()
             .child(
                 div()
@@ -2245,7 +2246,7 @@ impl LibraryView {
                             .sofa()
                             .px(px(20.0))
                             .py(px(10.0))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .bg(rgb(palette.accent))
                             .text_color(rgb(palette.on_accent()))
                             .text_size(px(13.0))
@@ -2339,7 +2340,7 @@ impl LibraryView {
             .w_full()
             .px(px(16.0))
             .py(px(13.0))
-            .rounded(px(shape::CARD))
+            .rounded(px(palette.radio(shape::CARD)))
             .bg(rgb(palette.surface))
             .border_2()
             .border_color(rgb(palette.border))
@@ -2391,7 +2392,7 @@ impl LibraryView {
                             .sofa()
                             .h(px(32.0))
                             .px(px(11.0))
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(palette.radio(shape::CHIP)))
                             .bg(rgb(palette.surface_2))
                             .border_2()
                             .border_color(rgb(palette.border))
@@ -2426,7 +2427,7 @@ impl Render for LibraryView {
         let (palette, couch_mode, collection_style, static_mode) = {
             let theme = self.stores.theme_atmosphere.read(cx);
             (
-                ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode),
+                theme.palette(),
                 theme.couch_mode,
                 theme.collection_style,
                 theme.reduce_motion || cx.reduce_motion(),

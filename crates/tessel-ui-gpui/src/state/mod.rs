@@ -8,9 +8,11 @@ pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
 
 pub use mandos::*;
 
+use crate::ambientes::AmbienteId;
 use crate::teso::Teso;
 use crate::views::{
     filters::FilterCriteria,
+    theme::ThemePalette,
     u7_data::{self, Game},
 };
 
@@ -494,25 +496,6 @@ pub enum GlyphScheme {
     Generic,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AtmospherePreset {
-    Estandar,
-    #[default]
-    RetroTv,
-    Solarpunk,
-    Cyberpunk,
-    Anime,
-    Vaporwave,
-    FosforoVerde,
-    HoraDorada,
-    PlanoTecnico,
-    Serigrafia,
-    AuroraBoreal,
-    Celuloide,
-    ConsolaPortatil,
-    TintaJaponesa,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectionStyle {
     #[default]
@@ -564,7 +547,7 @@ impl CardWidth {
     }
 }
 
-/// Opacidad (%) y nombre de cada nivel del filtro Retro TV.
+/// Fuerza (%) y nombre de cada nivel de las líneas de Retro TV.
 pub const RETRO_LEVELS: [(u8, &str); 5] = [
     (0, "Apagado"),
     (10, "Suave"),
@@ -606,9 +589,9 @@ pub struct ThemeAtmosphereStore {
     #[serde(deserialize_with = "known_or_default")]
     pub card_width: CardWidth,
     #[serde(deserialize_with = "known_or_default")]
-    pub atmosphere: AtmospherePreset,
+    pub atmosphere: AmbienteId,
     pub intensity_pct: u8,
-    /// Opacidad de las líneas de Retro TV; siempre uno de `RETRO_LEVELS`.
+    /// Fuerza de las líneas de Retro TV; siempre uno de `RETRO_LEVELS`.
     #[serde(deserialize_with = "retro_level")]
     pub retro_lines_pct: u8,
     /// «Fondo animado»: deja que el ambiente se mueva. No toca las demás animaciones.
@@ -634,7 +617,7 @@ impl Default for ThemeAtmosphereStore {
             collection_style: CollectionStyle::Original,
             dock_style: DockStyle::Mesa,
             card_width: CardWidth::Ancho,
-            atmosphere: AtmospherePreset::RetroTv,
+            atmosphere: AmbienteId::RETRO_TV,
             intensity_pct: 50,
             retro_lines_pct: RETRO_DEFAULT,
             animated_background: false,
@@ -660,6 +643,23 @@ impl ThemeAtmosphereStore {
 
     pub fn set_intensity(&mut self, intensity_pct: u8) {
         self.intensity_pct = intensity_pct.min(100);
+    }
+
+    /// Colores y estilo del ambiente elegido o, si falta, de Estándar.
+    pub fn palette(&self) -> ThemePalette {
+        let mut palette = ThemePalette::for_preset(&self.atmosphere, self.dark_mode);
+        if self.atmosphere == AmbienteId::RETRO_TV {
+            // Su nivel más fuerte es la textura entera.
+            let (strongest, _) = RETRO_LEVELS[RETRO_LEVELS.len() - 1];
+            let level = u32::from(self.retro_lines_pct) * 100 / u32::from(strongest);
+            palette.estilo.textura_pct = level.min(100) as u8;
+        }
+        palette
+    }
+
+    /// Fuerza del fondo. Retro TV se regula con sus líneas, no con la intensidad.
+    pub fn background_pct(&self) -> u8 {
+        if self.atmosphere == AmbienteId::RETRO_TV { 100 } else { self.intensity_pct }
     }
 
     /// Si el ambiente se queda quieto; `system` es la preferencia del sistema operativo.
@@ -871,12 +871,32 @@ mod tests {
         assert!(theme.fetch_store_covers);
         assert_eq!(theme.collection_style, CollectionStyle::Original);
         assert_eq!(theme.intensity_pct, 50);
-        assert_eq!(theme.atmosphere, AtmospherePreset::RetroTv);
+        assert_eq!(theme.atmosphere, AmbienteId::RETRO_TV);
         assert_eq!(theme.dock_style, DockStyle::Mesa);
         assert!(RETRO_LEVELS.contains(&(theme.retro_lines_pct, "Intermedio")));
 
         theme.set_intensity(255);
         assert_eq!(theme.intensity_pct, 100);
+    }
+
+    #[test]
+    fn retro_tv_is_adjusted_only_by_its_lines() {
+        let mut theme = ThemeAtmosphereStore {
+            intensity_pct: 0,
+            ..Default::default()
+        };
+        assert_eq!(theme.background_pct(), 100);
+        let strengths = RETRO_LEVELS.map(|(level, _)| {
+            theme.retro_lines_pct = level;
+            theme.palette().estilo.textura_pct
+        });
+        assert_eq!((strengths[0], strengths[4]), (0, 100));
+        assert!(strengths.is_sorted_by(|a, b| a < b));
+
+        theme.atmosphere = AmbienteId::AURORA_BOREAL;
+        assert_eq!(theme.background_pct(), 0);
+        let plain = ThemePalette::for_preset(&theme.atmosphere, theme.dark_mode);
+        assert_eq!(theme.palette(), plain);
     }
 
     #[test]

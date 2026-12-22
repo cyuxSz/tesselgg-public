@@ -1,0 +1,35 @@
+formato = 1
+id = "Anime"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Anime"
+es = "Anime"
+
+[estilo]
+trazo = "liso"
+grosor = 3.0
+esquinas = "suaves"
+sombra = "dura"
+textura = "puntos"
+textura_pct = 50
+adorno = "velocidad"
+fondo = "velocidad"
+fondo_pct = 80
+movimiento = "deriva"
+movimiento_s = 30
+
+[claro]
+bg = "#FFF7F2"
+surface = "#FFFFFF"
+surface_2 = "#FFE6EE"
+mat_bg = "#FFF0F5"
+border = "#14151C"
+ink = "#14151C"
+ink_muted = "#434556"
+accent = "#DB2D69"
+accent_text = "#9E1244"
+ok = "#0C5E34"
+warn = "#704000"
+danger = "#9A1626"

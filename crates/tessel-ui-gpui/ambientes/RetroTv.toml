@@ -1,0 +1,49 @@
+formato = 1
+id = "RetroTv"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Retro TV"
+es = "Retro TV"
+
+[estilo]
+trazo = "liso"
+grosor = 3.0
+esquinas = "suaves"
+sombra = "dura"
+textura = "barrido"
+textura_pct = 38
+adorno = "barras_color"
+fondo = "barras"
+fondo_pct = 70
+movimiento = "quieto"
+movimiento_s = 40
+
+[claro]
+bg = "#F7F0E1"
+surface = "#FFFAEF"
+surface_2 = "#EBE1CC"
+mat_bg = "#F1E8D5"
+border = "#877896"
+ink = "#241C3C"
+ink_muted = "#4B4160"
+accent = "#C9234A"
+accent_text = "#951537"
+ok = "#0F5646"
+warn = "#674500"
+danger = "#901E2A"
+
+[oscuro]
+bg = "#15122B"
+surface = "#1E1A3B"
+surface_2 = "#2B2554"
+mat_bg = "#1A1633"
+border = "#786EB3"
+ink = "#FFF6E4"
+ink_muted = "#C9BEDC"
+accent = "#E93E63"
+accent_text = "#FF9DA9"
+ok = "#5BD0B0"
+warn = "#FFC83D"
+danger = "#FF9A94"

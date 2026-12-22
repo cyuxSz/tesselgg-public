@@ -1,0 +1,35 @@
+formato = 1
+id = "Cyberpunk"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Cyberpunk"
+es = "Cyberpunk"
+
+[estilo]
+trazo = "liso"
+grosor = 1.5
+esquinas = "cortadas"
+sombra = "dura"
+textura = "circuito"
+textura_pct = 60
+adorno = "cortes"
+fondo = "circuito"
+fondo_pct = 90
+movimiento = "deriva"
+movimiento_s = 36
+
+[oscuro]
+bg = "#07060F"
+surface = "#0E0C1C"
+surface_2 = "#18142E"
+mat_bg = "#0A0917"
+border = "#3E7F99"
+ink = "#F3F6FF"
+ink_muted = "#B9BEE0"
+accent = "#FF2E88"
+accent_text = "#FF8FC0"
+ok = "#2CF0D0"
+warn = "#FFE14A"
+danger = "#FF8D8D"

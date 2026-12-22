@@ -46,6 +46,10 @@ Comprobaciones rápidas desde línea de comandos:
 .\target\debug\tesselgg.exe --select-steam-manifest
 ```
 
+## Ambientes propios
+
+Los colores, texturas y fondos de la app son archivos de texto que cualquiera puede crear, sin compilar: [guía de ambientes](docs/ambientes.md).
+
 ## Licencia
 
 Distribuido bajo doble licencia `MIT OR Apache-2.0`.

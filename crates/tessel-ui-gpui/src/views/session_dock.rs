@@ -230,7 +230,7 @@ impl SessionDockView {
     fn palette(&self, cx: &Context<Self>) -> ThemePalette {
         let theme = self.stores.theme_atmosphere.read(cx);
 
-        ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode)
+        theme.palette()
     }
 
     /// Al cambiar de juego se olvida lo que era del anterior.
@@ -562,6 +562,7 @@ impl Render for SessionDockView {
                 .border_l_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
+                .child(super::ambiente::panel(p, p.surface, 0.))
                 .child(content)
                 .into_any_element();
         }
@@ -580,10 +581,11 @@ impl Render for SessionDockView {
             ))
         } else {
             shell
-                .rounded(px(18.))
+                .rounded(px(p.radio(super::theme::shape::PANEL)))
                 .border_2()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
+                .child(super::ambiente::panel(p, p.surface, p.radio(super::theme::shape::PANEL)))
         };
         div()
             .absolute()

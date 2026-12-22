@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod ambientes;
 pub mod bridge;
 pub mod fonts;
 mod mandos;
@@ -273,6 +274,32 @@ fn startup_view_from_process() -> StartupView {
     StartupView::from_name(&name)
 }
 
+/// `--ambiente=<id>`, `--ambiente=<id>:claro` u `:oscuro`: para capturas y para probar un archivo.
+/// No se guarda.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForcedAtmosphere {
+    id: ambientes::AmbienteId,
+    dark: Option<bool>,
+}
+
+impl ForcedAtmosphere {
+    fn from_arg(value: &str) -> Option<Self> {
+        let (id, dark) = match value.split_once(':') {
+            None => (value, None),
+            Some((id, "claro")) => (id, Some(false)),
+            Some((id, "oscuro")) => (id, Some(true)),
+            Some(_) => return None,
+        };
+        let id = ambientes::AmbienteId::new(id).ok()?;
+        Some(Self { id, dark })
+    }
+
+    fn apply(&self, theme: &mut state::ThemeAtmosphereStore) {
+        theme.atmosphere = self.id.clone();
+        theme.dark_mode = self.dark.unwrap_or(theme.dark_mode);
+    }
+}
+
 /// Los juegos de muestra solo existen con `--demo`; sin él se anuncia el primer escaneo.
 fn catalog_for_startup(demo: bool) -> CatalogStore {
     if demo {
@@ -304,8 +331,22 @@ pub fn run_app() {
             gpui_kit::base::init(cx);
             fonts::register(cx);
 
-            let (storage, settings) =
+            let (storage, mut settings) =
                 open_storage(resolve_user_storage_dirs(), &std::env::temp_dir());
+
+            if let Some((data_dir, ..)) = &storage {
+                ambientes::carga::usar_carpeta(ambientes::carga::carpeta(data_dir));
+            }
+            let forced = std::env::args()
+                .find_map(|arg| ForcedAtmosphere::from_arg(arg.strip_prefix("--ambiente=")?));
+            if let Some(forced) = &forced {
+                forced.apply(&mut settings.theme);
+            }
+            let atmospheres = ambientes::carga::recargar();
+            settings.notice = [settings.notice, atmospheres.aviso_si_falta(&settings.theme.atmosphere)]
+                .into_iter()
+                .flatten()
+                .reduce(|all, notice| format!("{all}\n{notice}"));
 
             let catalog = cx.new(|_| catalog_for_startup(demo));
             let session = cx.new(|_| {
@@ -319,6 +360,7 @@ pub fn run_app() {
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
                 && !startup_view.overrides_theme()
+                && forced.is_none()
             {
                 keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
             }
@@ -345,16 +387,14 @@ pub fn run_app() {
             };
 
             teso::imagenes::arrancar(cx);
+            ambientes::imagenes::arrancar(cx);
             let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);
             views::artwork::attach_raster_dispatcher(raster_dispatcher);
 
             let initial_theme = stores.theme_atmosphere.read(cx).clone();
             views::artwork::set_static_mode_hint(initial_theme.reduce_motion);
             views::artwork::set_dark_mode_hint(initial_theme.dark_mode);
-            let initial_palette = views::theme::ThemePalette::for_preset(
-                initial_theme.atmosphere.clone(),
-                initial_theme.dark_mode,
-            );
+            let initial_palette = initial_theme.palette();
 
             let bridge = bridge::BackendBridge::start(bridge_dirs);
             let command_tx = bridge.cmd_tx.clone();
@@ -537,7 +577,6 @@ pub fn run_app() {
                 let _ = cx.update(|_| {
                     views::artwork::preheat_visible_startup_rasters(
                         &initial_palette,
-                        &initial_theme,
                         demo,
                     );
                 });
@@ -649,6 +688,20 @@ mod tests {
         let slim = StartupView::from_name("coleccion-steam-delgado");
         assert_eq!(slim, StartupView::ColeccionSteamDelgado);
         assert!(slim.overrides_theme());
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_atmosphere_can_be_forced_for_one_session() {
+        let read = |value| ForcedAtmosphere::from_arg(value).map(|f| (f.id.as_str().to_owned(), f.dark));
+        assert_eq!(read("Anime"), Some(("Anime".to_owned(), None)));
+        assert_eq!(read("Celuloide:claro"), Some(("Celuloide".to_owned(), Some(false))));
+        assert_eq!(read("mio:oscuro"), Some(("mio".to_owned(), Some(true))));
+        for bad in ["", ":claro", "../x", "Anime:gris", "Anime:claro:oscuro"] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+        let mut theme = state::ThemeAtmosphereStore::default();
+        ForcedAtmosphere::from_arg("Anime").unwrap().apply(&mut theme);
+        assert!(theme.dark_mode && theme.atmosphere.as_str() == "Anime");
     }
 
     #[::core::prelude::v1::test]

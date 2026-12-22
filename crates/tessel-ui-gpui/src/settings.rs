@@ -201,7 +201,8 @@ impl SettingsWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AtmospherePreset, CardWidth, CollectionStyle, DockStyle, SeatProfile};
+    use crate::ambientes::{AmbienteId, Catalogo};
+    use crate::state::{CardWidth, CollectionStyle, DockStyle, SeatProfile};
     use crate::teso::{modelo::ANIMALES, Teso};
 
     fn custom() -> ThemeAtmosphereStore {
@@ -212,7 +213,7 @@ mod tests {
             collection_style: CollectionStyle::Tarjeta,
             dock_style: DockStyle::Libro,
             card_width: CardWidth::Delgado,
-            atmosphere: AtmospherePreset::AuroraBoreal,
+            atmosphere: AmbienteId::AURORA_BOREAL,
             intensity_pct: 73,
             retro_lines_pct: 36,
             animated_background: true,
@@ -314,7 +315,7 @@ mod tests {
             ThemeAtmosphereStore {
                 dock_style: DockStyle::Mesa,
                 card_width: CardWidth::Ancho,
-                atmosphere: AtmospherePreset::Estandar,
+                atmosphere: AmbienteId::ESTANDAR,
                 retro_lines_pct: 15,
                 animated_background: false,
                 teso: Teso::default(),
@@ -322,6 +323,50 @@ mod tests {
                 ..custom()
             }
         );
+    }
+
+    #[test]
+    fn every_saved_atmosphere_keeps_its_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        // Así los escribían las versiones anteriores.
+        let old = [
+            "Estandar", "RetroTv", "Solarpunk", "Cyberpunk", "Anime", "Vaporwave", "FosforoVerde",
+            "HoraDorada", "PlanoTecnico", "Serigrafia", "AuroraBoreal", "Celuloide",
+            "ConsolaPortatil", "TintaJaponesa",
+        ];
+        let catalog = Catalogo::de_fabrica();
+        assert_eq!(catalog.ambientes.len(), old.len());
+        for (name, atmosphere) in old.into_iter().zip(&catalog.ambientes) {
+            let json = format!(r#"{{"dark_mode":false,"atmosphere":"{name}","intensity_pct":7}}"#);
+            fs::write(dir.path().join(SETTINGS_FILE), json).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable);
+            assert_eq!(loaded.theme.intensity_pct, 7);
+            assert_eq!(&loaded.theme.atmosphere, atmosphere.id());
+            assert!(catalog.aviso_si_falta(&loaded.theme.atmosphere).is_none());
+            save(dir.path(), &loaded.theme).unwrap();
+            let json = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+            assert!(json.contains(&format!(r#""atmosphere": "{name}""#)), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_missing_atmosphere_is_kept_and_a_broken_one_uses_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        for (saved, expected) in [
+            (r#""mi-tema""#, "mi-tema"),
+            (r#""../fuera""#, "RetroTv"),
+            (r#""""#, "RetroTv"),
+            ("7", "RetroTv"),
+            ("null", "RetroTv"),
+        ] {
+            let json = format!(r#"{{"atmosphere":{saved},"intensity_pct":7}}"#);
+            fs::write(dir.path().join(SETTINGS_FILE), json).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable);
+            assert_eq!(loaded.theme.atmosphere.as_str(), expected);
+            assert_eq!(loaded.theme.intensity_pct, 7);
+        }
     }
 
     #[test]

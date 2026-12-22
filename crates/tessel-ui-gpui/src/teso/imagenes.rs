@@ -30,7 +30,7 @@ pub enum Dibujo {
 type Clave = (Dibujo, u32);
 
 /// Caché que expulsa lo menos usado al pasar de un tope de bytes.
-struct Cache<K, V> {
+pub(crate) struct Cache<K, V> {
     entradas: HashMap<K, (V, usize, u64)>,
     bytes: usize,
     tope: usize,
@@ -38,7 +38,7 @@ struct Cache<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
-    fn new(tope: usize) -> Self {
+    pub(crate) fn new(tope: usize) -> Self {
         Self {
             entradas: HashMap::new(),
             bytes: 0,
@@ -47,7 +47,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         }
     }
 
-    fn get(&mut self, clave: &K) -> Option<V> {
+    pub(crate) fn get(&mut self, clave: &K) -> Option<V> {
         self.reloj += 1;
         let entrada = self.entradas.get_mut(clave)?;
         entrada.2 = self.reloj;
@@ -55,7 +55,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
     }
 
     /// Devuelve lo que salió para liberar también su textura.
-    fn insert(&mut self, clave: K, valor: V, bytes: usize) -> Vec<V> {
+    pub(crate) fn insert(&mut self, clave: K, valor: V, bytes: usize) -> Vec<V> {
         self.reloj += 1;
         let mut fuera = Vec::new();
         let entrada = (valor, bytes, self.reloj);

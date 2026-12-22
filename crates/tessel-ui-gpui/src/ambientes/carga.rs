@@ -1,0 +1,193 @@
+//! La carpeta `ambientes` del usuario: leerla, crearla y duplicar en ella.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
+
+use super::{
+    Ambiente, AmbienteId, Catalogo, Danado, MAX_ID, carpeta::Carpeta, catalogo, instalar,
+};
+
+const CARPETA: &str = "ambientes";
+const MAX_BYTES: u64 = 64 * 1024;
+const MAX_ARCHIVOS: usize = 200;
+
+/// Dónde van los ambientes del usuario dentro de los datos de la app.
+pub fn carpeta(datos: &Path) -> PathBuf {
+    datos.join(CARPETA)
+}
+
+static MI_CARPETA: OnceLock<PathBuf> = OnceLock::new();
+
+/// Fija la carpeta de esta sesión. Sin ella solo hay ambientes de fábrica.
+pub fn usar_carpeta(dir: PathBuf) {
+    let _ = MI_CARPETA.set(dir);
+}
+
+pub fn mi_carpeta() -> Option<&'static Path> {
+    MI_CARPETA.get().map(PathBuf::as_path)
+}
+
+/// Vuelve a leer la carpeta y deja lo leído para toda la app.
+pub fn recargar() -> Arc<Catalogo> {
+    instalar(cargar(mi_carpeta()));
+    catalogo()
+}
+
+fn leer_archivo(carpeta: &Carpeta, nombre: &OsStr) -> Result<String, String> {
+    let no_se_pudo = |error: io::Error| format!("no se pudo leer: {error}");
+    let grande = || "pesa más de 64 KiB: quita lo que sobre".to_owned();
+    let archivo = carpeta.leer(nombre)?;
+    if archivo.metadata().map_err(no_se_pudo)?.len() > MAX_BYTES {
+        return Err(grande());
+    }
+    // El tope se repite al leer: el archivo puede crecer entre medias.
+    let mut bytes = Vec::new();
+    archivo
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(no_se_pudo)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(grande());
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        let antes = &error.as_bytes()[..error.utf8_error().valid_up_to()];
+        let linea = antes.iter().filter(|b| **b == b'\n').count() + 1;
+        format!("línea {linea}: no es texto UTF-8, guárdalo con esa codificación")
+    })
+}
+
+/// Nombres `.toml` de la carpeta, en orden.
+fn nombres_toml(carpeta: &Carpeta) -> Result<Vec<OsString>, String> {
+    let mut nombres = carpeta
+        .nombres()
+        .map_err(|error| format!("no se pudo leer entera: {error}"))?;
+    nombres.retain(|nombre| {
+        Path::new(nombre)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    });
+    nombres.sort();
+    Ok(nombres)
+}
+
+/// Los de fábrica y los de `dir`. Nada de la carpeta puede hacerla fallar: lo que no sirve queda
+/// en `danados` con su motivo.
+pub fn cargar(dir: Option<&Path>) -> Catalogo {
+    let mut catalogo = Catalogo::de_fabrica();
+    let Some(dir) = dir else { return catalogo };
+    let leida = Carpeta::abrir(dir).and_then(|abierta| match abierta {
+        Some(carpeta) => nombres_toml(&carpeta).map(|nombres| Some((carpeta, nombres))),
+        None => Ok(None),
+    });
+    let (carpeta, nombres) = match leida {
+        Ok(Some(leida)) => leida,
+        Ok(None) => return catalogo,
+        Err(error) => {
+            catalogo.danados.push(Danado {
+                archivo: CARPETA.to_owned(),
+                error,
+            });
+            return catalogo;
+        }
+    };
+    if nombres.len() > MAX_ARCHIVOS {
+        catalogo.danados.push(Danado {
+            archivo: CARPETA.to_owned(),
+            error: format!(
+                "hay {} archivos y el tope es {MAX_ARCHIVOS}: no se leyeron los últimos {} por orden alfabético",
+                nombres.len(),
+                nombres.len() - MAX_ARCHIVOS
+            ),
+        });
+    }
+    for nombre in nombres.iter().take(MAX_ARCHIVOS) {
+        let leido = leer_archivo(&carpeta, nombre)
+            .and_then(|toml| Ambiente::leer(&toml))
+            .and_then(|ambiente| {
+                let id = ambiente.id().as_str();
+                match catalogo.dueno(id) {
+                    None => Ok(ambiente),
+                    Some(otro) if otro.de_fabrica => Err(format!(
+                        "campo «id»: «{id}» es de un ambiente de fábrica y no se puede reemplazar, elige otro"
+                    )),
+                    Some(_) => Err(format!("campo «id»: otro archivo ya usa «{id}», elige otro")),
+                }
+            });
+        match leido {
+            Ok(ambiente) => catalogo.ambientes.push(ambiente),
+            Err(error) => catalogo.danados.push(Danado {
+                archivo: nombre.to_string_lossy().into_owned(),
+                error,
+            }),
+        }
+    }
+    catalogo
+}
+
+/// Crea la carpeta si falta y la abre comprobada: un enlace en su sitio se rechaza.
+fn asegurar(dir: &Path) -> Result<Carpeta, String> {
+    let abrir = || Carpeta::abrir(dir).map_err(|error| format!("Carpeta de ambientes: {error}"));
+    if let Some(carpeta) = abrir()? {
+        return Ok(carpeta);
+    }
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("No se pudo crear la carpeta de ambientes: {error}"))?;
+    abrir()?.ok_or_else(|| "La carpeta de ambientes desapareció al crearla.".to_owned())
+}
+
+/// Deja la carpeta lista para enseñarla en el explorador de archivos.
+pub fn preparar(dir: &Path) -> Result<(), String> {
+    asegurar(dir).map(drop)
+}
+
+/// Guarda una copia editable con un id y un archivo nuevos. Nunca pisa nada.
+pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<AmbienteId, String> {
+    let ambiente = catalogo
+        .buscar(id)
+        .ok_or_else(|| "Ese ambiente ya no está. Pulsa «Volver a cargar».".to_owned())?;
+    let carpeta = asegurar(dir)?;
+    let ocupados =
+        nombres_toml(&carpeta).map_err(|error| format!("Carpeta de ambientes: {error}"))?;
+    if ocupados.len() >= MAX_ARCHIVOS {
+        return Err(format!(
+            "Ya hay {MAX_ARCHIVOS} ambientes en la carpeta. Quita alguno antes de duplicar."
+        ));
+    }
+    for numero in 1..=MAX_ARCHIVOS + 1 {
+        let cola = if numero == 1 {
+            "-copia".to_owned()
+        } else {
+            format!("-copia-{numero}")
+        };
+        let base = id.as_str();
+        let base = &base[..base.len().min(MAX_ID - cola.len())];
+        let nuevo = AmbienteId::new(&format!("{base}{cola}"))?;
+        if catalogo.dueno(nuevo.as_str()).is_some() {
+            continue;
+        }
+        let nombre = OsString::from(format!("{}.toml", nuevo.as_str()));
+        let mut archivo = match carpeta.crear(&nombre) {
+            Ok(archivo) => archivo,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("No se pudo duplicar el ambiente: {error}")),
+        };
+        let guardado = ambiente.copia(nuevo.clone()).and_then(|texto| {
+            archivo
+                .write_all(texto.as_bytes())
+                .and_then(|()| archivo.sync_all())
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = guardado {
+            drop(archivo);
+            let _ = carpeta.borrar(&nombre);
+            return Err(format!("No se pudo duplicar el ambiente: {error}"));
+        }
+        return Ok(nuevo);
+    }
+    Err("No se encontró un nombre libre para la copia.".to_owned())
+}
