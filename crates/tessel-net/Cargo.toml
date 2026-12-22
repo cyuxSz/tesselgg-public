@@ -18,5 +18,5 @@ sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 toml.workspace = true
-tessel-core = { path = "../tessel-core" }
-tessel-win32-ffi = { path = "../tessel-win32-ffi" }
+tessel-core = { path = "../tessel-core", version = "=0.0.1" }
+tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }

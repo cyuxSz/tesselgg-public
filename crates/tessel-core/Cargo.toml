@@ -15,9 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
-tessel-win32-ffi = { path = "../tessel-win32-ffi" }
+tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }

@@ -15,5 +15,5 @@ egui.workspace = true
 image.workspace = true
 serde.workspace = true
 tokio.workspace = true
-tessel-core = { path = "../tessel-core" }
-tessel-input = { path = "../tessel-input" }
+tessel-core = { path = "../tessel-core", version = "=0.0.1" }
+tessel-input = { path = "../tessel-input", version = "=0.0.1" }
