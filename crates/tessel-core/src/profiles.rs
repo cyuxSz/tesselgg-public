@@ -235,9 +235,19 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
 const MAX_BUNDLE_BYTES: u64 = ZipExtractPolicy::PROFILE_STRICT.max_total_bytes + 1024 * 1024;
 
 fn read_bundle(path: &Path) -> Result<Vec<u8>> {
-    ensure!(fs::metadata(path)?.is_file(), "El paquete no es un archivo");
+    let mut options = File::options();
+    options.read(true);
+    // Abrir una tubería esperaría a quien escriba en ella; así responde al momento y se descarta abajo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = if cfg!(any(target_os = "linux", target_os = "android")) { 0o4000 } else { 0x4 };
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).context("No se pudo abrir el paquete")?;
+    ensure!(file.metadata()?.is_file(), "El paquete no es un archivo");
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BUNDLE_BYTES, "El paquete es demasiado grande para ser un perfil");
     Ok(bytes)
 }
