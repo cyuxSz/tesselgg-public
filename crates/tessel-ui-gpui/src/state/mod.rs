@@ -1,0 +1,960 @@
+use std::path::PathBuf;
+
+use gpui_kit::{App, Entity};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
+
+use crate::teso::Teso;
+use crate::views::{
+    filters::FilterCriteria,
+    u7_data::{self, Game},
+};
+
+/// Texto para cualquier dato que la app no conoce.
+pub const NO_RECORD: &str = "Sin registro";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameCardModel {
+    pub canonical_id: String,
+    pub title: String,
+    pub source: GameSource,
+    pub editions: Vec<DiscoveredGame>,
+    pub preferred_cover: Option<PathBuf>,
+    pub thumbnail_path: Option<PathBuf>,
+    /// `None` si no hay registro de horas.
+    pub hours_played: Option<f32>,
+    pub installed: bool,
+    /// `None` si nadie lo ha verificado.
+    pub multiplayer: Option<bool>,
+}
+
+impl GameCardModel {
+    /// Datos de muestra. Un juego real siempre tiene ediciones, así que nunca los hereda
+    /// aunque se llame igual que uno de muestra.
+    pub fn sample(&self) -> Option<&'static Game> {
+        self.editions
+            .is_empty()
+            .then(|| u7_data::game_by_id(&self.canonical_id))
+            .flatten()
+    }
+
+    /// Máximo de jugadores, solo si se conoce.
+    pub fn max_players(&self) -> Option<u8> {
+        self.sample()
+            .map(|game| game.max_players)
+            .or_else(|| (self.multiplayer == Some(false)).then_some(1))
+    }
+
+    pub fn players_label(&self) -> &'static str {
+        match (self.sample(), self.multiplayer) {
+            (Some(game), _) => game.max_players_label,
+            (None, Some(true)) => "Multijugador",
+            (None, Some(false)) => "1P",
+            (None, None) => "Sin verificar",
+        }
+    }
+
+    pub fn last_played_label(&self) -> &'static str {
+        match self.sample().map(|game| game.last_played_order) {
+            None => NO_RECORD,
+            Some(1 | 2) => "hace 5 días",
+            Some(3 | 4) => "hace 1 sem.",
+            Some(5 | 6) => "hace 2 sem.",
+            Some(7) => "hace 3 sem.",
+            Some(8) => "hace 4 sem.",
+            Some(_) => "hace 1 mes",
+        }
+    }
+
+    pub fn hours_label(&self) -> String {
+        self.hours_played
+            .map_or_else(|| NO_RECORD.to_owned(), |hours| format!("{hours:.0} h"))
+    }
+}
+
+/// Minúsculas y sin acentos, para comparar textos al buscar.
+pub fn fold_text(text: &str) -> String {
+    icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+        .normalize(text)
+        .chars()
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl From<UnifiedGameEntry> for GameCardModel {
+    fn from(entry: UnifiedGameEntry) -> Self {
+        let installed = !entry.editions.is_empty();
+
+        Self {
+            canonical_id: entry.canonical_id,
+            title: entry.title,
+            source: entry
+                .editions
+                .first()
+                .map(|edition| edition.source.clone())
+                .unwrap_or(GameSource::LocalCustom),
+            editions: entry.editions,
+            preferred_cover: entry.preferred_cover.clone(),
+            thumbnail_path: entry.preferred_cover,
+            hours_played: None,
+            installed,
+            multiplayer: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CatalogStore {
+    pub games: Vec<GameCardModel>,
+    pub active_store_filter: Option<GameSource>,
+    pub search_query: String,
+    pub filter_most_hours: bool,
+    pub filter_uninstalled: bool,
+    pub filter_multiplayer: bool,
+    pub selected_game_id: Option<String>,
+    pub is_scanning: bool,
+    pub status_line: String,
+    pub criteria: FilterCriteria,
+    /// Modo `--demo`: permite juegos de muestra y secciones sin datos reales.
+    pub demo: bool,
+}
+
+impl Default for CatalogStore {
+    fn default() -> Self {
+        Self {
+            games: Vec::new(),
+            active_store_filter: None,
+            search_query: String::new(),
+            filter_most_hours: false,
+            filter_uninstalled: false,
+            filter_multiplayer: false,
+            selected_game_id: None,
+            is_scanning: false,
+            status_line: String::from("Listo para escanear bibliotecas"),
+            criteria: FilterCriteria::default(),
+            demo: false,
+        }
+    }
+}
+
+impl CatalogStore {
+    pub fn filtered_games(&self) -> Vec<&GameCardModel> {
+        let query = fold_text(self.search_query.trim());
+
+        let mut games: Vec<&GameCardModel> = self
+            .games
+            .iter()
+            .filter(|game| {
+                let matches_source = self
+                    .active_store_filter
+                    .as_ref()
+                    .is_none_or(|source| &game.source == source);
+                let matches_query =
+                    query.is_empty() || fold_text(&game.title).contains(&query);
+                let matches_installed = !self.filter_uninstalled || !game.installed;
+                let matches_multiplayer = !self.filter_multiplayer || game.multiplayer == Some(true);
+
+                matches_source && matches_query && matches_installed && matches_multiplayer
+            })
+            .collect();
+
+        if self.filter_most_hours {
+            games.sort_by(|left, right| {
+                right
+                    .hours_played
+                    .partial_cmp(&left.hours_played)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        games
+    }
+
+    /// Lo que se ve en la biblioteca: búsqueda más todos los filtros.
+    pub fn visible_games(&self, connected_pads: usize) -> Vec<&GameCardModel> {
+        let mut games = self.filtered_games();
+        games.retain(|game| self.criteria.matches_game(game, connected_pads));
+        if self.criteria.order == crate::views::filters::QuickOrder::All {
+            games.sort_by_cached_key(|game| fold_text(&game.title));
+        }
+        games
+    }
+
+    pub fn begin_scan(&mut self) {
+        self.is_scanning = true;
+        self.status_line = "Escaneando bibliotecas…".to_owned();
+    }
+
+    pub fn finish_scan(&mut self, games: Vec<GameCardModel>, status: String) {
+        if self.demo {
+            self.games.retain(|game| game.sample().is_some());
+            self.games.extend(games);
+        } else {
+            self.games = games;
+        }
+        self.is_scanning = false;
+        self.status_line = status;
+    }
+
+    /// Catálogo del modo `--demo`, con los más recientes primero.
+    pub fn with_samples() -> Self {
+        let games = u7_data::recent_games()
+            .into_iter()
+            .map(|game| GameCardModel {
+                canonical_id: game.id.to_owned(),
+                title: game.title.to_owned(),
+                source: u7_data::game_source_for_store(game.store),
+                editions: Vec::new(),
+                preferred_cover: None,
+                thumbnail_path: None,
+                hours_played: Some(game.hours as f32),
+                installed: game.installed,
+                multiplayer: Some(game.max_players > 1),
+            })
+            .collect();
+        Self {
+            games,
+            demo: true,
+            status_line: String::from("Mostrando biblioteca de demostración"),
+            ..Self::default()
+        }
+    }
+
+    pub fn count_by_source(&self) -> Vec<(GameSource, usize)> {
+        [
+            GameSource::Steam,
+            GameSource::GogGalaxy,
+            GameSource::EpicGames,
+            GameSource::BattleNet,
+            GameSource::LocalCustom,
+        ]
+        .into_iter()
+        .map(|source| {
+            let count = self
+                .games
+                .iter()
+                .filter(|game| game.source == source)
+                .count();
+            (source, count)
+        })
+        .collect()
+    }
+
+    pub fn recent_games(&self, limit: usize) -> Vec<&GameCardModel> {
+        self.games.iter().rev().take(limit).collect()
+    }
+
+    pub fn demo_seed() -> Self {
+        let demo_games = [
+            ("demo-steam", "Neon Circuit", GameSource::Steam, true, true),
+            (
+                "demo-epic",
+                "Starbound Tactics",
+                GameSource::EpicGames,
+                true,
+                false,
+            ),
+            (
+                "demo-local",
+                "Café de Medianoche",
+                GameSource::LocalCustom,
+                false,
+                true,
+            ),
+            (
+                "starcraft-2",
+                "StarCraft II",
+                GameSource::BattleNet,
+                false,
+                true,
+            ),
+            (
+                "witcher-3",
+                "The Witcher 3",
+                GameSource::GogGalaxy,
+                false,
+                false,
+            ),
+        ];
+
+        let games = demo_games
+            .into_iter()
+            .map(|(canonical_id, title, source, installed, multiplayer)| GameCardModel {
+                canonical_id: canonical_id.to_owned(),
+                title: title.to_owned(),
+                source,
+                editions: Vec::new(),
+                preferred_cover: None,
+                thumbnail_path: None,
+                hours_played: None,
+                installed,
+                multiplayer: Some(multiplayer),
+            })
+            .collect();
+
+        Self {
+            games,
+            status_line: String::from("Mostrando biblioteca de demostración"),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatSlot {
+    pub slot: u8,
+    pub label: String,
+    pub occupied: bool,
+}
+
+impl SeatSlot {
+    fn new(slot: u8) -> Self {
+        Self {
+            slot,
+            label: format!("P{slot}"),
+            occupied: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchState {
+    Pending,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchStatus {
+    pub game_id: String,
+    pub message: String,
+    pub state: LaunchState,
+    /// Si «Reintentar» tiene sentido para este fallo.
+    pub retry: bool,
+}
+
+/// Tamaño del tablero de sesión.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockState {
+    #[default]
+    Cerrado,
+    Pequeno,
+    Completo,
+}
+
+impl DockState {
+    pub fn is_open(self) -> bool {
+        self != Self::Cerrado
+    }
+
+    /// Un nivel más grande.
+    pub fn raise(self) -> Self {
+        match self {
+            Self::Cerrado => Self::Pequeno,
+            _ => Self::Completo,
+        }
+    }
+
+    /// Un nivel más chico; así baja Escape.
+    pub fn lower(self) -> Self {
+        match self {
+            Self::Completo => Self::Pequeno,
+            _ => Self::Cerrado,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionStore {
+    pub dock: DockState,
+    pub multi_mode: bool,
+    pub player_count: u8,
+    pub is_host: bool,
+    pub seats: Vec<SeatSlot>,
+    pub lan_enabled: bool,
+    pub last_launch: Option<LaunchStatus>,
+    /// Aviso general de la app, por ejemplo un archivo de ajustes dañado.
+    pub notice: Option<String>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            dock: DockState::Cerrado,
+            multi_mode: false,
+            player_count: 1,
+            is_host: true,
+            seats: (1..=8).map(SeatSlot::new).collect(),
+            lan_enabled: false,
+            last_launch: None,
+            notice: None,
+        }
+    }
+}
+
+impl SessionStore {
+    pub fn set_player_count(&mut self, player_count: u8) {
+        self.player_count = player_count.clamp(1, 8);
+    }
+
+    /// Abre el tablero en pequeño si estaba cerrado; si no, respeta su tamaño.
+    /// Con una sola persona vuelve al modo simple; con más, siguen las opciones de grupo.
+    pub fn show_dock(&mut self) {
+        if !self.dock.is_open() {
+            self.dock = DockState::Pequeno;
+            self.multi_mode &= self.player_count > 1;
+        }
+    }
+
+    /// Si se juega en grupo. Un juego que se sabe de un jugador nunca lo permite.
+    pub fn group(&self, max_players: Option<u8>) -> bool {
+        self.multi_mode && max_players != Some(1)
+    }
+
+    /// Jugadores en la mesa, sin pasar del máximo del juego si se conoce.
+    pub fn players(&self, max_players: Option<u8>) -> u8 {
+        if self.group(max_players) {
+            self.player_count.clamp(1, max_players.unwrap_or(8).clamp(1, 8))
+        } else {
+            1
+        }
+    }
+
+    pub fn connected_pads(&self) -> usize {
+        self.seats.iter().filter(|seat| seat.occupied).count()
+    }
+
+    pub fn set_launch(&mut self, game_id: &str, state: LaunchState, message: String, retry: bool) {
+        self.last_launch = Some(LaunchStatus {
+            game_id: game_id.to_owned(),
+            message,
+            state,
+            retry: retry && state == LaunchState::Failed,
+        });
+    }
+
+    /// Aplica la respuesta del lanzador solo si ese juego sigue en el tablero.
+    pub fn finish_launch(
+        &mut self,
+        selected: Option<&str>,
+        game_id: &str,
+        ok: bool,
+        message: String,
+    ) {
+        if selected == Some(game_id) {
+            let state = if ok {
+                LaunchState::Done
+            } else {
+                LaunchState::Failed
+            };
+            self.set_launch(game_id, state, message, true);
+        }
+    }
+
+    /// Olvida el resultado de otro juego.
+    pub fn clear_launch_unless(&mut self, selected: Option<&str>) {
+        if self.last_launch.as_ref().map(|status| status.game_id.as_str()) != selected {
+            self.last_launch = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioPrivacyStore {
+    pub game_only_no_discord_echo: bool,
+    pub privacy_curtain_alt_tab: bool,
+    pub selected_output_device: Option<String>,
+    pub available_outputs: Vec<String>,
+    pub volume_pct: u8,
+}
+
+impl AudioPrivacyStore {
+    pub fn with_defaults() -> Self {
+        Self {
+            game_only_no_discord_echo: true,
+            privacy_curtain_alt_tab: true,
+            selected_output_device: None,
+            available_outputs: Vec::new(),
+            volume_pct: 100,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GlyphScheme {
+    #[default]
+    Xbox,
+    PlayStation,
+    Nintendo,
+    Generic,
+}
+
+#[derive(Clone, Debug)]
+pub struct ControllerStore {
+    pub active_polling: bool,
+    pub glyph_scheme: GlyphScheme,
+    pub swap_abxy: bool,
+    pub pressed_buttons: Vec<String>,
+    pub selected_button: Option<String>,
+}
+
+impl Default for ControllerStore {
+    fn default() -> Self {
+        Self {
+            active_polling: false,
+            glyph_scheme: GlyphScheme::Xbox,
+            swap_abxy: false,
+            pressed_buttons: Vec::new(),
+            selected_button: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AtmospherePreset {
+    Estandar,
+    #[default]
+    RetroTv,
+    Solarpunk,
+    Cyberpunk,
+    Anime,
+    Vaporwave,
+    FosforoVerde,
+    HoraDorada,
+    PlanoTecnico,
+    Serigrafia,
+    AuroraBoreal,
+    Celuloide,
+    ConsolaPortatil,
+    TintaJaponesa,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollectionStyle {
+    #[default]
+    Original,
+    Tarjeta,
+}
+
+/// Forma del tablero de sesión.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockStyle {
+    #[default]
+    Mesa,
+    Bandeja,
+    Lateral,
+    Libro,
+}
+
+impl DockStyle {
+    pub const ALL: [Self; 4] = [Self::Mesa, Self::Bandeja, Self::Lateral, Self::Libro];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mesa => "Mesa",
+            Self::Bandeja => "Bandeja",
+            Self::Lateral => "Lateral",
+            Self::Libro => "Libro",
+        }
+    }
+}
+
+/// Ancho de las tarjetas en «Todos» y en los resultados de una búsqueda.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardWidth {
+    Delgado,
+    Normal,
+    #[default]
+    Ancho,
+}
+
+impl CardWidth {
+    pub const ALL: [Self; 3] = [Self::Delgado, Self::Normal, Self::Ancho];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Delgado => "Delgado",
+            Self::Normal => "Normal",
+            Self::Ancho => "Ancho",
+        }
+    }
+}
+
+/// Opacidad (%) y nombre de cada nivel del filtro Retro TV.
+pub const RETRO_LEVELS: [(u8, &str); 5] = [
+    (0, "Apagado"),
+    (10, "Suave"),
+    (15, "Intermedio"),
+    (20, "Marcado"),
+    (36, "Fuerte"),
+];
+const RETRO_DEFAULT: u8 = 15;
+
+/// Un valor que esta versión no conoce vuelve al de fábrica sin perder los demás ajustes.
+fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn retro_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?.as_u64();
+    Ok(RETRO_LEVELS
+        .iter()
+        .map(|(level, _)| *level)
+        .find(|level| value == Some(u64::from(*level)))
+        .unwrap_or(RETRO_DEFAULT))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeAtmosphereStore {
+    pub dark_mode: bool,
+    pub couch_mode: bool,
+    pub deck_view: bool,
+    #[serde(deserialize_with = "known_or_default")]
+    pub collection_style: CollectionStyle,
+    #[serde(deserialize_with = "known_or_default")]
+    pub dock_style: DockStyle,
+    #[serde(deserialize_with = "known_or_default")]
+    pub card_width: CardWidth,
+    #[serde(deserialize_with = "known_or_default")]
+    pub atmosphere: AtmospherePreset,
+    pub intensity_pct: u8,
+    /// Opacidad de las líneas de Retro TV; siempre uno de `RETRO_LEVELS`.
+    #[serde(deserialize_with = "retro_level")]
+    pub retro_lines_pct: u8,
+    /// «Fondo animado»: deja que el ambiente se mueva. No toca las demás animaciones.
+    pub animated_background: bool,
+    /// «Reducir movimiento»: apaga todas las animaciones. Antes se guardaba como `static_mode`.
+    #[serde(alias = "static_mode")]
+    pub reduce_motion: bool,
+    pub fetch_store_covers: bool,
+    /// La mascota del usuario; se guarda como su código para compartir.
+    #[serde(deserialize_with = "known_or_default")]
+    pub teso: Teso,
+}
+
+impl Default for ThemeAtmosphereStore {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            couch_mode: false,
+            deck_view: true,
+            collection_style: CollectionStyle::Original,
+            dock_style: DockStyle::Mesa,
+            card_width: CardWidth::Ancho,
+            atmosphere: AtmospherePreset::RetroTv,
+            intensity_pct: 50,
+            retro_lines_pct: RETRO_DEFAULT,
+            animated_background: false,
+            reduce_motion: false,
+            fetch_store_covers: true,
+            teso: Teso::default(),
+        }
+    }
+}
+
+impl ThemeAtmosphereStore {
+    pub fn set_intensity(&mut self, intensity_pct: u8) {
+        self.intensity_pct = intensity_pct.min(100);
+    }
+
+    /// Si el ambiente se queda quieto; `system` es la preferencia del sistema operativo.
+    pub fn still_background(&self, system: bool) -> bool {
+        system || self.reduce_motion || !self.animated_background
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavSection {
+    Bibliotecas,
+    Handlers,
+    Mods,
+    Amigos,
+    Doctor,
+    Mandos,
+}
+
+impl NavSection {
+    /// Handlers, Mods, Amigos y Doctor aún no muestran datos reales.
+    pub fn available(self, demo: bool) -> bool {
+        demo || matches!(self, Self::Bibliotecas | Self::Mandos)
+    }
+}
+
+impl Default for NavSection {
+    fn default() -> Self {
+        Self::Bibliotecas
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStores {
+    pub catalog: Entity<CatalogStore>,
+    pub session: Entity<SessionStore>,
+    pub audio_privacy: Entity<AudioPrivacyStore>,
+    pub controller: Entity<ControllerStore>,
+    pub theme_atmosphere: Entity<ThemeAtmosphereStore>,
+    pub nav_section: NavSection,
+}
+
+impl AppStores {
+    /// Pone un juego en el tablero. Quien ya estaba en la sesión sigue en ella.
+    pub fn choose_game(&self, canonical_id: String, cx: &mut App) {
+        self.catalog.update(cx, |catalog, cx| {
+            catalog.selected_game_id = Some(canonical_id);
+            cx.notify();
+        });
+        self.session.update(cx, |session, cx| {
+            session.show_dock();
+            cx.notify();
+        });
+    }
+
+    pub fn selected_game<'a>(&self, cx: &'a App) -> Option<&'a GameCardModel> {
+        let catalog = self.catalog.read(cx);
+        let id = catalog.selected_game_id.as_deref()?;
+        catalog.games.iter().find(|game| game.canonical_id == id)
+    }
+
+    /// Jugadores que se muestran en el tablero y en la barra superior.
+    pub fn players(&self, cx: &App) -> u8 {
+        let max = self.selected_game(cx).and_then(GameCardModel::max_players);
+        self.session.read(cx).players(max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_filters_by_query_and_source() {
+        let mut catalog = CatalogStore::demo_seed();
+
+        catalog.search_query = String::from("neon");
+        assert_eq!(catalog.filtered_games().len(), 1);
+
+        catalog.search_query.clear();
+        catalog.active_store_filter = Some(GameSource::EpicGames);
+        assert_eq!(catalog.filtered_games().len(), 1);
+        assert_eq!(catalog.filtered_games()[0].title, "Starbound Tactics");
+    }
+
+    #[test]
+    fn catalog_counts_sources_and_recent_games() {
+        let catalog = CatalogStore::demo_seed();
+        let counts = catalog.count_by_source();
+
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(source, _)| *source == GameSource::Steam)
+                .map(|(_, count)| *count),
+            Some(1)
+        );
+        assert_eq!(catalog.recent_games(2).len(), 2);
+    }
+
+    #[test]
+    fn session_defaults_are_compact_and_lan_disabled() {
+        let mut session = SessionStore::default();
+
+        assert!(!session.multi_mode);
+        assert!(!session.lan_enabled);
+        assert_eq!(session.player_count, 1);
+        assert_eq!(session.seats.len(), 8);
+
+        session.set_player_count(99);
+        assert_eq!(session.player_count, 8);
+    }
+
+    #[test]
+    fn the_board_moves_one_level_at_a_time() {
+        use DockState::*;
+        assert_eq!([Cerrado, Pequeno, Completo].map(DockState::raise), [Pequeno, Completo, Completo]);
+        assert_eq!([Cerrado, Pequeno, Completo].map(DockState::lower), [Cerrado, Cerrado, Pequeno]);
+
+        let mut session = SessionStore::default();
+        session.show_dock();
+        assert_eq!(session.dock, Pequeno);
+        session.dock = Completo;
+        session.show_dock();
+        assert_eq!(session.dock, Completo);
+    }
+
+    #[test]
+    fn players_start_alone_and_never_exceed_the_game() {
+        let mut session = SessionStore::default();
+        session.set_player_count(8);
+        assert_eq!(session.players(None), 1);
+        session.multi_mode = true;
+        for (max, expected) in [(None, 8), (Some(4), 4), (Some(2), 2), (Some(1), 1), (Some(12), 8)] {
+            assert_eq!(session.players(max), expected, "{max:?}");
+        }
+        assert!(session.group(None) && session.group(Some(2)) && !session.group(Some(1)));
+    }
+
+    #[test]
+    fn the_board_opens_simple_alone_and_with_group_options_when_there_are_more() {
+        let mut session = SessionStore::default();
+        session.show_dock();
+        assert!(!session.multi_mode && session.players(None) == 1);
+
+        // Ya hay cuatro en la mesa: al abrir siguen las opciones de grupo.
+        session.dock = DockState::Cerrado;
+        session.multi_mode = true;
+        session.set_player_count(4);
+        session.show_dock();
+        assert!(session.group(None) && session.players(None) == 4);
+        assert!(!session.group(Some(1)));
+
+        // Se fueron todos: vuelve a abrir en simple.
+        session.dock = DockState::Cerrado;
+        session.set_player_count(1);
+        session.show_dock();
+        assert!(!session.multi_mode);
+    }
+
+    #[test]
+    fn card_widths_are_saved_and_wide_is_the_default() {
+        let mut theme = ThemeAtmosphereStore::default();
+        assert_eq!(theme.card_width, CardWidth::Ancho);
+        for width in CardWidth::ALL {
+            theme.card_width = width;
+            let json = serde_json::to_string(&theme).unwrap();
+            let read: ThemeAtmosphereStore = serde_json::from_str(&json).unwrap();
+            assert_eq!(read.card_width, width);
+        }
+        let odd: ThemeAtmosphereStore =
+            serde_json::from_str(r#"{"card_width":"Enorme","intensity_pct":7}"#).unwrap();
+        assert_eq!((odd.card_width, odd.intensity_pct), (CardWidth::Ancho, 7));
+    }
+
+    #[test]
+    fn audio_privacy_defaults_are_safe() {
+        let audio = AudioPrivacyStore::with_defaults();
+
+        assert!(audio.game_only_no_discord_echo);
+        assert!(audio.privacy_curtain_alt_tab);
+        assert_eq!(audio.volume_pct, 100);
+        assert!(audio.available_outputs.is_empty());
+    }
+
+    #[test]
+    fn theme_defaults_to_dark_mode_with_a_quiet_background() {
+        let mut theme = ThemeAtmosphereStore::default();
+
+        assert!(theme.dark_mode);
+        assert!(!theme.reduce_motion);
+        assert!(!theme.animated_background);
+        assert!(theme.fetch_store_covers);
+        assert_eq!(theme.collection_style, CollectionStyle::Original);
+        assert_eq!(theme.intensity_pct, 50);
+        assert_eq!(theme.atmosphere, AtmospherePreset::RetroTv);
+        assert_eq!(theme.dock_style, DockStyle::Mesa);
+        assert!(RETRO_LEVELS.contains(&(theme.retro_lines_pct, "Intermedio")));
+
+        theme.set_intensity(255);
+        assert_eq!(theme.intensity_pct, 100);
+    }
+
+    #[test]
+    fn the_background_and_the_interface_move_separately() {
+        let mut theme = ThemeAtmosphereStore::default();
+        // De fábrica el fondo está quieto y la interfaz se anima.
+        assert!(theme.still_background(false) && !theme.reduce_motion);
+        theme.animated_background = true;
+        assert!(!theme.still_background(false));
+        assert!(theme.still_background(true));
+        theme.reduce_motion = true;
+        assert!(theme.still_background(false));
+    }
+
+    #[test]
+    fn demo_seed_includes_uninstalled_cloud_games() {
+        let catalog = CatalogStore::demo_seed();
+        let uninstalled = catalog.games.iter().filter(|g| !g.installed).count();
+        assert!(uninstalled >= 2);
+    }
+
+    fn real_game(title: &str, source: GameSource) -> GameCardModel {
+        let entry = tessel_core::scanners::unify_discovered_games(vec![DiscoveredGame {
+            id: "steam-1".into(),
+            title: title.into(),
+            source,
+            install_dir: "juegos/uno".into(),
+            exe_path: None,
+            steam_app_id: Some(1),
+            cover_path: None,
+            cover_url: None,
+        }]);
+        entry.into_iter().next().unwrap().into()
+    }
+
+    #[test]
+    fn real_games_never_inherit_sample_data() {
+        let game = real_game("Valheim", GameSource::Steam);
+        assert_eq!(game.canonical_id, "valheim");
+        assert!(game.sample().is_none());
+        assert_eq!(game.hours_label(), "Sin registro");
+        assert_eq!(game.last_played_label(), "Sin registro");
+        assert_eq!(game.players_label(), "Sin verificar");
+        assert_eq!(game.max_players(), None);
+    }
+
+    #[test]
+    fn samples_only_live_in_the_demo_catalog() {
+        assert!(CatalogStore::default().games.is_empty());
+        let mut demo = CatalogStore::with_samples();
+        assert_eq!(demo.games.len(), 14);
+        assert_eq!(demo.games[0].hours_label(), "64 h");
+
+        let real = real_game("Celeste", GameSource::Steam);
+        demo.finish_scan(vec![real.clone()], "Listo".into());
+        demo.finish_scan(vec![real.clone()], "Listo".into());
+        assert_eq!(demo.games.len(), 15);
+
+        let mut catalog = CatalogStore::default();
+        catalog.begin_scan();
+        assert!(catalog.is_scanning && catalog.status_line.contains("Escaneando"));
+        catalog.finish_scan(vec![real], "Listo".into());
+        assert!(!catalog.is_scanning);
+        assert_eq!(catalog.games.len(), 1);
+    }
+
+    #[test]
+    fn search_ignores_case_and_accents() {
+        let mut catalog = CatalogStore::default();
+        catalog.games = vec![
+            real_game("Pokémon Édition", GameSource::Steam),
+            real_game("Ōkami HD", GameSource::GogGalaxy),
+        ];
+        for (query, found) in [("POKEMON", 1), ("  édi ", 1), ("okami", 1), ("zelda", 0), ("", 2)] {
+            catalog.search_query = query.into();
+            assert_eq!(catalog.visible_games(0).len(), found, "{query}");
+        }
+    }
+
+    #[test]
+    fn launch_errors_belong_to_one_game() {
+        let mut session = SessionStore::default();
+        session.finish_launch(Some("a"), "a", false, "falló".into());
+        let status = session.last_launch.clone().unwrap();
+        assert_eq!(status.state, LaunchState::Failed);
+        assert!(status.retry);
+
+        session.clear_launch_unless(Some("a"));
+        assert!(session.last_launch.is_some());
+        session.clear_launch_unless(Some("b"));
+        assert!(session.last_launch.is_none());
+
+        session.finish_launch(Some("b"), "a", false, "tarde".into());
+        assert!(session.last_launch.is_none());
+    }
+}

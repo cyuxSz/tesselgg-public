@@ -49,3 +49,5 @@ Comprobaciones rápidas desde línea de comandos:
 ## Licencia
 
 Distribuido bajo doble licencia `MIT OR Apache-2.0`.
+
+La app incluye la tipografía Chakra Petch, con [licencia SIL OFL 1.1](crates/tessel-ui-gpui/assets/fonts/ChakraPetch-OFL.txt).

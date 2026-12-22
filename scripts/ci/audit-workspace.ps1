@@ -24,6 +24,11 @@ $unmaintained = @(
     'RUSTSEC-2026-0370' # zvariant: zbus 5, Linux accessibility through eframe 0.38.1
     'RUSTSEC-2026-0371' # zbus_names: same path
     'RUSTSEC-2026-0372' # zvariant_derive: same path
+    # Through gpui-kit 0.13.0, the base of the GPUI interface:
+    'RUSTSEC-2024-0384' # instant: gpui-base and gpui-component
+    'RUSTSEC-2024-0436' # paste: gpui-component, only while compiling
+    'RUSTSEC-2025-0134' # rustls-pemfile: gpui-pre-reqwest, not built on Windows
+    'RUSTSEC-2026-0192' # ttf-parser: gpui-pre and fontdb
 )
 $ignore = $unmaintained | ForEach-Object { '--ignore', $_ }
 & cargo audit --db $db --deny warnings @ignore

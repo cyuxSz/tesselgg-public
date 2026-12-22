@@ -1,0 +1,1697 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+use flume::Sender;
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use super::theme::{ease, ease_out, mix, shape, Transition};
+use crate::bridge::BackendCommand;
+use crate::state::{
+    AppStores, AtmospherePreset, CardWidth, CollectionStyle, DockState, DockStyle, NavSection,
+};
+use crate::views::controller_lab::ControllerLabView;
+use crate::views::filters::{FiltersEvent, FiltersPopoverView};
+use crate::views::library::{CardChosen, DraggedGame, LibraryView};
+use crate::views::modes_modal::ModesModalView;
+use crate::views::overlays::{
+    render_atmosphere_backdrop, render_retro_lines, SettingsPopoverLayer,
+};
+use crate::views::sections::{bezier, Section, SectionsView};
+use crate::views::session_dock::{
+    cover_spot, dock_space, drop_panel, topbar_seats, SessionDockView,
+};
+use crate::views::teso::{asiento, TesoView};
+use crate::views::theme::ThemePalette;
+use crate::StartupView;
+
+/// Minimizar, maximizar y cerrar: 46 px cada uno.
+const WINDOW_CONTROLS_WIDTH: f32 = 138.0;
+
+pub const SEARCH_COLLAPSED_WIDTH: f32 = 40.0;
+pub const SEARCH_COLLAPSED_HEIGHT: f32 = 40.0;
+pub const SEARCH_EXPANDED_WIDTH: f32 = 415.0;
+pub const SEARCH_TRANSITION_MS: f32 = 220.0;
+
+#[derive(Clone, Debug)]
+pub struct SearchBarMotion {
+    pub expanded: bool,
+    pub progress: f32,
+    start_progress: f32,
+    started_at: Option<Instant>,
+}
+
+impl Default for SearchBarMotion {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl SearchBarMotion {
+    pub fn new(expanded: bool) -> Self {
+        let progress = if expanded { 1.0 } else { 0.0 };
+        Self {
+            expanded,
+            progress,
+            start_progress: progress,
+            started_at: None,
+        }
+    }
+
+    pub fn set_expanded(&mut self, target: bool, immediate: bool, now: Instant) -> bool {
+        if self.expanded == target && self.started_at.is_none() {
+            return false;
+        }
+        if self.started_at.is_some() {
+            let _ = self.sample(now, immediate);
+        }
+        self.expanded = target;
+        if immediate {
+            self.progress = if target { 1.0 } else { 0.0 };
+            self.start_progress = self.progress;
+            self.started_at = None;
+        } else {
+            self.start_progress = self.progress;
+            self.started_at = Some(now);
+        }
+        true
+    }
+
+    /// Devuelve `(progreso 0..1, sigue_animando)` usando `--ease-out` de `MOTION_U7.md` (`cubic-bezier(0.23, 1, 0.32, 1)`).
+    pub fn sample(&mut self, now: Instant, immediate: bool) -> (f32, bool) {
+        let target = if self.expanded { 1.0 } else { 0.0 };
+        if immediate {
+            self.progress = target;
+            self.start_progress = target;
+            self.started_at = None;
+            return (target, false);
+        }
+        let Some(start) = self.started_at else {
+            self.progress = target;
+            return (target, false);
+        };
+        let dist = (target - self.start_progress).abs();
+        if dist <= 0.0001 {
+            self.progress = target;
+            self.started_at = None;
+            return (target, false);
+        }
+        let duration_ms = (SEARCH_TRANSITION_MS * dist).max(1.0);
+        let elapsed_ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        if elapsed_ms >= duration_ms {
+            self.progress = target;
+            self.start_progress = target;
+            self.started_at = None;
+            return (target, false);
+        }
+        let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+        let eased = bezier(t, 0.23, 1.0, 0.32, 1.0);
+        self.progress =
+            (self.start_progress + (target - self.start_progress) * eased).clamp(0.0, 1.0);
+        (self.progress, true)
+    }
+
+    pub fn width_px(progress: f32) -> f32 {
+        let p = progress.clamp(0.0, 1.0);
+        SEARCH_COLLAPSED_WIDTH + (SEARCH_EXPANDED_WIDTH - SEARCH_COLLAPSED_WIDTH) * p
+    }
+
+    /// En reposo la lupa (16 px) va centrada en 40 px (left=12) y al abrir se desliza suavemente a la izquierda (left=10).
+    pub fn icon_left_px(progress: f32) -> f32 {
+        let p = progress.clamp(0.0, 1.0);
+        12.0 - 2.0 * p
+    }
+
+    pub fn content_opacity(progress: f32) -> f32 {
+        ((progress - 0.16) / 0.84).clamp(0.0, 1.0)
+    }
+}
+
+/// Lo que tarda una carta elegida en llegar al tablero.
+const FLIGHT_MS: f32 = 260.;
+
+/// Avance del vuelo, o `None` si ya terminó o no se quiere movimiento.
+fn flight_progress(elapsed_ms: f32, immediate: bool) -> Option<f32> {
+    (!immediate && elapsed_ms < FLIGHT_MS).then(|| ease_out(elapsed_ms / FLIGHT_MS))
+}
+
+/// La partida solo se resume en la barra cuando el tablero no está a la vista.
+fn shows_board_pill(dock: DockState) -> bool {
+    !dock.is_open()
+}
+
+/// Atajo que abre la búsqueda.
+fn opens_search(keystroke: &Keystroke) -> bool {
+    keystroke.modifiers.control && keystroke.key.eq_ignore_ascii_case("k")
+}
+
+pub struct MainWindow {
+    stores: AppStores,
+    command_tx: Sender<BackendCommand>,
+    focus_handle: FocusHandle,
+    library_view: Entity<LibraryView>,
+    sections: Entity<SectionsView>,
+    modes_modal: Entity<ModesModalView>,
+    session_dock: Entity<SessionDockView>,
+    filters_popover: Entity<FiltersPopoverView>,
+    settings_popover: SettingsPopoverLayer,
+    controller_lab: Entity<ControllerLabView>,
+    teso: Entity<TesoView>,
+    section: NavSection,
+    palette: ThemePalette,
+    sofa: Transition,
+    intensity: Transition,
+    dragging_card: bool,
+    dropped: Option<(Instant, String)>,
+    /// La carta que va volando al tablero. Elegir otra la reemplaza.
+    flight: Option<(Instant, CardChosen)>,
+    query: String,
+    search_motion: SearchBarMotion,
+    filters_open: bool,
+    settings_open: bool,
+    first_frame_scheduled: bool,
+    window_revealed: Arc<AtomicBool>,
+    applied_chrome: Option<(bool, u32, u32)>,
+}
+
+impl MainWindow {
+    pub fn new(
+        stores: AppStores,
+        command_tx: Sender<BackendCommand>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_startup(stores, command_tx, StartupView::Biblioteca, cx)
+    }
+
+    pub fn new_with_startup(
+        stores: AppStores,
+        command_tx: Sender<BackendCommand>,
+        startup: StartupView,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let demo = stores.catalog.read(cx).demo;
+        if matches!(startup, StartupView::DockVacio | StartupView::Audio) {
+            stores.session.update(cx, |session, _| {
+                session.dock = DockState::Completo;
+            });
+        } else if startup == StartupView::DockLleno {
+            stores.catalog.update(cx, |catalog, _| {
+                catalog.selected_game_id = demo.then(|| "minecraft-local".into());
+            });
+            stores.session.update(cx, |session, _| {
+                session.dock = DockState::Completo;
+                session.multi_mode = true;
+                session.set_player_count(4);
+            });
+        }
+        if let StartupView::Tablero {
+            style,
+            dock,
+            players,
+        } = startup
+        {
+            stores
+                .theme_atmosphere
+                .update(cx, |theme, _| theme.dock_style = style);
+            stores.catalog.update(cx, |catalog, _| {
+                catalog.selected_game_id = Some("minecraft-local".into());
+            });
+            stores.session.update(cx, |session, _| {
+                session.dock = dock;
+                session.multi_mode = players > 1;
+                session.set_player_count(players);
+            });
+        }
+        if startup == StartupView::Sofa {
+            stores.theme_atmosphere.update(cx, |theme, _| {
+                theme.couch_mode = true;
+            });
+        }
+        if matches!(
+            startup,
+            StartupView::ColeccionSteamTarjeta | StartupView::ColeccionSteamTarjetaDetalles
+        ) {
+            stores.theme_atmosphere.update(cx, |theme, _| {
+                theme.collection_style = CollectionStyle::Tarjeta;
+            });
+        }
+        if startup == StartupView::ColeccionSteamDelgado {
+            stores.theme_atmosphere.update(cx, |theme, _| {
+                theme.card_width = CardWidth::Delgado;
+            });
+        }
+        if startup == StartupView::ColeccionSteamDock {
+            stores.catalog.update(cx, |catalog, _| {
+                catalog.selected_game_id = demo.then(|| "valheim".into());
+            });
+            stores.session.update(cx, |session, _| {
+                session.dock = DockState::Completo;
+            });
+        }
+        match startup {
+            StartupView::AmbienteAurora => {
+                stores.theme_atmosphere.update(cx, |theme, _| {
+                    theme.atmosphere = AtmospherePreset::AuroraBoreal;
+                    theme.intensity_pct = 90;
+                });
+            }
+            StartupView::AmbienteRetro => {
+                stores.theme_atmosphere.update(cx, |theme, _| {
+                    theme.atmosphere = AtmospherePreset::RetroTv;
+                });
+            }
+            StartupView::AmbienteVaporwave => {
+                stores.theme_atmosphere.update(cx, |theme, _| {
+                    theme.atmosphere = AtmospherePreset::Vaporwave;
+                    theme.intensity_pct = 90;
+                });
+            }
+            _ => {}
+        }
+
+        let library_view = cx.new(|_| {
+            let view = LibraryView::new(stores.clone(), command_tx.clone());
+            match startup {
+                StartupView::ColeccionSteam | StartupView::ColeccionSteamTarjeta => {
+                    view.with_open_collection("steam")
+                }
+                StartupView::ColeccionSteamTodos
+                | StartupView::ColeccionSteamDelgado
+                | StartupView::ColeccionSteamDock => {
+                    view.with_open_collection("steam").with_view_all(true)
+                }
+                StartupView::ColeccionSteamTarjetaDetalles => view
+                    .with_open_collection("steam")
+                    .with_view_all(true)
+                    .with_details_mode(true),
+                _ => view,
+            }
+        });
+        let session_dock =
+            cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
+        session_dock.update(cx, |dock, _| {
+            dock.audio_expanded = startup == StartupView::Audio;
+        });
+        let filters_popover =
+            cx.new(|cx| FiltersPopoverView::new(stores.clone(), command_tx.clone(), cx));
+        if startup == StartupView::Filtros {
+            filters_popover.update(cx, |fp, cx| fp.set_open(true, cx));
+        }
+        cx.subscribe(&filters_popover, |this, _, event: &FiltersEvent, cx| {
+            if matches!(event, FiltersEvent::Closed) {
+                this.filters_open = false;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&library_view, |this, _, card: &CardChosen, cx| {
+            let still = this.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+            this.flight = (!still).then(|| (Instant::now(), card.clone()));
+            cx.notify();
+        })
+        .detach();
+        let settings_popover = SettingsPopoverLayer::default();
+        settings_popover.show_atmospheres(startup == StartupView::AjustesAmbientes);
+
+        let controller = stores.controller.read(cx).clone();
+        let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
+
+        let theme = stores.theme_atmosphere.read(cx);
+        let atmosphere = theme.atmosphere.clone();
+
+        let static_mode = theme.reduce_motion || cx.reduce_motion();
+        let dark_mode = theme.dark_mode;
+        super::artwork::set_static_mode_hint(static_mode);
+        super::artwork::set_dark_mode_hint(dark_mode);
+        let palette = ThemePalette::for_preset(atmosphere.clone(), dark_mode);
+        let controller_lab = cx.new(|_| ControllerLabView::new(controller).with_palette(palette));
+
+        if demo && startup == StartupView::BibliotecaCargando {
+            for sample in super::u7_data::recent_games().into_iter().take(3) {
+                super::artwork::set_cover_loading(sample.id, true);
+            }
+        }
+
+        let section = Self::secondary_section(stores.nav_section).unwrap_or_default();
+        let sections = cx.new(|cx| {
+            let mut view = SectionsView::new(section, palette);
+            view.teso = stores.theme_atmosphere.read(cx).teso.clone();
+            view.static_mode = static_mode;
+            view.demo = demo;
+            view.track_code_field(startup == StartupView::AmigosAgregar, cx);
+            view.friends_loading = startup == StartupView::AmigosCargando;
+            view
+        });
+        let modes_modal = cx.new(|_| {
+            let mut modal = ModesModalView::new(palette).with_stores(
+                stores.catalog.clone(),
+                stores.session.clone(),
+                |catalog, id| {
+                    catalog.selected_game_id = Some(id.to_owned());
+                },
+                |session, players| {
+                    session.set_player_count(players);
+                    session.multi_mode = players > 1;
+                    session.show_dock();
+                },
+            );
+            modal.static_mode = static_mode;
+            modal.use_verified_games();
+            if !demo {
+                modal.set_games(Vec::new());
+            }
+            modal.open = matches!(
+                startup,
+                StartupView::ModosSorpresa | StartupView::ModosVotacion
+            );
+            if startup == StartupView::ModosVotacion {
+                modal.mode = crate::views::modes_modal::DecisionMode::Vote;
+            }
+            modal
+        });
+
+        let theme_store = stores.theme_atmosphere.clone();
+        cx.observe(&theme_store, |this, _, cx| {
+            let theme = this.stores.theme_atmosphere.read(cx);
+            let static_mode = theme.reduce_motion || cx.reduce_motion();
+            let teso = theme.teso.clone();
+            super::artwork::set_static_mode_hint(static_mode);
+            super::artwork::set_dark_mode_hint(theme.dark_mode);
+            this.palette = ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode);
+            let palette = this.palette;
+            this.session_dock.update(cx, |_, cx| cx.notify());
+            this.sections.update(cx, |view, cx| {
+                view.teso = teso;
+                view.static_mode = static_mode;
+                view.set_palette(palette, cx);
+            });
+            this.modes_modal.update(cx, |view, cx| {
+                view.static_mode = static_mode;
+                view.set_palette(palette, cx);
+            });
+            this.controller_lab
+                .update(cx, |view, cx| view.set_palette(palette, cx));
+            this.library_view.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
+
+        let session_store = stores.session.clone();
+        cx.observe(&session_store, |this, _, cx| {
+            let _ = this.stores.session.read(cx);
+            this.library_view.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
+
+        let catalog_store = stores.catalog.clone();
+        cx.observe(&catalog_store, |this, _, cx| {
+            let catalog = this.stores.catalog.read(cx);
+            if !catalog.demo {
+                let games: Vec<_> = catalog.games.iter().map(Into::into).collect();
+                this.modes_modal.update(cx, |modal, cx| {
+                    modal.set_games(games);
+                    cx.notify();
+                });
+            }
+            this.library_view.update(cx, |_, cx| cx.notify());
+            this.session_dock.update(cx, |_, cx| cx.notify());
+            if this.section != NavSection::Bibliotecas {
+                this.sections.update(cx, |_, cx| cx.notify());
+                this.controller_lab.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let focus_handle = cx.focus_handle();
+        session_dock.update(cx, |dock, _| dock.set_home_focus(focus_handle.clone()));
+
+        Self {
+            section: stores.nav_section,
+            stores,
+            command_tx,
+            focus_handle,
+            library_view,
+            sections,
+            modes_modal,
+            session_dock,
+            filters_popover,
+            settings_popover,
+            controller_lab,
+            teso,
+            palette,
+            sofa: Transition::default(),
+            intensity: Transition::default(),
+            dragging_card: false,
+            dropped: None,
+            flight: None,
+            query: String::new(),
+            search_motion: SearchBarMotion::new(startup == StartupView::BibliotecaBusqueda),
+            filters_open: startup == StartupView::Filtros,
+            settings_open: matches!(
+                startup,
+                StartupView::Ajustes | StartupView::AjustesAmbientes
+            ),
+            first_frame_scheduled: false,
+            window_revealed: Arc::new(AtomicBool::new(false)),
+            applied_chrome: None,
+        }
+    }
+
+    fn sync_search_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.clone();
+        self.stores.catalog.update(cx, |catalog, cx| {
+            catalog.search_query = query;
+            cx.notify();
+        });
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let immediate = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+        self.search_motion
+            .set_expanded(true, immediate, Instant::now());
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn collapse_search(&mut self, cx: &mut Context<Self>) {
+        let immediate = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+        if self
+            .search_motion
+            .set_expanded(false, immediate, Instant::now())
+        {
+            cx.notify();
+        }
+    }
+
+    fn section_button(
+        &self,
+        label: &'static str,
+        section: NavSection,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.section == section;
+        let palette = self.palette;
+
+        let element = div()
+            .id(SharedString::from(format!("navrail-{label}")))
+            .w(px(48.0))
+            .h(px(48.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .rounded(px(14.0))
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(label)
+            .tooltip(move |_, cx| super::theme::hint(label, cx))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.section = section;
+                if let Some(page) = Self::secondary_section(section) {
+                    this.sections
+                        .update(cx, |view, cx| view.set_section(page, cx));
+                }
+                let polling_active = section == NavSection::Mandos;
+                this.controller_lab.update(cx, |controller, cx| {
+                    controller.set_polling_active(polling_active, cx);
+                });
+                cx.notify();
+            }))
+            .child(Self::section_icon(
+                section,
+                if active {
+                    palette.on_accent()
+                } else {
+                    palette.ink_muted
+                },
+            ));
+        super::theme::buttons::Button {
+            element,
+            id: label,
+            selected: active,
+            instant: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
+            height: 48.,
+            colors: (
+                palette.surface,
+                palette.surface_2,
+                palette.accent,
+            ),
+            border: false,
+        }
+    }
+    fn section_icon(section: NavSection, color: u32) -> Div {
+        super::artwork::render_nav_icon(section, color)
+    }
+
+    fn render_navrail(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let demo = self.stores.catalog.read(cx).demo;
+        let sections: Vec<_> = [
+            ("Bibliotecas", NavSection::Bibliotecas),
+            ("Handlers", NavSection::Handlers),
+            ("Mods", NavSection::Mods),
+            ("Amigos", NavSection::Amigos),
+            ("Doctor", NavSection::Doctor),
+            ("Mandos", NavSection::Mandos),
+        ]
+        .into_iter()
+        .filter(|(_, section)| section.available(demo))
+        .map(|(label, section)| self.section_button(label, section, cx))
+        .collect();
+
+        div()
+            .w(px(64.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .bg(palette.surface_color())
+            .border_color(palette.border_color())
+            .border_r_2()
+            .child(
+                div()
+                    .w(px(64.0))
+                    .h(px(60.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(super::artwork::app_logo(40)),
+            )
+            .children(sections)
+            .child(div().flex_1())
+            .child(TesoView::boton(&self.teso, palette, cx))
+            .when(demo, |el| el.child(
+                div()
+                    .id("navrail-lan")
+                    .w(px(52.0))
+                    .h(px(38.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .text_color(palette.muted_color())
+                    .hover(|style| style.bg(palette.surface_2_color()))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(0x43B581)),
+                    ).child("LAN"),
+            ))
+            .child(
+                div()
+                    .id("navrail-settings")
+                    .w(px(52.0))
+                    .h(px(42.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .rounded(px(14.0))
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label("Ajustes")
+                    .tooltip(|_, cx| super::theme::hint("Ajustes", cx))
+                    .bg(if self.settings_open {
+                        palette.accent_color()
+                    } else {
+                        palette.surface_color()
+                    })
+                    .when(!self.settings_open, |el| {
+                        el.hover(|style| style.bg(palette.surface_2_color()))
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.settings_open = !this.settings_open;
+                        this.filters_open = false;
+                        this.filters_popover.update(cx, |fp, cx| fp.set_open(false, cx));
+                        cx.notify();
+                    }))
+                    .child(super::artwork::line_icon(r#"<circle cx="12" cy="12" r="4"/><path d="M9 4l1-2h4l1 2 3 1 2 3-1 3 2 3-2 4-3 1-2 3h-4l-2-3-3-1-2-4 2-3-1-3 2-3z"/>"#,if self.settings_open {palette.on_accent()} else {palette.ink_muted},22))
+                    ,
+            )
+            .child(
+                div()
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.0))
+                    .text_color(palette.muted_color())
+                    .child("v0.1"),
+            )
+    }
+
+    fn render_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let sofa_mode = self.stores.theme_atmosphere.read(cx).couch_mode;
+        let immediate = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+        let (progress, animating) = self.search_motion.sample(Instant::now(), immediate);
+        if animating {
+            window.request_animation_frame();
+        }
+
+        let is_expanded_or_opening = progress > 0.001;
+        let vw = f32::from(window.viewport_size().width);
+        let bar_w = vw - 64. - WINDOW_CONTROLS_WIDTH;
+        let compact = bar_w < 580.;
+        let hints = sofa_mode && bar_w > 960.;
+        let (pill, pill_w) = match self.board_pill(bar_w, cx) {
+            Some((pill, width)) => (Some(pill), width),
+            None => (None, 0.),
+        };
+        let cur_w = SearchBarMotion::width_px(progress).min(
+            (bar_w
+                - if compact {
+                    245.
+                } else if hints {
+                    520.
+                } else {
+                    380.
+                }
+                - pill_w)
+            .max(SEARCH_COLLAPSED_WIDTH),
+        );
+        let sofa = self
+            .sofa
+            .sample(sofa_mode as u8 as f32, 140., ease, immediate, window);
+        let sofa_icon = r#"<path d="M5 12V7q0-3 3-3h8q3 0 3 3v5M5 18v2m14-2v2M2 12a2 2 0 0 1 4 0v2h12v-2a2 2 0 0 1 4 0v4q0 2-2 2H4q-2 0-2-2Z"/>"#;
+        let sofa_color = mix(palette.border, 0x39c87c, sofa);
+        let sofa_size = 38. + 2. * sofa;
+        let store = self.stores.theme_atmosphere.clone();
+        let icon_left = SearchBarMotion::icon_left_px(progress);
+        let content_alpha = SearchBarMotion::content_opacity(progress);
+        let box_alpha = (progress * 255.0).round() as u8;
+        let query_empty = self.query.is_empty();
+        let query_text = if query_empty {
+            SharedString::from("Buscar juegos...")
+        } else {
+            SharedString::from(self.query.clone())
+        };
+        let border_col = if self.search_motion.expanded {
+            palette.accent
+        } else {
+            palette.border
+        };
+
+        let mut search_box = div()
+            .id("topbar-search")
+            .relative()
+            .w(px(cur_w))
+            .h(px(SEARCH_COLLAPSED_HEIGHT))
+            .rounded(px(shape::CONTROL))
+            .overflow_hidden()
+            .cursor_pointer()
+            .role(Role::SearchInput)
+            .aria_label("Buscar juegos")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    if !this.search_motion.expanded {
+                        this.open_search(window, cx);
+                    } else {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                if !this.search_motion.expanded {
+                    this.open_search(window, cx);
+                } else {
+                    this.focus_handle.focus(window, cx);
+                }
+            }));
+
+        if is_expanded_or_opening {
+            search_box = search_box
+                .bg(super::color_alpha(palette.surface, box_alpha))
+                .border_2()
+                .border_color(super::color_alpha(border_col, box_alpha));
+        } else {
+            let hover_bg = super::color_alpha(palette.surface_2, 165);
+            search_box = search_box.hover(move |s| s.bg(hover_bg));
+        }
+
+        search_box = search_box.child(
+            div()
+                .absolute()
+                .left(px(icon_left))
+                .top(px((SEARCH_COLLAPSED_HEIGHT - 16.0) * 0.5))
+                .child(super::artwork::line_icon(
+                    r#"<circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/>"#,
+                    if self.search_motion.expanded {
+                        palette.ink
+                    } else {
+                        palette.ink_muted
+                    },
+                    16,
+                )),
+        );
+
+        if content_alpha > 0.01 {
+            let caret: AnyElement = if immediate {
+                div()
+                    .w(px(1.5))
+                    .h(px(15.0))
+                    .rounded_full()
+                    .bg(palette.accent_text_color())
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(1.5))
+                    .h(px(15.0))
+                    .rounded_full()
+                    .bg(palette.accent_text_color())
+                    .with_animation(
+                        "search-caret-blink",
+                        Animation::new(Duration::from_millis(1050)).repeat(),
+                        |el, t| {
+                            let v = 0.5 - 0.5 * (std::f32::consts::TAU * t).cos();
+                            el.opacity(0.2 + 0.8 * v)
+                        },
+                    )
+                    .into_any_element()
+            };
+
+            let mut text_row = div()
+                .absolute()
+                .left(px(34.0))
+                .right(px(62.0))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .overflow_hidden()
+                .opacity(content_alpha)
+                .text_size(px(13.5))
+                .text_color(if query_empty {
+                    palette.muted_color()
+                } else {
+                    palette.ink_color()
+                });
+
+            if query_empty {
+                if self.search_motion.expanded {
+                    text_row = text_row.child(caret);
+                }
+                text_row = text_row.child(div().truncate().child(query_text));
+            } else {
+                text_row = text_row.child(div().truncate().child(query_text));
+                if self.search_motion.expanded {
+                    text_row = text_row.child(caret);
+                }
+            }
+
+            search_box = search_box.child(text_row).child(
+                div()
+                    .absolute()
+                    .right(px(8.0))
+                    .top(px((SEARCH_COLLAPSED_HEIGHT - 20.0) * 0.5))
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(palette.surface_2_color())
+                    .opacity(content_alpha)
+                    .text_size(px(10.0))
+                    .text_color(palette.muted_color())
+                    .child("Ctrl+K"),
+            );
+        }
+
+        div()
+            .h(px(56.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(18.0))
+            .bg(
+                if self.stores.theme_atmosphere.read(cx).atmosphere == AtmospherePreset::Estandar {
+                    palette.bg_color()
+                } else {
+                    super::color_alpha(palette.bg, 214)
+                },
+            )
+            .border_color(palette.border_color())
+            .border_b_2()
+            .child(
+                div()
+                    .w(px(cur_w))
+                    .h(px(SEARCH_COLLAPSED_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .child(search_box),
+            )
+            .child(
+                div()
+                    .size(px(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("sofa-toggle")
+                            .size(px(sofa_size))
+                            .rounded(px(shape::CONTROL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .role(Role::Button)
+                            .aria_label("Modo sofá")
+                            .bg(rgb(mix(palette.surface, 0x39c87c, 0.2 * sofa)))
+                            .border_2()
+                            .border_color(rgb(sofa_color))
+                            .tooltip(|_, cx| super::theme::hint("Modo sofá", cx))
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |theme, cx| {
+                                    theme.couch_mode = !theme.couch_mode;
+                                    cx.notify();
+                                })
+                            })
+                            .child(
+                                super::artwork::line_icon(sofa_icon, palette.ink_muted, 20)
+                                    .absolute()
+                                    .opacity(1. - sofa),
+                            )
+                            .child(
+                                super::artwork::line_icon(sofa_icon, 0x39c87c, 20).opacity(sofa),
+                            ),
+                    ),
+            )
+            .when(hints, |el| {
+                let key = |button: &'static str, color: u32, action: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgb(color))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x17132a))
+                                .child(button),
+                        )
+                        .child(action)
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .gap(px(14.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.muted_color())
+                        .child(key("A", 0x39c87c, "Elegir"))
+                        .child(key("B", 0xff7c97, "Volver")),
+                )
+            })
+            // Solo el hueco libre arrastra la ventana, para no robar clics a los botones.
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .mr(px(WINDOW_CONTROLS_WIDTH - 8.))
+                    .children(pill)
+                    .child(self.topbar_button(
+                        compact,
+                        immediate,
+                        "Modos",
+                        false,
+                        0,
+                        cx.listener(|this, _, _, cx| {
+                            this.filters_open = false;
+                            this.filters_popover
+                                .update(cx, |fp, cx| fp.set_open(false, cx));
+                            this.settings_open = false;
+                            this.modes_modal.update(cx, |modal, cx| modal.show(cx));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.topbar_button(
+                        compact,
+                        immediate,
+                        "Filtros",
+                        self.filters_open,
+                        self.filters_popover.read(cx).active_filter_count(),
+                        cx.listener(|this, _event, _window, cx| {
+                            this.filters_open = !this.filters_open;
+                            this.settings_open = false;
+                            let open = this.filters_open;
+                            this.filters_popover
+                                .update(cx, |fp, cx| fp.set_open(open, cx));
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    /// Quién está en la mesa y con qué juego; abre el tablero. Con el tablero abierto sobra:
+    /// ahí ya se ve lo mismo. Devuelve también su ancho.
+    fn board_pill(&self, bar_w: f32, cx: &mut Context<Self>) -> Option<(Stateful<Div>, f32)> {
+        let p = self.palette;
+        if !shows_board_pill(self.stores.session.read(cx).dock) {
+            return None;
+        }
+        let (shown, extra) = topbar_seats(self.stores.players(cx).into());
+        let teso = self.stores.theme_atmosphere.read(cx).teso.clone();
+        let title = self
+            .stores
+            .selected_game(cx)
+            .map_or("Sin juego".to_owned(), |game| game.title.clone());
+        let with_title = bar_w >= 760.;
+        let size = if with_title { 22. } else { 18. };
+        let width = 34.
+            + shown as f32 * (size + 3.)
+            + if extra > 0 { 22. } else { 0. }
+            + if with_title { 98. } else { 0. };
+        let pill = div()
+            .id("topbar-board")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .w(px(width))
+            .h(px(40.))
+            .gap(px(3.))
+            .rounded(px(shape::CONTROL))
+            .border_2()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .tab_index(0)
+            .hover(move |s| s.border_color(rgb(p.ink_muted)))
+            .focus_visible(move |s| s.border_color(rgb(p.warn)))
+            .role(Role::Button)
+            .aria_label("Mostrar tablero")
+            .tooltip(|_, cx| super::theme::hint("Mostrar tablero", cx))
+            .children((0..shown).map(|seat| asiento(seat, size, &teso, None)))
+            .when(extra > 0, |el| el.child(format!("+{extra}")))
+            .when(with_title, |el| {
+                el.child(div().ml(px(4.)).w(px(80.)).truncate().child(title))
+            })
+            .child(super::artwork::line_icon(
+                r#"<path d="M5 15l7-7 7 7"/>"#,
+                p.ink_muted,
+                14,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.stores.session.update(cx, |session, cx| {
+                    session.show_dock();
+                    cx.notify();
+                });
+            }));
+        Some((pill, width))
+    }
+
+    fn topbar_button<F>(
+        &self,
+        compact: bool,
+        instant: bool,
+        label: &'static str,
+        active: bool,
+        badge_count: usize,
+        on_click: F,
+    ) -> impl IntoElement + use<F>
+    where
+        F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    {
+        let palette = self.palette;
+
+        let element=div()
+            .id(SharedString::from(format!("topbar-button-{label}")))
+            .h(px(32.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .rounded(px(shape::CONTROL))
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .text_color(if active {
+                palette.ink_color()
+            } else {
+                palette.muted_color()
+            })
+            .bg(if active {
+                palette.surface_2_color()
+            } else {
+                palette.surface_color()
+            })
+            .border_color(if active {
+                palette.accent_color()
+            } else {
+                palette.border_color()
+            })
+            .border_2()
+            .on_click(on_click)
+            .gap(px(8.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(super::artwork::line_icon(
+                if label == "Modos" {
+                    r#"<g transform="rotate(-15 12 12)"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7 7h1M12 12h1M16 17h1"/></g>"#
+                } else {
+                    r#"<path d="M3 6h18M6 12h12M10 18h4"/>"#
+                },
+                palette.ink_muted,
+                18,
+            ))
+            .justify_center().tooltip(move|_,cx|super::theme::hint(label,cx)).when(!compact,|el|el.child(label))
+            .when(badge_count > 0 && !compact, |el| {
+                el.child(
+                    div()
+                        .min_w(px(18.0))
+                        .h(px(18.0))
+                        .px(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(palette.accent_color())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.on_accent()))
+                        .child(badge_count.to_string()),
+                )
+            })
+    ;
+        super::theme::buttons::Button {
+            element,
+            id: label,
+            selected: active,
+            instant,
+            height: 40.,
+            colors: (
+                palette.border,
+                if label == "Filtros" {
+                    palette.accent
+                } else {
+                    palette.ink_muted
+                },
+                palette.accent,
+            ),
+            border: true,
+        }
+    }
+
+    fn secondary_section(section: NavSection) -> Option<Section> {
+        match section {
+            NavSection::Handlers => Some(Section::Handlers),
+            NavSection::Mods => Some(Section::Mods),
+            NavSection::Amigos => Some(Section::Friends),
+            NavSection::Doctor => Some(Section::Doctor),
+            NavSection::Bibliotecas | NavSection::Mandos => None,
+        }
+    }
+
+    /// Botones de la ventana dentro de la barra de la app, en lugar de la barra de Windows.
+    fn render_window_controls(&self, window: &Window) -> Div {
+        let p = self.palette;
+        let max = if window.is_maximized() {
+            r#"<path d="M9 7V5h10v10h-2M5 9h10v10H5Z"/>"#
+        } else {
+            r#"<path d="M6 6h12v12H6Z"/>"#
+        };
+        let button = |id, area, icon: &'static str, hover: Rgba| {
+            div()
+                .id(id)
+                .w(px(46.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .window_control_area(area)
+                .hover(move |s| s.bg(hover))
+                .child(super::artwork::line_icon(icon, p.ink, 16))
+        };
+        let soft = rgb(p.surface_2);
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(WINDOW_CONTROLS_WIDTH))
+            .h(px(36.))
+            .flex()
+            .child(button("window-min", WindowControlArea::Min, r#"<path d="M6 12h12"/>"#, soft))
+            .child(button("window-max", WindowControlArea::Max, max, soft))
+            .child(button(
+                "window-close",
+                WindowControlArea::Close,
+                r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
+                rgb(p.accent),
+            ))
+    }
+
+    /// `bottom` es el alto que tapa el tablero. La biblioteca lo deja al final de su propio
+    /// desplazamiento; las demás secciones terminan antes.
+    fn render_content(&self, bottom: f32, clip: f32) -> Div {
+        let content = div().flex_1().min_w(px(0.0)).h_full().overflow_hidden();
+        match self.section {
+            NavSection::Bibliotecas => content.pb(px(clip)).child(self.library_view.clone()),
+            NavSection::Mandos => content
+                .p(px(24.0))
+                .pb(px(24.0 + bottom))
+                .child(self.controller_lab.clone()),
+            _ => content.pb(px(bottom)).child(self.sections.clone()),
+        }
+    }
+
+    /// Zona donde soltar una carta. Con el tablero cerrado enseña dónde va a aparecer.
+    fn render_drop_target(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let accent = p.accent;
+        let instant = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+        let closed = !self.stores.session.read(cx).dock.is_open();
+        let style = self.stores.theme_atmosphere.read(cx).dock_style;
+        let panel = drop_panel(&self.stores, window.viewport_size(), cx);
+        let tint = move |closed_mix: f32, alpha: u8| {
+            if closed {
+                rgb(mix(p.surface, accent, closed_mix))
+            } else {
+                super::color_alpha(accent, alpha)
+            }
+        };
+        let target = div()
+            .id("board-card-target")
+            .absolute()
+            .left(px(panel.x))
+            .top(px(panel.y))
+            .w(px(panel.w))
+            .h(px(panel.h))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(|el| match style {
+                DockStyle::Mesa => el.rounded_t(px(44.)),
+                DockStyle::Lateral => el,
+                DockStyle::Bandeja | DockStyle::Libro => el.rounded(px(shape::PANEL)),
+            })
+            .border_2()
+            .border_color(rgb(accent))
+            .bg(tint(0.18, 46))
+            .drag_over::<DraggedGame>(move |style, _, _, _| style.bg(tint(0.36, 78)))
+            .when(closed, |el| {
+                el.border_dashed()
+                    .p(px(10.))
+                    .text_center()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Suelta aquí para jugar")
+            })
+            .on_drop(cx.listener(|this, card: &DraggedGame, _, cx| {
+                this.stores.choose_game(card.canonical_id.clone(), cx);
+                this.dropped = Some((Instant::now(), card.title.clone()));
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2400))
+                        .await;
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+                this.dragging_card = false;
+                cx.notify();
+            }));
+        if instant {
+            target.into_any_element()
+        } else {
+            target
+                .with_animation(
+                    "board-pulse",
+                    Animation::new(Duration::from_millis(960)).repeat(),
+                    |el, t| el.opacity(0.85 - 0.15 * (std::f32::consts::TAU * t).cos()),
+                )
+                .into_any_element()
+        }
+    }
+
+    /// La carta elegida vuela desde donde se hizo clic hasta la carátula del tablero.
+    fn render_flight(
+        &mut self,
+        immediate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (start, card) = self.flight.as_ref()?;
+        let elapsed = start.elapsed().as_secs_f32() * 1000.;
+        let Some(t) = flight_progress(elapsed, immediate) else {
+            self.flight = None;
+            return None;
+        };
+        window.request_animation_frame();
+        let style = self.stores.theme_atmosphere.read(cx).dock_style;
+        let full = self.stores.session.read(cx).dock == DockState::Completo;
+        let panel = drop_panel(&self.stores, window.viewport_size(), cx);
+        let players = self.stores.players(cx).into();
+        let (x, y, to_w) = cover_spot(style, full, panel, players);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let w = lerp(130., to_w);
+        let h = w * 1.25;
+        let x = lerp(card.from.x.into(), x + 64.);
+        // Un arco leve: sube un poco antes de caer en el tablero.
+        let y = lerp(card.from.y.into(), y + 56.) - 36. * (std::f32::consts::PI * t).sin();
+        let game = &card.game;
+        Some(
+            div()
+                .absolute()
+                .left(px(x - w / 2.))
+                .top(px(y - h / 2.))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(12.))
+                .overflow_hidden()
+                .border_3()
+                .border_color(rgb(0xF2B632))
+                .opacity(1. - ((t - 0.85) / 0.15).clamp(0., 1.))
+                .child(super::artwork::cover_for_spec(
+                    super::artwork::CoverSpec {
+                        game_id: &game.canonical_id,
+                        reference: super::u7_data::art_for(&game.canonical_id),
+                        thumbnail_path: game.cover_path.as_deref(),
+                        installed: true,
+                        radius: 8.,
+                        static_mode: true,
+                        show_cloud_chip: false,
+                        hover_group: None,
+                    },
+                    160.,
+                    200.,
+                ).size_full()),
+        )
+    }
+
+    /// La flecha abajo pasa del abanico a «Todos» si no hay nada encima.
+    fn fan_to_all(&mut self, cx: &mut Context<Self>) -> bool {
+        self.section == NavSection::Bibliotecas
+            && !self.settings_open
+            && !self.filters_open
+            && !self.modes_modal.read(cx).open
+            && self.library_view.update(cx, |view, cx| view.show_all(cx))
+    }
+
+    /// Escape cierra lo que esté encima y, si no hay nada, baja un nivel el tablero.
+    fn step_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings_open {
+            if !self.settings_popover.close_atmospheres() {
+                self.settings_open = false;
+            }
+        } else if self.filters_open {
+            self.filters_open = false;
+            self.filters_popover
+                .update(cx, |fp, cx| fp.set_open(false, cx));
+        } else if !self.modes_modal.read(cx).open && self.stores.session.read(cx).dock.is_open() {
+            self.stores.session.update(cx, |session, cx| {
+                session.dock = session.dock.lower();
+                cx.notify();
+            });
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+}
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chrome_key = (self.palette.is_dark(), self.palette.bg, self.palette.ink);
+        if self.applied_chrome != Some(chrome_key) {
+            if let Some(hwnd) = crate::window_hwnd(window) {
+                tessel_win32_ffi::window_ops::apply_window_theme(
+                    hwnd,
+                    chrome_key.0,
+                    chrome_key.1,
+                    chrome_key.2,
+                );
+            }
+            self.applied_chrome = Some(chrome_key);
+        }
+
+        if !self.first_frame_scheduled {
+            self.first_frame_scheduled = true;
+            // Sin foco inicial no llegan Ctrl+K ni el texto de la búsqueda.
+            self.focus_handle.focus(window, cx);
+            let revealed = Arc::clone(&self.window_revealed);
+            let fallback_revealed = Arc::clone(&self.window_revealed);
+            let fallback_hwnd = crate::window_hwnd(window);
+
+            window.on_next_frame(move |window, _cx| {
+                if revealed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if let Some(hwnd) = crate::window_hwnd(window) {
+                        tessel_win32_ffi::window_ops::set_window_cloaked(hwnd, false);
+                    }
+                    crate::perf::mark_first_frame();
+                    crate::perf::mark_window_visible();
+                }
+            });
+
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if fallback_revealed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if let Some(hwnd) = fallback_hwnd {
+                        tessel_win32_ffi::window_ops::set_window_cloaked(hwnd, false);
+                    }
+                    crate::perf::mark_first_frame();
+                    crate::perf::mark_window_visible();
+                }
+            })
+            .detach();
+        }
+
+        let theme = self.stores.theme_atmosphere.read(cx).clone();
+        let immediate = theme.reduce_motion || cx.reduce_motion();
+        let still_background = theme.still_background(cx.reduce_motion());
+        let intensity =
+            self.intensity
+                .sample(theme.intensity_pct as f32, 140., ease, immediate, window);
+        if !cx.has_active_drag() {
+            self.dragging_card = false;
+        }
+        if self.dragging_card {
+            window.request_animation_frame();
+        }
+        if self
+            .dropped
+            .as_ref()
+            .is_some_and(|(start, _)| start.elapsed() >= Duration::from_millis(2640))
+        {
+            self.dropped = None;
+        }
+
+        let close_settings = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings_open = false;
+            cx.notify();
+        });
+
+        let topbar = self.render_topbar(window, cx);
+        let space = dock_space(&self.stores, window.viewport_size(), cx);
+        let covered = space.bottom;
+        let flight = self.render_flight(immediate, window, cx);
+        let drop_target = self
+            .dragging_card
+            .then(|| self.render_drop_target(window, cx));
+        let retro_lines = (theme.atmosphere == AtmospherePreset::RetroTv
+            && theme.retro_lines_pct > 0)
+            .then(|| render_retro_lines(theme.retro_lines_pct, theme.dark_mode));
+
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .size_full()
+            .bg(self.palette.bg_color())
+            .font_family(crate::fonts::family())
+            .text_color(self.palette.ink_color())
+            .track_focus(&self.focus_handle)
+            .on_drag_move::<DraggedGame>(cx.listener(|this, _, _, cx| {
+                if !this.dragging_card {
+                    this.dragging_card = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if this.search_motion.expanded && this.query.is_empty() {
+                        this.collapse_search(cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                if opens_search(ks) {
+                    this.open_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if ks.key == "down" && !ks.modifiers.modified() && this.fan_to_all(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if !this.search_motion.expanded {
+                    if ks.key == "escape" && this.step_back(cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if ks.key == "escape" {
+                    if !this.query.is_empty() {
+                        this.query.clear();
+                        this.sync_search_query(cx);
+                    }
+                    this.collapse_search(cx);
+                    cx.stop_propagation();
+                } else if ks.key == "backspace" {
+                    if this.query.pop().is_some() {
+                        this.sync_search_query(cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                } else if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            this.query.push_str(ch);
+                            this.sync_search_query(cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }
+                }
+            }))
+            .child(div().absolute().inset_0().child(render_atmosphere_backdrop(
+                theme.atmosphere,
+                intensity.round() as u8,
+                still_background,
+                theme.dark_mode,
+            )))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.render_navrail(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(topbar)
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .flex()
+                                    .child(self.render_content(covered, space.clip))
+                                    .child(self.session_dock.clone())
+                                    .children(drop_target),
+                            ),
+                    ),
+            )
+            .children(flight)
+            .when_some(self.dropped.as_ref(), |el, (start, title)| {
+                let ms = start.elapsed().as_secs_f32() * 1000.;
+                let v = if immediate {
+                    1.
+                } else {
+                    ease_out((ms.min(2620. - ms)) / 220.)
+                };
+                if ms < 220. || ms >= 2400. {
+                    window.request_animation_frame();
+                }
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(84.))
+                        .bottom(px(8. + 10. * v + covered))
+                        .opacity(v)
+                        .rounded(px(shape::CONTROL))
+                        .shadow(self.palette.drop_shadow((5., 6.)))
+                        .bg(self.palette.surface_2_color())
+                        .border_2()
+                        .border_color(self.palette.ok_color())
+                        .px(px(14.))
+                        .py(px(10.))
+                        .max_w(px(320.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(format!("✓  {title} en el tablero")),
+                )
+            })
+            .when_some(self.stores.session.read(cx).notice.clone(), |el, notice| {
+                let session = self.stores.session.clone();
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(84.))
+                        .bottom(px(18. + covered))
+                        .max_w(px(460.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(shape::CONTROL))
+                        .shadow(self.palette.drop_shadow((5., 6.)))
+                        .occlude()
+                        .bg(self.palette.surface_2_color())
+                        .border_2()
+                        .border_color(rgb(self.palette.warn))
+                        .text_size(px(13.))
+                        .child(div().flex_1().min_w(px(0.)).child(notice))
+                        .child(
+                            div()
+                                .id("app-notice-close")
+                                .cursor_pointer()
+                                .font_weight(FontWeight::BOLD)
+                                .child("Entendido")
+                                .on_click(move |_, _, cx| {
+                                    session.update(cx, |session, cx| {
+                                        session.notice = None;
+                                        cx.notify();
+                                    })
+                                }),
+                        ),
+                )
+            })
+            .child(self.filters_popover.clone())
+            .child(self.settings_popover.layer(
+                self.settings_open,
+                &self.stores,
+                &self.command_tx,
+                window,
+                cx,
+                close_settings,
+            ))
+            .child(self.modes_modal.clone())
+            .child(self.teso.clone())
+            // Al final: se puede cerrar la ventana aunque haya un panel abierto.
+            .child(self.render_window_controls(window))
+            .children(retro_lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn search_opens_with_a_click_or_ctrl_k_and_grows_from_the_icon() {
+        for (keys, opens) in [("ctrl-k", true), ("k", false), ("ctrl-j", false)] {
+            assert_eq!(opens_search(&Keystroke::parse(keys).unwrap()), opens, "{keys}");
+        }
+        // El clic y el atajo llaman a lo mismo: de solo la lupa a la barra entera.
+        let t0 = Instant::now();
+        let mut motion = SearchBarMotion::default();
+        assert_eq!(SearchBarMotion::width_px(motion.progress), SEARCH_COLLAPSED_WIDTH);
+        assert_eq!(SearchBarMotion::content_opacity(motion.progress), 0.);
+        assert!(motion.set_expanded(true, false, t0));
+        let (mid, moving) = motion.sample(t0 + Duration::from_millis(40), false);
+        assert!(moving && mid > 0. && mid < 1.);
+        // Se puede cerrar a medias y sigue desde ahí.
+        assert!(motion.set_expanded(false, false, t0 + Duration::from_millis(40)));
+        let (back, _) = motion.sample(t0 + Duration::from_millis(41), false);
+        assert!(back > 0. && back <= mid);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_session_pill_only_shows_with_the_board_closed() {
+        assert!(shows_board_pill(DockState::Cerrado));
+        assert!(!shows_board_pill(DockState::Pequeno) && !shows_board_pill(DockState::Completo));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_flight_ends_and_is_skipped_with_reduced_motion() {
+        assert_eq!(flight_progress(0., false), Some(0.));
+        let mid = flight_progress(FLIGHT_MS / 2., false).unwrap();
+        assert!(mid > 0.5 && mid < 1.);
+        assert_eq!(flight_progress(FLIGHT_MS, false), None);
+        assert_eq!(flight_progress(0., true), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn search_bar_motion_expands_and_collapses_with_u7_ease_out_and_instant_static() {
+        assert!(SEARCH_COLLAPSED_WIDTH >= 36.0);
+        assert!(SEARCH_COLLAPSED_HEIGHT >= 36.0);
+        assert_eq!(SEARCH_TRANSITION_MS, 220.0);
+
+        let t0 = Instant::now();
+        let mut motion = SearchBarMotion::default();
+        assert!(!motion.expanded);
+        assert_eq!(motion.progress, 0.0);
+
+        // Expandir en modo animado
+        assert!(motion.set_expanded(true, false, t0));
+        let (mid, animating) = motion.sample(t0 + Duration::from_millis(110), false);
+        assert!(animating);
+        // --ease-out (0.23, 1, 0.32, 1) supera 0.5 a mitad de duración
+        assert!(mid > 0.7 && mid < 1.0);
+        assert!(SearchBarMotion::width_px(mid) > SEARCH_COLLAPSED_WIDTH);
+        assert!(SearchBarMotion::icon_left_px(mid) < SearchBarMotion::icon_left_px(0.0));
+
+        let (done, animating_done) = motion.sample(t0 + Duration::from_millis(230), false);
+        assert!(!animating_done);
+        assert_eq!(done, 1.0);
+        assert_eq!(SearchBarMotion::width_px(done), SEARCH_EXPANDED_WIDTH);
+
+        // Colapso inverso
+        let t1 = t0 + Duration::from_millis(300);
+        assert!(motion.set_expanded(false, false, t1));
+        let (mid_close, closing) = motion.sample(t1 + Duration::from_millis(110), false);
+        assert!(closing);
+        assert!(mid_close > 0.0 && mid_close < 0.3);
+        let (closed, still_closing) = motion.sample(t1 + Duration::from_millis(230), false);
+        assert!(!still_closing);
+        assert_eq!(closed, 0.0);
+
+        // Modo estático: cambio inmediato sin frames de animación
+        let t2 = t1 + Duration::from_millis(300);
+        assert!(motion.set_expanded(true, true, t2));
+        let (instant_open, anim_open) = motion.sample(t2, true);
+        assert!(!anim_open);
+        assert_eq!(instant_open, 1.0);
+        assert!(motion.set_expanded(false, true, t2));
+        let (instant_close, anim_close) = motion.sample(t2, true);
+        assert!(!anim_close);
+        assert_eq!(instant_close, 0.0);
+    }
+}

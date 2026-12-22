@@ -105,3 +105,137 @@ pub fn poll_xinput_slot(slot: u32) -> Option<(u16, u8, u8)> {
 }
 #[cfg(not(windows))]
 pub fn poll_xinput_slot(_slot: u32) -> Option<(u16, u8, u8)> { None }
+
+/// Converts `0x00RRGGBB` into Win32 `COLORREF` (`0x00BBGGRR`).
+#[inline]
+pub const fn rgb_to_colorref(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+/// Applies Win32 DWM immersive dark mode (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`) and
+/// optional Windows 11 caption/text colors (`35`, `36`) to match the active app theme.
+#[cfg(windows)]
+pub fn apply_window_theme(hwnd_raw: isize, dark_mode: bool, caption_rgb: u32, text_rgb: u32) -> bool {
+    use core::ffi::c_void;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+
+    if hwnd_raw == 0 {
+        return false;
+    }
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let dark_val = BOOL(if dark_mode { 1 } else { 0 });
+    let dark_ok = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_val).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    };
+
+    // Fallback attribute 19 for older Windows 10 builds (18985..19041) if 20 failed.
+    let dark_ok = if dark_ok {
+        true
+    } else {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                (&raw const dark_val).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok()
+        }
+    };
+
+    let caption_color = rgb_to_colorref(caption_rgb);
+    let text_color = rgb_to_colorref(text_rgb);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&raw const text_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
+    dark_ok
+}
+
+#[cfg(not(windows))]
+pub fn apply_window_theme(
+    _hwnd_raw: isize,
+    _dark_mode: bool,
+    _caption_rgb: u32,
+    _text_rgb: u32,
+) -> bool {
+    false
+}
+
+/// Cloaks or uncloaks a Win32 window via `DWMWA_CLOAK` (13) so the first DirectComposition
+/// frame can render and present before any pixel becomes visible on screen.
+#[cfg(windows)]
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) -> bool {
+    use core::ffi::c_void;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+
+    if hwnd_raw == 0 {
+        return false;
+    }
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let value = BOOL(if cloaked { 1 } else { 0 });
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_cloaked(_hwnd_raw: isize, _cloaked: bool) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_to_colorref_swaps_red_and_blue_channels() {
+        assert_eq!(rgb_to_colorref(0x0E1116), 0x0016110E);
+        assert_eq!(rgb_to_colorref(0xF2F4F7), 0x00F7F4F2);
+        assert_eq!(rgb_to_colorref(0xFF0000), 0x000000FF);
+        assert_eq!(rgb_to_colorref(0x00FF00), 0x0000FF00);
+        assert_eq!(rgb_to_colorref(0x0000FF), 0x00FF0000);
+    }
+
+    #[test]
+    fn null_hwnd_is_safely_rejected() {
+        assert!(!apply_window_theme(0, true, 0x0E1116, 0xF0F4F8));
+        assert!(!set_window_cloaked(0, true));
+        assert!(!set_window_cloaked(0, false));
+    }
+}

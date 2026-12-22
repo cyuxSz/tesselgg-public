@@ -2,6 +2,7 @@
 pub mod macos;
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,4 +38,81 @@ pub fn detect_host_platform() -> PlatformCapabilities {
     { PlatformCapabilities { platform: if cfg!(target_arch = "aarch64") { HostPlatform::MacOsAppleSilicon } else { HostPlatform::MacOsIntel }, supports_multi_instance_host: false, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: false, recommended_isolation_engine: "macOS Guest P2P (iroh) + Steam Remote Play / App Launcher" } }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     { PlatformCapabilities { platform: HostPlatform::Unsupported, supports_multi_instance_host: false, supports_p2p_guest_iroh: false, supports_steam_remote_play: false, supports_virtual_display: false, recommended_isolation_engine: "Ninguno" } }
+}
+
+/// Carpetas del usuario para guardar datos y caché.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDirs {
+    pub data: PathBuf,
+    pub cache: PathBuf,
+}
+
+pub fn user_dirs() -> Option<UserDirs> {
+    user_dirs_from(|name| std::env::var_os(name))
+}
+
+/// `var` lee el entorno; las pruebas pasan uno propio.
+fn user_dirs_from(var: impl Fn(&str) -> Option<OsString>) -> Option<UserDirs> {
+    let dir = |name: &str| var(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    #[cfg(windows)]
+    {
+        let local = dir("LOCALAPPDATA");
+        let data = dir("APPDATA").or_else(|| local.clone())?;
+        Some(UserDirs {
+            cache: local.unwrap_or_else(|| data.clone()).join("TesselGG"),
+            data: data.join("TesselGG"),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let library = dir("HOME")?.join("Library");
+        Some(UserDirs {
+            data: library.join("Application Support/TesselGG"),
+            cache: library.join("Caches/TesselGG"),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let home = dir("HOME");
+        let base = |name: &str, fallback: &str| {
+            dir(name)
+                .filter(|path| path.is_absolute())
+                .or_else(|| Some(home.as_ref()?.join(fallback)))
+        };
+        Some(UserDirs {
+            data: base("XDG_DATA_HOME", ".local/share")?.join("tesselgg"),
+            cache: base("XDG_CACHE_HOME", ".cache")?.join("tesselgg"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_dirs_follow_each_platform() {
+        assert_eq!(user_dirs_from(|_| None), None);
+        assert_eq!(user_dirs_from(|_| Some(OsString::new())), None);
+
+        let dirs = user_dirs_from(|name| match name {
+            "APPDATA" => Some("roaming".into()),
+            "LOCALAPPDATA" => Some("local".into()),
+            "HOME" => Some("/home/ana".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (data, cache) = if cfg!(windows) {
+            ("roaming/TesselGG", "local/TesselGG")
+        } else if cfg!(target_os = "macos") {
+            (
+                "/home/ana/Library/Application Support/TesselGG",
+                "/home/ana/Library/Caches/TesselGG",
+            )
+        } else {
+            ("/home/ana/.local/share/tesselgg", "/home/ana/.cache/tesselgg")
+        };
+        assert_eq!(dirs.data, PathBuf::from(data));
+        assert_eq!(dirs.cache, PathBuf::from(cache));
+    }
 }
