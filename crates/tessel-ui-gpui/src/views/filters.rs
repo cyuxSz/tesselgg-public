@@ -12,7 +12,8 @@ use crate::state::{AppStores, CatalogStore, GameCardModel, GameSource};
 use crate::views::artwork::line_icon;
 use crate::views::color_alpha;
 use crate::views::sections::bezier;
-use crate::views::theme::{ThemePalette, shape};
+use crate::views::store_logo::store_image;
+use crate::views::theme::{ThemePalette, hint, shape};
 use crate::views::u7_data::{HANDLERS, MODS};
 
 pub const FILTERS_OPEN_MS: f32 = 150.0;
@@ -83,6 +84,18 @@ impl StoreFilter {
             Self::Epic => "Epic",
             Self::BattleNet => "Battle.net",
             Self::Local => "Local",
+        }
+    }
+
+    /// Código de su marca; «Todas» no es una tienda.
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Steam => Some("STM"),
+            Self::Gog => Some("GOG"),
+            Self::Epic => Some("EPC"),
+            Self::BattleNet => Some("BNET"),
+            Self::Local => Some("LOC"),
         }
     }
 }
@@ -591,6 +604,24 @@ impl FiltersPopoverView {
         label: &'static str,
         active: bool,
     ) -> Stateful<Div> {
+        Self::chip_frame(p, id, active).child(label)
+    }
+
+    /// Una tienda se reconoce por su logo; el nombre va en la ayuda emergente.
+    fn store_chip(p: ThemePalette, id: &'static str, store: StoreFilter, active: bool) -> Stateful<Div> {
+        let name = store.label();
+        let chip = Self::chip_frame(p, id, active);
+        let Some(code) = store.code() else {
+            return chip.child(name);
+        };
+        let color = if active { p.on_accent() } else { p.ink_muted };
+        chip.role(accesskit::Role::Button)
+            .aria_label(name)
+            .tooltip(move |_, cx| hint(name, cx))
+            .child(store_image(code, color, 16))
+    }
+
+    fn chip_frame(p: ThemePalette, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         div()
             .id(id)
             .h(px(32.0))
@@ -614,7 +645,6 @@ impl FiltersPopoverView {
                     s.border_color(rgb(p.ink_muted)).text_color(rgb(p.ink))
                 }
             })
-            .child(label)
     }
 
     fn section_label(p: ThemePalette, title: &'static str) -> Div {
@@ -785,7 +815,7 @@ impl FiltersPopoverView {
                     ]
                     .into_iter()
                     .map(|(store, id)| {
-                        self.chip(p, id, store.label(), self.criteria.store == store)
+                        Self::store_chip(p, id, store, self.criteria.store == store)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.criteria.store = store;
                                 this.active_collection_id = None;

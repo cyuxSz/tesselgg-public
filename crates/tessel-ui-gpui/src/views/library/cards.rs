@@ -1,6 +1,6 @@
 use super::*;
 use crate::views::{
-    artwork,
+    artwork, store_logo,
     theme::{ease, ease_out, mix, Transition},
 };
 
@@ -230,6 +230,7 @@ impl LibraryView {
             source: entry.game.source,
             source_label: entry.store_label.to_owned(),
             cover_path: cover_path.clone(),
+            sample: entry.game.sample().is_some(),
         };
         let chosen = dragged.clone();
         let label = format!(
@@ -253,6 +254,7 @@ impl LibraryView {
             artwork::CoverSpec {
                 game_id: &id,
                 reference: entry.reference,
+                title: entry.game.sample().is_none().then_some(&entry.title),
                 thumbnail_path: cover_path.as_deref(),
                 installed: entry.installed,
                 radius: radius - 4.,
@@ -308,7 +310,7 @@ impl LibraryView {
                     .absolute()
                     .left(px(pad + 6. + (h / 2. - 20.) * sin))
                     .top(px(pad + 6. - aw * 0.4 * sin))
-                    .child(artwork::store_badge(entry.store_label)),
+                    .child(store_logo::store_badge(entry.store_label)),
             )
             .child(
                 div()
