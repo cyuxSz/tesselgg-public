@@ -17,5 +17,14 @@ $version = & cargo audit --version
 if ($LASTEXITCODE -ne 0 -or ($version -join [Environment]::NewLine).Trim() -cnotmatch '^cargo-audit(?:-audit)? 0\.23\.0$') {
     throw 'cargo-audit 0.23.0 is required; the advisory scan did not run.'
 }
-& cargo audit --db $db --deny warnings
+# Transitive crates marked unmaintained, with no known vulnerability and no release of
+# their parents without them (checked 2026-12-22). Any other advisory still fails.
+$unmaintained = @(
+    'RUSTSEC-2026-0543' # chrono: iroh 1.7.0, netwatch 0.20.3
+    'RUSTSEC-2026-0370' # zvariant: zbus 5, Linux accessibility through eframe 0.38.1
+    'RUSTSEC-2026-0371' # zbus_names: same path
+    'RUSTSEC-2026-0372' # zvariant_derive: same path
+)
+$ignore = $unmaintained | ForEach-Object { '--ignore', $_ }
+& cargo audit --db $db --deny warnings @ignore
 exit $LASTEXITCODE
