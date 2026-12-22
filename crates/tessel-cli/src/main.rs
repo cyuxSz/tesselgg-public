@@ -283,12 +283,9 @@ impl LauncherApp {
         let selected_id = self.store.profiles.get(self.selected_profile_idx).map(|p| p.id.clone());
         // Con la aplicación abierta, un índice ilegible detiene la operación sin apartarlo:
         // los perfiles en memoria siguen siendo válidos.
-        let reopened = ProfileStore::load_with_recovered_saves(&self.profiles_dir).and_then(|(_, kept)| {
-            let (store, mut status) = open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())?;
-            if let Some(kept) = kept {
-                status = format!("Aviso: {} {status}", recovered_saves_notice(&kept));
-            }
-            Ok((store, status))
+        let reopened = ProfileStore::load_with_recovered_saves(&self.profiles_dir).and_then(|_| {
+            // Al abrir también se avisa de las partidas recuperadas.
+            open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())
         });
         match reopened {
             Ok((store, status)) => {
@@ -544,7 +541,7 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             };
             match ProfileStore::load_with_recovered_saves(&dir) {
                 Ok((store, kept)) => {
-                    if let Some(kept) = kept {
+                    if !kept.is_empty() {
                         eprintln!("Aviso: {}", recovered_saves_notice(&kept));
                     }
                     println!("RECOVERY_OK profiles={}", store.profiles.len());
