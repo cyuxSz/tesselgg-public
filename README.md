@@ -54,7 +54,7 @@ TesselGG es software libre con tres capas:
 |---|---|
 | Aplicación y motor: todo lo que no se indique aparte | [GPL-3.0 o posterior](LICENSE) |
 | `crates/tessel-handlers`, y los temas, handlers y mods de ejemplo que se publiquen | [MIT](crates/tessel-handlers/LICENSE-MIT) o [Apache-2.0](crates/tessel-handlers/LICENSE-APACHE), a tu elección |
-| Nombre, logotipos y Tesos como imagen de TesselGG | [Reglas de marca](TRADEMARKS.md) |
+| Nombre, logotipos y el gato del logo | [Reglas de marca](TRADEMARKS.md) |
 
 Puedes usar, modificar y redistribuir la aplicación. Si distribuyes una versión modificada, debes ofrecer su código bajo la misma GPL y usar otro nombre y otra imagen. Lo publicado antes de este cambio conserva la licencia con la que salió.
 

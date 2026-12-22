@@ -23,4 +23,4 @@ No incluyas contraseñas, datos personales, juegos, portadas ni logotipos de otr
 - Conservas los derechos de autor de lo que escribes.
 - Lo aportas con la licencia de la parte que modificas: GPL-3.0 o posterior para la aplicación, y MIT o Apache-2.0 para `crates/tessel-handlers` y los temas, handlers y mods de ejemplo.
 - Firma tus commits con `git commit -s`. Con esa línea declaras que puedes aportar ese trabajo, según el [Developer Certificate of Origin](https://developercertificate.org/).
-- El nombre, los logotipos y los Tesos siguen las [reglas de marca](TRADEMARKS.md).
+- El nombre, los logotipos y el gato del logo siguen las [reglas de marca](TRADEMARKS.md).
