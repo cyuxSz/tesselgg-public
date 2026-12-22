@@ -162,10 +162,14 @@ impl Drop for CancellableStage {
 }
 
 /// Deleting an entry needs access to its directory, which the callback may have
-/// restricted. Links are not followed: only directories inside the stage change.
+/// restricted. Links are not followed, not even one that replaced the stage
+/// itself: only the stage and the directories inside it change.
 #[cfg(unix)]
 fn make_removable(directory: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    if !fs::symlink_metadata(directory)?.is_dir() {
+        return Ok(());
+    }
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -307,6 +311,29 @@ mod tests {
             assert_eq!(CancellableStage::candidate(parent, &destination, 7), None);
             assert!(CancellableStage::candidate(parent, &destination, 8).is_some());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stage_replaced_by_a_link_does_not_change_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestDir::new();
+        let outside = TestDir::new();
+        fs::set_permissions(&outside.0, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = CancellableStage::run(
+            &CancellationToken::new(),
+            &root.0.join("result"),
+            |path, token| {
+                fs::remove_dir(path)?;
+                std::os::unix::fs::symlink(&outside.0, path)?;
+                token.cancel();
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let mode = fs::metadata(&outside.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(root.is_empty());
     }
 
     #[cfg(unix)]

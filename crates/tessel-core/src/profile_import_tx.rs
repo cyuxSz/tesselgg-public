@@ -1,10 +1,12 @@
 //! Owns only the save tree, baseline, and profile index. Other profile files never move.
-//! This protocol assumes no writes to the live saves or index except through this import
-//! while it runs. Atomicity here is about errors/process death, not loss of power.
+//! A live save or index that changes while the import runs stops it, so a game that saves
+//! meanwhile keeps its data. Atomicity here is about errors/process death, not loss of power.
 use super::profile_import_dir;
 use crate::delta_sync::create_rollback_snapshot_in;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,39 @@ fn copy_saves(src: &Path, dst: &Path) -> Result<()> {
     }
     fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
     Ok(())
+}
+
+/// Every entry of a save tree with the hash of its bytes (`None` for a directory).
+type SavesImage = BTreeMap<PathBuf, Option<[u8; 32]>>;
+
+fn saves_image(saves: &Path) -> Result<Option<SavesImage>> {
+    fn walk(root: &Path, directory: &Path, image: &mut SavesImage) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = path.strip_prefix(root)?.to_owned();
+            if entry.file_type()?.is_dir() {
+                image.insert(name, None);
+                walk(root, &path, image)?;
+            } else {
+                ensure!(
+                    ordinary(&path, false)?,
+                    "Partida desaparecida: {}",
+                    path.display()
+                );
+                let mut hash = Sha256::new();
+                std::io::copy(&mut File::open(&path)?, &mut hash)?;
+                image.insert(name, Some(hash.finalize().into()));
+            }
+        }
+        Ok(())
+    }
+    if !ordinary(saves, true)? {
+        return Ok(None);
+    }
+    let mut image = SavesImage::new();
+    walk(saves, saves, &mut image)?;
+    Ok(Some(image))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -213,6 +248,7 @@ pub(super) struct Stage {
     next: PathBuf,
     plan: Plan,
     original_index: Option<String>,
+    original_saves: Option<SavesImage>,
     moved: bool,
 }
 
@@ -228,11 +264,13 @@ impl Stage {
     pub(super) fn new(root: &Path, id: &str) -> Result<Self> {
         let live = profile_import_dir(root, id)?;
         let original_index = read_index(root)?;
+        // Taken before anything is copied, so it also covers changes during the copy.
+        let original_saves = saves_image(&live.join(SAVES))
+            .context("No se pudo preparar el respaldo de las partidas")?;
         let plan = Plan {
             id: id.to_owned(),
             had_dir: ordinary(&live, true)?,
-            had_saves: ordinary(&live.join(SAVES), true)
-                .context("No se pudo preparar el respaldo de las partidas")?,
+            had_saves: original_saves.is_some(),
             had_baseline: ordinary(&live.join(BASELINE), false)?,
             rollback_archive: None,
         };
@@ -246,6 +284,7 @@ impl Stage {
             next,
             plan,
             original_index,
+            original_saves,
             moved: false,
         };
         let name = stage
@@ -276,6 +315,14 @@ impl Stage {
         ensure!(
             read_index(&self.root)? == self.original_index,
             "El índice de perfiles cambió durante la importación"
+        );
+        Ok(())
+    }
+
+    fn check_saves_unchanged(&self, saves: &Path) -> Result<()> {
+        ensure!(
+            saves_image(saves)? == self.original_saves,
+            "Las partidas cambiaron durante la importación: cierra el juego e inténtalo de nuevo"
         );
         Ok(())
     }
@@ -336,6 +383,7 @@ impl Stage {
         mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<()> {
         self.check_index_unchanged()?;
+        self.check_saves_unchanged(&self.live.join(SAVES))?;
         let active = self.install_journal()?;
         let live = &self.live;
         let next = active.join("next");
@@ -363,6 +411,11 @@ impl Stage {
             // The ONLY commit point. Until this succeeds, the live index was never
             // opened for writing. The absence of next/profiles.toml is the receipt.
             self.check_index_unchanged()?;
+            // The displaced saves are deleted after the commit: they must hold nothing
+            // that the staged copy lacks.
+            if self.plan.had_saves {
+                self.check_saves_unchanged(&active.join(SAVES))?;
+            }
             rename(&next.join(INDEX), &self.root.join(INDEX))?;
             Ok(())
         })();
@@ -476,7 +529,6 @@ fn recover(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profiles::{ImportChoice, PlayerProfile, ProfileStore, import_tesselprofile_safe};
-    use std::collections::BTreeMap;
     use std::io::Write;
     use std::process::{Command, Stdio, exit};
     use std::thread;
@@ -592,6 +644,31 @@ mod tests {
             live_image(&f.0)? == before,
             "live tree changed before installing the journal"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_written_during_the_import_stops_it_and_is_kept() -> Result<()> {
+        for during_commit in [false, true] {
+            let f = Fixture::new()?;
+            seed_with_history(&f.0)?;
+            let _guard = lock_and_recover(&f.0)?;
+            let stage = prepare(&f.0)?;
+            let saves = stage.live.join(SAVES);
+            if !during_commit {
+                fs::write(saves.join("slot"), b"progress made meanwhile")?;
+            }
+            let failure = stage.commit_with(|from, to| {
+                if during_commit && from == saves {
+                    fs::write(from.join("slot"), b"progress made meanwhile")?;
+                }
+                fs::rename(from, to)
+            });
+            let message = format!("{:#}", failure.unwrap_err());
+            assert!(message.contains("Las partidas cambiaron"), "{message}");
+            assert_eq!(fs::read(saves.join("slot"))?, b"progress made meanwhile");
+            assert!(!f.0.join(ACTIVE).exists());
+        }
         Ok(())
     }
 
