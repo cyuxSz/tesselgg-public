@@ -1,0 +1,18 @@
+pub mod artwork;
+pub mod controller_lab;
+pub mod filters;
+pub mod library;
+pub mod modes_modal;
+pub mod overlays;
+pub mod sections;
+pub mod session_dock;
+pub mod shell;
+pub mod teso;
+pub mod theme;
+pub mod u7_data;
+
+pub use shell::MainWindow;
+
+fn color_alpha(color: u32, alpha: u8) -> gpui_kit::Rgba {
+    gpui_kit::rgba((color << 8) | u32::from(alpha))
+}

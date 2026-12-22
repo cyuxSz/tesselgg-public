@@ -1,0 +1,677 @@
+#![forbid(unsafe_code)]
+
+//! Tablero de sesión: un mismo contenido en cuatro contenedores (Mesa, Bandeja, Lateral y Libro).
+
+mod content;
+mod layout;
+mod motion;
+mod widgets;
+
+use std::time::Instant;
+
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use crate::{
+    bridge::BackendCommand,
+    state::{AppStores, DockState, DockStyle, GameCardModel, LaunchState},
+    views::theme::ThemePalette,
+};
+
+use super::{
+    color_alpha,
+    u7_data::{steam_app_id_for_u7, store_id_for_u7},
+};
+pub use layout::{DockSpace, Panel, split_grid_for_players, topbar_seats};
+pub use motion::{
+    DOCK_RAIL_WIDTH, DOCK_TRANSITION_MS, DOCK_WIDTH, DockWidthMotion, MULTI_TRANSITION_MS,
+    MultiExpandMotion, SeatsMotion,
+};
+pub(super) use layout::cover_spot;
+use widgets::table_shape;
+
+/// Decide si las utilidades (Perfiles, Repetir última) van una por fila para no recortar textos.
+pub fn dock_actions_need_compact(right_col_width: f32, multi: bool) -> bool {
+    let needed = if multi { 336.0 } else { 224.0 };
+    right_col_width < needed
+}
+
+impl LaunchMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MultiInstance => "Multi-instancia aislada",
+            Self::SplitScreen => "Pantalla dividida",
+            Self::CoopStream => "Streaming cooperativo P2P",
+            Self::SoloLocal => "Individual local",
+        }
+    }
+}
+
+const MULTI_UNAVAILABLE: &str =
+    "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
+
+/// Qué hace el botón principal del tablero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayAction {
+    Install,
+    Play,
+    /// El lanzamiento multijugador todavía no existe.
+    Unavailable,
+}
+
+fn play_action(installed: bool, multi: bool) -> PlayAction {
+    match (installed, multi) {
+        (false, _) => PlayAction::Install,
+        (true, true) => PlayAction::Unavailable,
+        (true, false) => PlayAction::Play,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceBudget {
+    pub ram_mb: u32,
+    pub cpu_percent: u32,
+}
+
+pub fn resource_budget_for_players(player_count: u8) -> ResourceBudget {
+    let players = player_count.clamp(1, 8) as u32;
+
+    ResourceBudget {
+        ram_mb: 1024 + players.saturating_sub(1) * 512,
+        cpu_percent: 18 + players.saturating_sub(1) * 10,
+    }
+}
+
+pub fn ram_estimate_mb(player_count: u8) -> u32 {
+    resource_budget_for_players(player_count).ram_mb
+}
+
+pub fn cpu_per_instance_percent(player_count: u8) -> u32 {
+    resource_budget_for_players(player_count).cpu_percent
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionRole {
+    Host,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    MultiInstance,
+    SplitScreen,
+    SoloLocal,
+    CoopStream,
+}
+
+fn area_of(viewport: Size<Pixels>) -> (f32, f32) {
+    layout::content_area(viewport.width.into(), viewport.height.into())
+}
+
+/// Lo que el tablero ocupa ahora mismo.
+pub(super) fn dock_space(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -> DockSpace {
+    DockSpace::new(
+        stores.theme_atmosphere.read(cx).dock_style,
+        stores.session.read(cx).dock,
+        area_of(viewport),
+        stores.players(cx).into(),
+    )
+}
+
+/// Dónde se suelta una carta: sobre el tablero, o donde aparecerá si está cerrado.
+pub(super) fn drop_panel(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -> Panel {
+    layout::panel(
+        stores.theme_atmosphere.read(cx).dock_style,
+        stores.session.read(cx).dock == DockState::Completo,
+        area_of(viewport),
+        stores.players(cx).into(),
+    )
+}
+
+type LastSession = (u8, u8, LaunchMode, u8, bool);
+
+pub struct SessionDockView {
+    stores: AppStores,
+    command_tx: flume::Sender<BackendCommand>,
+    show_profiles: bool,
+    show_changes: bool,
+    scroll: ScrollHandle,
+    pub(super) audio_expanded: bool,
+    menu: bool,
+    /// De cerrado a abierto.
+    motion: DockWidthMotion,
+    /// De pequeño a completo.
+    size_motion: DockWidthMotion,
+    multi_motion: MultiExpandMotion,
+    seats_motion: SeatsMotion,
+    /// Avance de cada asiento en este dibujado.
+    seats_in: [f32; 8],
+    last_selected_game_id: Option<String>,
+    last_view: (DockState, DockStyle),
+    /// Tamaño que se dibuja; al cerrar conserva el último.
+    shown_full: bool,
+    grip_from: Option<Point<Pixels>>,
+    /// El asa tiene el foco del teclado.
+    grip_shows_focus: bool,
+    focus: FocusHandle,
+    grip_focus: FocusHandle,
+    play_focus: FocusHandle,
+    menu_focus: FocusHandle,
+    /// Adonde vuelve el teclado al cerrar el tablero.
+    home_focus: Option<FocusHandle>,
+    previous: Option<LastSession>,
+    seat_uses_gamepad: [bool; 8],
+    pub role: SessionRole,
+    pub launch_mode: LaunchMode,
+    pub ram_gb: u8,
+    pub cpu_threads: u8,
+}
+
+impl SessionDockView {
+    pub fn new(
+        stores: AppStores,
+        command_tx: flume::Sender<BackendCommand>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = stores.session.read(cx).dock;
+        let style = stores.theme_atmosphere.read(cx).dock_style;
+        let initially_multi = stores.session.read(cx).multi_mode;
+        let initial_players = stores.players(cx);
+        let initial_game_id = stores.catalog.read(cx).selected_game_id.clone();
+        let full = state == DockState::Completo;
+
+        cx.observe(&stores.catalog, |this, _, cx| this.game_changed(cx))
+            .detach();
+        cx.observe(&stores.session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.theme_atmosphere, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&stores.audio_privacy, |_, _, cx| cx.notify())
+            .detach();
+        let stop = |cx: &mut Context<Self>| cx.focus_handle().tab_index(0).tab_stop(true);
+        Self {
+            stores,
+            command_tx,
+            show_profiles: false,
+            show_changes: false,
+            scroll: ScrollHandle::new(),
+            audio_expanded: false,
+            menu: false,
+            motion: DockWidthMotion::new(state.is_open()),
+            size_motion: DockWidthMotion::new(full),
+            multi_motion: MultiExpandMotion::new(initially_multi),
+            seats_motion: SeatsMotion::new(initial_players.into()),
+            seats_in: [1.; 8],
+            last_selected_game_id: initial_game_id,
+            last_view: (state, style),
+            shown_full: full,
+            grip_from: None,
+            grip_shows_focus: false,
+            focus: cx.focus_handle(),
+            grip_focus: stop(cx),
+            play_focus: stop(cx),
+            menu_focus: stop(cx),
+            home_focus: None,
+            previous: None,
+            seat_uses_gamepad: std::array::from_fn(|i| i != 0),
+            role: SessionRole::Host,
+            launch_mode: LaunchMode::MultiInstance,
+            ram_gb: 8,
+            cpu_threads: 6,
+        }
+    }
+
+    pub(super) fn set_home_focus(&mut self, focus: FocusHandle) {
+        self.home_focus = Some(focus);
+    }
+
+    fn palette(&self, cx: &Context<Self>) -> ThemePalette {
+        let theme = self.stores.theme_atmosphere.read(cx);
+
+        ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode)
+    }
+
+    /// Al cambiar de juego se olvida lo que era del anterior.
+    fn game_changed(&mut self, cx: &mut Context<Self>) {
+        let current = self.stores.catalog.read(cx).selected_game_id.clone();
+        if current != self.last_selected_game_id {
+            self.stores.session.update(cx, |session, cx| {
+                session.clear_launch_unless(current.as_deref());
+                cx.notify();
+            });
+            self.last_selected_game_id = current;
+            self.menu = false;
+            self.show_profiles = false;
+            self.show_changes = false;
+        }
+        cx.notify();
+    }
+
+    fn set_state(&mut self, state: DockState, cx: &mut Context<Self>) {
+        self.stores.session.update(cx, |session, cx| {
+            session.dock = state;
+            cx.notify();
+        });
+    }
+
+    fn release_grip(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(from) = self.grip_from.take() else {
+            return;
+        };
+        let moved = at - from;
+        let (state, style) = self.last_view;
+        let next = layout::grip_target(state, style, moved.x.into(), moved.y.into());
+        self.set_state(next, cx);
+    }
+
+    fn toggle_multi(&mut self, cx: &mut Context<Self>) {
+        let max = self
+            .stores
+            .selected_game(cx)
+            .and_then(GameCardModel::max_players);
+        if max == Some(1) {
+            return;
+        }
+        self.stores.session.update(cx, |session, cx| {
+            session.multi_mode = !session.multi_mode;
+            if session.multi_mode && session.player_count == 1 {
+                session.set_player_count(2);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Instala o lanza el juego; también lo usa «Reintentar».
+    fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let multi = self.stores.session.read(cx).group(game.max_players());
+        match play_action(game.installed, multi) {
+            PlayAction::Install => self.install_game(game, cx),
+            PlayAction::Play => self.launch_game(game, cx),
+            PlayAction::Unavailable => {}
+        }
+    }
+
+    fn set_launch(
+        &self,
+        game_id: &str,
+        state: LaunchState,
+        message: String,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.stores.session.update(cx, |session, cx| {
+            session.set_launch(game_id, state, message, retry);
+            cx.notify();
+        });
+    }
+
+    fn launch_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        if game.sample().is_some() {
+            let message = "Juego de muestra: no se puede lanzar".to_owned();
+            self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
+            return;
+        }
+        let edition = game.editions.first();
+
+        let result = self.command_tx.try_send(BackendCommand::LaunchGame {
+            game_id: game.canonical_id.clone(),
+            title: game.title.clone(),
+            source: game.source.clone(),
+            exe_path: edition.and_then(|edition| edition.exe_path.clone()),
+            steam_app_id: edition.and_then(|edition| edition.steam_app_id.clone()),
+            store_id: edition
+                .map(|edition| edition.id.clone())
+                .unwrap_or_else(|| game.canonical_id.clone()),
+        });
+
+        if result.is_ok() {
+            let s = self.stores.session.read(cx);
+            self.previous = Some((
+                self.ram_gb,
+                self.cpu_threads,
+                self.launch_mode,
+                s.player_count,
+                s.is_host,
+            ));
+        }
+        let (state, message) = match result {
+            Ok(()) => (LaunchState::Pending, "Lanzando…".to_owned()),
+            Err(error) => (LaunchState::Failed, format!("No se pudo lanzar: {error}")),
+        };
+        self.set_launch(&game.canonical_id, state, message, true, cx);
+    }
+
+    fn install_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let edition = game.editions.first();
+        let steam_app_id = edition
+            .and_then(|e| e.steam_app_id)
+            .or_else(|| steam_app_id_for_u7(&game.canonical_id));
+        let store_id = edition
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| {
+                if game.sample().is_some() {
+                    store_id_for_u7(&game.canonical_id).to_owned()
+                } else {
+                    game.canonical_id.clone()
+                }
+            });
+
+        let result = self.command_tx.try_send(BackendCommand::InstallGame {
+            game_id: game.canonical_id.clone(),
+            title: game.title.clone(),
+            source: game.source,
+            steam_app_id,
+            store_id,
+        });
+
+        let (state, message) = match result {
+            Ok(()) => (
+                LaunchState::Pending,
+                format!("Abriendo {} para instalar…", game.source.label()),
+            ),
+            Err(error) => (
+                LaunchState::Failed,
+                format!("No se pudo abrir la tienda: {error}"),
+            ),
+        };
+        self.set_launch(&game.canonical_id, state, message, true, cx);
+    }
+
+    /// Elige una imagen y la usa como carátula del juego.
+    fn pick_cover(&mut self, game_id: String, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir carátula".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(source_path) = paths.into_iter().next() {
+                        let _ = this.command_tx.send(BackendCommand::ImportUserCover {
+                            game_id,
+                            source_path,
+                        });
+                    }
+                }
+                Ok(Err(error)) => {
+                    let message = format!("No se pudo abrir el selector de archivos: {error}");
+                    this.set_launch(&game_id, LaunchState::Failed, message, false, cx);
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn change_player_count(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let max = self
+            .stores
+            .selected_game(cx)
+            .and_then(GameCardModel::max_players);
+        self.stores.session.update(cx, |session, cx| {
+            let count = i16::from(session.players(max)) + i16::from(delta);
+            session.set_player_count(count.clamp(1, max.unwrap_or(8).into()) as u8);
+            cx.notify();
+        });
+    }
+
+    fn toggle_host(&mut self, host: bool, cx: &mut Context<Self>) {
+        self.role = if host {
+            SessionRole::Host
+        } else {
+            SessionRole::Guest
+        };
+        self.stores.session.update(cx, |session, cx| {
+            session.is_host = host;
+            cx.notify();
+        });
+    }
+
+    fn toggle_seat_device(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(uses_gamepad) = self.seat_uses_gamepad.get_mut(index) {
+            *uses_gamepad = !*uses_gamepad;
+            cx.notify();
+        }
+    }
+
+    fn repeat_last(&mut self, cx: &mut Context<Self>) {
+        let Some((ram, cpu, mode, count, host)) = self.previous else {
+            return;
+        };
+        self.ram_gb = ram;
+        self.cpu_threads = cpu;
+        self.launch_mode = mode;
+        self.toggle_host(host, cx);
+        self.stores.session.update(cx, |session, cx| {
+            session.set_player_count(count);
+            cx.notify();
+        });
+    }
+
+    /// Lleva el foco a un control que sigue a la vista cuando el tablero cambia de forma.
+    fn keep_focus(&mut self, view: (DockState, DockStyle), window: &mut Window, cx: &mut App) {
+        if self.focus.contains_focused(window, cx) {
+            if !view.0.is_open() {
+                if let Some(home) = &self.home_focus {
+                    home.focus(window, cx);
+                }
+            } else if view != self.last_view {
+                self.grip_focus.focus(window, cx);
+            }
+        }
+        if view != self.last_view {
+            self.menu = false;
+            self.grip_from = None;
+            self.scroll.set_offset(Default::default());
+            self.last_view = view;
+        }
+    }
+}
+
+impl Render for SessionDockView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
+        let style = self.stores.theme_atmosphere.read(cx).dock_style;
+        let state = self.stores.session.read(cx).dock;
+        let players = usize::from(self.stores.players(cx));
+        let max = self
+            .stores
+            .selected_game(cx)
+            .and_then(GameCardModel::max_players);
+        let multi = self.stores.session.read(cx).group(max);
+        let opened_full = state == DockState::Completo && self.last_view.0 != state;
+        self.keep_focus((state, style), window, cx);
+        self.grip_shows_focus =
+            self.grip_focus.is_focused(window) && window.last_input_was_keyboard();
+
+        let immediate = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
+        let now = Instant::now();
+        if state.is_open() {
+            self.shown_full = state == DockState::Completo;
+        }
+        // Si viene de cerrado, nace ya con su tamaño.
+        let snap = immediate || self.motion.progress <= 0.001;
+        self.size_motion.set_open(self.shown_full, snap, now);
+        self.motion.set_open(state.is_open(), immediate, now);
+        self.multi_motion.set_expanded(multi, immediate, now);
+        let (open, opening) = self.motion.sample(now, immediate);
+        let (size, sizing) = self.size_motion.sample(now, immediate);
+        let (multi_p, multi_moving) = self.multi_motion.sample(now, immediate);
+        if opened_full {
+            self.seats_motion.restart(players, immediate, now);
+        } else {
+            self.seats_motion.set_count(players, immediate, now);
+        }
+        let (seats_in, seating) = self.seats_motion.sample(now, immediate);
+        self.seats_in = seats_in;
+        if opening || sizing || multi_moving || (seating && self.shown_full) {
+            window.request_animation_frame();
+        }
+        if open <= 0.001 && !opening {
+            return div().absolute().into_any_element();
+        }
+
+        let area = area_of(window.viewport_size());
+        let full = self.shown_full;
+        let small_panel = layout::panel(style, false, area, players);
+        let full_panel = layout::panel(style, true, area, players);
+        let now_panel = small_panel.lerp(full_panel, size);
+        let target = if full { full_panel } else { small_panel };
+        // Bandeja y Libro dibujan su contenido por dentro del borde.
+        let frame = match style {
+            DockStyle::Mesa | DockStyle::Lateral => 0.,
+            DockStyle::Bandeja | DockStyle::Libro => 4.,
+        };
+        let settled = if full { size } else { 1. - size };
+        let content = div()
+            .absolute()
+            .top_0()
+            .left(px(if style == DockStyle::Lateral {
+                0.
+            } else {
+                (now_panel.w - target.w) / 2.
+            }))
+            .w(px(target.w - frame))
+            .h(px(target.h - frame))
+            .flex()
+            .flex_col()
+            .opacity(((settled - 0.3) / 0.7).clamp(0., 1.))
+            .child(if full {
+                self.render_full(style, target, multi, multi_p, p, cx)
+            } else {
+                self.render_small(style, target, multi, p, cx)
+            });
+
+        let shell = div()
+            .id("session-dock")
+            .track_focus(&self.focus)
+            .occlude()
+            .overflow_hidden()
+            .text_color(rgb(p.ink))
+            .text_size(px(13.))
+            .h(px(now_panel.h));
+        if style == DockStyle::Lateral {
+            return shell
+                .relative()
+                .flex_shrink_0()
+                .w(px(now_panel.w * open))
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .child(content)
+                .into_any_element();
+        }
+
+        let shell = shell
+            .absolute()
+            .left(px(now_panel.x))
+            .top(px(now_panel.y + (1. - open) * (area.1 - now_panel.y)))
+            .w(px(now_panel.w));
+        let shell = if style == DockStyle::Mesa {
+            let curve = |small: f32, full: f32| small + (full - small) * size;
+            shell.child(table_shape(
+                curve(150., now_panel.w / 2.),
+                curve(84., 44.),
+                p,
+            ))
+        } else {
+            shell
+                .rounded(px(18.))
+                .border_2()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .when(style == DockStyle::Libro && size > 0.001, |el| {
+                el.child(
+                    div()
+                        .id("dock-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(color_alpha(0x0A0716, (140. * size * open) as u8))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_state(DockState::Pequeno, cx);
+                        })),
+                )
+            })
+            .child(shell.child(content))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn multiplayer_never_pretends_to_launch() {
+        assert_eq!(play_action(true, false), PlayAction::Play);
+        assert_eq!(play_action(true, true), PlayAction::Unavailable);
+        assert_eq!(play_action(false, false), PlayAction::Install);
+        assert_eq!(play_action(false, true), PlayAction::Install);
+    }
+
+    #[::core::prelude::v1::test]
+    fn budget_for_one_player() {
+        assert_eq!(
+            resource_budget_for_players(1),
+            ResourceBudget {
+                ram_mb: 1024,
+                cpu_percent: 18,
+            }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn budget_for_two_players() {
+        assert_eq!(
+            resource_budget_for_players(2),
+            ResourceBudget {
+                ram_mb: 1536,
+                cpu_percent: 28,
+            }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn budget_for_four_players() {
+        assert_eq!(
+            resource_budget_for_players(4),
+            ResourceBudget {
+                ram_mb: 2560,
+                cpu_percent: 48,
+            }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn budget_for_eight_players() {
+        assert_eq!(
+            resource_budget_for_players(8),
+            ResourceBudget {
+                ram_mb: 4608,
+                cpu_percent: 88,
+            }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn split_grid_matches_session_layouts() {
+        assert_eq!(split_grid_for_players(1), (1, 1));
+        assert_eq!(split_grid_for_players(2), (2, 1));
+        assert_eq!(split_grid_for_players(4), (2, 2));
+        assert_eq!(split_grid_for_players(8), (4, 2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dock_actions_switch_to_compact_when_narrow() {
+        assert!(dock_actions_need_compact(270.0, true));
+        assert!(!dock_actions_need_compact(360.0, true));
+        assert!(!dock_actions_need_compact(250.0, false));
+        assert!(dock_actions_need_compact(200.0, false));
+    }
+}
