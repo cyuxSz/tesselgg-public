@@ -8,30 +8,42 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "security-audit.yml"
 class SecurityAuditWorkflowContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.assertTrue(WORKFLOW.is_file(), f"Missing workflow: {WORKFLOW}")
-        self.text = WORKFLOW.read_text(encoding="utf-8")
+        # Una línea comentada no se ejecuta: solo cuentan las activas.
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        self.text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+    def step(self, name: str) -> list[str]:
+        marker = f"\n      - name: {name}\n"
+        self.assertEqual(self.text.count(marker), 1, name)
+        return self.text.split(marker, 1)[1].split("\n      - ", 1)[0].splitlines()
+
+    def commands(self, name: str) -> list[str]:
+        lines = self.step(name)
+        return [line.strip() for line in lines[lines.index("        run: |") + 1:]]
 
     def test_runs_on_windows_without_docker_cargo_deny_action(self) -> None:
         self.assertIn("runs-on: windows-latest", self.text)
         self.assertNotIn("EmbarkStudios/cargo-deny-action", self.text)
-        self.assertIn("cargo install cargo-deny --version '=0.22.3' --locked", self.text)
-        self.assertIn("cargo deny --all-features --config scripts/ci/deny-licenses.toml check", self.text)
+        commands = self.commands("Ejecutar cargo-deny en Windows (nativo, sin Docker)")
+        self.assertIn("cargo install cargo-deny --version '=0.22.3' --locked", commands)
+        self.assertIn("cargo deny --all-features --config scripts/ci/deny-licenses.toml check", commands)
 
     def test_lockfile_guard_gates_audit_and_tests_without_masking_results(self) -> None:
         self.assertIn("id: lockfile_guard", self.text)
-        condition = "if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}"
+        condition = "        if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}"
         for step_name in (
             "Ejecutar cargo-audit del workspace (excepciones exactas en el script)",
             "Ejecutar pruebas unitarias del workspace",
         ):
-            step = self.text.split(f"- name: {step_name}", 1)[1].split("\n      - name:", 1)[0]
-            self.assertIn(condition, step, f"{step_name} must be gated by lockfile_guard.")
+            self.assertIn(condition, self.step(step_name), f"{step_name} must be gated by lockfile_guard.")
 
     def test_invokes_workspace_audit_helper_and_mswin32_perl_check(self) -> None:
-        self.assertIn("cargo install cargo-audit --version '=0.23.0' --locked", self.text)
-        self.assertIn("./scripts/ci/audit-workspace.ps1", self.text)
-        self.assertIn("scripts/ci/deny-licenses.toml", self.text)
-        self.assertIn('MSWin32', self.text)
-        self.assertIn("cargo test --workspace --locked --verbose", self.text)
+        audit = self.commands("Ejecutar cargo-audit del workspace (excepciones exactas en el script)")
+        self.assertIn("cargo install cargo-audit --version '=0.23.0' --locked", audit)
+        self.assertIn("& ./scripts/ci/audit-workspace.ps1", audit)
+        tests = self.commands("Ejecutar pruebas unitarias del workspace")
+        self.assertTrue(any("MSWin32" in line for line in tests))
+        self.assertIn("cargo test --workspace --locked --verbose", tests)
 
     def test_codeql_uses_only_the_repository_default_setup(self) -> None:
         # GitHub rechaza los resultados de un workflow propio mientras la configuración predeterminada está activa.
