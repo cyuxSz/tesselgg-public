@@ -56,7 +56,7 @@ pub(super) fn ordinary(path: &Path, directory: bool) -> Result<bool> {
     Ok(true)
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -455,10 +455,10 @@ impl Stage {
         &self.next
     }
 
-    pub(super) fn create_snapshot(&mut self) -> Result<()> {
+    pub(super) fn create_snapshot(&mut self, keep_empty: bool) -> Result<()> {
         // Read the old live saves, but keep the only new backup in private staging
         // until the journal owns all pending filesystem changes.
-        if let Some(zip) = create_rollback_snapshot_in(&self.live, self.next())? {
+        if let Some(zip) = create_rollback_snapshot_in(&self.live, self.next(), keep_empty)? {
             let name = zip
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1031,7 +1031,7 @@ mod tests {
         // Model an ordinary output directory error after preparing all input.
         fs::rename(stage.next(), stage.scratch.join("held-next"))?;
         fs::write(stage.next(), b"an ordinary file occupies the output path")?;
-        assert!(stage.create_snapshot().is_err());
+        assert!(stage.create_snapshot(false).is_err());
         assert!(stage.plan.rollback_archive.is_none());
         drop(stage);
         assert!(!f.0.join(ACTIVE).exists());
@@ -1050,7 +1050,7 @@ mod tests {
             let before = live_image(&f.0)?;
             let _guard = lock_and_recover(&f.0)?;
             let mut stage = prepare(&f.0)?;
-            stage.create_snapshot()?;
+            stage.create_snapshot(false)?;
             let name = stage
                 .plan
                 .rollback_archive
@@ -1353,7 +1353,7 @@ mod tests {
         if std::env::var_os("TESSEL_FIXTURE_BEFORE_JOURNAL").is_some() {
             let mut stage = Stage::new(&root, "local")?;
             stage.copy_existing_saves()?;
-            stage.create_snapshot()?;
+            stage.create_snapshot(false)?;
             let archive = stage
                 .plan
                 .rollback_archive
@@ -1364,7 +1364,7 @@ mod tests {
         }
         let mut stage = prepare(&root)?;
         if std::env::var_os("TESSEL_FIXTURE_WITH_SNAPSHOT").is_some() {
-            stage.create_snapshot()?;
+            stage.create_snapshot(false)?;
         }
         let mut calls = 0;
         stage.commit_with(|a, b| {

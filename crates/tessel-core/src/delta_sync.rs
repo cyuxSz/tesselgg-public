@@ -20,8 +20,14 @@ struct SaveFile { rel: String, path: PathBuf, size: u64 }
 fn unix_now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 fn record(rel: &str, data: &[u8]) -> SaveFileRecord {
-    let sha256 = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
-    SaveFileRecord { rel_path: rel.into(), sha256, size_bytes: data.len() as u64 }
+    SaveFileRecord { rel_path: rel.into(), sha256: hex(&Sha256::digest(data)), size_bytes: data.len() as u64 }
+}
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+
+struct HashWriter(Sha256);
+impl Write for HashWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> { self.0.update(data); Ok(data.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 /// Lista las partidas en orden y sin seguir enlaces.
@@ -49,19 +55,25 @@ fn walk_saves(dir: &Path, prefix: &str, out: &mut Vec<SaveFile>) -> Result<()> {
 
 pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveManifest> {
     let mut files = BTreeMap::new();
-    for file in list_saves(saves_dir)? { files.insert(file.rel.clone(), record(&file.rel, &fs::read(&file.path)?)); }
+    for SaveFile { rel, path, .. } in list_saves(saves_dir)? {
+        let mut hash = HashWriter(Sha256::new());
+        // Por partes: una partida restaurada puede ocupar gigabytes.
+        let size_bytes = std::io::copy(&mut File::open(&path)?, &mut hash)?;
+        files.insert(rel.clone(), SaveFileRecord { rel_path: rel, sha256: hex(&hash.0.finalize()), size_bytes });
+    }
     Ok(SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files })
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
 pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
-    create_rollback_snapshot_in(pdir, pdir)
+    create_rollback_snapshot_in(pdir, pdir, false)
 }
 
-pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path) -> Result<Option<PathBuf>> {
+/// Con `keep_empty`, no tener partidas también es un estado al que se puede volver.
+pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path, keep_empty: bool) -> Result<Option<PathBuf>> {
     let saves = pdir.join("saves");
     let files = list_saves(&saves)?;
-    if files.is_empty() { return Ok(None); }
+    if files.is_empty() && !keep_empty { return Ok(None); }
     // Un respaldo que después no se pudiera restaurar no protege nada. Se comprueba antes de leer.
     ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), 0)?;
 
@@ -75,10 +87,14 @@ pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path) -> Res
     Ok(Some(zpath))
 }
 
+/// Única entrada de un respaldo hecho cuando no había partidas.
+pub(crate) const EMPTY_SAVES: &str = "saves/";
+
 // Copia por partes: una partida grande no se carga completa en memoria.
 fn write_rollback(file: File, files: &[SaveFile]) -> Result<()> {
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    if files.is_empty() { zip.add_directory(EMPTY_SAVES, opts)?; }
     for SaveFile { rel, path, size } in files {
         zip.start_file(format!("saves/{rel}"), opts.large_file(*size >= u64::from(u32::MAX)))?;
         let copied = std::io::copy(&mut File::open(path)?.take(size.saturating_add(1)), &mut zip)?;

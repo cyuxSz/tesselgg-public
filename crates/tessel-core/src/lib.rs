@@ -20,4 +20,5 @@ pub mod safe_store;
 pub mod scanners;
 pub mod security;
 pub mod selected_steam;
+pub mod tessel_doctor;
 pub mod zip_guard;

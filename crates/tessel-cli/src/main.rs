@@ -45,7 +45,8 @@ struct PendingImport {
 
 /// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
 /// crea nada en la nueva, para que se pueda repetir.
-fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, String)> {
+/// Los avisos van aparte del resultado de cada operación para que ninguna los tape.
+fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, Vec<String>)> {
     let mut notices = Vec::new();
     if let Some(old) = legacy {
         match migrate_legacy_profiles(old, dir)? {
@@ -68,15 +69,11 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
     if let Some(warning) = loaded.warning {
         notices.push(format!("Aviso: {warning}"));
     }
-    let mut status = format!(
-        "Perfiles cargados con verificación de recuperación ({}).",
-        dir.display()
-    );
-    for notice in notices {
-        status.push('\n');
-        status.push_str(&notice);
-    }
-    Ok((loaded.value, status))
+    Ok((loaded.value, notices))
+}
+
+fn loaded_status(dir: &Path) -> String {
+    format!("Perfiles cargados con verificación de recuperación ({}).", dir.display())
 }
 
 struct LauncherApp {
@@ -86,6 +83,7 @@ struct LauncherApp {
     store: ProfileStore,
     selected_profile_idx: usize,
     profile_status: String,
+    profile_notices: Vec<String>,
     games: Vec<SampleGame>,
     selected_game_idx: usize,
     seats: [SeatTileInfo; 4],
@@ -104,14 +102,15 @@ impl LauncherApp {
         legacy_profiles_dir: Option<PathBuf>,
         cover_cache: Option<CoverTextureCache>,
     ) -> Self {
-        let (store, profile_status, recovery_failed) =
+        let (store, profile_status, profile_notices, recovery_failed) =
             match open_profiles(&profiles_dir, legacy_profiles_dir.as_deref()) {
-                Ok((store, status)) => (store, status, false),
+                Ok((store, notices)) => (store, loaded_status(&profiles_dir), notices, false),
                 Err(err) => (
                     ProfileStore::default(),
                     format!(
                         "Recuperación de perfiles pendiente: {err:#}. No se cargaron perfiles de respaldo."
                     ),
+                    Vec::new(),
                     true,
                 ),
             };
@@ -170,6 +169,7 @@ impl LauncherApp {
             store,
             selected_profile_idx: 0,
             profile_status,
+            profile_notices,
             games,
             selected_game_idx: 0,
             seats,
@@ -288,11 +288,12 @@ impl LauncherApp {
             open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())
         });
         match reopened {
-            Ok((store, status)) => {
+            Ok((store, notices)) => {
                 self.store = store;
                 self.select_profile(selected_id.as_deref());
                 self.refresh_occupied_seat_labels();
-                self.profile_status = status;
+                self.profile_status = loaded_status(&self.profiles_dir);
+                self.profile_notices = notices;
                 true
             }
             Err(err) => {
@@ -488,6 +489,9 @@ impl eframe::App for LauncherApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.label(&self.profile_status);
+            for notice in &self.profile_notices {
+                ui.label(notice);
+            }
             self.draw_profile_controls(ui);
             ui.label(&self.manifest_status);
             ui.separator();
@@ -563,8 +567,16 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
                 Some(_) => return Some(Err(USAGE.into())),
             };
             let dir_path = Path::new(dir);
-            let mut store = match open_profiles(dir_path, None) {
-                Ok((store, _)) => store,
+            // En la carpeta que usa la ventana también hay que traer antes los perfiles anteriores.
+            let shared = storage_paths(args).is_ok_and(|paths| paths.profiles_dir == dir_path);
+            let legacy = shared.then(legacy_profiles_dir);
+            let mut store = match open_profiles(dir_path, legacy.as_deref()) {
+                Ok((store, notices)) => {
+                    for notice in notices {
+                        eprintln!("{notice}");
+                    }
+                    store
+                }
                 Err(e) => return Some(Err(format!("RECOVERY_ERR: {e}"))),
             };
             match import_tesselprofile_safe(dir_path, Path::new(zip_path), &mut store, choice) {
@@ -787,7 +799,12 @@ mod tests {
         std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
         let app = LauncherApp::new(new.clone(), Some(old.clone()), None);
         assert!(!app.store.profiles.is_empty(), "{}", app.profile_status);
-        assert!(app.profile_status.contains("No se copiaron"), "{}", app.profile_status);
+        let warned = |app: &LauncherApp| app.profile_notices.iter().any(|n| n.contains("No se copiaron"));
+        let mut app = app;
+        assert!(warned(&app));
+        // El resultado de otra operación no tapa el aviso.
+        app.import_profile(tmp.0.join("no-existe.zip"), None);
+        assert!(app.profile_status.contains("rechazada") && warned(&app), "{}", app.profile_status);
         assert!(!new.join("host--p1-").exists());
         assert!(old.join("host--p1-/saves/slot").is_file());
     }

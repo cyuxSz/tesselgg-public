@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::delta_sync::{save_baseline_manifest, scan_saves_manifest, write_full_bundle};
+use crate::delta_sync::{save_baseline_manifest, scan_saves_manifest, write_full_bundle, SaveManifest, EMPTY_SAVES};
 use crate::safe_store::{load_toml, save_toml, Loaded};
 use crate::zip_guard::{extract_archive_safely, ZipExtractPolicy};
 use anyhow::{bail, ensure, Context, Result};
@@ -155,6 +155,7 @@ pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)
     let rgba = r.decode()?.to_rgba8(); let (w, h) = rgba.dimensions(); Ok((w, h, rgba.into_raw()))
 }
 
+pub(crate) use import_tx::create_private_dir;
 pub(crate) fn lock_without_recovery(root: &Path) -> Result<Option<File>> { import_tx::lock_existing(root) }
 
 /// Exporta siempre todas las partidas, de modo que el paquete sirva en una PC sin datos previos.
@@ -236,7 +237,8 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     // El nombre local también se mostró: si ya es otro, la elección no vale.
     let local_nickname = store.profiles.iter().find(|p| p.id == profile.id).map(|p| p.nickname.clone());
     let changed = shown.is_some_and(|s| s.bundle_sha256 != bundle_sha256 || s.local_nickname != local_nickname);
-    if taken(&profile.id)? {
+    let mut fresh = !taken(&profile.id)?;
+    if !fresh {
         match choice.filter(|_| !changed) {
             None => return Err(ProfileConflict {
                 id: profile.id,
@@ -247,6 +249,7 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
             Some(ImportChoice::Replace) => {}
             Some(ImportChoice::AddAsNew) => {
                 while taken(&profile.id)? { profile.id = random_profile_id(); }
+                fresh = true;
             }
         }
     }
@@ -256,16 +259,31 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let mut next_store = store.clone();
     next_store.upsert(profile.clone());
     stage.copy_existing_saves().context("No se pudo preparar el respaldo de las partidas")?;
-    stage.create_snapshot().context(
+    stage.create_snapshot(false).context(
         "No se pudo completar el respaldo de las partidas. No se importó el perfil.",
     )?;
     extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::PROFILE_STRICT)?;
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
+    if fresh {
+        // Un paquete antiguo podía traer solo lo que cambió y contar con las partidas que ya había.
+        let listed = bundle_save_list(&mut archive);
+        if let Some(missing) = listed.iter().find(|rel| !manifest.files.contains_key(*rel)) {
+            bail!("El paquete está incompleto: falta la partida «{missing}». Expórtalo otra vez o impórtalo sobre el perfil que la tiene.");
+        }
+    }
     save_baseline_manifest(stage.next(), &manifest)?;
     next_store.write_index(stage.next())?;
     stage.commit()?;
     *store = next_store;
     Ok(profile)
+}
+
+/// Partidas que el paquete dice tener. Vacío si no trae la lista o no se entiende.
+fn bundle_save_list(archive: &mut ZipArchive<Cursor<Vec<u8>>>) -> Vec<String> {
+    let mut raw = String::new();
+    let Ok(entry) = archive.by_name("manifest.toml") else { return Vec::new() };
+    if entry.take(ZipExtractPolicy::PROFILE_STRICT.max_entry_bytes).read_to_string(&mut raw).is_err() { return Vec::new(); }
+    toml::from_str::<SaveManifest>(&raw).map(|m| m.files.into_keys().collect()).unwrap_or_default()
 }
 
 /// Lo máximo que puede ocupar un paquete válido, con margen para sus cabeceras.
@@ -328,12 +346,13 @@ fn prepare_restore(root: &Path, id: &str, archive_name: &str, store: &ProfileSto
     let path = profile_import_dir(root, id)?.join(archive_name);
     ensure!(import_tx::ordinary(&path, false)?, "El respaldo ya no existe");
     let mut archive = ZipArchive::new(File::open(&path)?).context("El respaldo está dañado")?;
+    let was_empty = archive.len() == 1 && archive.by_name(EMPTY_SAVES).is_ok();
     let mut stage = import_tx::Stage::new(root, id)?;
     stage.check_store(store)?;
-    stage.create_snapshot().context("No se pudieron respaldar las partidas actuales. No se restauró nada.")?;
+    stage.create_snapshot(true).context("No se pudieron respaldar las partidas actuales. No se restauró nada.")?;
     let count = extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::LOCAL_ROLLBACK)
         .context("No se pudo leer el respaldo. No se restauró nada.")?;
-    ensure!(count > 0, "El respaldo no contiene partidas");
+    ensure!(count > 0 || was_empty, "El respaldo no contiene partidas");
     let manifest = scan_saves_manifest(id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
     store.save(stage.next())?;
