@@ -14,7 +14,7 @@ use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Pla
 use tessel_core::portable_mode::{user_data_dir, StoragePaths};
 use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
 use tessel_core::profiles::{
-    import_tesselprofile_safe, list_rollbacks, restore_rollback, ImportChoice, ProfileConflict,
+    import_tesselprofile_confirmed, import_tesselprofile_safe, list_rollbacks, restore_rollback, ImportChoice, ProfileConflict,
     ProfileStore,
 };
 use tessel_core::scanners::GameSource;
@@ -40,7 +40,7 @@ struct SampleGame {
 /// Importación detenida porque el perfil ya existe, a la espera de una elección.
 struct PendingImport {
     bundle: PathBuf,
-    nickname: String,
+    conflict: ProfileConflict,
 }
 
 /// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
@@ -320,11 +320,20 @@ impl LauncherApp {
     }
 
     fn import_profile(&mut self, bundle: PathBuf, choice: Option<ImportChoice>) {
-        self.pending_import = None;
+        // La elección solo vale para el perfil que se mostró.
+        let shown = self.pending_import.take().filter(|p| p.bundle == bundle).map(|p| p.conflict);
         if !self.recover_profiles_for_import() {
             return;
         }
-        match import_tesselprofile_safe(&self.profiles_dir, &bundle, &mut self.store, choice) {
+        let (dir, store) = (&self.profiles_dir, &mut self.store);
+        let imported = match (choice, &shown) {
+            (Some(choice), Some(shown)) => {
+                import_tesselprofile_confirmed(dir, &bundle, store, choice, shown)
+            }
+            // Sin un conflicto a la vista no hay nada elegido.
+            _ => import_tesselprofile_safe(dir, &bundle, store, None),
+        };
+        match imported {
             Ok(profile) => {
                 self.select_profile(Some(&profile.id));
                 self.refresh_occupied_seat_labels();
@@ -334,7 +343,7 @@ impl LauncherApp {
                 let msg = err.to_string();
                 if let Some(conflict) = err.downcast_ref::<ProfileConflict>() {
                     self.pending_import =
-                        Some(PendingImport { bundle, nickname: conflict.nickname.clone() });
+                        Some(PendingImport { bundle, conflict: conflict.clone() });
                     self.profile_status = "Importación en espera de tu elección.".into();
                 } else if msg.to_lowercase().contains("recuperaci") {
                     self.profile_status = format!("Importación interrumpida (requiere recuperación): {msg}");
@@ -395,7 +404,7 @@ impl LauncherApp {
         let bundle = pending.bundle.clone();
         ui.label(format!(
             "El perfil \"{}\" ya existe. ¿Qué quieres hacer con el importado?",
-            pending.nickname
+            pending.conflict.nickname
         ));
         ui.horizontal_wrapped(|ui| {
             if ui.button("Reemplazar el existente").clicked() {
@@ -727,6 +736,17 @@ mod tests {
         assert_eq!((app.store.profiles.len(), app.selected_profile_idx), (3, 2));
         assert_eq!(std::fs::read(&slot).unwrap(), b"local");
 
+        app.import_profile(bundle.clone(), None);
+        // Si el paquete cambia tras la pregunta, no reemplaza al otro perfil: vuelve a preguntar.
+        let original = std::fs::read(&bundle).unwrap();
+        let other = app.store.profiles[0].clone();
+        tessel_core::profiles::export_tesselprofile(&dir, &other, &bundle).unwrap();
+        app.import_profile(bundle.clone(), Some(ImportChoice::Replace));
+        assert_eq!(app.pending_import.as_ref().unwrap().conflict.id, other.id);
+        assert_eq!(app.store.profiles.len(), 3);
+
+        std::fs::write(&bundle, original).unwrap();
+        app.import_profile(bundle.clone(), None);
         app.import_profile(bundle, Some(ImportChoice::Replace));
         assert_eq!(app.selected_profile_idx, 1);
         assert_eq!(std::fs::read(&slot).unwrap(), b"importada");

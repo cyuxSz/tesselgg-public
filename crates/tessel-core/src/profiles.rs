@@ -149,6 +149,16 @@ impl std::error::Error for ProfileConflict {}
 
 /// Si el identificador ya existe y `choice` es `None`, falla con [`ProfileConflict`].
 pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: Option<ImportChoice>) -> Result<PlayerProfile> {
+    import_checked(profiles_dir, bundle, store, choice, None)
+}
+
+/// Importa con la elección hecha sobre `shown`. Si el paquete ya no contiene ese perfil no cambia nada:
+/// vuelve a fallar con [`ProfileConflict`] o pide importarlo otra vez.
+pub fn import_tesselprofile_confirmed(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: ImportChoice, shown: &ProfileConflict) -> Result<PlayerProfile> {
+    import_checked(profiles_dir, bundle, store, Some(choice), Some(shown))
+}
+
+fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: Option<ImportChoice>, shown: Option<&ProfileConflict>) -> Result<PlayerProfile> {
     let mut archive = ZipArchive::new(File::open(bundle)?)?;
     let mut raw = String::new();
     {
@@ -169,8 +179,9 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
     let taken = |id: &str| -> Result<bool> {
         Ok(profile_import_dir(&root, id)?.try_exists()? || store.profiles.iter().any(|p| p.id == id))
     };
+    let changed = shown.is_some_and(|s| s.id != profile.id || s.nickname != profile.nickname);
     if taken(&profile.id)? {
-        match choice {
+        match choice.filter(|_| !changed) {
             None => return Err(ProfileConflict { id: profile.id, nickname: profile.nickname }.into()),
             Some(ImportChoice::Replace) => {}
             Some(ImportChoice::AddAsNew) => {
@@ -178,6 +189,7 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
             }
         }
     }
+    ensure!(!changed, "El paquete cambió desde que lo elegiste. No se importó nada; vuelve a abrirlo.");
     let mut stage = import_tx::Stage::new(&root, &profile.id)?;
     stage.check_store(store)?;
     let mut next_store = store.clone();

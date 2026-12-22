@@ -120,6 +120,10 @@ fn migrate_with(
         Err(_) if cfg!(not(unix)) => return Ok(LegacyMigration::Untrusted),
         other => other?,
     };
+    // En Windows se decide aquí, sin crear carpetas ni bloqueos.
+    if cfg!(not(unix)) && !is_ours(old, true)? {
+        return Ok(LegacyMigration::Untrusted);
+    }
     let parent = new.parent().context("La carpeta de perfiles no tiene carpeta superior")?;
     fs::create_dir_all(parent).with_context(|| format!("No se pudo crear {}", parent.display()))?;
     let lock = File::options()
