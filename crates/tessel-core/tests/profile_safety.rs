@@ -141,6 +141,7 @@ fn importar_un_id_existente_exige_elegir_y_agregar_no_toca_el_original() -> Resu
         let error = import_tesselprofile_safe(&dir, &out, &mut store, None).unwrap_err();
         let conflict = error.downcast_ref::<ProfileConflict>().expect("conflicto");
         assert_eq!(conflict.id, profile.id);
+        assert_eq!(conflict.local_nickname.is_some(), listed);
         assert_eq!(store.profiles, before);
         assert_eq!(ProfileStore::load(&dir)?.profiles, before);
         assert_eq!(fs::read(&local)?, b"local");

@@ -5,8 +5,9 @@ use crate::zip_guard::{extract_archive_safely, ZipExtractPolicy};
 use anyhow::{bail, ensure, Context, Result};
 use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -139,10 +140,23 @@ pub enum ImportChoice {
 
 /// El perfil importado ya existe y falta elegir qué hacer. No se cambió nada.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProfileConflict { pub id: String, pub nickname: String }
+pub struct ProfileConflict {
+    pub id: String,
+    /// Nombre del perfil que ya está en esta PC; `None` si su carpeta existe pero no está en el índice.
+    pub local_nickname: Option<String>,
+    /// Nombre que trae el paquete. Puede ser engañoso: nunca identifica al perfil local.
+    pub bundle_nickname: String,
+    /// SHA-256 del paquete completo sobre el que se pregunta.
+    pub bundle_sha256: [u8; 32],
+}
 impl std::fmt::Display for ProfileConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "El perfil '{}' ya existe: elige reemplazarlo o agregarlo como nuevo", self.nickname)
+        write!(
+            f,
+            "El perfil '{}' ya existe (el paquete trae '{}'): elige reemplazarlo o agregarlo como nuevo",
+            self.local_nickname.as_deref().unwrap_or("sin nombre"),
+            self.bundle_nickname
+        )
     }
 }
 impl std::error::Error for ProfileConflict {}
@@ -152,14 +166,16 @@ pub fn import_tesselprofile_safe(profiles_dir: &Path, bundle: &Path, store: &mut
     import_checked(profiles_dir, bundle, store, choice, None)
 }
 
-/// Importa con la elección hecha sobre `shown`. Si el paquete ya no contiene ese perfil no cambia nada:
+/// Importa con la elección hecha sobre `shown`. Si cambió cualquier byte del paquete no importa nada:
 /// vuelve a fallar con [`ProfileConflict`] o pide importarlo otra vez.
 pub fn import_tesselprofile_confirmed(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: ImportChoice, shown: &ProfileConflict) -> Result<PlayerProfile> {
     import_checked(profiles_dir, bundle, store, Some(choice), Some(shown))
 }
 
 fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, choice: Option<ImportChoice>, shown: Option<&ProfileConflict>) -> Result<PlayerProfile> {
-    let mut archive = ZipArchive::new(File::open(bundle)?)?;
+    let mut file = open_bundle(bundle)?;
+    let bundle_sha256 = file_sha256(&mut file)?;
+    let mut archive = ZipArchive::new(file.try_clone()?)?;
     let mut raw = String::new();
     {
         let profile_entry = archive.by_name("profile.toml").context("Falta profile.toml")?;
@@ -179,10 +195,17 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let taken = |id: &str| -> Result<bool> {
         Ok(profile_import_dir(&root, id)?.try_exists()? || store.profiles.iter().any(|p| p.id == id))
     };
-    let changed = shown.is_some_and(|s| s.id != profile.id || s.nickname != profile.nickname);
+    // El nombre local también se mostró: si ya es otro, la elección no vale.
+    let local_nickname = store.profiles.iter().find(|p| p.id == profile.id).map(|p| p.nickname.clone());
+    let changed = shown.is_some_and(|s| s.bundle_sha256 != bundle_sha256 || s.local_nickname != local_nickname);
     if taken(&profile.id)? {
         match choice.filter(|_| !changed) {
-            None => return Err(ProfileConflict { id: profile.id, nickname: profile.nickname }.into()),
+            None => return Err(ProfileConflict {
+                id: profile.id,
+                local_nickname,
+                bundle_nickname: profile.nickname,
+                bundle_sha256,
+            }.into()),
             Some(ImportChoice::Replace) => {}
             Some(ImportChoice::AddAsNew) => {
                 while taken(&profile.id)? { profile.id = random_profile_id(); }
@@ -202,9 +225,28 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
     next_store.save(stage.next())?;
+    // Fuera de Windows otro programa pudo escribir en el paquete mientras se leía.
+    ensure!(file_sha256(&mut file)? == bundle_sha256, "El paquete cambió mientras se leía. No se importó nada.");
     stage.commit()?;
     *store = next_store;
     Ok(profile)
+}
+
+/// En Windows nadie más puede escribir ni borrar el paquete mientras está abierto.
+fn open_bundle(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1); // FILE_SHARE_READ
+    options.open(path)
+}
+
+fn file_sha256(file: &mut File) -> std::io::Result<[u8; 32]> {
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    std::io::copy(file, &mut hash)?;
+    file.rewind()?;
+    Ok(hash.finalize().into())
 }
 
 /// Respaldos previos a importaciones o restauraciones, del más reciente al más antiguo.

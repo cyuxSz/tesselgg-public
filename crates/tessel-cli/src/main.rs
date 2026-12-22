@@ -402,12 +402,12 @@ impl LauncherApp {
             return;
         };
         let bundle = pending.bundle.clone();
-        ui.label(format!(
-            "El perfil \"{}\" ya existe. ¿Qué quieres hacer con el importado?",
-            pending.conflict.nickname
-        ));
+        let local = pending.conflict.local_nickname.as_deref().unwrap_or("sin nombre");
+        ui.label(format!("Ya tienes este perfil en tu PC: \"{local}\"."));
+        ui.label(format!("El archivo lo trae con el nombre \"{}\".", pending.conflict.bundle_nickname));
+        let replace = format!("Reemplazar \"{local}\"");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reemplazar el existente").clicked() {
+            if ui.button(replace).clicked() {
                 self.import_profile(bundle, Some(ImportChoice::Replace));
             } else if ui.button("Agregar como nuevo").clicked() {
                 self.import_profile(bundle, Some(ImportChoice::AddAsNew));
@@ -743,6 +743,25 @@ mod tests {
         tessel_core::profiles::export_tesselprofile(&dir, &other, &bundle).unwrap();
         app.import_profile(bundle.clone(), Some(ImportChoice::Replace));
         assert_eq!(app.pending_import.as_ref().unwrap().conflict.id, other.id);
+
+        // Mismo identificador y nombre, pero otras partidas: tampoco vale la elección anterior.
+        std::fs::write(&bundle, &original).unwrap();
+        app.import_profile(bundle.clone(), None);
+        std::fs::write(&slot, b"otra").unwrap();
+        tessel_core::profiles::export_tesselprofile(&dir, &profile, &bundle).unwrap();
+        std::fs::write(&slot, b"local").unwrap();
+        app.import_profile(bundle.clone(), Some(ImportChoice::Replace));
+        assert!(app.pending_import.is_some());
+        assert_eq!(std::fs::read(&slot).unwrap(), b"local");
+
+        // Un paquete con el nombre de otro perfil no cambia el nombre local que se muestra.
+        let mut fake = profile.clone();
+        fake.nickname = other.nickname.clone();
+        tessel_core::profiles::export_tesselprofile(&dir, &fake, &bundle).unwrap();
+        app.import_profile(bundle.clone(), None);
+        let conflict = app.pending_import.as_ref().unwrap().conflict.clone();
+        assert_eq!(conflict.local_nickname.as_ref(), Some(&profile.nickname));
+        assert_eq!(conflict.bundle_nickname, other.nickname);
         assert_eq!(app.store.profiles.len(), 3);
 
         std::fs::write(&bundle, original).unwrap();
