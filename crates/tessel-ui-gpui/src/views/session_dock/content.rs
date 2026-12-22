@@ -646,7 +646,7 @@ impl SessionDockView {
             .w(px(if tall { 200. } else { 144. }))
             .h(px(if tall { (height - 260.).min(250.) } else { (height - 60.).min(180.) }.max(90.)))
             .p(px(10.))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .border_3()
             .border_dashed()
             .border_color(rgb(p.warn))

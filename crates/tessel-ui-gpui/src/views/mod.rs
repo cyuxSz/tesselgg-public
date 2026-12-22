@@ -1,3 +1,4 @@
+pub mod ambiente;
 pub mod artwork;
 pub mod controller_lab;
 pub mod filters;

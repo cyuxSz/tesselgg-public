@@ -580,7 +580,7 @@ impl ControllerLabView {
             .flex_shrink_0()
             .h(px(34.))
             .px(px(12.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .bg(rgb(if active { p.accent } else { p.surface }))
             .border_2()
             .border_color(rgb(if active { p.accent } else { p.border }))
@@ -1291,7 +1291,7 @@ impl ControllerLabView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .rounded(px(shape::CHIP))
+                    .rounded(px(p.radio(shape::CHIP)))
                     .cursor_pointer()
                     .hover(move |s| s.bg(rgb(hover)))
                     .when(active, |e| {
@@ -1335,7 +1335,7 @@ impl ControllerLabView {
             .max_w(relative(1.))
             .flex_shrink_0()
             .p(px(15.))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border))
@@ -1351,7 +1351,7 @@ impl ControllerLabView {
             .child(
                 div()
                     .bg(rgb(p.surface_2))
-                    .rounded(px(shape::CONTROL))
+                    .rounded(px(p.radio(shape::CONTROL)))
                     .p(px(10.))
                     .child(div().text_color(rgb(p.ink_muted)).child(title))
                     .child(
@@ -1408,7 +1408,8 @@ impl Render for ControllerLabView {
         let stacked = width < 1020.;
         let available = width - 36. - if stacked { 0. } else { 266. };
         self.scale = (available / 1000.).clamp(0.28, 1.1);
-        div().size_full().rounded(px(shape::PANEL)).bg(rgb(p.bg)).border_2().border_color(rgb(p.border)).overflow_hidden()
+        div().size_full().rounded(px(p.radio(shape::PANEL))).bg(rgb(p.bg)).border_2().border_color(rgb(p.border)).overflow_hidden()
+            .child(super::ambiente::panel(p, p.bg, p.radio(shape::PANEL)))
             .font_family(crate::fonts::family()).text_size(px(13.)).text_color(rgb(p.ink))
             .on_children_prepainted(move |bounds,window,_|{
                 if let Some(rect)=bounds.first() {

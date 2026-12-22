@@ -11,7 +11,9 @@ use std::{
 use flume::Sender;
 use gpui_kit::*;
 
+use super::ambiente::{contorno, temblor};
 use crate::{
+    ambientes::{Esquinas, Estilo, Trazo},
     bridge::{
         cover_cache::{memory_cache_key, CoverLruCache, MAX_MEMORY_COVERS},
         raster_cache::{
@@ -25,7 +27,6 @@ use crate::{
 
 pub const RASTER_FADE_MS: u64 = 120;
 const MAX_VECTOR_CACHE_ENTRIES: usize = 256;
-const MAX_BACKDROP_CACHE_ENTRIES: usize = 64;
 
 pub const CLOUD_ICON: &str =
     r#"<path d="M6.5 18h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 8.3 4.2 4.2 0 0 0 6.5 18Z"/>"#;
@@ -60,8 +61,6 @@ impl Default for CoverMemoryRuntime {
 
 struct RasterMemoryRuntime {
     vector_lru: CoverLruCache<Arc<RenderImage>>,
-    backdrop_lru: CoverLruCache<Arc<RenderImage>>,
-    backdrop_aliases: HashMap<String, String>,
     pending: HashSet<String>,
     failed: HashSet<String>,
     arrived_at: HashMap<String, Instant>,
@@ -72,8 +71,6 @@ impl Default for RasterMemoryRuntime {
     fn default() -> Self {
         Self {
             vector_lru: CoverLruCache::new(MAX_VECTOR_CACHE_ENTRIES),
-            backdrop_lru: CoverLruCache::new(MAX_BACKDROP_CACHE_ENTRIES),
-            backdrop_aliases: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             arrived_at: HashMap::new(),
@@ -106,11 +103,7 @@ pub fn insert_raster_result(result: RasterResult) {
             Some(bitmap) => {
                 rt.failed.remove(&result.key);
                 rt.arrived_at.insert(result.key.clone(), Instant::now());
-                if result.is_backdrop {
-                    rt.backdrop_lru.insert(result.key.clone(), bitmap);
-                } else {
-                    rt.vector_lru.insert(result.key.clone(), bitmap);
-                }
+                rt.vector_lru.insert(result.key.clone(), bitmap);
             }
             None => {
                 rt.failed.insert(result.key.clone());
@@ -403,7 +396,6 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
             SYMBOL_SIZE,
             2.0,
             svg,
-            false,
             false,
             RasterPriority::High,
         );
@@ -1231,7 +1223,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
     } else {
         let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, width, height, rx);
         let Some(svg_bitmap) =
-            request_or_get_raster(&key, w, h, 2.0, svg, false, true, RasterPriority::High)
+            request_or_get_raster(&key, w, h, 2.0, svg, true, RasterPriority::High)
         else {
             let color = default_skeleton_color();
             return div()
@@ -1389,7 +1381,8 @@ pub(crate) fn card_frame(
     r: f32,
     fill: u32,
     edge: u32,
-    stroke: f32,
+    estilo: Estilo,
+    selected: bool,
     drop: (Point<Pixels>, Rgba),
 ) -> impl IntoElement {
     canvas(
@@ -1400,23 +1393,35 @@ pub(crate) fn card_frame(
                 let (x, y) = (x - w / 2., y - h / 2.);
                 bounds.center() + point(px(x * cos - y * sin), px(y * cos + x * sin))
             };
-            let flat = at;
             let none = Point::default();
+            let stroke = estilo.grosor() + if selected { 1. } else { 0. };
+            let cortada = estilo.esquinas == Esquinas::Cortadas;
+            let r = if cortada { 9. } else { r };
             for (mut path, color, shift) in [
                 (PathBuilder::fill(), drop.1, drop.0),
                 (PathBuilder::fill(), rgb(fill), none),
                 (PathBuilder::stroke(px(stroke)), rgb(edge), none),
             ] {
-                let at = |x: f32, y: f32| flat(x, y) + shift;
-                path.move_to(at(r, 0.));
-                path.line_to(at(w - r, 0.));
-                path.curve_to(at(w, r), at(w, 0.));
-                path.line_to(at(w, h - r));
-                path.curve_to(at(w - r, h), at(w, h));
-                path.line_to(at(r, h));
-                path.curve_to(at(0., h - r), at(0., h));
-                path.line_to(at(0., r));
-                path.curve_to(at(r, 0.), at(0., 0.));
+                let at = |x: f32, y: f32| at(x, y) + shift;
+                if estilo.trazo == Trazo::Irregular {
+                    for (i, (x, y)) in contorno(w, h, r, 16.).into_iter().enumerate() {
+                        let punto = at(x + 1.6 * (temblor(i) - 0.5), y + 1.6 * (temblor(i + 300) - 0.5));
+                        if i == 0 { path.move_to(punto) } else { path.line_to(punto) }
+                    }
+                } else {
+                    let esquina = |path: &mut PathBuilder, to, ctrl| {
+                        if cortada { path.line_to(to) } else { path.curve_to(to, ctrl) }
+                    };
+                    path.move_to(at(r, 0.));
+                    path.line_to(at(w - r, 0.));
+                    esquina(&mut path, at(w, r), at(w, 0.));
+                    path.line_to(at(w, h - r));
+                    esquina(&mut path, at(w - r, h), at(w, h));
+                    path.line_to(at(r, h));
+                    esquina(&mut path, at(0., h - r), at(0., h));
+                    path.line_to(at(0., r));
+                    esquina(&mut path, at(r, 0.), at(0., 0.));
+                }
                 path.close();
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
@@ -1443,7 +1448,7 @@ pub(crate) fn card_media(
             return None;
         }
         let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, 160., 200., 8.);
-        request_or_get_raster(&key, 160, 200, 2., svg, false, true, RasterPriority::High)
+        request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High)
             .map(|print| print_with_icon(spec.game_id, &key, print))
     });
     let Some(bitmap) = bitmap else {
@@ -1795,17 +1800,11 @@ fn request_or_get_raster(
     h: u32,
     scale: f32,
     svg: String,
-    is_backdrop: bool,
     is_cover: bool,
     priority: RasterPriority,
 ) -> Option<Arc<RenderImage>> {
     RASTER_RUNTIME.with_borrow_mut(|rt| {
-        let hit = if is_backdrop {
-            rt.backdrop_lru.get(key)
-        } else {
-            rt.vector_lru.get(key)
-        };
-        if let Some(bitmap) = hit {
+        if let Some(bitmap) = rt.vector_lru.get(key) {
             return Some(bitmap);
         }
         if rt.failed.contains(key) || rt.pending.contains(key) {
@@ -1819,7 +1818,6 @@ fn request_or_get_raster(
                 width: w.max(1),
                 height: h.max(1),
                 scale,
-                is_backdrop,
                 is_cover,
                 priority,
             });
@@ -1831,14 +1829,13 @@ fn request_or_get_raster(
 /// Precalienta en segundo plano las portadas visibles primero y luego los íconos y fondo inicial.
 pub fn preheat_visible_startup_rasters(
     palette: &super::theme::ThemePalette,
-    theme: &crate::state::ThemeAtmosphereStore,
     demo: bool,
 ) {
     let mut visible_cover_keys = Vec::new();
     for game in super::u7_data::recent_games().into_iter().filter(|_| demo) {
         let (svg, key) = cover_print_svg_and_key(game, None, 148.0, 185.0, 8.0);
         visible_cover_keys.push(key.clone());
-        let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, false, true, RasterPriority::High);
+        let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, true, RasterPriority::High);
     }
     if visible_cover_keys.is_empty() {
         // Biblioteca aún vacía: no hay portadas que esperar.
@@ -1880,86 +1877,6 @@ pub fn preheat_visible_startup_rasters(
         palette.ink_muted,
         18,
     );
-
-    // Atmósfera inicial en prioridad normal.
-    let _ = super::overlays::render_atmosphere_backdrop(
-        theme.atmosphere.clone(),
-        theme.intensity_pct,
-        true,
-        theme.dark_mode,
-    );
-}
-
-/// Caché por alias lógico para capas de atmósfera: evita incluso reconstruir/hashear el SVG
-/// en cada frame y nunca re-rasteriza una capa ya cacheada.
-pub fn cached_backdrop_layer(
-    alias: &str,
-    w: u32,
-    h: u32,
-    build_body: impl FnOnce() -> String,
-) -> Div {
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    let existing = RASTER_RUNTIME.with_borrow_mut(|rt| {
-        let key = rt.backdrop_aliases.get(alias)?.clone();
-        let bitmap = rt.backdrop_lru.get(&key)?;
-        Some((key, bitmap))
-    });
-
-    if let Some((key, bitmap)) = existing {
-        return div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ));
-    }
-
-    let w = w.max(1);
-    let h = h.max(1);
-    let body = build_body();
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">{body}</svg>"#
-    );
-    let key = raster_cache_key(&svg, w, h, 1.0);
-    RASTER_RUNTIME.with_borrow_mut(|rt| {
-        rt.backdrop_aliases.insert(alias.to_owned(), key.clone());
-    });
-
-    if let Some(bitmap) =
-        request_or_get_raster(&key, w, h, 1.0, svg, true, false, RasterPriority::Normal)
-    {
-        div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ))
-    } else {
-        div().size_full()
-    }
-}
-
-/// Rasteriza capas SVG de fondo a escala 1x en segundo plano (con caché LRU y disco PNG).
-pub fn backdrop_vector(w: u32, h: u32, body: String) -> Div {
-    let w = w.max(1);
-    let h = h.max(1);
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">{body}</svg>"#
-    );
-    let key = raster_cache_key(&svg, w, h, 1.0);
-    if let Some(bitmap) =
-        request_or_get_raster(&key, w, h, 1.0, svg, true, false, RasterPriority::Normal)
-    {
-        div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ))
-    } else {
-        div().size_full()
-    }
 }
 
 pub fn vector(w: u32, h: u32, body: String) -> Div {
@@ -1977,7 +1894,7 @@ pub fn vector(w: u32, h: u32, body: String) -> Div {
     };
     let container = div().flex_shrink_0().w(px(w as f32)).h(px(h as f32));
 
-    if let Some(bitmap) = request_or_get_raster(&key, w, h, 2.0, svg, false, false, priority) {
+    if let Some(bitmap) = request_or_get_raster(&key, w, h, 2.0, svg, false, priority) {
         container.child(render_image_with_optional_fade(
             img(bitmap).size_full().object_fit(ObjectFit::Fill),
             &key,
@@ -2168,7 +2085,6 @@ mod tests {
         ));
         insert_raster_result(RasterResult {
             key: key.clone(),
-            is_backdrop: false,
             is_cover: false,
             image: Some(Arc::new(RenderImage::new([img_frame]))),
             source: RasterSource::DiskCache,
@@ -2191,7 +2107,6 @@ mod tests {
         let frame = image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba([0; 4])));
         insert_raster_result(RasterResult {
             key,
-            is_backdrop: false,
             is_cover: false,
             image: Some(Arc::new(RenderImage::new([frame]))),
             source: RasterSource::DiskCache,
@@ -2199,38 +2114,6 @@ mod tests {
         let (first, second) = (ask().unwrap(), ask().unwrap());
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(made, 1);
-    }
-
-    #[::core::prelude::v1::test]
-    fn cached_backdrop_layer_does_not_rebuild_svg_once_cached() {
-        let alias = "unit-test-atmo-alias";
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4" preserveAspectRatio="none"><rect width="4" height="4" fill="#112233"/></svg>"##;
-        let key = raster_cache_key(svg, 4, 4, 1.0);
-        let frame = image::Frame::new(image::RgbaImage::from_pixel(
-            4,
-            4,
-            image::Rgba([0x33, 0x22, 0x11, 255]),
-        ));
-        insert_raster_result(RasterResult {
-            key: key.clone(),
-            is_backdrop: true,
-            is_cover: false,
-            image: Some(Arc::new(RenderImage::new([frame]))),
-            source: RasterSource::DiskCache,
-        });
-
-        let mut build_calls = 0usize;
-        let _ = cached_backdrop_layer(alias, 4, 4, || {
-            build_calls += 1;
-            r##"<rect width="4" height="4" fill="#112233"/>"##.to_owned()
-        });
-        assert_eq!(build_calls, 1);
-
-        let _ = cached_backdrop_layer(alias, 4, 4, || {
-            build_calls += 1;
-            r##"<rect width="4" height="4" fill="#112233"/>"##.to_owned()
-        });
-        assert_eq!(build_calls, 1);
     }
 
     #[::core::prelude::v1::test]

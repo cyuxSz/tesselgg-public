@@ -1070,13 +1070,14 @@ fn ventana(p: ThemePalette, ancho: f32, alto: f32) -> Stateful<Div> {
         .h(px(alto.max(1.)))
         .gap(px(12.))
         .p(px(18.))
-        .rounded(px(12.))
+        .rounded(px(p.radio(12.)))
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.surface))
         .text_color(rgb(p.ink))
         .text_size(px(13.))
         .overflow_hidden()
+        .child(super::ambiente::panel(p, p.surface, p.radio(12.)))
 }
 
 impl Render for TesoView {
@@ -1090,7 +1091,7 @@ impl Render for TesoView {
             self.foco.focus(window, cx);
         }
         let tema = self.stores.theme_atmosphere.read(cx);
-        let p = ThemePalette::for_preset(tema.atmosphere.clone(), tema.dark_mode);
+        let p = tema.palette();
         let area = window.viewport_size();
         let contenido = match self.modo {
             Modo::Hoja => self.hoja(p, area, cx),

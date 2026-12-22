@@ -653,7 +653,7 @@ impl EventEmitter<ModesModalEvent> for ModesModalView {}
 
 impl Default for ModesModalView {
     fn default() -> Self {
-        Self::new(Palette::for_preset(Default::default(), true))
+        Self::new(Palette::for_preset(&Default::default(), true))
     }
 }
 
@@ -1161,7 +1161,7 @@ impl ModesModalView {
             .gap(px(8.))
             .h(px(42.))
             .px(px(15.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(if primary { p.accent } else { p.border }))
@@ -1186,7 +1186,7 @@ impl ModesModalView {
 
     fn panel(&self, background: u32) -> Div {
         div()
-            .rounded(px(shape::CONTROL))
+            .rounded(px(self.palette.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(self.palette.border))
@@ -1271,7 +1271,7 @@ impl ModesModalView {
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         div().flex().flex_shrink_0().items_center().gap(px(12.)).h(px(74.)).px(px(20.)).border_b_2().border_color(rgb(p.border))
-            .child(div().flex().items_center().justify_center().size(px(44.)).rounded(px(shape::CONTROL)).overflow_hidden()
+            .child(div().flex().items_center().justify_center().size(px(44.)).rounded(px(p.radio(shape::CONTROL))).overflow_hidden()
                 .bg(rgb(p.accent))
                 .child(line_icon(r#"<rect x="3" y="3" width="11" height="11" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M14 8h5q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-5"/>"#,p.on_accent(),24)))
             .child(div().flex_1().flex().flex_col().gap(px(3.)).child(div().text_size(px(22.)).line_height(px(25.)).font_weight(FontWeight::BOLD).child("¿Qué jugamos?"))
@@ -1536,7 +1536,7 @@ impl ModesModalView {
             p.accent, p.mat_bg
         );
         div()
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.mat_bg))
@@ -1709,7 +1709,7 @@ impl ModesModalView {
             .child(
                 self.panel(p.surface_2)
                     .flex_1()
-                    .rounded(px(shape::CARD))
+                    .rounded(px(p.radio(shape::CARD)))
                     .when(self.dialog_width < 730., |e| e.flex_none().gap(px(16.)))
                     .min_w(px(0.))
                     .flex()
@@ -1733,7 +1733,7 @@ impl ModesModalView {
             .sofa()
             .w(px(w + 20.))
             .h(px((w * 1.25).round() + 68.))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2205,7 +2205,7 @@ impl Render for ModesModalView {
             .max_w(relative(1.0))
             .max_h(px((f32::from(size.height) * 0.92).min(800.)))
             .min_h(px(0.0))
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .shadow(p.drop_shadow(shape::DROP))
             .tab_group()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -2223,6 +2223,7 @@ impl Render for ModesModalView {
             .on_click(cx.listener(|_this, _ev, _w, cx| {
                 cx.stop_propagation();
             }))
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(self.header(cx))
             .child(self.controls(cx))
             .child(

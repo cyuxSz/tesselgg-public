@@ -249,7 +249,7 @@ impl LibraryView {
         } else {
             mix(mix(p.border, p.surface, muted * 0.45), p.accent, edge)
         };
-        let radius = if recent { 14. } else { 16. };
+        let radius = p.radio(if recent { 14. } else { 16. });
         let media = artwork::card_media(
             artwork::CoverSpec {
                 game_id: &id,
@@ -257,7 +257,7 @@ impl LibraryView {
                 title: entry.game.sample().is_none().then_some(&entry.title),
                 thumbnail_path: cover_path.as_deref(),
                 installed: entry.installed,
-                radius: radius - 4.,
+                radius: (radius - 4.).max(0.),
                 static_mode,
                 show_cloud_chip: false,
                 hover_group: None,
@@ -293,7 +293,8 @@ impl LibraryView {
                 radius,
                 p.surface,
                 border,
-                if selected { 3. } else { 2. },
+                p.estilo,
+                selected,
                 (point(px(drop_x), px(drop_y)), color_alpha(drop_color, drop_alpha)),
             ))
             .child(

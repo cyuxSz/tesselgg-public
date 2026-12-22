@@ -1,0 +1,49 @@
+formato = 1
+id = "ConsolaPortatil"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Handheld Console"
+es = "Consola portátil"
+
+[estilo]
+trazo = "liso"
+grosor = 4.0
+esquinas = "rectas"
+sombra = "dura"
+textura = "pixeles"
+textura_pct = 50
+adorno = "bloques"
+fondo = "pixeles"
+fondo_pct = 90
+movimiento = "deriva"
+movimiento_s = 48
+
+[claro]
+bg = "#D3D9AE"
+surface = "#E2E7C1"
+surface_2 = "#C3CB99"
+mat_bg = "#CAD1A3"
+border = "#5F6F3C"
+ink = "#182012"
+ink_muted = "#303D22"
+accent = "#4B6420"
+accent_text = "#2D400D"
+ok = "#1E421A"
+warn = "#443A00"
+danger = "#632912"
+
+[oscuro]
+bg = "#141B12"
+surface = "#1C2619"
+surface_2 = "#293824"
+mat_bg = "#182015"
+border = "#6F8C5A"
+ink = "#E4F0C2"
+ink_muted = "#BBCE97"
+accent = "#9CC24F"
+accent_text = "#C3E07C"
+ok = "#A6D47A"
+warn = "#DCD977"
+danger = "#EDBD8C"

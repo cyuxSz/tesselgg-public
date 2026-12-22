@@ -1,0 +1,35 @@
+formato = 1
+id = "Vaporwave"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Vaporwave"
+es = "Vaporwave"
+
+[estilo]
+trazo = "liso"
+grosor = 2.0
+esquinas = "suaves"
+sombra = "suave"
+textura = "cuadricula"
+textura_pct = 35
+adorno = "horizonte"
+fondo = "atardecer"
+fondo_pct = 100
+movimiento = "vaiven"
+movimiento_s = 32
+
+[oscuro]
+bg = "#190A2E"
+surface = "#241142"
+surface_2 = "#331A5C"
+mat_bg = "#1E0D38"
+border = "#8C5EC1"
+ink = "#FFF0FF"
+ink_muted = "#D9C2EE"
+accent = "#FF71CE"
+accent_text = "#FFA8E2"
+ok = "#5FF3E6"
+warn = "#FFE08A"
+danger = "#FF9DB4"

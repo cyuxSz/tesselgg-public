@@ -595,7 +595,7 @@ impl FiltersPopoverView {
 
     fn palette(&self, cx: &Context<Self>) -> ThemePalette {
         let theme = self.stores.theme_atmosphere.read(cx);
-        ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode)
+        theme.palette()
     }
 
     fn chip(
@@ -631,7 +631,7 @@ impl FiltersPopoverView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(shape::CHIP))
+            .rounded(px(p.radio(shape::CHIP)))
             .border_2()
             .border_color(rgb(if active { p.accent } else { p.border }))
             .bg(rgb(if active { p.accent } else { p.surface_2 }))
@@ -927,7 +927,7 @@ impl FiltersPopoverView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .bg(rgb(p.surface_2))
                             .border_2()
                             .border_color(rgb(if self.criteria.device != DeviceFilter::Any {
@@ -965,7 +965,7 @@ impl FiltersPopoverView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .bg(rgb(p.surface_2))
                             .border_2()
                             .border_color(rgb(if self.criteria.compat != CompatFilter::Any {
@@ -999,7 +999,7 @@ impl FiltersPopoverView {
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(10.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(p.radio(shape::CONTROL)))
                 .bg(rgb(p.mat_bg))
                 .border_2()
                 .border_color(color_alpha(AUTO_COLLECTION_ACCENT, 160))
@@ -1036,7 +1036,7 @@ impl FiltersPopoverView {
                         .px(px(10.0))
                         .flex()
                         .items_center()
-                        .rounded(px(shape::CHIP))
+                        .rounded(px(p.radio(shape::CHIP)))
                         .bg(rgb(p.surface))
                         .border_2()
                         .border_color(rgb(p.accent))
@@ -1061,7 +1061,7 @@ impl FiltersPopoverView {
                                 .px(px(10.0))
                                 .flex()
                                 .items_center()
-                                .rounded(px(shape::CHIP))
+                                .rounded(px(p.radio(shape::CHIP)))
                                 .bg(rgb(p.surface_2))
                                 .border_2()
                                 .border_color(rgb(p.border))
@@ -1083,7 +1083,7 @@ impl FiltersPopoverView {
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded(px(shape::CHIP))
+                                .rounded(px(p.radio(shape::CHIP)))
                                 .bg(rgb(AUTO_COLLECTION_ACCENT))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
@@ -1112,7 +1112,7 @@ impl FiltersPopoverView {
                     .gap(px(6.0))
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded(px(shape::CHIP))
+                    .rounded(px(p.radio(shape::CHIP)))
                     .bg(if active {
                         color_alpha(AUTO_COLLECTION_ACCENT, 42)
                     } else {
@@ -1310,7 +1310,7 @@ impl FiltersPopoverView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .border_2()
                             .border_color(rgb(p.border))
                             .bg(rgb(p.surface_2))
@@ -1365,7 +1365,7 @@ impl FiltersPopoverView {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .rounded(px(shape::CHIP))
+                                    .rounded(px(p.radio(shape::CHIP)))
                                     .bg(rgb(p.surface_2))
                                     .border_2()
                                     .border_color(rgb(p.border))
@@ -1389,7 +1389,7 @@ impl FiltersPopoverView {
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(shape::CHIP))
+                                    .rounded(px(p.radio(shape::CHIP)))
                                     .bg(rgb(p.surface_2))
                                     .border_2()
                                     .border_color(rgb(p.border))
@@ -1416,7 +1416,7 @@ impl FiltersPopoverView {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(p.radio(shape::CONTROL)))
                             .bg(rgb(if is_scanning { p.accent_hover() } else { p.accent }))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
@@ -1477,7 +1477,7 @@ impl FiltersPopoverView {
             .w(px(width))
             .max_h(px(max_height))
             .font_family(crate::fonts::family())
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border))
@@ -1485,6 +1485,7 @@ impl FiltersPopoverView {
             .opacity(progress)
             .overflow_hidden()
             .when(open, |el| el.child(sofa::only_from_here()))
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(body)
             .into_any_element()
     }

@@ -3,18 +3,17 @@
 use std::{
     cell::Cell,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
+use crate::ambientes::{self, Ambiente, AmbienteId, carga};
 use crate::bridge::BackendCommand;
+use crate::state::{AppStores, CardWidth, CollectionStyle, DockStyle, RETRO_LEVELS};
 use crate::views::sofa::{self, SofaTarget};
-use crate::state::{
-    AppStores, AtmospherePreset, CardWidth, CollectionStyle, DockStyle, RETRO_LEVELS,
-};
 use crate::views::{
-    artwork, color_alpha,
+    ambiente, artwork,
     theme::{ThemePalette, shape},
 };
 
@@ -45,691 +44,6 @@ fn overlay_palette(dark_mode: bool) -> OverlayPalette {
             accent: 0x3B68C5,
         }
     }
-}
-
-#[derive(Clone)]
-pub struct AtmosphereInfo {
-    pub preset: AtmospherePreset,
-    pub label: &'static str,
-    pub swatches: (u32, u32),
-}
-
-pub fn all_atmospheres() -> [AtmosphereInfo; 14] {
-    [
-        AtmosphereInfo {
-            preset: AtmospherePreset::Estandar,
-            label: "Estándar",
-            swatches: swatch_colors(AtmospherePreset::Estandar),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::RetroTv,
-            label: "Retro TV",
-            swatches: swatch_colors(AtmospherePreset::RetroTv),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Solarpunk,
-            label: "Solarpunk",
-            swatches: swatch_colors(AtmospherePreset::Solarpunk),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Cyberpunk,
-            label: "Cyberpunk",
-            swatches: swatch_colors(AtmospherePreset::Cyberpunk),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Anime,
-            label: "Anime",
-            swatches: swatch_colors(AtmospherePreset::Anime),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Vaporwave,
-            label: "Vaporwave",
-            swatches: swatch_colors(AtmospherePreset::Vaporwave),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::FosforoVerde,
-            label: "Fósforo verde",
-            swatches: swatch_colors(AtmospherePreset::FosforoVerde),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::HoraDorada,
-            label: "Hora dorada",
-            swatches: swatch_colors(AtmospherePreset::HoraDorada),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::PlanoTecnico,
-            label: "Plano técnico",
-            swatches: swatch_colors(AtmospherePreset::PlanoTecnico),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Serigrafia,
-            label: "Serigrafía",
-            swatches: swatch_colors(AtmospherePreset::Serigrafia),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::AuroraBoreal,
-            label: "Aurora boreal",
-            swatches: swatch_colors(AtmospherePreset::AuroraBoreal),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::Celuloide,
-            label: "Celuloide",
-            swatches: swatch_colors(AtmospherePreset::Celuloide),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::ConsolaPortatil,
-            label: "Consola portátil",
-            swatches: swatch_colors(AtmospherePreset::ConsolaPortatil),
-        },
-        AtmosphereInfo {
-            preset: AtmospherePreset::TintaJaponesa,
-            label: "Tinta japonesa",
-            swatches: swatch_colors(AtmospherePreset::TintaJaponesa),
-        },
-    ]
-}
-
-pub fn swatch_colors(preset: AtmospherePreset) -> (u32, u32) {
-    match preset {
-        AtmospherePreset::Estandar => (0x211C38, 0xD92C54),
-        AtmospherePreset::RetroTv => (0x3E78C9, 0xD92C54),
-        AtmospherePreset::Solarpunk => (0x487B64, 0xD5B56D),
-        AtmospherePreset::Cyberpunk => (0x3C2B65, 0xD94F82),
-        AtmospherePreset::Anime => (0x587DC8, 0xF3A6B8),
-        AtmospherePreset::Vaporwave => (0x584A9B, 0xE58AC7),
-        AtmospherePreset::FosforoVerde => (0x173B2A, 0x73D18A),
-        AtmospherePreset::HoraDorada => (0x8B5E36, 0xE8C17B),
-        AtmospherePreset::PlanoTecnico => (0x3D6482, 0xA8C4D8),
-        AtmospherePreset::Serigrafia => (0xA14B42, 0xE4C66A),
-        AtmospherePreset::AuroraBoreal => (0x245C66, 0x8ED2B5),
-        AtmospherePreset::Celuloide => (0x4B3D3A, 0xC6A980),
-        AtmospherePreset::ConsolaPortatil => (0x596B58, 0xD8D1A4),
-        AtmospherePreset::TintaJaponesa => (0x282B32, 0xC5A989),
-    }
-}
-
-pub fn effective_alpha(intensity_pct: u8) -> f32 {
-    ((intensity_pct.min(100) as f32 / 100.0) * 0.35).min(0.35)
-}
-
-fn atmosphere_svg_layers(preset: &AtmospherePreset, dark_mode: bool) -> (String, Option<String>) {
-    match preset {
-        AtmospherePreset::Estandar => (
-            r##"<defs>
-  <radialGradient id="std-a" cx="8%" cy="0%" r="62%">
-    <stop offset="0" stop-color="#d92c54" stop-opacity=".14"/>
-    <stop offset="1" stop-color="#d92c54" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="std-b" cx="100%" cy="2%" r="54%">
-    <stop offset="0" stop-color="#3e78c9" stop-opacity=".09"/>
-    <stop offset="1" stop-color="#3e78c9" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#std-a)"/>
-<rect width="960" height="640" fill="url(#std-b)"/>"##
-                .to_owned(),
-            None,
-        ),
-        // Solo líneas, y van encima de todo: ver `render_retro_lines`.
-        AtmospherePreset::RetroTv => (String::new(), None),
-        AtmospherePreset::AuroraBoreal => {
-            let (g1, g2, g3, dot_col) = if dark_mode {
-                (
-                    ("#2EE6A6", ".30"),
-                    ("#38BDF8", ".26"),
-                    ("#8B5CF6", ".19"),
-                    ("#EEF6F8", ".10"),
-                )
-            } else {
-                (
-                    ("#10B981", ".20"),
-                    ("#3B82F6", ".18"),
-                    ("#7C3AED", ".11"),
-                    ("#102029", ".06"),
-                )
-            };
-            let primary = format!(
-                r##"<defs>
-  <radialGradient id="au-1" cx="22%" cy="14%" r="58%">
-    <stop offset="0" stop-color="{}" stop-opacity="{}"/>
-    <stop offset="1" stop-color="{}" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="au-2" cx="74%" cy="8%" r="52%">
-    <stop offset="0" stop-color="{}" stop-opacity="{}"/>
-    <stop offset="1" stop-color="{}" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="au-3" cx="52%" cy="22%" r="44%">
-    <stop offset="0" stop-color="{}" stop-opacity="{}"/>
-    <stop offset="1" stop-color="{}" stop-opacity="0"/>
-  </radialGradient>
-  <linearGradient id="au-curtain" x1="0" y1="0" x2="1" y2="1">
-    <stop offset=".18" stop-color="#2EE6A6" stop-opacity="0"/>
-    <stop offset=".38" stop-color="#2EE6A6" stop-opacity=".12"/>
-    <stop offset=".56" stop-color="#38BDF8" stop-opacity=".10"/>
-    <stop offset=".78" stop-color="#38BDF8" stop-opacity="0"/>
-  </linearGradient>
-</defs>
-<rect width="960" height="640" fill="url(#au-1)"/>
-<rect width="960" height="640" fill="url(#au-2)"/>
-<rect width="960" height="640" fill="url(#au-3)"/>
-<rect width="960" height="640" fill="url(#au-curtain)"/>"##,
-                g1.0, g1.1, g1.0, g2.0, g2.1, g2.0, g3.0, g3.1, g3.0
-            );
-            let overlay = format!(
-                r##"<defs>
-  <pattern id="au-stars" width="16" height="16" patternUnits="userSpaceOnUse">
-    <circle cx="8" cy="8" r="0.8" fill="{}" fill-opacity="{}"/>
-  </pattern>
-</defs>
-<rect width="960" height="640" fill="url(#au-stars)" opacity=".55"/>"##,
-                dot_col.0, dot_col.1
-            );
-            (primary, Some(overlay))
-        }
-        AtmospherePreset::Celuloide => {
-            let (leak_col, leak_op, vig_col, vig_op, perf_col) = if dark_mode {
-                ("#D4A24E", ".14", "#000000", ".42", "#F5F0E8")
-            } else {
-                ("#A1381A", ".09", "#503E2A", ".14", "#1C1815")
-            };
-            let primary = format!(
-                r##"<defs>
-  <radialGradient id="fm-leak" cx="18%" cy="8%" r="58%">
-    <stop offset="0" stop-color="{leak_col}" stop-opacity="{leak_op}"/>
-    <stop offset="1" stop-color="{leak_col}" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="fm-vig" cx="50%" cy="50%" r="72%">
-    <stop offset=".54" stop-color="{vig_col}" stop-opacity="0"/>
-    <stop offset="1" stop-color="{vig_col}" stop-opacity="{vig_op}"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#fm-leak)"/>
-<rect width="960" height="640" fill="url(#fm-vig)"/>"##
-            );
-            let mut perf = String::new();
-            for y in (10..640).step_by(34) {
-                perf.push_str(&format!(
-                    r#"<rect x="945" y="{y}" width="7" height="10" rx="1.5" fill="{perf_col}" fill-opacity=".10"/>"#
-                ));
-            }
-            (primary, Some(perf))
-        }
-        AtmospherePreset::ConsolaPortatil => {
-            let (dot_col, sheen_a, sheen_b, grille_col) = if dark_mode {
-                ("#FFFFFF", "#A5A1FF", "#D14D72", "#A5A1FF")
-            } else {
-                ("#181A22", "#FFFFFF", "#4840B0", "#181A22")
-            };
-            let primary = format!(
-                r##"<defs>
-  <pattern id="hh-lcd" width="4" height="4" patternUnits="userSpaceOnUse">
-    <circle cx="2" cy="2" r="0.7" fill="{dot_col}" fill-opacity=".06"/>
-  </pattern>
-  <linearGradient id="hh-sh" x1="0" y1="0" x2="1" y2="1">
-    <stop offset="0" stop-color="{sheen_a}" stop-opacity=".11"/>
-    <stop offset=".45" stop-color="{sheen_a}" stop-opacity="0"/>
-    <stop offset="1" stop-color="{sheen_b}" stop-opacity=".08"/>
-  </linearGradient>
-</defs>
-<rect width="960" height="640" fill="url(#hh-lcd)"/>
-<rect width="960" height="640" fill="url(#hh-sh)"/>"##
-            );
-            let mut grille = String::from(r#"<g transform="translate(874 580) rotate(-18)">"#);
-            for gx in 0..8 {
-                for gy in 0..4 {
-                    grille.push_str(&format!(
-                        r#"<circle cx="{}" cy="{}" r="1.6" fill="{grille_col}" fill-opacity=".22"/>"#,
-                        gx * 8,
-                        gy * 8
-                    ));
-                }
-            }
-            grille.push_str("</g>");
-            (primary, Some(grille))
-        }
-        AtmospherePreset::TintaJaponesa => {
-            let (wash_a, wash_b, frame_col) = if dark_mode {
-                ("#B83528", "#C8B99B", "#C8B99B")
-            } else {
-                ("#AF2E22", "#3A352F", "#1A1816")
-            };
-            let primary = format!(
-                r##"<defs>
-  <radialGradient id="sm-a" cx="84%" cy="12%" r="54%">
-    <stop offset="0" stop-color="{wash_a}" stop-opacity=".12"/>
-    <stop offset="1" stop-color="{wash_a}" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="sm-b" cx="14%" cy="88%" r="48%">
-    <stop offset="0" stop-color="{wash_b}" stop-opacity=".09"/>
-    <stop offset="1" stop-color="{wash_b}" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#sm-a)"/>
-<rect width="960" height="640" fill="url(#sm-b)"/>"##
-            );
-            let frame = format!(
-                r#"<rect x="12" y="12" width="936" height="616" fill="none" stroke="{frame_col}" stroke-opacity=".13" stroke-width="1"/>"#
-            );
-            (primary, Some(frame))
-        }
-        AtmospherePreset::Vaporwave => {
-            // Sol retro rebanado (deriva) + cielo malva + rejilla en perspectiva abajo.
-            let primary = r##"<defs>
-  <linearGradient id="vw-sky" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#1B0A33"/>
-    <stop offset=".52" stop-color="#2A1150"/>
-    <stop offset="1" stop-color="#12051F"/>
-  </linearGradient>
-  <radialGradient id="vw-glow-a" cx="76%" cy="8%" r="46%">
-    <stop offset="0" stop-color="#FF71CE" stop-opacity=".34"/>
-    <stop offset="1" stop-color="#FF71CE" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="vw-glow-b" cx="10%" cy="96%" r="44%">
-    <stop offset="0" stop-color="#01CDFE" stop-opacity=".24"/>
-    <stop offset="1" stop-color="#01CDFE" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#vw-sky)"/>
-<rect width="960" height="640" fill="url(#vw-glow-a)"/>
-<rect width="960" height="640" fill="url(#vw-glow-b)"/>"##
-                .to_owned();
-            let mut grid = String::from(
-                r##"<defs>
-  <linearGradient id="vw-grid-fade" x1="0" y1="450" x2="0" y2="640" gradientUnits="userSpaceOnUse">
-    <stop offset="0" stop-color="#FF71CE" stop-opacity="0"/>
-    <stop offset="1" stop-color="#FF71CE" stop-opacity=".28"/>
-  </linearGradient>
-</defs>
-<g stroke="url(#vw-grid-fade)" stroke-width="1">"##,
-            );
-            for i in -8..=8 {
-                let x_top = 480 + i * 36;
-                let x_bot = 480 + i * 110;
-                grid.push_str(&format!(
-                    r#"<line x1="{x_top}" y1="455" x2="{x_bot}" y2="640"/>"#
-                ));
-            }
-            for row in 0..7 {
-                let y = 468 + row * row * 4 + row * 8;
-                grid.push_str(&format!(r#"<line x1="0" y1="{y}" x2="960" y2="{y}"/>"#));
-            }
-            grid.push_str("</g>");
-            (primary, Some(grid))
-        }
-        AtmospherePreset::Cyberpunk => {
-            let mut body = String::from(
-                r##"<defs>
-  <linearGradient id="cp-bg" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#06060E"/>
-    <stop offset=".68" stop-color="#080812"/>
-    <stop offset="1" stop-color="#0C0B1B"/>
-  </linearGradient>
-  <radialGradient id="cp-m" cx="4%" cy="0%" r="55%">
-    <stop offset="0" stop-color="#FF2E88" stop-opacity=".24"/>
-    <stop offset="1" stop-color="#FF2E88" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="cp-c" cx="98%" cy="0%" r="52%">
-    <stop offset="0" stop-color="#22E6FF" stop-opacity=".20"/>
-    <stop offset="1" stop-color="#22E6FF" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="cp-bot" cx="50%" cy="100%" r="44%">
-    <stop offset="0" stop-color="#FF2E88" stop-opacity=".26"/>
-    <stop offset="1" stop-color="#FF2E88" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#cp-bg)"/>
-<rect width="960" height="640" fill="url(#cp-m)"/>
-<rect width="960" height="640" fill="url(#cp-c)"/>
-<rect width="960" height="640" fill="url(#cp-bot)"/>
-<g stroke="#22E6FF" stroke-opacity=".18" stroke-width="1">"##,
-            );
-            for i in -8..=8 {
-                let x_top = 480 + i * 34;
-                let x_bot = 480 + i * 116;
-                body.push_str(&format!(
-                    r#"<line x1="{x_top}" y1="440" x2="{x_bot}" y2="640"/>"#
-                ));
-            }
-            for row in 0..7 {
-                let y = 456 + row * row * 4 + row * 9;
-                body.push_str(&format!(r#"<line x1="0" y1="{y}" x2="960" y2="{y}"/>"#));
-            }
-            body.push_str("</g>");
-            (body, None)
-        }
-        AtmospherePreset::Solarpunk => (
-            r##"<defs>
-  <linearGradient id="sp-bg" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#F4F2E5"/>
-    <stop offset=".58" stop-color="#E8EEDA"/>
-    <stop offset="1" stop-color="#DCE7D0"/>
-  </linearGradient>
-  <radialGradient id="sp-sun" cx="88%" cy="0%" r="55%">
-    <stop offset="0" stop-color="#FFD578" stop-opacity=".55"/>
-    <stop offset="1" stop-color="#FFD578" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="sp-leaf" cx="2%" cy="100%" r="52%">
-    <stop offset="0" stop-color="#46825A" stop-opacity=".22"/>
-    <stop offset="1" stop-color="#46825A" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#sp-bg)"/>
-<rect width="960" height="640" fill="url(#sp-sun)"/>
-<rect width="960" height="640" fill="url(#sp-leaf)"/>"##
-                .to_owned(),
-            None,
-        ),
-        AtmospherePreset::Anime => (
-            r##"<defs>
-  <linearGradient id="an-bg" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#FFF9F5"/>
-    <stop offset="1" stop-color="#F4F8FF"/>
-  </linearGradient>
-  <radialGradient id="an-pink" cx="84%" cy="0%" r="58%">
-    <stop offset="0" stop-color="#FF96BE" stop-opacity=".38"/>
-    <stop offset="1" stop-color="#FF96BE" stop-opacity="0"/>
-  </radialGradient>
-  <pattern id="an-dots" width="12" height="12" patternUnits="userSpaceOnUse">
-    <circle cx="6" cy="6" r="1.1" fill="#14151C" fill-opacity=".12"/>
-  </pattern>
-</defs>
-<rect width="960" height="640" fill="url(#an-bg)"/>
-<rect width="960" height="640" fill="url(#an-pink)"/>
-<rect width="960" height="640" fill="url(#an-dots)"/>"##
-                .to_owned(),
-            None,
-        ),
-        AtmospherePreset::FosforoVerde => (
-            r##"<defs>
-  <radialGradient id="ph-glow" cx="50%" cy="10%" r="60%">
-    <stop offset="0" stop-color="#46F08A" stop-opacity=".14"/>
-    <stop offset="1" stop-color="#46F08A" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="ph-vig" cx="50%" cy="50%" r="72%">
-    <stop offset=".50" stop-color="#000000" stop-opacity="0"/>
-    <stop offset="1" stop-color="#000000" stop-opacity=".54"/>
-  </radialGradient>
-  <pattern id="ph-scan" width="4" height="4" patternUnits="userSpaceOnUse">
-    <rect width="4" height="1" fill="#46F08A" fill-opacity=".04"/>
-  </pattern>
-</defs>
-<rect width="960" height="640" fill="url(#ph-glow)"/>
-<rect width="960" height="640" fill="url(#ph-scan)"/>
-<rect width="960" height="640" fill="url(#ph-vig)"/>"##
-                .to_owned(),
-            None,
-        ),
-        AtmospherePreset::HoraDorada => (
-            r##"<defs>
-  <radialGradient id="gh-sun" cx="82%" cy="0%" r="58%">
-    <stop offset="0" stop-color="#FFC86E" stop-opacity=".30"/>
-    <stop offset="1" stop-color="#FFC86E" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="gh-vig" cx="50%" cy="50%" r="72%">
-    <stop offset=".52" stop-color="#000000" stop-opacity="0"/>
-    <stop offset="1" stop-color="#000000" stop-opacity=".44"/>
-  </radialGradient>
-</defs>
-<rect width="960" height="640" fill="url(#gh-sun)"/>
-<rect width="960" height="640" fill="url(#gh-vig)"/>"##
-                .to_owned(),
-            None,
-        ),
-        AtmospherePreset::PlanoTecnico => (
-            r##"<defs>
-  <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-    <path d="M24 0H0V24" fill="none" stroke="#82DAFF" stroke-opacity=".12" stroke-width="1"/>
-  </pattern>
-</defs>
-<rect width="960" height="640" fill="#092247"/>
-<rect width="960" height="640" fill="url(#bp-grid)"/>"##
-                .to_owned(),
-            None,
-        ),
-        AtmospherePreset::Serigrafia => (
-            r##"<defs>
-  <pattern id="pp-dots" width="6" height="6" patternUnits="userSpaceOnUse">
-    <circle cx="3" cy="3" r="0.85" fill="#372413" fill-opacity=".14"/>
-  </pattern>
-</defs>
-<rect width="960" height="640" fill="#EFE5D2"/>
-<rect width="960" height="640" fill="url(#pp-dots)"/>"##
-                .to_owned(),
-            None,
-        ),
-    }
-}
-
-fn vaporwave_sun_svg() -> Div {
-    artwork::cached_backdrop_layer("atmo:vaporwave:sun", 320, 320, || {
-        r##"<defs>
-  <linearGradient id="vw-sun" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#FFE45C"/>
-    <stop offset=".46" stop-color="#FF9BD2"/>
-    <stop offset="1" stop-color="#B967FF"/>
-  </linearGradient>
-  <mask id="vw-slice">
-    <rect width="320" height="320" fill="#ffffff"/>
-    <rect y="173" width="320" height="19" fill="#000000"/>
-    <rect y="224" width="320" height="19" fill="#000000"/>
-  </mask>
-</defs>
-<circle cx="160" cy="160" r="156" fill="url(#vw-sun)" opacity=".42" mask="url(#vw-slice)"/>"##
-            .to_owned()
-    })
-}
-
-fn atmosphere_has_secondary_layer(preset: &AtmospherePreset) -> bool {
-    matches!(
-        preset,
-        AtmospherePreset::AuroraBoreal
-            | AtmospherePreset::Celuloide
-            | AtmospherePreset::ConsolaPortatil
-            | AtmospherePreset::TintaJaponesa
-            | AtmospherePreset::Vaporwave
-    )
-}
-
-fn atmosphere_layer_opacity(preset: &AtmospherePreset, intensity_pct: u8) -> f32 {
-    match preset {
-        AtmospherePreset::RetroTv => 0.0,
-        _ => intensity_pct.min(100) as f32 / 100.0,
-    }
-}
-
-/// Opacidad de las líneas: en claro pesan menos (15 % → 7 %).
-fn retro_line_alpha(level_pct: u8, dark_mode: bool) -> f32 {
-    let alpha = level_pct.min(100) as f32 / 100.0;
-    if dark_mode { alpha } else { alpha * 0.45 }
-}
-
-/// Filtro Retro TV: 2 de cada 5 px con líneas horizontales. Es quieto y deja pasar los clics.
-pub fn render_retro_lines(level_pct: u8, dark_mode: bool) -> impl IntoElement {
-    let color = color_alpha(
-        0x0A0716,
-        (retro_line_alpha(level_pct, dark_mode) * 255.0).round() as u8,
-    );
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut y = bounds.top();
-            while y < bounds.bottom() {
-                let line = Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(2.0)));
-                window.paint_quad(fill(line, color));
-                y += px(5.0);
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-}
-
-pub fn render_atmosphere_backdrop(
-    preset: AtmospherePreset,
-    intensity_pct: u8,
-    static_mode: bool,
-    dark_mode: bool,
-) -> Div {
-    let layer_opacity = atmosphere_layer_opacity(&preset, intensity_pct);
-    if layer_opacity <= 0.001 {
-        return div().absolute().inset_0();
-    }
-
-    let primary_alias = format!("atmo:{preset:?}:{dark_mode}:primary");
-    let primary_art = artwork::cached_backdrop_layer(&primary_alias, 960, 640, || {
-        atmosphere_svg_layers(&preset, dark_mode).0
-    });
-    let secondary_art = if atmosphere_has_secondary_layer(&preset) {
-        let secondary_alias = format!("atmo:{preset:?}:{dark_mode}:secondary");
-        Some(artwork::cached_backdrop_layer(
-            &secondary_alias,
-            960,
-            640,
-            || {
-                atmosphere_svg_layers(&preset, dark_mode)
-                    .1
-                    .unwrap_or_default()
-            },
-        ))
-    } else {
-        None
-    };
-
-    let mut backdrop = div()
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .opacity(layer_opacity);
-
-    // En modo estático: cero animaciones registradas (0 % CPU/GPU en reposo).
-    if static_mode {
-        backdrop = backdrop.child(div().absolute().inset_0().child(primary_art));
-        if preset == AtmospherePreset::Vaporwave {
-            backdrop = backdrop.child(
-                div()
-                    .absolute()
-                    .left(relative(0.62))
-                    .top(relative(0.04))
-                    .w(px(320.0))
-                    .h(px(320.0))
-                    .child(vaporwave_sun_svg()),
-            );
-        }
-        if let Some(overlay) = secondary_art {
-            backdrop = backdrop.child(div().absolute().inset_0().child(overlay));
-        }
-        return backdrop;
-    }
-
-    // Deriva real (traslación X/Y en ping-pong suave ease-in-out) sobre la imagen YA cacheada:
-    // nunca re-rasteriza por frame.
-    if preset == AtmospherePreset::Vaporwave {
-        let sun = div()
-            .absolute()
-            .left(relative(0.62))
-            .top(relative(0.04))
-            .w(px(320.0))
-            .h(px(320.0))
-            .child(vaporwave_sun_svg())
-            .with_animation(
-                "vw-drift",
-                Animation::new(Duration::from_millis(32_000))
-                    .repeat()
-                    .with_easing(|t| {
-                        super::sections::bezier(1. - (2. * t - 1.).abs(), 0.42, 0., 0.58, 1.)
-                    }),
-                |layer, v| layer.ml(px(-18.0 * v)).mt(px(14.0 * v)),
-            );
-        backdrop = backdrop
-            .child(div().absolute().inset_0().child(primary_art))
-            .child(sun);
-        if let Some(overlay) = secondary_art {
-            backdrop = backdrop.child(div().absolute().inset_0().child(overlay));
-        }
-        return backdrop;
-    }
-
-    let drift_spec = match preset {
-        AtmospherePreset::AuroraBoreal => Some((
-            "aurora-sway",
-            52_000,
-            -0.080,
-            0.040,
-            -0.110,
-            0.025,
-            1.14,
-            1.20,
-        )),
-        AtmospherePreset::Celuloide => Some((
-            "film-gate-drift",
-            40_000,
-            -0.040,
-            -0.006,
-            -0.040,
-            0.006,
-            1.08,
-            1.08,
-        )),
-        AtmospherePreset::ConsolaPortatil => Some((
-            "handheld-sheen",
-            56_000,
-            -0.050,
-            0.020,
-            -0.045,
-            0.010,
-            1.08,
-            1.08,
-        )),
-        AtmospherePreset::TintaJaponesa => Some((
-            "sumi-wash-drift",
-            64_000,
-            -0.040,
-            -0.008,
-            -0.040,
-            0.008,
-            1.08,
-            1.08,
-        )),
-        _ => None,
-    };
-
-    if let Some((id, period_ms, x0, dx, y0, dy, w_rel, h_rel)) = drift_spec {
-        let moving = div()
-            .absolute()
-            .left(relative(x0))
-            .top(relative(y0))
-            .w(relative(w_rel))
-            .h(relative(h_rel))
-            .child(primary_art)
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(period_ms))
-                    .repeat()
-                    .with_easing(|t| {
-                        super::sections::bezier(1. - (2. * t - 1.).abs(), 0.42, 0., 0.58, 1.)
-                    }),
-                move |layer, v| {
-                    let scale = match id {
-                        "aurora-sway" => 1.03 + 0.03 * v,
-                        _ => 1.,
-                    };
-                    layer
-                        .left(relative(x0 + dx * v - w_rel * (scale - 1.) * 0.5))
-                        .top(relative(y0 + dy * v - h_rel * (scale - 1.) * 0.5))
-                        .w(relative(w_rel * scale))
-                        .h(relative(h_rel * scale))
-                },
-            );
-        backdrop = backdrop.child(moving);
-    } else {
-        backdrop = backdrop.child(div().absolute().inset_0().child(primary_art));
-    }
-
-    if let Some(overlay) = secondary_art {
-        backdrop = backdrop.child(div().absolute().inset_0().child(overlay));
-    }
-
-    backdrop
 }
 
 pub struct AudioPopoverView {
@@ -1043,15 +357,18 @@ impl SettingsPopoverView {
 
     fn atmosphere_tile(
         &self,
-        info: AtmosphereInfo,
+        info: &Ambiente,
         selected: bool,
+        dark_mode: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme_store = self.stores.theme_atmosphere.clone();
-        let (first, second) = info.swatches;
+        let id = info.id().clone();
+        let colors = info.paleta(dark_mode);
+        let (first, second) = (colors.accent, colors.ok);
 
         div()
-            .id(SharedString::from(format!("atmosphere-{:?}", info.preset)))
+            .id(SharedString::from(format!("atmosphere-{}", id.as_str())))
             .p_2()
             .rounded_md()
             .border_1()
@@ -1064,10 +381,10 @@ impl SettingsPopoverView {
                     .child(div().w(px(18.0)).h(px(8.0)).bg(rgb(first)))
                     .child(div().w(px(18.0)).h(px(8.0)).bg(rgb(second))),
             )
-            .child(info.label)
+            .child(info.nombre().to_owned())
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 theme_store.update(cx, |state, _| {
-                    state.atmosphere = info.preset.clone();
+                    state.atmosphere = id.clone();
                 });
                 cx.notify();
             }))
@@ -1143,11 +460,12 @@ impl Render for SettingsPopoverView {
         let intensity = theme.intensity_pct;
         let static_mode = theme.reduce_motion;
 
-        let atmosphere_tiles: Vec<Stateful<Div>> = all_atmospheres()
-            .into_iter()
+        let atmosphere_tiles: Vec<Stateful<Div>> = ambientes::catalogo()
+            .ambientes
+            .iter()
             .map(|info| {
-                let selected = info.preset == current_preset;
-                self.atmosphere_tile(info, selected, cx)
+                let selected = *info.id() == current_preset;
+                self.atmosphere_tile(info, selected, theme.dark_mode, cx)
             })
             .collect();
 
@@ -1294,7 +612,7 @@ pub struct SettingsPopoverLayer {
     atmospheres: Rc<Cell<bool>>,
     picker: super::theme::Transition,
     switches: std::collections::HashMap<&'static str, [super::theme::Transition; 2]>,
-    tiles: std::collections::HashMap<&'static str, super::theme::Transition>,
+    tiles: std::collections::HashMap<AmbienteId, super::theme::Transition>,
 }
 
 impl SettingsPopoverLayer {
@@ -1312,7 +630,7 @@ impl SettingsPopoverLayer {
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let theme = stores.theme_atmosphere.read(cx).clone();
-        let p = ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode);
+        let p = theme.palette();
         if self.visible != open {
             self.visible = open;
             self.changed = Some(Instant::now());
@@ -1362,7 +680,7 @@ impl SettingsPopoverLayer {
                 .justify_center()
                 .h(px(38.0))
                 .gap(px(6.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(p.radio(shape::CONTROL)))
                 .border_2()
                 .border_color(rgb(p.border))
                 .overflow_hidden()
@@ -1372,7 +690,7 @@ impl SettingsPopoverLayer {
                 .text_color(rgb(p.ink))
                 .hover(move |s| s.border_color(rgb(p.ink_muted)))
         };
-        let retro = theme.atmosphere == AtmospherePreset::RetroTv;
+        let retro = theme.atmosphere == AmbienteId::RETRO_TV;
         let retro_name = RETRO_LEVELS
             .iter()
             .find(|(level, _)| *level == theme.retro_lines_pct)
@@ -1386,7 +704,7 @@ impl SettingsPopoverLayer {
                 .items_center()
                 .justify_center()
                 .h(px(32.0))
-                .rounded(px(7.0))
+                .rounded(px(p.radio(7.0)))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::BOLD)
@@ -1412,7 +730,7 @@ impl SettingsPopoverLayer {
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(p.radio(shape::CONTROL)))
                 .overflow_hidden()
                 .p(px(3.0))
                 .border_2()
@@ -1550,15 +868,15 @@ impl SettingsPopoverLayer {
                 .child(pill.flex_shrink_0())
         };
         let choose = self.atmospheres.clone();
-        let current = all_atmospheres()
-            .into_iter()
-            .find(|info| info.preset == theme.atmosphere)
-            .map_or("", |info| info.label);
+        let current = ambientes::catalogo()
+            .elegir(&theme.atmosphere)
+            .nombre()
+            .to_owned();
         let atmosphere = div()
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(atmosphere_thumb(&theme.atmosphere, theme.dark_mode, 64.0, 42.0))
+            .child(atmosphere_thumb(p, 64.0, 42.0))
             .child(
                 div()
                     .flex_1()
@@ -1852,11 +1170,12 @@ impl SettingsPopoverLayer {
             .shadow(p.drop_shadow(shape::DROP))
             .opacity(opacity)
             .bg(rgb(p.surface))
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .border_2()
             .border_color(rgb(p.border))
             .overflow_hidden()
             .occlude()
+            .child(ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(
                 div()
                     .id("settings-popover")
@@ -1873,7 +1192,7 @@ impl SettingsPopoverLayer {
             .into_any_element()
     }
 
-    /// Las 14 miniaturas en su propio panel, al lado de Ajustes o encima si no cabe.
+    /// Las miniaturas en su propio panel, al lado de Ajustes o encima si no cabe.
     #[allow(clippy::too_many_arguments)]
     fn atmosphere_picker(
         &mut self,
@@ -1890,31 +1209,39 @@ impl SettingsPopoverLayer {
         let columns = (((width - 32.0 + 10.0) / 130.0).floor() as usize).clamp(2, 4);
         let tile_w = ((width - 36.0 - 10.0 * (columns - 1) as f32) / columns as f32).floor();
         let mut tiles = div().flex().flex_col().gap(px(10.0));
-        for line in all_atmospheres().chunks(columns) {
+        let catalog = ambientes::catalogo();
+        self.tiles.retain(|id, _| catalog.buscar(id).is_some());
+        for line in catalog.ambientes.chunks(columns) {
             let mut row = div().flex().gap(px(10.0));
             for info in line {
-                let selected = theme.atmosphere == info.preset;
-                let level = self.tiles.entry(info.label).or_default().sample(
+                let selected = catalog.elegir(&theme.atmosphere).id() == info.id();
+                let level = self.tiles.entry(info.id().clone()).or_default().sample(
                     selected as u8 as f32,
                     140.,
                     super::theme::ease,
                     instant,
                     window,
                 );
-                let preset = info.preset.clone();
+                let id = info.id().clone();
+                let name = info.nombre().to_owned();
+                let (author, author_color) = if info.avisos.is_empty() {
+                    (format!("de {}", info.autor()), p.ink_muted)
+                } else {
+                    (format!("poco contraste · de {}", info.autor()), p.warn)
+                };
                 let store = stores.theme_atmosphere.clone();
                 row = row.child(
                     div()
-                        .id(info.label)
+                        .id(SharedString::from(format!("ambiente-{}", id.as_str())))
                         .sofa()
                         .role(Role::Button)
-                        .aria_label(info.label)
+                        .aria_label(format!("{name}, {author}"))
                         .w(px(tile_w))
                         .p(px(5.0))
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
-                        .rounded(px(shape::CARD))
+                        .rounded(px(p.radio(shape::CARD)))
                         .border_2()
                         .border_color(rgb(super::theme::mix(p.border, p.accent, level)))
                         .bg(rgb(super::theme::mix(
@@ -1927,8 +1254,7 @@ impl SettingsPopoverLayer {
                             el.hover(move |s| s.border_color(rgb(p.ink_muted)))
                         })
                         .child(atmosphere_thumb(
-                            &info.preset,
-                            theme.dark_mode,
+                            info.paleta(theme.dark_mode),
                             tile_w - 14.0,
                             62.0,
                         ))
@@ -1940,11 +1266,20 @@ impl SettingsPopoverLayer {
                                 .line_height(px(17.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(super::theme::mix(p.ink_muted, p.ink, level)))
-                                .child(info.label),
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .px(px(3.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(rgb(author_color))
+                                .child(author),
                         )
                         .on_click(move |_, _, cx| {
                             store.update(cx, |t, cx| {
-                                t.atmosphere = preset.clone();
+                                t.atmosphere = id.clone();
                                 cx.notify();
                             })
                         }),
@@ -1962,7 +1297,7 @@ impl SettingsPopoverLayer {
             .max_h(px(height))
             .opacity(opacity)
             .bg(rgb(p.surface))
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .border_2()
             .border_color(rgb(p.border))
             .shadow(p.drop_shadow(shape::DROP))
@@ -1970,6 +1305,7 @@ impl SettingsPopoverLayer {
             .occlude()
             .text_color(rgb(p.ink))
             .when(self.atmospheres.get(), |el| el.child(sofa::only_from_here()))
+            .child(ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(
                 div()
                     .id("atmosphere-picker")
@@ -2000,7 +1336,7 @@ impl SettingsPopoverLayer {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(shape::CONTROL))
+                                    .rounded(px(p.radio(shape::CONTROL)))
                                     .border_2()
                                     .border_color(rgb(p.border))
                                     .cursor_pointer()
@@ -2016,7 +1352,9 @@ impl SettingsPopoverLayer {
                                     })),
                             ),
                     )
-                    .child(tiles),
+                    .child(tiles)
+                    .children(atmosphere_problems(&catalog, &theme.atmosphere, p))
+                    .child(atmosphere_actions(stores, p)),
             )
     }
 
@@ -2046,16 +1384,128 @@ fn picker_place(view_width: f32) -> (f32, f32) {
     }
 }
 
-/// Miniatura de un ambiente: una ventana de juguete con sus colores.
-fn atmosphere_thumb(preset: &AtmospherePreset, dark_mode: bool, w: f32, h: f32) -> Div {
-    let p = ThemePalette::for_preset(preset.clone(), dark_mode);
-    let (first, second) = swatch_colors(preset.clone());
+/// Avisos del ambiente elegido y archivos que no se pudieron usar, cada uno con su motivo.
+fn atmosphere_problems(
+    catalog: &ambientes::Catalogo,
+    chosen: &AmbienteId,
+    p: ThemePalette,
+) -> Vec<Div> {
+    let chosen = catalog.elegir(chosen);
+    let low = (!chosen.avisos.is_empty()).then(|| {
+        (
+            format!("«{}» se puede usar, pero cuesta leerlo", chosen.nombre()),
+            chosen.avisos.join("\n"),
+            p.warn,
+        )
+    });
+    let broken = catalog
+        .danados
+        .iter()
+        .map(|bad| (format!("{} no se puede usar", bad.archivo), bad.error.clone(), p.danger));
+    low.into_iter()
+        .chain(broken)
+        .map(|(title, detail, color)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(10.0))
+                .rounded(px(p.radio(shape::CONTROL)))
+                .border_2()
+                .border_color(rgb(color))
+                .bg(rgb(p.surface_2))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .child(div().font_weight(FontWeight::BOLD).child(title))
+                .child(detail)
+        })
+        .collect()
+}
+
+/// Los botones para hacer y probar ambientes propios.
+fn atmosphere_actions(stores: &AppStores, p: ThemePalette) -> Div {
+    let button = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .sofa()
+            .role(Role::Button)
+            .aria_label(label)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(p.radio(shape::CONTROL)))
+            .border_2()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::BOLD)
+            .hover(move |s| s.border_color(rgb(p.ink_muted)))
+            .child(label)
+    };
+    let (open, reload, duplicate) = (stores.clone(), stores.clone(), stores.clone());
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(button("open-atmospheres", "Abrir carpeta").on_click(move |_, _, cx| {
+            let ready = atmosphere_folder().and_then(|dir| carga::preparar(dir).map(|()| dir));
+            match ready {
+                Ok(dir) => cx.open_with_system(dir),
+                Err(error) => say(&open, error, cx),
+            }
+        }))
+        .child(button("reload-atmospheres", "Volver a cargar").on_click(move |_, _, cx| {
+            reload_atmospheres(&reload, cx);
+        }))
+        .child(button("duplicate-atmosphere", "Duplicar para editar").on_click(move |_, _, cx| {
+            let catalog = ambientes::catalogo();
+            let chosen = &duplicate.theme_atmosphere.read(cx).atmosphere;
+            let source = catalog.elegir(chosen).id().clone();
+            let copied = atmosphere_folder().and_then(|dir| carga::duplicar(dir, &catalog, &source));
+            match copied {
+                Ok(id) => {
+                    let file = format!("Se creó «{}.toml» en la carpeta de ambientes.", id.as_str());
+                    duplicate.theme_atmosphere.update(cx, |theme, _| theme.atmosphere = id);
+                    reload_atmospheres(&duplicate, cx);
+                    say(&duplicate, file, cx);
+                }
+                Err(error) => say(&duplicate, error, cx),
+            }
+        }))
+}
+
+fn atmosphere_folder() -> Result<&'static std::path::Path, String> {
+    carga::mi_carpeta().ok_or_else(|| "Esta sesión no tiene carpeta de datos.".to_owned())
+}
+
+fn say(stores: &AppStores, notice: String, cx: &mut App) {
+    stores.session.update(cx, |session, cx| {
+        session.notice = Some(notice);
+        cx.notify();
+    });
+}
+
+fn reload_atmospheres(stores: &AppStores, cx: &mut App) {
+    let catalog = carga::recargar();
+    let missing = catalog.aviso_si_falta(&stores.theme_atmosphere.read(cx).atmosphere);
+    // Aunque el ajuste sea el mismo, sus colores pueden haber cambiado.
+    stores.theme_atmosphere.update(cx, |_, cx| cx.notify());
+    if let Some(missing) = missing {
+        say(stores, missing, cx);
+    }
+}
+
+/// Miniatura de un ambiente: una ventana de juguete con sus colores sobre su escena.
+fn atmosphere_thumb(p: ThemePalette, w: f32, h: f32) -> Div {
     let unit = h / 6.0;
     let card = |color: u32| {
         div()
             .flex_1()
             .h_full()
-            .rounded(px(unit * 0.5))
+            .rounded(px(p.radio(unit * 0.5)))
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(color))
@@ -2070,6 +1520,7 @@ fn atmosphere_thumb(preset: &AtmospherePreset, dark_mode: bool, w: f32, h: f32) 
         .border_2()
         .border_color(rgb(p.border))
         .bg(rgb(p.bg))
+        .child(ambiente::miniatura(p))
         .child(
             div()
                 .w(px(unit * 1.5))
@@ -2103,8 +1554,8 @@ fn atmosphere_thumb(preset: &AtmospherePreset, dark_mode: bool, w: f32, h: f32) 
                         .flex_1()
                         .flex()
                         .gap(px(unit * 0.5))
-                        .child(card(first))
-                        .child(card(second))
+                        .child(card(p.accent))
+                        .child(card(p.ok))
                         .child(card(p.surface_2)),
                 ),
         )
@@ -2113,39 +1564,6 @@ fn atmosphere_thumb(preset: &AtmospherePreset, dark_mode: bool, w: f32, h: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[::core::prelude::v1::test]
-    fn all_atmospheres_contains_exactly_the_fourteen_presets() {
-        let atmospheres = all_atmospheres();
-        let labels = atmospheres.each_ref().map(|item| item.label);
-
-        assert_eq!(atmospheres.len(), 14);
-        assert_eq!(
-            labels,
-            [
-                "Estándar",
-                "Retro TV",
-                "Solarpunk",
-                "Cyberpunk",
-                "Anime",
-                "Vaporwave",
-                "Fósforo verde",
-                "Hora dorada",
-                "Plano técnico",
-                "Serigrafía",
-                "Aurora boreal",
-                "Celuloide",
-                "Consola portátil",
-                "Tinta japonesa",
-            ]
-        );
-
-        for (index, atmosphere) in atmospheres.iter().enumerate() {
-            for other in atmospheres.iter().skip(index + 1) {
-                assert_ne!(atmosphere.swatches, other.swatches);
-            }
-        }
-    }
 
     #[::core::prelude::v1::test]
     fn the_atmosphere_picker_stays_inside_the_window() {
@@ -2160,22 +1578,5 @@ mod tests {
         assert!(!layer.close_atmospheres());
         layer.show_atmospheres(true);
         assert!(layer.close_atmospheres() && !layer.close_atmospheres());
-    }
-
-    #[::core::prelude::v1::test]
-    fn retro_tv_is_only_lines_and_weighs_less_in_light_mode() {
-        assert_eq!(atmosphere_layer_opacity(&AtmospherePreset::RetroTv, 100), 0.0);
-        assert!((retro_line_alpha(15, true) - 0.15).abs() < 0.001);
-        assert!((retro_line_alpha(15, false) - 0.07).abs() < 0.004);
-        assert_eq!(RETRO_LEVELS.map(|(level, _)| level), [0, 10, 15, 20, 36]);
-        assert_eq!(retro_line_alpha(0, true), 0.0);
-    }
-
-    #[::core::prelude::v1::test]
-    fn atmosphere_alpha_is_subtle_and_zero_at_zero_intensity() {
-        assert_eq!(effective_alpha(0), 0.0);
-        assert!(effective_alpha(100) <= 0.35);
-        assert!(effective_alpha(40) < effective_alpha(100));
-        assert_eq!(effective_alpha(180), 0.35);
     }
 }

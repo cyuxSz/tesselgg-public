@@ -208,7 +208,7 @@ pub fn load_or_rasterize_svg(
 pub enum RasterPriority {
     /// Portadas visibles e íconos principales del shell.
     High,
-    /// Capas de atmósfera, foil y resto de ilustraciones.
+    /// Foil y resto de ilustraciones.
     Normal,
 }
 
@@ -219,14 +219,12 @@ pub struct RasterRequest {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
-    pub is_backdrop: bool,
     pub is_cover: bool,
     pub priority: RasterPriority,
 }
 
 pub struct RasterResult {
     pub key: String,
-    pub is_backdrop: bool,
     pub is_cover: bool,
     pub image: Option<Arc<RenderImage>>,
     pub source: RasterSource,
@@ -327,7 +325,6 @@ pub fn start_raster_workers(
                 if tx_clone
                     .send(RasterResult {
                         key: req.key,
-                        is_backdrop: req.is_backdrop,
                         is_cover: req.is_cover,
                         image,
                         source,

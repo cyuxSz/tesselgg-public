@@ -9251,6 +9251,7 @@ dependencies = [
  "rand 0.8.8",
  "raw-window-handle",
  "resvg",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -9260,6 +9261,7 @@ dependencies = [
  "tessel-net",
  "tessel-platform",
  "tessel-win32-ffi",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -9277,6 +9279,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
+ "tempfile",
  "windows 0.62.2",
 ]
 

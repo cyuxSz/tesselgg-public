@@ -4,7 +4,9 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use super::super::{color_alpha, sofa::SofaTarget, theme::{ThemePalette, shape}};
+use super::super::{
+    ambiente::pintar_textura, color_alpha, sofa::SofaTarget, theme::{ThemePalette, shape},
+};
 
 struct DockTooltip {
     text: SharedString,
@@ -78,7 +80,7 @@ pub(super) fn base_control(p: ThemePalette, id: impl Into<ElementId>) -> Statefu
         .justify_center()
         .h(px(34.))
         .gap(px(6.))
-        .rounded(px(shape::CHIP))
+        .rounded(px(p.radio(shape::CHIP)))
         .border_1()
         .border_color(rgb(p.border))
         .overflow_hidden()
@@ -228,6 +230,9 @@ pub(super) fn table_shape(rx: f32, ry: f32, p: ThemePalette) -> impl IntoElement
             if let Ok(path) = body.build() {
                 window.paint_path(path, rgb(p.surface));
             }
+            // Por debajo de la curva la mesa ya es recta.
+            let recta = Bounds::from_corners(point(left, top + ry), point(right, bottom));
+            pintar_textura(p, p.surface, recta, window);
             if let Ok(path) = outline(PathBuilder::stroke(px(2.))).build() {
                 window.paint_path(path, rgb(p.border));
             }
