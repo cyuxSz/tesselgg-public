@@ -59,7 +59,7 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
                 old.display()
             )),
             LegacyMigration::Untrusted => notices.push(format!(
-                "Aviso: no se copiaron los perfiles de {} porque no se pueden leer u otra cuenta del equipo pudo crearlos o modificarlos. Siguen en su sitio, sin cambios.",
+                "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
                 old.display()
             )),
         }
@@ -734,24 +734,27 @@ mod tests {
         assert_eq!(std::fs::read(&slot).unwrap(), b"local", "{}", app.profile_status);
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn en_windows_avisa_de_los_perfiles_anteriores_y_abre_sin_copiarlos() {
+        let tmp = TempDir::new("sin-copiar");
+        let (old, new) = (tmp.0.join("anterior"), tmp.0.join("datos/profiles"));
+        std::fs::create_dir_all(old.join("host--p1-/saves")).unwrap();
+        std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
+        let app = LauncherApp::new(new.clone(), Some(old.clone()), None);
+        assert!(!app.store.profiles.is_empty(), "{}", app.profile_status);
+        assert!(app.profile_status.contains("No se copiaron"), "{}", app.profile_status);
+        assert!(!new.join("host--p1-").exists());
+        assert!(old.join("host--p1-/saves/slot").is_file());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn si_falla_la_copia_inicial_no_se_crean_perfiles_y_se_puede_repetir() {
         let tmp = TempDir::new("migracion");
         let (old, new) = (tmp.0.join("anterior"), tmp.0.join("datos/profiles"));
         std::fs::create_dir_all(old.join("host--p1-/saves")).unwrap();
         std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
-        // Los permisos heredados de la carpeta temporal dependen del equipo.
-        #[cfg(windows)]
-        {
-            let var = |name| std::env::var(name).unwrap();
-            let grant = format!("{}\\{}:(OI)(CI)F", var("USERDOMAIN"), var("USERNAME"));
-            let out = std::process::Command::new("icacls")
-                .arg(&tmp.0)
-                .args(["/inheritance:r", "/grant:r", &grant])
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-        }
         // Con un umask que permita escribir al grupo, la copia se rechazaría.
         #[cfg(unix)]
         for path in ["", "host--p1-", "host--p1-/saves", "host--p1-/saves/slot"] {

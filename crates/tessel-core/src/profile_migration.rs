@@ -28,7 +28,7 @@ pub enum LegacyMigration {
 }
 
 pub fn migrate_legacy_profiles(old: &Path, new: &Path) -> Result<LegacyMigration> {
-    migrate_with(old, new, |from, to| fs::rename(from, to))
+    migrate_with(old, new, is_ours, |from, to| fs::rename(from, to))
 }
 
 fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
@@ -56,38 +56,10 @@ fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     Ok(only_written_by(path, uid, whole)?)
 }
 
+// En Windows el propietario y los permisos no se pueden consultar sin `unsafe`: nunca se da por propia.
 #[cfg(not(unix))]
-fn is_ours(path: &Path, whole: bool) -> Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_symlink() || !tessel_win32_ffi::file_access::only_we_can_write(path) {
-        return Ok(false);
-    }
-    if whole && meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            if !is_ours(&entry?.path(), true)? {
-                return Ok(false);
-            }
-        }
-    } else if whole {
-        // Un archivo que no se puede leer detendría la copia.
-        File::open(path)?;
-    }
-    Ok(true)
-}
-
-/// Mientras siga abierta, Windows no deja borrar, renombrar ni sustituir la carpeta ni las que la
-/// contienen: lo que se comprueba es lo que se copia.
-#[cfg(windows)]
-fn hold(dir: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const SHARE_READ_WRITE: u32 = 0x3;
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    File::options()
-        .read(true)
-        .share_mode(SHARE_READ_WRITE)
-        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-        .open(dir)
+fn is_ours(_path: &Path, whole: bool) -> Result<bool> {
+    Ok(!whole)
 }
 
 // No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
@@ -122,10 +94,11 @@ fn unless_denied(result: Result<bool>, denied: bool) -> Result<bool> {
     }
 }
 
-// El cambio de nombre se puede sustituir para simular un corte al publicar.
+// Las pruebas sustituyen la comprobación del origen y simulan un corte al publicar.
 fn migrate_with(
     old: &Path,
     new: &Path,
+    is_ours: impl Fn(&Path, bool) -> Result<bool>,
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<LegacyMigration> {
     // Lo primero: después de copiar, el origen ya no importa aunque no se pueda leer.
@@ -137,22 +110,16 @@ fn migrate_with(
         Ok(meta) if meta.is_symlink() => return Ok(LegacyMigration::Untrusted),
         _ => {}
     }
-    // La ruta real no pasa por enlaces que otra cuenta pudiera redirigir durante la copia.
-    #[cfg(windows)]
-    let (real, _held) = match fs::canonicalize(old).and_then(|real| Ok((hold(&real)?, real))) {
-        Ok((held, real)) => (real, held),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(LegacyMigration::Untrusted),
-        Err(e) => return Err(e).with_context(|| format!("No se puede abrir {}", old.display())),
-    };
-    #[cfg(windows)]
-    let old = real.as_path();
     // Antes de leerla: una carpeta ajena no debe impedir que se abra la aplicación.
     if !unless_denied(is_ours(old, false), false)? {
         return Ok(LegacyMigration::Untrusted);
     }
-    if !unless_denied(has_entries(old, SKIP), true)? {
-        return Ok(LegacyMigration::NotNeeded);
-    }
+    match unless_denied(has_entries(old, SKIP), true) {
+        Ok(false) => return Ok(LegacyMigration::NotNeeded),
+        // En Windows no se va a copiar: ningún fallo del origen debe impedir que se abra la aplicación.
+        Err(_) if cfg!(not(unix)) => return Ok(LegacyMigration::Untrusted),
+        other => other?,
+    };
     let parent = new.parent().context("La carpeta de perfiles no tiene carpeta superior")?;
     fs::create_dir_all(parent).with_context(|| format!("No se pudo crear {}", parent.display()))?;
     let lock = File::options()
@@ -233,78 +200,32 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
-    fn icacls(path: &Path, args: &[&str]) -> Result<()> {
-        let out = std::process::Command::new("icacls").arg(path).args(args).output()?;
-        ensure!(out.status.success(), "icacls: {}", String::from_utf8_lossy(&out.stdout));
-        Ok(())
+    // En Windows se da por propio el origen para probar la copia; en Unix se comprueba de verdad.
+    fn migrate(old: &Path, new: &Path) -> Result<LegacyMigration> {
+        migrate_with(old, new, trusted, |from, to| fs::rename(from, to))
     }
 
-    // Los permisos heredados de la carpeta temporal dependen del equipo.
-    #[cfg(windows)]
-    fn make_private(path: &Path) -> Result<()> {
-        let user = format!("{}\\{}", std::env::var("USERDOMAIN")?, std::env::var("USERNAME")?);
-        icacls(path, &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
+    fn trusted(path: &Path, whole: bool) -> Result<bool> {
+        if cfg!(unix) { is_ours(path, whole) } else { Ok(true) }
     }
 
-    // *S-1-1-0 es «Todos» en cualquier idioma.
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     #[test]
-    fn en_windows_no_se_copia_lo_que_otra_cuenta_pudo_cambiar() -> Result<()> {
-        for (shared, rights) in [
-            ("", "(M)"),
-            ("host--p1-/saves/nivel/slot.dat", "(W)"),
-            ("host--p1-/saves", "(WDAC)"),
-        ] {
-            let f = fixture()?;
-            icacls(&f.old.join(shared), &["/grant", &format!("*S-1-1-0:{rights}")])?;
-            assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted, "{shared}");
-            assert!(!f.new.exists());
-        }
-        // Un archivo que no se puede leer no impide abrir la aplicación.
+    fn en_windows_no_se_copia_y_el_original_se_conserva() -> Result<()> {
         let f = fixture()?;
-        let slot = f.old.join("host--p1-/saves/nivel/slot.dat");
-        icacls(&slot, &["/deny", "*S-1-1-0:(RD)"])?;
         assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted);
-
-        // La carpeta comprobada no se puede cambiar por otra, ni moviendo la que la contiene.
-        let f = fixture()?;
-        let result = migrate_with(&f.old, &f.new, |from, to| {
-            assert!(fs::rename(&f.old, f.old.with_extension("otra")).is_err());
-            let parent = f.old.parent().expect("tiene carpeta superior");
-            assert!(fs::rename(parent, parent.with_extension("otra")).is_err());
-            fs::rename(from, to)
-        })?;
-        assert_eq!(result, LegacyMigration::Copied);
-
-        // Que otras cuentas puedan leer no impide la copia.
-        let f = fixture()?;
-        icacls(&f.old, &["/grant", "*S-1-1-0:(OI)(CI)(RX)"])?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn un_origen_ilegible_no_impide_abrir_los_perfiles() -> Result<()> {
-        let f = fixture()?;
-        icacls(&f.old, &["/inheritance:r"])?;
-        let before = migrate_legacy_profiles(&f.old, &f.new);
-        icacls(&f.old, &["/reset"])?;
-        assert_eq!(before?, LegacyMigration::Untrusted);
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
-        icacls(&f.old, &["/inheritance:r"])?;
-        let after = migrate_legacy_profiles(&f.old, &f.new);
-        icacls(&f.old, &["/reset"])?;
-        assert_eq!(after?, LegacyMigration::AlreadyDone);
+        assert!(!f.new.exists());
+        assert!(f.old.join("host--p1-/saves/nivel/slot.dat").is_file());
+        // Sin perfiles anteriores no hay nada que avisar.
+        let empty = f.old.with_extension("vacia");
+        fs::create_dir(&empty)?;
+        assert_eq!(migrate_legacy_profiles(&empty, &f.new)?, LegacyMigration::NotNeeded);
         Ok(())
     }
 
     // Una versión anterior podía tener partidas sin haber escrito el índice.
     fn fixture() -> Result<Fixture> {
         let dir = tempfile::tempdir()?;
-        #[cfg(windows)]
-        make_private(dir.path())?;
         let old = dir.path().join("temporal/perfiles");
         let new = dir.path().join("datos/TesselGG/profiles");
         let saves = old.join("host--p1-/saves/nivel");
@@ -323,7 +244,7 @@ mod tests {
     #[test]
     fn copia_una_vez_conserva_el_original_y_el_identificador() -> Result<()> {
         let f = fixture()?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
         assert!(!f.new.join("cover-cache").exists());
@@ -332,7 +253,7 @@ mod tests {
         assert_eq!(store.value.profiles[0].nickname, "Host (P1)");
 
         fs::write(f.new.join(SLOT), b"avance nuevo")?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::AlreadyDone);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::AlreadyDone);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"avance nuevo");
         Ok(())
     }
@@ -343,12 +264,12 @@ mod tests {
         let partial = f.new.parent().unwrap().join(PARTIAL);
         fs::create_dir_all(partial.join("host--p1-/saves"))?;
         fs::write(partial.join("host--p1-/saves/resto"), b"a medias")?;
-        let cut = migrate_with(&f.old, &f.new, |_, _| Err(ErrorKind::PermissionDenied.into()));
+        let cut = migrate_with(&f.old, &f.new, trusted, |_, _| Err(ErrorKind::PermissionDenied.into()));
         assert!(cut.is_err());
         assert!(!f.new.exists() && partial.is_dir());
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
 
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         assert!(!f.new.join("host--p1-/saves/resto").exists());
         assert!(!partial.exists());
@@ -360,7 +281,7 @@ mod tests {
         let f = fixture()?;
         fs::create_dir_all(&f.new)?;
         fs::write(f.new.join("profiles.toml"), b"profiles = []")?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::BothHaveData);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::BothHaveData);
         assert_eq!(fs::read(f.new.join("profiles.toml"))?, b"profiles = []");
         assert_eq!(fs::read_dir(&f.new)?.count(), 1);
         assert_eq!(fs::read(f.old.join(SLOT))?, b"partida");
@@ -371,7 +292,7 @@ mod tests {
     fn sin_datos_anteriores_no_crea_nada() -> Result<()> {
         let f = fixture()?;
         fs::remove_dir_all(f.old.join("host--p1-"))?;
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::NotNeeded);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::NotNeeded);
         assert!(!f.new.parent().unwrap().exists());
         Ok(())
     }
@@ -380,10 +301,10 @@ mod tests {
     fn no_copia_mientras_otra_ventana_usa_el_origen() -> Result<()> {
         let f = fixture()?;
         let held = lock_without_recovery(&f.old)?.context("falta el bloqueo de prueba")?;
-        assert!(migrate_legacy_profiles(&f.old, &f.new).is_err());
+        assert!(migrate(&f.old, &f.new).is_err());
         assert!(!f.new.exists());
         drop(held);
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
         Ok(())
     }
 
@@ -405,7 +326,7 @@ mod tests {
         ] {
             let original = fs::metadata(path)?.permissions();
             fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-            let result = migrate_legacy_profiles(&f.old, &f.new)?;
+            let result = migrate(&f.old, &f.new)?;
             assert_eq!(result, LegacyMigration::Untrusted, "{} {mode:o}", path.display());
             assert!(!f.new.exists());
             fs::set_permissions(path, original)?;
@@ -419,7 +340,7 @@ mod tests {
         symlink(&f.old, &link)?;
         assert!(!only_written_by(&link, uid + 1, false)?);
 
-        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         Ok(())
     }
