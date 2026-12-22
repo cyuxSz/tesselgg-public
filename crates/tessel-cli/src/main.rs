@@ -14,7 +14,7 @@ use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Pla
 use tessel_core::portable_mode::{user_data_dir, StoragePaths};
 use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
 use tessel_core::profiles::{
-    import_tesselprofile_confirmed, import_tesselprofile_safe, list_rollbacks, restore_rollback, ImportChoice, ProfileConflict,
+    import_tesselprofile_confirmed, import_tesselprofile_safe, list_rollbacks, recovered_saves_notice, restore_rollback, ImportChoice, ProfileConflict,
     ProfileStore,
 };
 use tessel_core::scanners::GameSource;
@@ -283,8 +283,13 @@ impl LauncherApp {
         let selected_id = self.store.profiles.get(self.selected_profile_idx).map(|p| p.id.clone());
         // Con la aplicación abierta, un índice ilegible detiene la operación sin apartarlo:
         // los perfiles en memoria siguen siendo válidos.
-        let reopened = ProfileStore::load_after_import_recovery(&self.profiles_dir)
-            .and_then(|_| open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref()));
+        let reopened = ProfileStore::load_with_recovered_saves(&self.profiles_dir).and_then(|(_, kept)| {
+            let (store, mut status) = open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())?;
+            if let Some(kept) = kept {
+                status = format!("Aviso: {} {status}", recovered_saves_notice(&kept));
+            }
+            Ok((store, status))
+        });
         match reopened {
             Ok((store, status)) => {
                 self.store = store;
@@ -537,8 +542,11 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
                     Err(e) => return Some(Err(format!("RECOVERY_ERR: {e}"))),
                 },
             };
-            match ProfileStore::load_after_import_recovery(&dir) {
-                Ok(store) => {
+            match ProfileStore::load_with_recovered_saves(&dir) {
+                Ok((store, kept)) => {
+                    if let Some(kept) = kept {
+                        eprintln!("Aviso: {}", recovered_saves_notice(&kept));
+                    }
                     println!("RECOVERY_OK profiles={}", store.profiles.len());
                     Some(Ok(()))
                 }

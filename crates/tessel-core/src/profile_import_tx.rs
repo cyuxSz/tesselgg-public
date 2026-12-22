@@ -1,7 +1,8 @@
 //! Owns only the save tree, baseline, and profile index. Other profile files never move.
 //! A live save or index that changes while the import runs stops it, so a game that saves
-//! meanwhile keeps its data. A save tree that was ever live is never deleted right away: the
-//! retired import directory keeps it for `KEEP_DAYS`, and for good if anything wrote to it.
+//! meanwhile keeps its data. A save tree that was ever live is never deleted here: a game may
+//! still hold one of its files open, and no check can tell. The retired import directory keeps
+//! it until the user removes it with the game closed.
 //! Atomicity here is about errors/process death, not loss of power.
 use super::profile_import_dir;
 use crate::delta_sync::create_rollback_snapshot_in;
@@ -21,8 +22,6 @@ const OWNER: &str = "import-build-v1.owner";
 const SAVES: &str = "saves";
 const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
-const RETIRED: &str = ".tessel-import-retired-";
-const KEEP_DAYS: u64 = 7;
 
 // Check ordinary paths without following links/junctions. Never adopt a special file,
 // and never copy anything outside the saved-game tree as part of rollback preparation.
@@ -135,12 +134,6 @@ fn digest(image: &SavesImage) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs())
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -150,31 +143,12 @@ struct Plan {
     had_baseline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rollback_archive: Option<String>,
-    // Absent in journals written before these fields existed: such trees are kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    installed_unix: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_saves: Option<String>,
+    // Absent in journals written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged_saves: Option<String>,
 }
 
 impl Plan {
-    /// The save trees left in a retired import are still what the import put there.
-    fn retired_saves_untouched(&self, retired: &Path) -> Result<bool> {
-        for (tree, expected) in [
-            (retired.join(SAVES), &self.previous_saves),
-            (retired.join("next").join(SAVES), &self.staged_saves),
-        ] {
-            if let Some(image) = saves_image(&tree)?
-                && expected.as_ref() != Some(&digest(&image))
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn snapshot_paths(&self, next: &Path, live: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         let Some(name) = self.rollback_archive.as_deref() else {
             return Ok(None);
@@ -224,7 +198,8 @@ pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
     Ok(Some(guard))
 }
 
-pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
+/// Also returns where a save made during an interrupted import was kept, if there was one.
+pub(super) fn lock_and_recover(root: &Path) -> Result<(File, Option<PathBuf>)> {
     let path = root.join(LOCK);
     // Exclusive locks on some file systems (e.g. Linux NFS) need write access.
     // Reopen the existing file without creating or truncating it.
@@ -248,50 +223,23 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
     guard
         .try_lock()
         .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
-    recover(root)?;
+    let kept = recover(root)?.and_then(|retired| changed_saves(&retired));
     reclaim_abandoned_builds(root);
-    reclaim_retired(root, unix_now());
-    Ok(guard)
+    Ok((guard, kept))
 }
 
-/// Only call while holding the import lock. Best effort: a game may still have had a file
-/// of these trees open when they were displaced, so only old and untouched ones go.
-fn reclaim_retired(root: &Path, now: u64) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+/// The published saves that a rollback set aside, when they are not what the import staged:
+/// the game wrote to them. If that cannot be checked, they are reported too.
+fn changed_saves(retired: &Path) -> Option<PathBuf> {
+    let saves = retired.join("next").join(SAVES);
+    let staged = || -> Result<bool> {
+        let Some(image) = saves_image(&saves)? else {
+            return Ok(true);
+        };
+        let plan: Plan = toml::from_str(&fs::read_to_string(retired.join(PLAN))?)?;
+        Ok(plan.staged_saves == Some(digest(&image)))
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(RETIRED))
-            && retired_expired(&path, now).unwrap_or(false)
-        {
-            // Save trees first and the journal last, so an incomplete cleanup can be retried.
-            let _ = remove_tree(&path.join(SAVES))
-                .and_then(|()| remove_tree(&path.join("next")))
-                .and_then(|()| fs::remove_dir_all(&path));
-        }
-    }
-}
-
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-fn retired_expired(retired: &Path, now: u64) -> Result<bool> {
-    if !ordinary(retired, true)? || !ordinary(&retired.join(PLAN), false)? {
-        return Ok(false);
-    }
-    let plan: Plan = toml::from_str(&fs::read_to_string(retired.join(PLAN))?)?;
-    let old = plan
-        .installed_unix
-        .is_some_and(|at| now.saturating_sub(at) >= KEEP_DAYS * 24 * 60 * 60);
-    Ok(old && plan.retired_saves_untouched(retired)?)
+    (!staged().unwrap_or(false)).then_some(saves)
 }
 
 /// Only call while holding the import lock: no live import owns a build directory
@@ -359,8 +307,6 @@ impl Stage {
             had_saves: original_saves.is_some(),
             had_baseline: ordinary(&live.join(BASELINE), false)?,
             rollback_archive: None,
-            installed_unix: None,
-            previous_saves: original_saves.as_ref().map(digest),
             staged_saves: None,
         };
         let scratch = new_sibling(root, "build");
@@ -459,7 +405,6 @@ impl Stage {
         self.restrict_staged_index()?;
         fs::copy(self.next.join(INDEX), self.scratch.join("expected-index"))?;
         self.plan.staged_saves = saves_image(&self.next.join(SAVES))?.as_ref().map(digest);
-        self.plan.installed_unix = Some(unix_now());
         fs::write(self.scratch.join(PLAN), toml::to_string(&self.plan)?)?;
         let active = self.root.join(ACTIVE);
         ensure!(!ordinary(&active, true)?, "Hay otra importación pendiente");
@@ -517,13 +462,11 @@ impl Stage {
                     bail!("Importación detenida ({cause:#}); recuperación pendiente ({undo:#})")
                 }
             };
-            if let Some(kept) = retired
-                && !self.plan.retired_saves_untouched(&kept).unwrap_or(false)
-            {
+            if let Some(kept) = retired.as_deref().and_then(changed_saves) {
                 return Err(cause).with_context(|| {
                     format!(
                         "No se importó el perfil: se restauró el estado anterior. El juego guardó durante la importación y esa partida quedó en {}",
-                        kept.join("next").join(SAVES).display()
+                        kept.display()
                     )
                 });
             }
@@ -545,10 +488,15 @@ impl Drop for Stage {
 }
 
 /// Detach the journal but keep its save trees: a game with a file still open could write
-/// to them after any check. `reclaim_retired` deletes them later.
+/// to them after any check. Without save trees there is nothing to keep.
 fn retire(root: &Path) -> Result<PathBuf> {
     let done = new_sibling(root, "retired");
     fs::rename(root.join(ACTIVE), &done)?;
+    if matches!(ordinary(&done.join(SAVES), true), Ok(false))
+        && matches!(ordinary(&done.join("next").join(SAVES), true), Ok(false))
+    {
+        let _ = fs::remove_dir_all(&done);
+    }
     Ok(done)
 }
 
@@ -777,6 +725,8 @@ mod tests {
         Ok(())
     }
 
+    const RETIRED: &str = ".tessel-import-retired-";
+
     fn retired(root: &Path) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         for entry in fs::read_dir(root)? {
@@ -787,8 +737,6 @@ mod tests {
         }
         Ok(found)
     }
-
-    const LATER: u64 = (KEEP_DAYS + 1) * 24 * 60 * 60;
 
     #[test]
     fn a_save_written_to_the_published_tree_survives_a_rollback() -> Result<()> {
@@ -812,9 +760,6 @@ mod tests {
         assert_eq!(fs::read(copy.join("slot"))?, b"progress in the new tree");
         let message = format!("{:#}", failure.unwrap_err());
         assert!(message.contains(&copy.display().to_string()), "{message}");
-        // It differs from what the import staged, so it is never cleaned up.
-        reclaim_retired(&f.0, unix_now() + LATER);
-        assert!(copy.join("slot").is_file());
         Ok(())
     }
 
@@ -822,39 +767,66 @@ mod tests {
     fn a_handle_open_across_the_commit_does_not_lose_its_write() -> Result<()> {
         let f = Fixture::new()?;
         seed(&f.0, true)?;
-        let _guard = lock_and_recover(&f.0)?;
+        let guard = lock_and_recover(&f.0)?;
         prepare(&f.0)?.commit()?;
         assert_result(&f.0, true, true)?;
         let kept = retired(&f.0)?;
         assert_eq!(kept.len(), 1);
-        // Models the late write of a game that opened the save before the import.
+        // Models the late write of a game that opened the save before the import: the file
+        // stays open while the profiles are opened again, which cleans up leftovers.
         let old_slot = kept[0].join("saves/slot");
         assert_eq!(fs::read(&old_slot)?, b"viejo");
-        File::options()
-            .append(true)
-            .open(&old_slot)?
-            .write_all(b" y nuevo avance")?;
-        reclaim_retired(&f.0, unix_now() + LATER);
+        let mut game = File::options().append(true).open(&old_slot)?;
+        drop(guard);
+        let (_guard, notice) = after_child_exits(|| lock_and_recover(&f.0))?;
+        assert_eq!(notice, None);
+        game.write_all(b" y nuevo avance")?;
+        drop(game);
         assert_eq!(fs::read(&old_slot)?, "viejo y nuevo avance".as_bytes());
         Ok(())
     }
 
     #[test]
-    fn untouched_retired_imports_are_deleted_only_after_the_waiting_time() -> Result<()> {
+    fn recovery_on_open_reports_where_a_changed_save_was_kept() -> Result<()> {
+        for changed in [true, false] {
+            let f = Fixture::new()?;
+            seed_with_history(&f.0)?;
+            let guard = lock_and_recover(&f.0)?;
+            let mut stage = prepare(&f.0)?;
+            // The process dies once the new saves are visible, before the index is.
+            let active = stage.install_journal()?;
+            let live = stage.live.join(SAVES);
+            fs::rename(&live, active.join(SAVES))?;
+            fs::rename(active.join("next").join(SAVES), &live)?;
+            if changed {
+                fs::write(live.join("slot"), b"progress in the new tree")?;
+            }
+            drop((stage, guard));
+            let (store, kept) =
+                after_child_exits(|| ProfileStore::load_with_recovered_saves(&f.0))?;
+            assert!(!store.profiles.is_empty());
+            assert_eq!(fs::read(live.join("slot"))?, b"viejo");
+            assert_eq!(kept.is_some(), changed);
+            if let Some(kept) = kept {
+                assert_eq!(fs::read(kept.join("slot"))?, b"progress in the new tree");
+            }
+            // It is reported once and never deleted by a later open.
+            let (_, again) =
+                after_child_exits(|| ProfileStore::load_with_recovered_saves(&f.0))?;
+            assert_eq!(again, None);
+            assert_eq!(retired(&f.0)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_import_without_previous_saves_leaves_nothing_behind() -> Result<()> {
         let f = Fixture::new()?;
-        seed(&f.0, true)?;
+        seed(&f.0, false)?;
         let _guard = lock_and_recover(&f.0)?;
         prepare(&f.0)?.commit()?;
-        let foreign = f.0.join(format!("{RETIRED}unknown"));
-        fs::create_dir(&foreign)?;
-        reclaim_retired(&f.0, unix_now());
-        assert_eq!(retired(&f.0)?.len(), 2);
-        // A clock set back must not count as time elapsed.
-        reclaim_retired(&f.0, 0);
-        assert_eq!(retired(&f.0)?.len(), 2);
-        reclaim_retired(&f.0, unix_now() + LATER);
-        assert_eq!(retired(&f.0)?, vec![foreign]);
-        assert_result(&f.0, true, true)
+        assert_eq!(retired(&f.0)?, Vec::<PathBuf>::new());
+        Ok(())
     }
 
     #[test]
@@ -1287,7 +1259,7 @@ mod tests {
         assert!(f.0.join(ACTIVE).is_dir());
         assert!(!f.0.join("local").join(SAVES).exists());
 
-        let guard = after_child_exits(|| lock_and_recover(&f.0))?;
+        let (guard, _) = after_child_exits(|| lock_and_recover(&f.0))?;
         // A same-length resize must have a writable handle even if local flock
         // would accept O_RDONLY. It does not change the synthetic marker bytes.
         guard

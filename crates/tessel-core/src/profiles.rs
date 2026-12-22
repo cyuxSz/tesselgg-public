@@ -42,11 +42,17 @@ pub struct ProfileStore { #[serde(default)] pub profiles: Vec<PlayerProfile> }
 impl ProfileStore {
     /// The desktop must finish a prior interrupted import before exposing the store.
     pub fn load_after_import_recovery(dir: &Path) -> Result<Self> {
+        Ok(Self::load_with_recovered_saves(dir)?.0)
+    }
+    /// Also returns where recovery kept a save that the game wrote during the interrupted
+    /// import: the desktop must tell the user, because the profile goes back to the older one.
+    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Option<PathBuf>)> {
         // Reading an installation with no import state must not create a lock or a directory.
-        let _guard = if import_tx::has_state(dir)? {
-            Some(import_tx::lock_and_recover(&dir.canonicalize()?)?)
-        } else { None };
-        Self::load(dir)
+        let (_guard, kept) = if import_tx::has_state(dir)? {
+            let (guard, kept) = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+            (Some(guard), kept)
+        } else { (None, None) };
+        Ok((Self::load(dir)?, kept))
     }
 
     /// Lectura estricta: un índice ilegible es un error y no se modifica nada.
@@ -64,8 +70,15 @@ impl ProfileStore {
     pub fn open(dir: &Path) -> Result<Loaded<Self>> {
         fs::create_dir_all(dir).context("No se pudo preparar el directorio de perfiles")?;
         let root = dir.canonicalize()?;
-        let _guard = import_tx::lock_and_recover(&root)?;
+        let (_guard, kept) = import_tx::lock_and_recover(&root)?;
         let mut loaded: Loaded<Self> = load_toml(&root.join(INDEX_FILE))?;
+        if let Some(kept) = kept {
+            let aviso = recovered_saves_notice(&kept);
+            loaded.warning = Some(match loaded.warning {
+                Some(otro) => format!("{otro} {aviso}"),
+                None => aviso,
+            });
+        }
         if loaded.value.profiles.is_empty() {
             loaded.value = Self::rebuild_from_directories(&root)?;
             loaded.value.save(&root)?;
@@ -110,6 +123,11 @@ impl ProfileStore {
     }
     pub fn save(&self, dir: &Path) -> Result<()> { save_toml(&dir.join(INDEX_FILE), self) }
     pub fn upsert(&mut self, p: PlayerProfile) { if let Some(e) = self.profiles.iter_mut().find(|x| x.id == p.id) { *e = p; } else { self.profiles.push(p); } }
+}
+
+/// Aviso cuando el juego guardó durante una importación que no terminó.
+pub fn recovered_saves_notice(kept: &Path) -> String {
+    format!("Una importación no terminó y se restauró el perfil anterior. El juego guardó mientras tanto y esa partida quedó en {}.", kept.display())
 }
 
 pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
