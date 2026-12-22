@@ -51,9 +51,6 @@ fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
 #[cfg(unix)]
 fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
-        return Ok(true);
-    }
     // Un archivo recién creado pertenece a la cuenta actual.
     let uid = tempfile::tempfile()?.metadata()?.uid();
     Ok(only_written_by(path, uid, whole)?)
@@ -61,29 +58,36 @@ fn is_ours(path: &Path, whole: bool) -> Result<bool> {
 
 #[cfg(not(unix))]
 fn is_ours(path: &Path, whole: bool) -> Result<bool> {
-    use tessel_win32_ffi::file_access::{only_we_can_replace_children, only_we_can_write};
-    fn tree(path: &Path) -> std::io::Result<bool> {
-        if !only_we_can_write(path) {
-            return Ok(false);
-        }
-        // No sigue enlaces: los rechaza la copia.
-        if fs::symlink_metadata(path)?.is_dir() {
-            for entry in fs::read_dir(path)? {
-                if !tree(&entry?.path())? {
-                    return Ok(false);
-                }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_symlink() || !tessel_win32_ffi::file_access::only_we_can_write(path) {
+        return Ok(false);
+    }
+    if whole && meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if !is_ours(&entry?.path(), true)? {
+                return Ok(false);
             }
         }
-        Ok(true)
+    } else if whole {
+        // Un archivo que no se puede leer detendría la copia.
+        File::open(path)?;
     }
-    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
-        return Ok(true);
-    }
-    if !whole {
-        return Ok(only_we_can_write(path));
-    }
-    // Quien pueda borrar en la carpeta superior podría cambiar el origen por otro durante la copia.
-    Ok(path.parent().is_some_and(only_we_can_replace_children) && tree(path)?)
+    Ok(true)
+}
+
+/// Mientras siga abierta, Windows no deja borrar, renombrar ni sustituir la carpeta ni las que la
+/// contienen: lo que se comprueba es lo que se copia.
+#[cfg(windows)]
+fn hold(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_WRITE: u32 = 0x3;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    File::options()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(dir)
 }
 
 // No sigue enlaces, y sus permisos no significan nada: los rechaza la copia. La escritura del grupo
@@ -128,8 +132,22 @@ fn migrate_with(
     if new.join(MARKER).is_file() {
         return Ok(LegacyMigration::AlreadyDone);
     }
+    match fs::symlink_metadata(old) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LegacyMigration::NotNeeded),
+        Ok(meta) if meta.is_symlink() => return Ok(LegacyMigration::Untrusted),
+        _ => {}
+    }
+    // La ruta real no pasa por enlaces que otra cuenta pudiera redirigir durante la copia.
+    #[cfg(windows)]
+    let (real, _held) = match fs::canonicalize(old).and_then(|real| Ok((hold(&real)?, real))) {
+        Ok((held, real)) => (real, held),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(LegacyMigration::Untrusted),
+        Err(e) => return Err(e).with_context(|| format!("No se puede abrir {}", old.display())),
+    };
+    #[cfg(windows)]
+    let old = real.as_path();
     // Antes de leerla: una carpeta ajena no debe impedir que se abra la aplicación.
-    if !is_ours(old, false)? {
+    if !unless_denied(is_ours(old, false), false)? {
         return Ok(LegacyMigration::Untrusted);
     }
     if !unless_denied(has_entries(old, SKIP), true)? {
@@ -237,13 +255,28 @@ mod tests {
             ("", "(M)"),
             ("host--p1-/saves/nivel/slot.dat", "(W)"),
             ("host--p1-/saves", "(WDAC)"),
-            ("..", "(DC)"),
         ] {
             let f = fixture()?;
             icacls(&f.old.join(shared), &["/grant", &format!("*S-1-1-0:{rights}")])?;
             assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted, "{shared}");
             assert!(!f.new.exists());
         }
+        // Un archivo que no se puede leer no impide abrir la aplicación.
+        let f = fixture()?;
+        let slot = f.old.join("host--p1-/saves/nivel/slot.dat");
+        icacls(&slot, &["/deny", "*S-1-1-0:(RD)"])?;
+        assert_eq!(migrate_legacy_profiles(&f.old, &f.new)?, LegacyMigration::Untrusted);
+
+        // La carpeta comprobada no se puede cambiar por otra, ni moviendo la que la contiene.
+        let f = fixture()?;
+        let result = migrate_with(&f.old, &f.new, |from, to| {
+            assert!(fs::rename(&f.old, f.old.with_extension("otra")).is_err());
+            let parent = f.old.parent().expect("tiene carpeta superior");
+            assert!(fs::rename(parent, parent.with_extension("otra")).is_err());
+            fs::rename(from, to)
+        })?;
+        assert_eq!(result, LegacyMigration::Copied);
+
         // Que otras cuentas puedan leer no impide la copia.
         let f = fixture()?;
         icacls(&f.old, &["/grant", "*S-1-1-0:(OI)(CI)(RX)"])?;

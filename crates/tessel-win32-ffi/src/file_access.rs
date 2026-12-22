@@ -17,23 +17,11 @@ pub fn only_we_can_write(path: &Path) -> bool {
         | FILE_WRITE_EA.0
         | WRITE_DAC.0
         | WRITE_OWNER.0;
-    imp::check(path, rights, true).unwrap_or(false)
-}
-
-/// Indica si ninguna otra cuenta puede borrar o renombrar lo que contiene la carpeta `dir`.
-#[cfg(windows)]
-pub fn only_we_can_replace_children(dir: &Path) -> bool {
-    use windows::Win32::Storage::FileSystem::{FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER};
-    imp::check(dir, FILE_DELETE_CHILD.0 | WRITE_DAC.0 | WRITE_OWNER.0, false).unwrap_or(false)
+    imp::check(path, rights).unwrap_or(false)
 }
 
 #[cfg(not(windows))]
 pub fn only_we_can_write(_path: &Path) -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub fn only_we_can_replace_children(_dir: &Path) -> bool {
     false
 }
 
@@ -76,7 +64,7 @@ mod imp {
         result
     }
 
-    pub(super) fn check(path: &Path, rights: u32, check_owner: bool) -> Option<bool> {
+    pub(super) fn check(path: &Path, rights: u32) -> Option<bool> {
         let user = token_user()?;
         // SAFETY: `token_user` devuelve un TOKEN_USER completo y alineado que vive en `user`.
         let user_sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -104,7 +92,7 @@ mod imp {
         let (mut owner, mut defaulted) = (PSID::default(), BOOL::default());
         // SAFETY: `descriptor` es válido y los punteros obtenidos apuntan dentro de `buffer`.
         unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) }.ok()?;
-        if check_owner && (owner.is_invalid() || !ours(owner)) {
+        if owner.is_invalid() || !ours(owner) {
             return Some(false);
         }
 

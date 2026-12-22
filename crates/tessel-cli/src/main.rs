@@ -59,9 +59,8 @@ fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileSt
                 old.display()
             )),
             LegacyMigration::Untrusted => notices.push(format!(
-                "Aviso: no se copiaron los perfiles de {} porque no se pueden leer u otra cuenta del equipo pudo crearlos o modificarlos. Si son tuyos, cierra TesselGG y copia su contenido a {}.",
-                old.display(),
-                dir.display()
+                "Aviso: no se copiaron los perfiles de {} porque no se pueden leer u otra cuenta del equipo pudo crearlos o modificarlos. Siguen en su sitio, sin cambios.",
+                old.display()
             )),
         }
     }
