@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -13,7 +14,7 @@ use serde::de::IgnoredAny;
 
 use crate::cover_fetch::is_store_cover_url;
 use crate::scanners::GameSource;
-use crate::store_paths::read_limited;
+use crate::store_paths::{open_plain, read_limited_inside};
 
 /// De más a menos preferida: primero las verticales.
 const STEAM_NAMES: [&str; 5] =
@@ -48,11 +49,11 @@ fn steam_rank(file_name: &str) -> Option<(usize, u8)> {
     })
 }
 
-fn is_plain_file(path: &Path) -> bool {
+pub(crate) fn is_plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-fn is_plain_dir(path: &Path) -> bool {
+pub(crate) fn is_plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
@@ -82,7 +83,18 @@ fn list_folder(dir: &Path) -> (Vec<String>, Vec<String>) {
 
 /// Portadas de un juego en `appcache/librarycache`, de más a menos preferida. Steam las ha
 /// guardado como `<id>_nombre.jpg`, `<id>/nombre.jpg` y `<id>/<hash>/nombre.jpg`.
+///
+/// Las verticales en otro idioma solo se buscan si no hay una neutra que se pueda abrir.
 pub(crate) fn steam_covers(librarycache: &Path, app_id: u32) -> Vec<PathBuf> {
+    find_steam_covers(librarycache, app_id, false)
+}
+
+/// Lo mismo con todas las que haya, para cuando la elegida resultó dañada.
+pub(crate) fn every_steam_cover(librarycache: &Path, app_id: u32) -> Vec<PathBuf> {
+    find_steam_covers(librarycache, app_id, true)
+}
+
+fn find_steam_covers(librarycache: &Path, app_id: u32, every: bool) -> Vec<PathBuf> {
     // Ni `librarycache` ni `appcache` pueden ser enlaces que lleven a otra carpeta.
     if !is_plain_dir(librarycache) || !librarycache.parent().is_some_and(is_plain_dir) {
         return Vec::new();
@@ -113,8 +125,10 @@ pub(crate) fn steam_covers(librarycache: &Path, app_id: u32) -> Vec<PathBuf> {
             }
         }
     }
-    // Una vertical en otro idioma solo hace falta si no hay ninguna neutra.
-    if !found.iter().any(|((kind, variant), ..)| *kind < TALL_NAMES && *variant < 2) {
+    let neutral = |((kind, variant), _, path): &((usize, u8), u8, PathBuf)| {
+        *kind < TALL_NAMES && *variant < 2 && has_image_header(path)
+    };
+    if every || !found.iter().any(neutral) {
         for (kind, name) in STEAM_NAMES.iter().take(TALL_NAMES).enumerate() {
             for language in STEAM_LANGUAGES {
                 for ext in IMAGE_EXTENSIONS {
@@ -130,14 +144,17 @@ pub(crate) fn steam_covers(librarycache: &Path, app_id: u32) -> Vec<PathBuf> {
     found.into_iter().map(|(_, _, path)| path).collect()
 }
 
+/// Si el archivo empieza como una imagen. No la decodifica: sus píxeles pueden estar dañados.
+fn has_image_header(path: &Path) -> bool {
+    open_plain(path)
+        .and_then(|file| image::ImageReader::new(BufReader::new(file)).with_guessed_format())
+        .is_ok_and(|reader| reader.into_dimensions().is_ok())
+}
+
 /// La mejor portada que se puede abrir. Si todas están dañadas devuelve la preferida, y quien la
 /// use lo descubrirá al leerla.
 pub(crate) fn best_cover(covers: Vec<PathBuf>) -> Option<PathBuf> {
-    let readable = covers.iter().position(|path| {
-        image::ImageReader::open(path)
-            .and_then(|reader| reader.with_guessed_format())
-            .is_ok_and(|reader| reader.into_dimensions().is_ok())
-    });
+    let readable = covers.iter().position(|path| has_image_header(path));
     covers.into_iter().nth(readable.unwrap_or(0))
 }
 
@@ -191,7 +208,8 @@ pub(crate) struct EpicCatalog(HashMap<String, Vec<(Option<String>, String)>>);
 impl EpicCatalog {
     /// Lee `Data/Catalog/catcache.bin`. Sin él, o si está dañado, el catálogo queda vacío.
     pub(crate) fn load(data_dir: &Path) -> Self {
-        read_limited(&data_dir.join("Catalog").join("catcache.bin"), MAX_CATALOG_BYTES)
+        let file = Path::new("Catalog").join("catcache.bin");
+        read_limited_inside(data_dir, &file, MAX_CATALOG_BYTES)
             .and_then(Self::parse)
             .unwrap_or_default()
     }
@@ -224,16 +242,18 @@ impl EpicCatalog {
         Some(catalog)
     }
 
-    /// Si se conoce el espacio debe coincidir: dos productos podrían compartir identificador.
+    /// Si se conoce el espacio debe coincidir: dos productos podrían compartir identificador. Uno
+    /// guardado sin espacio solo sirve si no hay ninguno del que se pide.
     pub(crate) fn cover_url(&self, namespace: Option<&str>, item_id: &str) -> Option<String> {
-        self.0
-            .get(item_id)?
-            .iter()
-            .find(|(found, _)| match (namespace, found.as_deref()) {
-                (Some(wanted), Some(found)) => wanted == found,
-                _ => true,
-            })
-            .map(|(_, url)| url.clone())
+        let found = self.0.get(item_id)?;
+        let in_namespace = |wanted: Option<&str>| {
+            found.iter().find(|(namespace, _)| namespace.as_deref() == wanted)
+        };
+        let best = match namespace {
+            Some(_) => in_namespace(namespace).or_else(|| in_namespace(None)),
+            None => found.first(),
+        };
+        best.map(|(_, url)| url.clone())
     }
 }
 
@@ -309,6 +329,22 @@ mod tests {
         assert_eq!(steam_covers(dir.path(), 7), [spanish, header]);
         let neutral = put(dir.path().join("7_library_600x900.jpg"));
         assert_eq!(steam_covers(dir.path(), 7)[0], neutral);
+    }
+
+    #[test]
+    fn a_damaged_neutral_cover_does_not_hide_the_translated_one() {
+        for bad in [&b""[..], b"no es una imagen"] {
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path().join("7_header.jpg"));
+            let spanish = put(dir.path().join("7_library_600x900_spanish.jpg"));
+            fs::write(dir.path().join("7_library_600x900.jpg"), bad).unwrap();
+            assert_eq!(best_cover(steam_covers(dir.path(), 7)), Some(spanish.clone()));
+            // Con otra neutra sana, esa sigue primero y no se buscan los idiomas.
+            let capsule = put(dir.path().join("7/library_capsule.jpg"));
+            assert_eq!(best_cover(steam_covers(dir.path(), 7)), Some(capsule));
+            assert!(!steam_covers(dir.path(), 7).contains(&spanish));
+            assert!(every_steam_cover(dir.path(), 7).contains(&spanish));
+        }
     }
 
     /// En Windows usa una unión, que no pide permisos.
@@ -400,6 +436,40 @@ mod tests {
         assert_eq!(url("d"), None);
         assert_eq!(catalog.cover_url(Some("otro"), "a"), None);
         assert!(catalog.cover_url(None, "a").is_some());
+    }
+
+    #[test]
+    fn the_exact_epic_namespace_wins_over_an_entry_without_one() {
+        let entry = |namespace: &str, file: &str| {
+            format!(r#"{{"id":"a",{namespace}"keyImages":[
+                {{"type":"DieselGameBoxTall","url":"https://cdn1.epicgames.com/{file}.jpg"}}]}}"#)
+        };
+        let catalog = |entries: &[String]| {
+            let json = format!("[{}]", entries.join(","));
+            EpicCatalog::parse(general_purpose::STANDARD.encode(json).into_bytes()).unwrap()
+        };
+        let (loose, null) = (entry("", "suelta"), entry(r#""namespace":null,"#, "nula"));
+        let (own, other) = (entry(r#""namespace":"n","#, "propia"), entry(r#""namespace":"m","#, "ajena"));
+        let url = |entries: &[String], namespace| catalog(entries).cover_url(namespace, "a");
+        let expected = |file: &str| Some(format!("https://cdn1.epicgames.com/{file}.jpg"));
+        assert_eq!(url(&[loose.clone(), null.clone(), other.clone(), own], Some("n")), expected("propia"));
+        assert_eq!(url(&[other.clone(), null], Some("n")), expected("nula"));
+        assert_eq!(url(&[other.clone()], Some("n")), None);
+        assert_eq!(url(&[other, loose], None), expected("ajena"));
+    }
+
+    #[test]
+    fn a_linked_epic_catalog_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, outside) = (dir.path().join("Data"), dir.path().join("Fuera"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let json = r#"[{"id":"a","keyImages":[
+            {"type":"DieselGameBoxTall","url":"https://cdn1.epicgames.com/a.jpg"}]}]"#;
+        fs::write(outside.join("catcache.bin"), general_purpose::STANDARD.encode(json)).unwrap();
+        link_dir(&outside, &data.join("Catalog"));
+        assert!(data.join("Catalog/catcache.bin").is_file());
+        assert!(EpicCatalog::load(&data).0.is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 use super::*;
 use crate::views::{
@@ -161,7 +161,7 @@ const ROW_MARGIN: usize = 2;
 
 /// Qué filas de `step` de alto se ven si la primera empieza en `top` y la ventana mide `view`.
 /// Nunca queda vacío mientras haya filas.
-fn visible_rows(rows: usize, step: f32, top: f32, view: f32, margin: usize) -> Range<usize> {
+pub(in crate::views) fn visible_rows(rows: usize, step: f32, top: f32, view: f32, margin: usize) -> Range<usize> {
     if rows == 0 {
         return 0..0;
     }
@@ -185,36 +185,38 @@ pub(super) fn wheel_opens_all(dx: f32, dy: f32) -> bool {
     dy < -1. && dy.abs() > dx.abs()
 }
 
-impl LibraryView {
-    /// Las filas que hay que dibujar de una lista larga. `per_row` es cuántas portadas lleva cada
-    /// una: en memoria tienen que caber todas, o se decodificarían sin parar.
-    pub(super) fn rows_to_draw(
-        &self,
-        rows: usize,
-        step: f32,
-        per_row: usize,
-        view: f32,
-    ) -> Range<usize> {
-        let top = self.list_top.get() + f32::from(self.scroll.offset().y);
-        let range = visible_rows(rows, step, top, view, ROW_MARGIN);
-        artwork::reserve_covers(range.len() * per_row);
+/// Una lista larga que solo dibuja lo que se ve.
+#[derive(Clone)]
+pub(in crate::views) struct LongList {
+    pub list: artwork::CoverList,
+    /// Dónde empieza, sin contar el desplazamiento.
+    pub top: Rc<Cell<f32>>,
+    pub scroll: ScrollHandle,
+    pub rows: usize,
+    /// Alto de una fila con su separación.
+    pub step: f32,
+    /// Alto de la ventana.
+    pub view: f32,
+}
+
+impl LongList {
+    /// Las filas que hay que dibujar. `per_row` es cuántas portadas lleva cada una: en memoria
+    /// tienen que caber todas, o se decodificarían sin parar.
+    pub(in crate::views) fn rows_to_draw(&self, per_row: usize) -> Range<usize> {
+        let top = self.top.get() + f32::from(self.scroll.offset().y);
+        let range = visible_rows(self.rows, self.step, top, self.view, ROW_MARGIN);
+        artwork::reserve_covers(self.list, range.len() * per_row);
         range
     }
 
     /// Mide dónde quedó la lista. Si con eso falta alguna fila visible, pide otro dibujado.
-    pub(super) fn watch_rows(
-        &self,
-        rows: usize,
-        step: f32,
-        drawn: Range<usize>,
-        view: f32,
-    ) -> impl IntoElement + use<> {
-        let (list_top, scroll) = (self.list_top.clone(), self.scroll.clone());
+    pub(in crate::views) fn watch(&self, drawn: Range<usize>) -> impl IntoElement + use<> {
+        let list = self.clone();
         canvas(
             move |bounds, window, _| {
                 let top = f32::from(bounds.origin.y);
-                list_top.set(top - f32::from(scroll.offset().y));
-                let seen = visible_rows(rows, step, top, view, 0);
+                list.top.set(top - f32::from(list.scroll.offset().y));
+                let seen = visible_rows(list.rows, list.step, top, list.view, 0);
                 if seen.start < drawn.start || seen.end > drawn.end {
                     window.request_animation_frame();
                 }
@@ -223,6 +225,19 @@ impl LibraryView {
         )
         .absolute()
         .inset_0()
+    }
+}
+
+impl LibraryView {
+    pub(super) fn long_list(&self, rows: usize, step: f32, view: f32) -> LongList {
+        LongList {
+            list: artwork::CoverList::Library,
+            top: self.list_top.clone(),
+            scroll: self.scroll.clone(),
+            rows,
+            step,
+            view,
+        }
     }
 
     pub(super) fn interaction(

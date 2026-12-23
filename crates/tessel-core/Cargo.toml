@@ -23,3 +23,6 @@ url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

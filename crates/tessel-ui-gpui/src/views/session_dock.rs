@@ -7,7 +7,7 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::time::Instant;
+use std::{path::PathBuf, time::Instant};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -71,6 +71,13 @@ fn launch_command(game: &GameCardModel) -> BackendCommand {
             .map(|edition| edition.id.clone())
             .unwrap_or_else(|| game.canonical_id.clone()),
     }
+}
+
+/// Carpeta del juego de Battle.net del que no se sabe qué programa abrir: hay que preguntarlo.
+fn needs_program(game: &GameCardModel) -> Option<PathBuf> {
+    let edition = game.editions.first()?;
+    (edition.source == GameSource::BattleNet && edition.exe_path.is_none())
+        .then(|| edition.install_dir.clone())
 }
 
 fn install_command(game: &GameCardModel) -> BackendCommand {
@@ -360,6 +367,10 @@ impl SessionDockView {
             self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
             return;
         }
+        if let Some(install_dir) = needs_program(game) {
+            self.pick_program(game.clone(), install_dir, cx);
+            return;
+        }
         let result = self.command_tx.try_send(launch_command(game));
 
         if result.is_ok() {
@@ -398,6 +409,48 @@ impl SessionDockView {
             ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
+    }
+
+    /// Pregunta qué programa abre el juego y lo lanza. Solo vale uno de su carpeta.
+    fn pick_program(&mut self, mut game: GameCardModel, install_dir: PathBuf, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir programa".into()),
+        });
+        let id = game.canonical_id.clone();
+        let message = format!("Elige el programa de «{}» en {}", game.title, install_dir.display());
+        self.set_launch(&id, LaunchState::Pending, message, false, cx);
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                let problem = match result {
+                    Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                        Some(exe) if crate::bridge::is_inside(&install_dir, &exe) => {
+                            if let Some(edition) = game.editions.first_mut() {
+                                edition.exe_path = Some(exe);
+                            }
+                            // Se recuerda hasta el próximo escaneo.
+                            this.stores.catalog.update(cx, |catalog, _| {
+                                let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
+                                if let Some(known) = known {
+                                    known.editions.clone_from(&game.editions);
+                                }
+                            });
+                            this.launch_game(&game, cx);
+                            return;
+                        }
+                        Some(_) => format!("Ese programa no está dentro de {}", install_dir.display()),
+                        None => "No se eligió ningún programa".to_owned(),
+                    },
+                    Ok(Err(error)) => format!("No se pudo abrir el selector de archivos: {error}"),
+                    _ => "No se eligió ningún programa".to_owned(),
+                };
+                this.set_launch(&id, LaunchState::Failed, problem, true, cx);
+            });
+        })
+        .detach();
     }
 
     /// Elige una imagen y la usa como carátula del juego.
@@ -668,6 +721,35 @@ mod tests {
         // Sin ediciones solo queda la del juego.
         game.editions.clear();
         assert_eq!(sources(&game), [GameSource::Steam; 2]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_battlenet_games_without_a_program_ask_for_it() {
+        use tessel_core::scanners::DiscoveredGame;
+        let game = |source, exe: Option<&str>| GameCardModel {
+            canonical_id: "juego".to_owned(),
+            title: "Juego".to_owned(),
+            source,
+            editions: vec![DiscoveredGame {
+                id: "x".to_owned(),
+                title: "Juego".to_owned(),
+                source,
+                install_dir: PathBuf::from("carpeta"),
+                exe_path: exe.map(PathBuf::from),
+                steam_app_id: None,
+                cover_path: None,
+                cover_url: None,
+            }],
+            preferred_cover: None,
+            thumbnail_path: None,
+            installed: true,
+            multiplayer: None,
+            hours_played: None,
+        };
+        assert_eq!(needs_program(&game(GameSource::BattleNet, None)), Some(PathBuf::from("carpeta")));
+        assert_eq!(needs_program(&game(GameSource::BattleNet, Some("carpeta/a.exe"))), None);
+        // Las demás tiendas abren el juego ellas mismas.
+        assert_eq!(needs_program(&game(GameSource::EpicGames, None)), None);
     }
 
     #[::core::prelude::v1::test]

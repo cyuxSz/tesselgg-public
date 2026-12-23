@@ -5,8 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cover_fetch::is_store_cover_url;
-use crate::store_covers::{EpicCatalog, best_cover, steam_covers};
-use crate::store_paths::{self, UninstallEntry, exe_from_icon, local_path, read_limited};
+use crate::store_covers::{
+    EpicCatalog, best_cover, every_steam_cover, is_plain_dir, is_plain_file, steam_covers,
+};
+use crate::store_paths::{
+    self, UninstallEntry, exe_from_icon, local_path, program_inside, read_limited_inside, resolve_local,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GameSource { Steam, GogGalaxy, EpicGames, BattleNet, LocalCustom }
@@ -121,8 +125,35 @@ fn find_steam_cover(librarycache_dir: &Path, app_id: u32) -> Option<PathBuf> {
 }
 
 fn find_local_cover_in_dir(dir: &Path) -> Option<PathBuf> {
+    local_covers_in_dir(dir).next()
+}
+
+fn local_covers_in_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {
     const NAMES: &[&str] = &["cover.png", "cover.jpg", "folder.jpg", "poster.png", "poster.jpg", "boxart.jpg"];
-    NAMES.iter().map(|n| dir.join(n)).find(|p| p.is_file())
+    NAMES.iter().map(|n| dir.join(n)).filter(|p| is_plain_file(p))
+}
+
+/// Las demás portadas que hay en el equipo para un juego, de más a menos preferida. Se piden solo
+/// cuando la elegida al escanear resultó dañada.
+pub fn other_local_covers(game: &DiscoveredGame) -> Vec<PathBuf> {
+    let mut covers = Vec::new();
+    if let (Some(app_id), Some(chosen)) = (game.steam_app_id, &game.cover_path) {
+        let cache = chosen.ancestors().find(|dir| dir.ends_with("appcache/librarycache"));
+        // Se resuelve la carpeta de Steam y no la caché, para que se siga viendo si `appcache` o
+        // `librarycache` son enlaces.
+        let steam = cache.and_then(|cache| resolve_local(cache.parent()?.parent()?));
+        if let Some(steam) = steam {
+            covers.extend(every_steam_cover(&steam.join("appcache").join("librarycache"), app_id));
+        }
+    }
+    // Sin carpeta conocida se miraría la del propio programa, y un enlace puede llevar a la red.
+    if let Some(dir) = resolve_local(&game.install_dir) {
+        covers.extend(local_covers_in_dir(&dir));
+    }
+    // La elegida pudo anotarse con una ruta que pasa por un enlace.
+    let chosen = [game.cover_path.clone(), game.cover_path.as_deref().and_then(resolve_local)];
+    covers.retain(|cover| !chosen.iter().flatten().any(|chosen| chosen == cover));
+    covers
 }
 
 pub fn scan_steam_games() -> Vec<DiscoveredGame> {
@@ -280,11 +311,16 @@ pub fn scan_epic_games() -> Vec<DiscoveredGame> {
 
 fn scan_epic_data(data_dir: &Path) -> Vec<DiscoveredGame> {
     let mut items = Vec::new();
-    let Ok(entries) = fs::read_dir(data_dir.join("Manifests")) else { return Vec::new(); };
+    let manifests = data_dir.join("Manifests");
+    // Un enlace llevaría a los manifiestos de otra parte.
+    if !is_plain_dir(&manifests) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&manifests) else { return Vec::new(); };
     for e in entries.flatten() {
-        let path = e.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("item")
-            && let Some(raw) = read_limited(&path, MAX_EPIC_MANIFEST_BYTES)
+        let file = Path::new("Manifests").join(e.file_name());
+        if file.extension().and_then(|s| s.to_str()) == Some("item")
+            && let Some(raw) = read_limited_inside(data_dir, &file, MAX_EPIC_MANIFEST_BYTES)
             && let Ok(item) = serde_json::from_slice::<EpicItem>(&raw)
         {
             items.push(item);
@@ -306,14 +342,19 @@ fn scan_epic_data(data_dir: &Path) -> Vec<DiscoveredGame> {
             .cover_url
             .filter(|url| is_store_cover_url(GameSource::EpicGames, url))
             .or_else(|| catalog.cover_url(m.namespace.as_deref(), m.item.as_deref()?));
-        // Una carpeta de red no se mira: el juego sale igual y lo abre Epic.
-        let remote = store_paths::is_network_path(&d);
+        // Una carpeta de red, o un enlace que lleva a ella, no se mira: el juego sale igual y lo abre
+        // Epic. El programa que nombra el manifiesto tiene que estar dentro de la carpeta del juego.
+        let real = resolve_local(&d);
+        let exe_path = real.as_deref().and_then(|dir| match m.exe {
+            Some(exe) => program_inside(dir, &dir.join(exe)),
+            None => guess_local_exe(dir),
+        });
         out.push(DiscoveredGame {
             id,
             title,
             source: GameSource::EpicGames,
-            exe_path: if remote { None } else { m.exe.map(|r| d.join(r)).or_else(|| guess_exe(&d)) },
-            cover_path: if remote { None } else { find_local_cover_in_dir(&d) },
+            exe_path,
+            cover_path: real.as_deref().and_then(find_local_cover_in_dir),
             install_dir: d,
             steam_app_id: None,
             cover_url,
@@ -335,7 +376,9 @@ fn battlenet_uid(command: &str) -> Option<&str> {
     (!uid.is_empty() && uid.bytes().all(safe)).then_some(uid)
 }
 
-/// Solo juegos de Blizzard con su carpeta y su programa en el equipo; ante la duda, no se listan.
+/// Solo juegos de Blizzard con su carpeta en el equipo. El programa tiene que estar dentro de ella:
+/// si el registro señala otro y en la carpeta no hay ninguno, el juego sale sin programa y se le
+/// pide al usuario.
 fn battlenet_games(entries: Vec<UninstallEntry>) -> Vec<DiscoveredGame> {
     let mut out: Vec<DiscoveredGame> = Vec::new();
     for entry in entries {
@@ -348,10 +391,20 @@ fn battlenet_games(entries: Vec<UninstallEntry>) -> Vec<DiscoveredGame> {
             continue;
         }
         let Some(dir) = local_path(&entry.location) else { continue; };
-        if entry.name.trim().is_empty() || !dir.is_dir() {
+        // Se lee por la ruta ya comprobada, no por la original.
+        let Some(real) = resolve_local(&dir).filter(|real| real.is_dir()) else { continue; };
+        if entry.name.trim().is_empty() {
             continue;
         }
-        let Some(exe) = exe_from_icon(&entry.icon).or_else(|| guess_exe(&dir)) else { continue; };
+        let registered = exe_from_icon(&entry.icon);
+        let exe = registered
+            .clone()
+            .into_iter()
+            .chain(guess_local_exe(&real))
+            .find_map(|exe| program_inside(&real, &exe));
+        if exe.is_none() && registered.is_none() {
+            continue;
+        }
         let id = format!("battlenet-{uid}");
         if out.iter().any(|game| game.id == id) {
             continue;
@@ -360,9 +413,9 @@ fn battlenet_games(entries: Vec<UninstallEntry>) -> Vec<DiscoveredGame> {
             id,
             title: entry.name.trim().to_owned(),
             source: GameSource::BattleNet,
-            cover_path: find_local_cover_in_dir(&dir),
+            cover_path: find_local_cover_in_dir(&real),
             install_dir: dir,
-            exe_path: Some(exe),
+            exe_path: exe,
             steam_app_id: None,
             cover_url: None,
         });
@@ -405,6 +458,16 @@ fn is_crash_helper(file_name: &str) -> bool {
 }
 
 fn guess_exe(dir: &Path) -> Option<PathBuf> {
+    largest_exe(dir, Some)
+}
+
+/// Como `guess_exe`, sin mirar los programas que son enlaces hacia la red.
+fn guess_local_exe(dir: &Path) -> Option<PathBuf> {
+    largest_exe(dir, |exe| program_inside(dir, &exe))
+}
+
+/// `locate` da la ruta por la que se puede mirar un programa, o `None` para saltarlo.
+fn largest_exe(dir: &Path, locate: impl Fn(PathBuf) -> Option<PathBuf>) -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
     for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
@@ -415,6 +478,7 @@ fn guess_exe(dir: &Path) -> Option<PathBuf> {
         if ["unins", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b)) || is_crash_helper(&l) {
             continue;
         }
+        let Some(p) = locate(p) else { continue; };
         let Ok(meta) = fs::metadata(&p) else { continue; };
         if !meta.is_file() {
             continue;
@@ -485,6 +549,31 @@ mod tests {
             cover_path: None,
             cover_url: None,
         }
+    }
+
+    /// En Windows usa una unión, que no pide permisos.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    /// Otro nombre de `real` que cuenta como red por cómo está escrito, pero abre esa carpeta: si se
+    /// siguiera un enlace hacia él, aparecería lo que hay dentro.
+    #[cfg(windows)]
+    fn network_name(real: &Path) -> PathBuf {
+        let name = PathBuf::from(format!(r"\\?\GLOBALROOT\GLOBAL??\{}", real.display()));
+        assert!(store_paths::is_network_path(&name) && name.exists());
+        name
     }
 
     #[test]
@@ -642,8 +731,9 @@ mod tests {
     #[test]
     fn battlenet_lists_only_blizzard_games_that_are_really_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let game = dir.path().join("Juego");
-        let empty = dir.path().join("Vacia");
+        let root = resolve_local(dir.path()).unwrap();
+        let game = root.join("Juego");
+        let empty = root.join("Vacia");
         fs::create_dir_all(game.join("_retail_")).unwrap();
         fs::create_dir_all(&empty).unwrap();
         let exe = game.join("_retail_").join("Juego.exe");
@@ -695,6 +785,290 @@ mod tests {
                 assert_eq!(found.len(), 1, "{raw}");
                 assert_eq!(found[0].install_dir, game);
             }
+        }
+    }
+
+    #[test]
+    fn battlenet_never_uses_a_program_outside_the_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (game, empty) = (root.join("Juego"), root.join("Vacia"));
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        let (own, stranger) = (game.join("Juego.exe"), dir.path().join("ajeno.exe"));
+        fs::write(&own, b"exe").unwrap();
+        fs::write(&stranger, b"exe").unwrap();
+        let scan = |icon: &Path, location: &Path| {
+            battlenet_games(vec![UninstallEntry {
+                name: "Juego".into(),
+                publisher: "Blizzard Entertainment".into(),
+                command: "--uid=juego".into(),
+                icon: icon.to_string_lossy().into_owned(),
+                location: location.to_string_lossy().into_owned(),
+            }])
+        };
+        // Con uno propio en la carpeta se usa ese.
+        assert_eq!(scan(&stranger, &game)[0].exe_path.as_ref(), Some(&own));
+        assert_eq!(scan(&game.join("../ajeno.exe"), &game)[0].exe_path.as_ref(), Some(&own));
+        // Si no hay ninguno, el juego sale sin programa.
+        let found = scan(&stranger, &empty);
+        assert_eq!((found.len(), &found[0].exe_path), (1, &None));
+        assert_eq!(found[0].install_dir, empty);
+    }
+
+    #[test]
+    fn other_covers_are_the_ones_not_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let cache = root.join("appcache").join("librarycache");
+        let install = root.join("Juego");
+        for file in [
+            cache.join("7_library_600x900.jpg"),
+            cache.join("7_library_600x900_spanish.jpg"),
+            cache.join("7_header.jpg"),
+            install.join("cover.png"),
+            install.join("poster.jpg"),
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+        let mut game = local_game("steam-7", "Juego");
+        assert!(other_local_covers(&game).is_empty());
+        game.install_dir = install.clone();
+        game.steam_app_id = Some(7);
+        game.cover_path = Some(cache.join("7_library_600x900.jpg"));
+        assert_eq!(
+            other_local_covers(&game),
+            [
+                cache.join("7_library_600x900_spanish.jpg"),
+                cache.join("7_header.jpg"),
+                install.join("cover.png"),
+                install.join("poster.jpg"),
+            ]
+        );
+        game.cover_path = Some(install.join("cover.png"));
+        assert_eq!(other_local_covers(&game), [install.join("poster.jpg")]);
+    }
+
+    /// Un enlace de este equipo puede llevar a una carpeta de red: no se busca ahí.
+    #[cfg(windows)]
+    #[test]
+    fn other_covers_do_not_follow_links_to_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real");
+        let cache = Path::new("appcache").join("librarycache");
+        for file in [real.join("cover.png"), real.join(&cache).join("7_header.jpg")] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+        // Cuenta como red por cómo está escrita, pero abre la carpeta real: si se siguiera el
+        // enlace, las portadas aparecerían.
+        let remote = PathBuf::from(format!(r"\\?\GLOBALROOT\GLOBAL??\{}", real.display()));
+        assert!(store_paths::is_network_path(&remote));
+        let (link, second) = (dir.path().join("enlace"), dir.path().join("segundo"));
+        // Crear estos enlaces puede pedir permisos.
+        if std::os::windows::fs::symlink_dir(&remote, &link).is_err()
+            || std::os::windows::fs::symlink_dir(&link, &second).is_err()
+        {
+            return;
+        }
+        assert!(link.join("cover.png").is_file());
+        for install in [&link, &second] {
+            let mut game = local_game("steam-7", "Juego");
+            game.install_dir = install.clone();
+            assert!(other_local_covers(&game).is_empty(), "{install:?}");
+            game.install_dir = PathBuf::new();
+            game.steam_app_id = Some(7);
+            game.cover_path = Some(install.join(&cache).join("7_library_600x900.jpg"));
+            assert!(other_local_covers(&game).is_empty(), "{install:?}");
+        }
+    }
+
+    #[test]
+    fn other_covers_follow_links_that_stay_in_this_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (real, link) = (root.join("Real"), root.join("enlace"));
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("cover.png"), b"x").unwrap();
+        link_dir(&real, &link);
+        let mut game = local_game("local-juego", "Juego");
+        game.install_dir = link.clone();
+        // Con su ruta verdadera: al leerla no se vuelve a pasar por el enlace.
+        assert_eq!(other_local_covers(&game), [real.join("cover.png")]);
+        // El destino ya no existe.
+        fs::remove_dir_all(&real).unwrap();
+        assert!(other_local_covers(&game).is_empty());
+    }
+
+    /// La caché de Steam puede verse por un enlace, pero ni ella ni `appcache` pueden serlo.
+    #[test]
+    fn other_covers_keep_rejecting_a_linked_steam_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let steam = root.join("Steam");
+        let cache = steam.join("appcache").join("librarycache");
+        fs::create_dir_all(&cache).unwrap();
+        for name in ["7_library_600x900.jpg", "7_header.jpg"] {
+            fs::write(cache.join(name), b"x").unwrap();
+        }
+        let others = |steam: &Path| {
+            let mut game = local_game("steam-7", "Juego");
+            game.steam_app_id = Some(7);
+            game.cover_path = Some(steam.join("appcache").join("librarycache").join("7_library_600x900.jpg"));
+            assert!(game.cover_path.as_ref().unwrap().is_file());
+            other_local_covers(&game)
+        };
+        assert_eq!(others(&steam), [cache.join("7_header.jpg")]);
+        // La elegida no se repite aunque se anotara por el enlace.
+        let linked = root.join("enlace");
+        link_dir(&steam, &linked);
+        assert_eq!(others(&linked), [cache.join("7_header.jpg")]);
+
+        let (inner, outer) = (root.join("Steam 2"), root.join("Steam 3"));
+        fs::create_dir_all(inner.join("appcache")).unwrap();
+        fs::create_dir_all(&outer).unwrap();
+        link_dir(&cache, &inner.join("appcache").join("librarycache"));
+        link_dir(&steam.join("appcache"), &outer.join("appcache"));
+        for steam in [inner, outer] {
+            assert!(others(&steam).is_empty(), "{steam:?}");
+        }
+    }
+
+    /// Escribe el manifiesto de un juego de Epic y lo escanea.
+    fn scan_one_epic_game(data: &Path, location: &Path, exe: Option<&str>) -> DiscoveredGame {
+        let raw = serde_json::json!({
+            "DisplayName": "Juego", "InstallLocation": location, "AppName": "Quail",
+            "LaunchExecutable": exe,
+        });
+        fs::create_dir_all(data.join("Manifests")).unwrap();
+        fs::write(data.join("Manifests").join("a.item"), raw.to_string()).unwrap();
+        let mut found = scan_epic_data(data);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].id.as_str(), found[0].install_dir.as_path()), ("epic-Quail", location));
+        found.remove(0)
+    }
+
+    #[test]
+    fn epic_games_are_read_through_their_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (real, link, data) = (root.join("Juego"), root.join("enlace"), root.join("Data"));
+        fs::create_dir_all(real.join("bin")).unwrap();
+        for file in ["cover.png", "juego.exe", "bin/otro.exe"] {
+            fs::write(real.join(file), b"x").unwrap();
+        }
+        link_dir(&real, &link);
+        for location in [&real, &link] {
+            for (exe, expected) in [
+                (None, Some(real.join("juego.exe"))),
+                (Some("bin/otro.exe"), Some(real.join("bin").join("otro.exe"))),
+                // Si falta el que dice el manifiesto no se adivina otro: lo abre Epic.
+                (Some("no.exe"), None),
+            ] {
+                let found = scan_one_epic_game(&data, location, exe);
+                assert_eq!(found.exe_path, expected, "{location:?} {exe:?}");
+                assert_eq!(found.cover_path, Some(real.join("cover.png")), "{location:?}");
+            }
+        }
+        // El destino ya no existe: el juego sale igual.
+        fs::remove_dir_all(&real).unwrap();
+        for exe in [None, Some("juego.exe")] {
+            let found = scan_one_epic_game(&data, &link, exe);
+            assert_eq!((found.exe_path, found.cover_path), (None, None), "{exe:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn epic_games_do_not_follow_links_to_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (real, data) = (root.join("Real"), root.join("Data"));
+        fs::create_dir(&real).unwrap();
+        for file in ["cover.png", "juego.exe"] {
+            fs::write(real.join(file), b"x").unwrap();
+        }
+        let (link, second) = (root.join("enlace"), root.join("segundo"));
+        link_dir(&network_name(&real), &link);
+        link_dir(&link, &second);
+        for location in [&link, &second] {
+            // Si se siguiera el enlace, saldrían su portada y su programa.
+            assert!(location.join("cover.png").is_file() && location.join("juego.exe").is_file());
+            for exe in [None, Some("juego.exe")] {
+                let found = scan_one_epic_game(&data, location, exe);
+                assert_eq!((found.exe_path, found.cover_path), (None, None), "{location:?} {exe:?}");
+            }
+        }
+
+        // La carpeta es de este equipo, pero su programa lleva a la red.
+        let local = root.join("Juego");
+        fs::create_dir(&local).unwrap();
+        link_dir(&network_name(&real), &local.join("bin"));
+        assert!(local.join("bin").join("juego.exe").is_file());
+        let direct = network_name(&real).join("juego.exe");
+        for exe in ["bin/juego.exe", "../enlace/juego.exe", direct.to_str().unwrap()] {
+            assert_eq!(scan_one_epic_game(&data, &local, Some(exe)).exe_path, None, "{exe}");
+        }
+        // Enlazar un archivo puede pedir permisos.
+        if std::os::windows::fs::symlink_file(&direct, local.join("grande.exe")).is_ok() {
+            assert!(local.join("grande.exe").is_file());
+            assert_eq!(scan_one_epic_game(&data, &local, None).exe_path, None);
+        }
+        // El propio sigue saliendo.
+        fs::write(local.join("propio.exe"), b"").unwrap();
+        assert_eq!(scan_one_epic_game(&data, &local, None).exe_path, Some(local.join("propio.exe")));
+    }
+
+    #[test]
+    fn epic_programs_stay_inside_the_game_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (game, other, data) = (root.join("Juego"), root.join("Otro"), root.join("Data"));
+        for folder in [&game, &other, &game.join("bin")] {
+            fs::create_dir(folder).unwrap();
+        }
+        let (own, stranger) = (game.join("bin").join("juego.exe"), other.join("ajeno.exe"));
+        fs::write(&own, b"x").unwrap();
+        fs::write(&stranger, b"x").unwrap();
+        for exe in [stranger.to_str().unwrap(), "../Otro/ajeno.exe", "bin", ".", "no.exe"] {
+            assert_eq!(scan_one_epic_game(&data, &game, Some(exe)).exe_path, None, "{exe}");
+        }
+        assert_eq!(scan_one_epic_game(&data, &game, Some("bin/juego.exe")).exe_path, Some(own));
+    }
+
+    #[test]
+    fn battlenet_games_are_read_through_their_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (real, link) = (root.join("Juego"), root.join("enlace"));
+        fs::create_dir(&real).unwrap();
+        for file in ["cover.png", "juego.exe"] {
+            fs::write(real.join(file), b"x").unwrap();
+        }
+        link_dir(&real, &link);
+        let scan = |icon: &Path, location: &Path| {
+            battlenet_games(vec![UninstallEntry {
+                name: "Juego".into(),
+                publisher: "Blizzard Entertainment".into(),
+                command: "--uid=juego".into(),
+                icon: icon.to_string_lossy().into_owned(),
+                location: location.to_string_lossy().into_owned(),
+            }])
+        };
+        for icon in [link.join("juego.exe"), PathBuf::new()] {
+            let found = scan(&icon, &link);
+            assert_eq!(found.len(), 1, "{icon:?}");
+            assert_eq!(found[0].install_dir, link);
+            assert_eq!(found[0].exe_path, Some(real.join("juego.exe")), "{icon:?}");
+            assert_eq!(found[0].cover_path, Some(real.join("cover.png")), "{icon:?}");
+        }
+        #[cfg(windows)]
+        {
+            let remote = root.join("red");
+            link_dir(&network_name(&real), &remote);
+            assert!(remote.join("juego.exe").is_file());
+            assert!(scan(&real.join("juego.exe"), &remote).is_empty());
         }
     }
 }
