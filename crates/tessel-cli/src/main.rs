@@ -523,6 +523,23 @@ fn legacy_profiles_dir() -> PathBuf {
     std::env::temp_dir().join("tesselgg-public-sandbox-profiles")
 }
 
+/// La misma carpeta escrita de otra forma (relativa, con `..` o por un enlace) da la misma ruta.
+/// Puede no existir todavía, y no se crea.
+fn resolved(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        // `..` se aplica después de seguir los enlaces, como hace el sistema.
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+            result = result.canonicalize().unwrap_or(result);
+        }
+    }
+    result
+}
+
 fn storage_paths(args: &[String]) -> anyhow::Result<StoragePaths> {
     let exe = std::env::current_exe()?;
     let exe_dir = exe.parent().unwrap_or(Path::new("."));
@@ -568,7 +585,8 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             };
             let dir_path = Path::new(dir);
             // En la carpeta que usa la ventana también hay que traer antes los perfiles anteriores.
-            let shared = storage_paths(args).is_ok_and(|paths| paths.profiles_dir == dir_path);
+            let shared = storage_paths(args)
+                .is_ok_and(|paths| resolved(&paths.profiles_dir) == resolved(dir_path));
             let legacy = shared.then(legacy_profiles_dir);
             let mut store = match open_profiles(dir_path, legacy.as_deref()) {
                 Ok((store, notices)) => {
@@ -659,6 +677,21 @@ mod tests {
         let dock_r2 = app.current_readiness(&app.games[app.selected_game_idx]);
         assert_eq!(card_r2, dock_r2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_misma_carpeta_se_reconoce_aunque_se_escriba_distinto() {
+        let tmp = TempDir::new("rutas");
+        std::fs::create_dir(tmp.0.join("TesselGG")).unwrap();
+        // Los perfiles todavía no existen: tampoco se crean por preguntar.
+        let dir = tmp.0.join("TesselGG/profiles");
+        for alias in ["TesselGG/../TesselGG/profiles", "./TesselGG/profiles", "TesselGG/profiles/x/.."] {
+            assert_eq!(resolved(&tmp.0.join(alias)), resolved(&dir), "{alias}");
+        }
+        assert_ne!(resolved(&tmp.0.join("TesselGG")), resolved(&dir));
+        assert!(!dir.exists());
+        let relative = Path::new("TesselGG/profiles");
+        assert_eq!(resolved(relative), resolved(&std::env::current_dir().unwrap().join(relative)));
     }
 
     #[test]
