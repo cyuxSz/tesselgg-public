@@ -5,7 +5,10 @@ param(
     [Parameter(Mandatory = $true)][string] $OutputDirectory,
     [string] $Workspace = (Split-Path -Parent $PSScriptRoot),
     # A fork must pass where its own source is: the notice has to match the binary it ships with.
-    [ValidatePattern('^https://\S+$')][string] $SourceUrl
+    [ValidateScript({
+        $uri = $null
+        $_ -match '^https://\S+$' -and [Uri]::TryCreate($_, [UriKind]::Absolute, [ref] $uri) -and $uri.Host
+    })][string] $SourceUrl
 )
 
 $ErrorActionPreference = 'Stop'

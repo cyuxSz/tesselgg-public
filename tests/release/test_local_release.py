@@ -51,7 +51,8 @@ class LocalTools(unittest.TestCase):
             source = z.read("SOURCE.txt").decode("utf-8")
         self.assertIn(f"Source code of this version: {url}\n", source)
         self.assertNotIn("tesselgg-public", source)
-        self.assertNotEqual(self.pack(None, "bad", "-SourceUrl", "aqui").returncode, 0)
+        for bad in ("aqui", "http://example.org/fork", "https://", "https://example.org:abc/fork"):
+            self.assertNotEqual(self.pack(None, "bad", "-SourceUrl", bad).returncode, 0, bad)
 
     def test_archive_identity_member_and_reproducibility(self):
         archives = []
