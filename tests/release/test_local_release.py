@@ -31,6 +31,7 @@ class LocalTools(unittest.TestCase):
                        env=self.env, check=True, capture_output=True)
         self.exe = self.root / "tesselgg.exe"
         self.exe.write_bytes(b"Synthetic packaging bytes; never execute.\n")
+        (self.root / "LICENSE").write_bytes(b"Synthetic licence text\n")
         (self.root / "private-canary.txt").write_text("must not be included", encoding="utf-8")
 
     def run_script(self, name, *args):
@@ -50,9 +51,13 @@ class LocalTools(unittest.TestCase):
             target = self.root / dirname / "TesselGG-v1.2.3-rc.1+build.4-Windows-Binary.zip"
             self.assertEqual(Path(result.stdout.strip()), target)
             with zipfile.ZipFile(target) as z:
-                self.assertEqual(z.namelist(), ["tesselgg.exe"])
+                self.assertEqual(z.namelist(), ["tesselgg.exe", "LICENSE", "SOURCE.txt"])
                 self.assertEqual(z.read("tesselgg.exe"), self.exe.read_bytes())
-                self.assertEqual(z.getinfo("tesselgg.exe").date_time, (2000, 1, 1, 0, 0, 0))
+                self.assertEqual(z.read("LICENSE"), (self.root / "LICENSE").read_bytes())
+                source = z.read("SOURCE.txt").decode("utf-8")
+                self.assertIn("GPL-3.0-or-later", source)
+                self.assertIn("/tesselgg-public/tree/v1.2.3-rc.1+build.4\n", source)
+                self.assertEqual({i.date_time for i in z.infolist()}, {(2000, 1, 1, 0, 0, 0)})
             archives.append(target.read_bytes())
         self.assertEqual(*archives)
 
@@ -66,6 +71,11 @@ class LocalTools(unittest.TestCase):
 
     def test_missing_lock_fails_before_any_output(self):
         (self.root / "Cargo.lock").unlink()
+        self.assertNotEqual(self.pack().returncode, 0)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_missing_licence_fails_before_any_output(self):
+        (self.root / "LICENSE").unlink()
         self.assertNotEqual(self.pack().returncode, 0)
         self.assertFalse((self.root / "out").exists())
 

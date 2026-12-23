@@ -17,6 +17,10 @@ $manifest = Join-Path $root 'Cargo.toml'
 if (-not (Test-Path -LiteralPath (Join-Path $root 'Cargo.lock') -PathType Leaf)) {
     throw 'A workspace Cargo.lock is required; no package was created.'
 }
+$license = Join-Path $root 'LICENSE'
+if (-not (Test-Path -LiteralPath $license -PathType Leaf) -or (Get-Item -LiteralPath $license).Length -eq 0) {
+    throw 'The LICENSE text is required; no package was created.'
+}
 # Select the workspace CLI, not a dependency with the same name.
 $metadataJson = & cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path $manifest
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)." }
@@ -27,6 +31,18 @@ $cli = @($metadata.packages | Where-Object {
 if ($cli.Count -ne 1 -or $cli[0].version -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
     throw 'Expected one versioned tessel-cli workspace member.'
 }
+
+# GPL-3.0, section 6: the binary travels with its licence and says where its exact source is.
+$source = @"
+TesselGG $($cli[0].version)
+License: GPL-3.0-or-later. The full text is in LICENSE.
+Source code of this version: https://github.com/cyuxSz/tesselgg-public/tree/v$($cli[0].version)
+"@ -replace "`r`n", "`n"
+$members = @(
+    @{ Name = 'tesselgg.exe'; Bytes = [IO.File]::ReadAllBytes($exe.FullName) },
+    @{ Name = 'LICENSE'; Bytes = [IO.File]::ReadAllBytes($license) },
+    @{ Name = 'SOURCE.txt'; Bytes = [Text.Encoding]::UTF8.GetBytes("$source`n") }
+)
 
 Add-Type -AssemblyName System.IO.Compression
 $destination = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
@@ -39,13 +55,12 @@ try {
         $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
         try {
             # Never recurse: docs, launch scripts, profiles and unrelated assets do not belong in this ZIP.
-            $entry = $zip.CreateEntry('tesselgg.exe', [IO.Compression.CompressionLevel]::Optimal)
-            $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-            $entryStream = $entry.Open()
-            try {
-                $inputStream = $exe.OpenRead()
-                try { $inputStream.CopyTo($entryStream) } finally { $inputStream.Dispose() }
-            } finally { $entryStream.Dispose() }
+            foreach ($member in $members) {
+                $entry = $zip.CreateEntry($member.Name, [IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+                $entryStream = $entry.Open()
+                try { $entryStream.Write($member.Bytes, 0, $member.Bytes.Length) } finally { $entryStream.Dispose() }
+            }
         } finally { $zip.Dispose() }
     } finally { $stream.Dispose() }
     [IO.File]::Move($temp, $zipPath) # Never replace another invocation's result.
