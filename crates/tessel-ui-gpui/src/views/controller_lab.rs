@@ -41,6 +41,8 @@ fn look(kind: Option<DeviceKind>) -> (InputLayout, GlyphScheme, PadBody) {
         None | Some(DeviceKind::Xbox) => (Controller, GlyphScheme::Xbox, PadBody::Standard),
         Some(DeviceKind::PlayStation) => (Controller, GlyphScheme::PlayStation, PadBody::Standard),
         Some(DeviceKind::Nintendo) => (Controller, GlyphScheme::Nintendo, PadBody::Standard),
+        Some(DeviceKind::JoyConLeft) => (Controller, GlyphScheme::Nintendo, PadBody::Left),
+        Some(DeviceKind::JoyConRight) => (Controller, GlyphScheme::Nintendo, PadBody::Right),
         Some(DeviceKind::JoyConPair) => (Controller, GlyphScheme::Nintendo, PadBody::Pair),
         Some(DeviceKind::Handheld) => (Controller, GlyphScheme::Xbox, PadBody::Handheld),
         Some(DeviceKind::KeyboardMouse) => {
@@ -99,6 +101,8 @@ fn live_control(pad: &NormalizedPadState, id: &str) -> Option<Live> {
     })
 }
 
+/// Las letras por posición. En un mando de Nintendo, `swap_abxy` enseña las que trae impresas; sin
+/// él, las que tendría uno de Xbox. Solo cambia lo que se muestra: el botón es el mismo.
 pub fn face_button_labels(scheme: GlyphScheme, swap_abxy: bool) -> Vec<String> {
     let labels = match scheme {
         GlyphScheme::Xbox => ["A", "B", "X", "Y"],
@@ -189,7 +193,16 @@ fn button_title(button: &str) -> String {
 enum PadBody {
     Standard,
     Pair,
+    /// Un Joy-Con suelto, de lado.
+    Left,
+    Right,
     Handheld,
+}
+
+impl PadBody {
+    fn single(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +233,17 @@ fn geometry(body: PadBody, scheme: &GlyphScheme) -> Geometry {
             face: (356, 106),
             menu: (182, 55),
             shoulder: (139, 25),
+            size: 0.87,
+        },
+        (PadBody::Left | PadBody::Right, _) => Geometry {
+            shell: r##"<rect fill="#111a24" stroke-width="2.1" x="60" y="95" width="380" height="150" rx="62"/>
+            <path d="M118 103H382M118 111H382M84 214Q104 236 140 237H360Q396 236 416 214"/>"##,
+            left: (190, 175),
+            cross: (0, 0),
+            right: (0, 0),
+            face: (320, 172),
+            menu: (100, 134),
+            shoulder: (170, 84),
             size: 0.87,
         },
         (PadBody::Handheld, _) => Geometry {
@@ -369,6 +393,29 @@ impl Diagram {
     }
 }
 
+/// Un Joy-Con suelto solo tiene una palanca, cuatro botones, SL, SR y el de menú.
+fn single_joy_con(art: &mut Diagram, geo: &Geometry, left: bool, labels: &[String]) {
+    art.stick("LS", geo.left, geo.size);
+    art.buttons(geo.face, geo.size, labels);
+    let (x, y) = geo.menu;
+    let (x, mark) = if left { (x, "M-5 0H5") } else { (500 - x, "M-5 0H5M0 -5V5") };
+    let _ = write!(
+        art.svg,
+        r##"<g transform="translate({x} {y})"><circle r="10" fill="#0b1119"/><path d="{mark}" stroke="#bdc8d5" stroke-width="1.5"/></g>"##
+    );
+    art.hits.push(("Menu", x as f32, y as f32, 22., 22.));
+    let (sx, sy) = geo.shoulder;
+    for (id, sx) in [("LB", sx), ("RB", 500 - sx)] {
+        let _ = write!(
+            art.svg,
+            r##"<rect x="{}" y="{}" width="58" height="13" rx="5" fill="#182330"/>"##,
+            sx - 29,
+            sy + 4
+        );
+        art.hits.push((id, sx as f32, (sy + 10) as f32, 58., 20.));
+    }
+}
+
 /// «Volver al tablero».
 pub struct BackToBoard;
 
@@ -381,13 +428,14 @@ pub struct ControllerLabView {
     seat: Option<usize>,
     palette: ThemePalette,
     glyph_scheme: GlyphScheme,
+    /// Copiado de la sesión en cada dibujado, como el mapeo.
     swap_abxy: bool,
     selected_button: Option<String>,
     /// Mapeo del asiento abierto, copiado en cada dibujado.
     remaps: Remaps,
     live: Option<NormalizedPadState>,
     layout: InputLayout,
-    no_gyro_layer: bool,
+    kind: DeviceKind,
     body: PadBody,
     scale: f32,
     available_width: Rc<Cell<Option<f32>>>,
@@ -410,12 +458,12 @@ impl ControllerLabView {
             seat: None,
             palette,
             glyph_scheme: GlyphScheme::Xbox,
-            swap_abxy: false,
+            swap_abxy: true,
             selected_button: None,
             remaps: Remaps::new(),
             live: None,
             layout: InputLayout::Controller,
-            no_gyro_layer: false,
+            kind: DeviceKind::Xbox,
             body: PadBody::Standard,
             scale: 1.,
             available_width: Rc::new(Cell::new(None)),
@@ -451,7 +499,12 @@ impl ControllerLabView {
             // El control elegido puede no existir en el otro dibujo.
             self.selected_button = None;
         }
+        if self.body.single() != body.single() {
+            self.selected_button = None;
+        }
         (self.layout, self.glyph_scheme, self.body) = (layout, scheme, body);
+        self.kind = device.map_or(DeviceKind::Xbox, |device| device.kind);
+        self.swap_abxy = self.stores.session.read(cx).swap_abxy;
         self.remaps = self
             .stores
             .theme_atmosphere
@@ -595,11 +648,11 @@ impl ControllerLabView {
     fn render_header(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
         let seat = self.seat.unwrap_or(0);
         let device = self.stores.session.read(cx).device(seat);
-        let (status, alert) = cover::seat_status(device);
+        let (status, alert) = self.seat_status(seat, cx);
         let row = || div().flex().items_center().flex_wrap().gap(px(7.));
-        let mut options = row();
-        if self.glyph_scheme == GlyphScheme::Nintendo {
-            options = options.child(
+        let mut options = None;
+        if self.glyph_scheme == GlyphScheme::Nintendo && !self.body.single() {
+            options = Some(
                 Self::pill(
                     "controller-lab-swap".into(),
                     "Intercambiar ABXY",
@@ -607,32 +660,13 @@ impl ControllerLabView {
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.swap_abxy = !this.swap_abxy;
-                    cx.notify();
+                    this.stores.session.update(cx, |session, cx| {
+                        session.swap_abxy = !session.swap_abxy;
+                        cx.notify();
+                    });
                 })),
             );
         }
-        let layer = if self.no_gyro_layer {
-            "Capa · Sin giroscopio"
-        } else {
-            "Capa · Predeterminada"
-        };
-        let layer_toggle = Self::pill(
-            "controller-layer-default".into(),
-            layer,
-            self.no_gyro_layer,
-            p,
-        )
-        .gap(px(8.))
-        .child(line_icon(
-            r#"<path d="M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/>"#,
-            p.ink_muted,
-            15,
-        ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.no_gyro_layer = !this.no_gyro_layer;
-            cx.notify();
-        }));
         div()
             .flex()
             .flex_col()
@@ -698,7 +732,7 @@ impl ControllerLabView {
                             .child(self.device_buttons(seat, p, cx)),
                     ),
             )
-            .child(row().justify_center().child(options).child(layer_toggle))
+            .children(options.map(|options| row().justify_center().child(options)))
     }
 
     fn key_cap(
@@ -780,6 +814,9 @@ impl ControllerLabView {
         let action = self.remaps.get(button).cloned().unwrap_or_else(|| {
             if self.layout != InputLayout::Controller {
                 return default_remap(button).to_owned();
+            }
+            if FACES.contains(&button) {
+                return format!("Botón {label}");
             }
             button_title(button)
                 .split(" · ")
@@ -864,6 +901,9 @@ impl ControllerLabView {
     }
 
     fn labels(&self) -> Vec<String> {
+        if self.body.single() {
+            return self.kind.face_labels().map(str::to_owned).to_vec();
+        }
         let scheme = match self.layout {
             InputLayout::Controller => self.glyph_scheme.clone(),
             InputLayout::Generic => GlyphScheme::Generic,
@@ -905,7 +945,7 @@ impl ControllerLabView {
                 let edge = if right { 516. } else { -16. };
                 let tip = if !pad && j == 2 { y + hh * 0.35 } else { y };
                 // Route View/Menu above the stick and face buttons.
-                let via = if pad && j == 2 {
+                let via = if pad && j == 2 && !self.body.single() {
                     let (bend, level) = match self.body {
                         PadBody::Pair => (120., 55.),
                         PadBody::Handheld => (49., 80.),
@@ -987,6 +1027,21 @@ impl ControllerLabView {
         let scheme = &self.glyph_scheme;
         let geo = geometry(self.body, scheme);
         let mut art = Diagram::new(geo.shell);
+        if self.body.single() {
+            let labels = self.labels();
+            let left = self.body == PadBody::Left;
+            single_joy_con(&mut art, &geo, left, &labels);
+            // El botón de menú está a la izquierda en uno y a la derecha en el otro.
+            let menu = ("Menu", if left { "−" } else { "+" });
+            let face = |i: usize| (FACES[i], labels[i].as_str());
+            let (near, far) = if left { (menu, face(1)) } else { (face(2), menu) };
+            return self.diagram(
+                art,
+                [[("LB", "SL"), near, ("LS", "LS")], [("RB", "SR"), far, face(0)]],
+                p,
+                cx,
+            );
+        }
         art.stick("LS", geo.left, geo.size);
         art.stick("RS", geo.right, geo.size);
         art.dpad(geo.cross, geo.size);
@@ -1218,41 +1273,14 @@ impl ControllerLabView {
             if matches!(layout, InputLayout::Controller | InputLayout::Mobile) {
                 columns = columns.child(column("STICK IZQUIERDO", &[("LS", "LS")]));
             }
-            if layout != InputLayout::Mobile {
+            if layout != InputLayout::Mobile && !self.body.single() {
                 let rows: Vec<_> = DIRECTIONS.into_iter().zip(ARROWS).collect();
                 columns = columns.child(column("CRUCETA", &rows));
             }
             if layout != InputLayout::Controller {
                 columns = columns.child(column("SISTEMA", &[("View", "−"), ("Menu", "+")]));
             }
-            if layout != InputLayout::Generic {
-                let gyro = !self.no_gyro_layer
-                    && (layout == InputLayout::Mobile
-                        || matches!(
-                            self.glyph_scheme,
-                            GlyphScheme::Nintendo | GlyphScheme::PlayStation
-                        )
-                        || self.body == PadBody::Handheld);
-                columns = columns.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(125.))
-                        .px(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(p.ink_muted))
-                                .child("GIROSCOPIO"),
-                        )
-                        .child(div().mt(px(9.)).child(if gyro {
-                            "Cámara"
-                        } else {
-                            "Sin giroscopio"
-                        })),
-                );
-            }
-            if layout == InputLayout::Controller {
+            if layout == InputLayout::Controller && !self.body.single() {
                 columns = columns.child(column("STICK DERECHO", &[("RS", "RS")]));
             } else if layout == InputLayout::Mobile {
                 columns = columns.child(column("PANEL TÁCTIL", &[("Touch", "↔")]));
@@ -1273,6 +1301,15 @@ impl ControllerLabView {
             .gap(px(14.))
             .child(drawing)
             .child(columns)
+    }
+
+    /// Con qué botones de este mando se maneja el modo sofá.
+    fn sofa_hint(&self) -> Option<String> {
+        (matches!(self.layout, InputLayout::Controller | InputLayout::Generic)).then(|| {
+            let labels = self.labels();
+            let side = if self.body.single() { " Este Joy-Con se usa en horizontal." } else { "" };
+            format!("{side} En el modo sofá, {} elige y {} vuelve.", labels[0], labels[1])
+        })
     }
 
     fn render_inspector(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
@@ -1322,7 +1359,11 @@ impl ControllerLabView {
         let device = self.seat.and_then(|seat| self.stores.session.read(cx).device(seat));
         let controller = self.stores.controller.read(cx);
         let can_rumble = controller.rumble_blocked(device).is_none();
-        let feedback = controller.rumble_text(device);
+        let unsure = self.seat.and_then(|seat| self.stores.session.read(cx).unsure_pad(seat));
+        let feedback = match unsure {
+            Some(_) => "Confirma antes que es el mismo mando.",
+            None => controller.rumble_text(device),
+        };
         let label = |s: &'static str| {
             div()
                 .font_weight(FontWeight::BOLD)
@@ -1427,7 +1468,8 @@ impl Render for ControllerLabView {
                     .child(self.render_inspector(&p,cx).when(stacked,|e|e.w_full())))
                 .child(div().px(px(18.)).py(px(9.)).border_t_2().border_color(rgb(p.border))
                     .text_size(px(12.)).text_color(rgb(p.ink_muted))
-                    .child("Selecciona un control en el diagrama o en la lista para cambiar su asignación.")) })
+                    .child(format!("Selecciona un control en el diagrama o en la lista para cambiar su asignación.{}",
+                        self.sofa_hint().unwrap_or_default()))) })
     }
 }
 
@@ -1467,6 +1509,33 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_single_joy_con_only_draws_what_it_has() {
+        for (kind, left) in [(DeviceKind::JoyConLeft, true), (DeviceKind::JoyConRight, false)] {
+            let geo = geometry(look(Some(kind)).2, &GlyphScheme::Nintendo);
+            let mut art = Diagram::new(geo.shell);
+            single_joy_con(&mut art, &geo, left, &kind.face_labels().map(str::to_owned));
+            let mut ids: Vec<_> = art.hits.iter().map(|hit| hit.0).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["A", "B", "LB", "LS", "Menu", "RB", "X", "Y"]);
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{}</g></svg>"#, art.svg);
+            assert!(resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).is_ok());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_letters_shown_at_first_are_the_printed_ones() {
+        for kind in [
+            DeviceKind::Xbox,
+            DeviceKind::PlayStation,
+            DeviceKind::Nintendo,
+            DeviceKind::JoyConPair,
+            DeviceKind::Generic,
+        ] {
+            assert_eq!(face_button_labels(look(Some(kind)).1, true), kind.face_labels(), "{kind:?}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn the_drawing_follows_the_detected_device() {
         let pad = InputLayout::Controller;
         let standard = PadBody::Standard;
@@ -1476,6 +1545,8 @@ mod tests {
             (Some(DeviceKind::PlayStation), (pad, GlyphScheme::PlayStation, standard)),
             (Some(DeviceKind::Nintendo), (pad, GlyphScheme::Nintendo, standard)),
             (Some(DeviceKind::JoyConPair), (pad, GlyphScheme::Nintendo, PadBody::Pair)),
+            (Some(DeviceKind::JoyConLeft), (pad, GlyphScheme::Nintendo, PadBody::Left)),
+            (Some(DeviceKind::JoyConRight), (pad, GlyphScheme::Nintendo, PadBody::Right)),
             (Some(DeviceKind::Handheld), (pad, GlyphScheme::Xbox, PadBody::Handheld)),
             (
                 Some(DeviceKind::KeyboardMouse),

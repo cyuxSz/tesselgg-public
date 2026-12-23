@@ -381,6 +381,16 @@ pub struct SessionStore {
     pub seats: Vec<SeatSlot>,
     /// Mandos conectados, por hueco.
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
+    /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
+    pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// El mando sin confirmar al que se le está preguntando.
+    pub asking: Option<usize>,
+    /// Esa pregunta ya se vio en pantalla.
+    pub asked: bool,
+    /// El último mando sentado que se usó: las indicaciones llevan sus símbolos.
+    pub last_pad: Option<usize>,
+    /// En un mando de Nintendo, enseñar las letras que trae impresas y no las de uno de Xbox.
+    pub swap_abxy: bool,
     pub lan_enabled: bool,
     pub last_launch: Option<LaunchStatus>,
     /// Aviso general de la app, por ejemplo un archivo de ajustes dañado.
@@ -396,6 +406,11 @@ impl Default for SessionStore {
             is_host: true,
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
+            unsure: Default::default(),
+            asking: None,
+            asked: false,
+            last_pad: None,
+            swap_abxy: true,
             lan_enabled: false,
             last_launch: None,
             notice: None,
@@ -719,6 +734,16 @@ impl AppStores {
         self.session.update(cx, |session, cx| {
             if let Err(why) = session.link_keyboard(seat) {
                 session.notice = Some(why);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Contesta por el usuario si el mando que volvió es el de su asiento.
+    pub fn settle_pad(&self, pad: usize, same: bool, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            if session.settle_pad(pad, same) == Link::Full {
+                session.notice = Some(SEATS_FULL.to_owned());
             }
             cx.notify();
         });

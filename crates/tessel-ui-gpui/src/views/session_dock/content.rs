@@ -5,7 +5,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use crate::{
     state::{
         DeviceKind, DockState, DockStyle, GameCardModel, LINK_HINT, LaunchState, LaunchStatus,
-        RECONNECT_HINT, SessionStore,
+        SessionStore,
     },
     teso::Teso,
     views::{
@@ -1075,7 +1075,7 @@ impl SessionDockView {
             .text_size(px(if compact { 10. } else { 11. }))
             .line_height(px(if compact { 12. } else { 14. }))
             .text_color(rgb(if waiting { p.warn } else { p.ok }))
-            .child(if waiting { RECONNECT_HINT } else { "Listo" });
+            .child(if waiting { scene.session.waiting_hint(seat) } else { "Listo" });
         let name = div()
             .text_size(px(if compact { 12. } else { 13. }))
             .line_height(px(16.))
@@ -1179,7 +1179,7 @@ impl SessionDockView {
                     .text_size(px(10.5))
                     .line_height(px(13.))
                     .text_color(rgb(p.warn))
-                    .child(RECONNECT_HINT)
+                    .child(scene.session.waiting_hint(0))
             })
             .into_any_element()
     }

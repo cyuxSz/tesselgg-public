@@ -26,7 +26,9 @@ Lanzador nativo en Rust (`eframe` / `egui`) para sesiones de juego cooperativo l
 
 ## Compilación y pruebas en Windows
 
-Requisitos: Rust estable (`x86_64-pc-windows-msvc`) y MSVC Build Tools.
+Requisitos: Rust estable (`x86_64-pc-windows-msvc`), MSVC Build Tools y CMake (para compilar SDL3).
+
+SDL3 lee los mandos en `tesselgg-gpui` y va dentro del ejecutable, sin DLL. Medido en una compilación `--release` limpia, el ejecutable pasó de 23,1 a 25,8 MiB (+2,7 MiB, 12 %) con el soporte nativo de mandos. Compilar solo SDL3 y lo que necesita tarda unos 2 min 35 s; en la compilación completa (25 a 29 min en el mismo equipo) la diferencia se pierde entre una vez y otra. En Windows, usa una carpeta de ruta corta: con una muy larga, CMake no puede configurar SDL3.
 
 ```powershell
 # Ejecutar pruebas unitarias y de integración del lanzador

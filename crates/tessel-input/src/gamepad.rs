@@ -1,6 +1,6 @@
 //! Lectura de mandos en un hilo propio, sin saber de qué sistema vienen.
 //!
-//! [`PadSource`] es la fuente (XInput, otra futura o una simulada en las pruebas), [`PadPoller`]
+//! [`PadSource`] es la fuente (SDL, XInput o una simulada en las pruebas), [`PadPoller`]
 //! decide cuándo consultarla y qué contar, y [`PadReader`] lo corre en su hilo.
 
 use std::{
@@ -12,8 +12,8 @@ use std::{
 
 use crate::controller_profiles::{NormalizedPadState, PhysicalGamepadModel};
 
-/// Huecos que se consultan.
-pub const MAX_PADS: usize = 4;
+/// Huecos que se consultan: uno por jugador del tablero.
+pub const MAX_PADS: usize = 8;
 /// Cada cuánto se lee un mando conectado.
 pub const CONNECTED_TICK: Duration = Duration::from_millis(10);
 /// Un hueco vacío no se consulta más seguido que esto: preguntar por él es caro.
@@ -153,17 +153,82 @@ impl NavRepeat {
     }
 }
 
-/// De dónde salen los mandos.
-pub trait PadSource: Send {
-    /// Falso si en este sistema todavía no hay forma de leer mandos.
-    fn available(&self) -> bool {
-        true
+/// Algo que el usuario debe saber y que no es de un solo hueco.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadNotice {
+    /// En este sistema no hay forma de leer mandos.
+    Unavailable,
+    /// Solo se pueden leer mandos de tipo Xbox.
+    OnlyXbox,
+    /// Se conectó un mando igual a otro que falta y no se puede saber si es el mismo.
+    Twins,
+    /// Todos los huecos tienen un mando conectado: el nuevo no se usa.
+    TooMany,
+}
+
+/// De dónde salen los mandos. Se usa siempre desde el hilo de mandos.
+pub trait PadSource {
+    /// Pone al día todos los huecos. Se llama antes de leerlos, y nunca en pausa.
+    fn refresh(&mut self) {}
+    /// Aviso pendiente. Cada uno se entrega una vez.
+    fn take_notice(&mut self) -> Option<PadNotice> {
+        None
     }
     /// Estado del hueco, o `None` si está vacío.
     fn read(&mut self, slot: usize) -> Option<NormalizedPadState>;
     fn model(&mut self, slot: usize) -> PhysicalGamepadModel;
     /// Fuerza de los motores; 0 los detiene. Devuelve si el mando lo aceptó.
     fn rumble(&mut self, slot: usize, strength: u16) -> bool;
+    /// Falso si se sabe que el mando no tiene vibración.
+    fn can_rumble(&self, _slot: usize) -> bool {
+        true
+    }
+    /// Cierto una vez si en el hueco hay un mando que no es, o no se sabe si es, el que se fue.
+    fn take_stranger(&mut self, _slot: usize) -> bool {
+        false
+    }
+    /// Cierto una vez si el mando del hueco parece el de antes, pero otro igual diría lo mismo.
+    fn take_lookalike(&mut self, _slot: usize) -> bool {
+        false
+    }
+}
+
+/// Lo que hay que avisar del mando que llegó a un hueco. Si es otro, ya no importa a quién se
+/// parece.
+fn doubt(source: &mut impl PadSource, slot: usize) -> Option<PadEvent> {
+    let lookalike = source.take_lookalike(slot);
+    if source.take_stranger(slot) {
+        Some(PadEvent::Stranger { slot })
+    } else {
+        lookalike.then_some(PadEvent::Lookalike { slot })
+    }
+}
+
+impl<S: PadSource + ?Sized> PadSource for Box<S> {
+    fn refresh(&mut self) {
+        (**self).refresh();
+    }
+    fn take_notice(&mut self) -> Option<PadNotice> {
+        (**self).take_notice()
+    }
+    fn read(&mut self, slot: usize) -> Option<NormalizedPadState> {
+        (**self).read(slot)
+    }
+    fn model(&mut self, slot: usize) -> PhysicalGamepadModel {
+        (**self).model(slot)
+    }
+    fn rumble(&mut self, slot: usize, strength: u16) -> bool {
+        (**self).rumble(slot, strength)
+    }
+    fn can_rumble(&self, slot: usize) -> bool {
+        (**self).can_rumble(slot)
+    }
+    fn take_stranger(&mut self, slot: usize) -> bool {
+        (**self).take_stranger(slot)
+    }
+    fn take_lookalike(&mut self, slot: usize) -> bool {
+        (**self).take_lookalike(slot)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +237,8 @@ pub enum RumbleStatus {
     Stopped,
     NotConnected,
     Failed,
+    /// El mando no tiene vibración.
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +250,13 @@ pub enum PadEvent {
         state: NormalizedPadState,
     },
     Gone { slot: usize },
+    /// El mando que llega a este hueco no es, o no se sabe si es, el que se fue: quien esperaba al
+    /// otro no lo hereda.
+    Stranger { slot: usize },
+    /// Parece el mando de antes, pero otro igual diría lo mismo: quien lo esperaba lo recibe solo
+    /// si alguien lo confirma.
+    Lookalike { slot: usize },
+    Notice(PadNotice),
     State { slot: usize, state: NormalizedPadState },
     /// Botones que se acaban de pulsar.
     Pressed { slot: usize, buttons: u16 },
@@ -258,7 +332,11 @@ impl<S: PadSource> PadPoller<S> {
                     if self.source.rumble(slot, 0) {
                         pad.rumble_until = None;
                     }
-                    RumbleStatus::Failed
+                    if self.source.can_rumble(slot) {
+                        RumbleStatus::Failed
+                    } else {
+                        RumbleStatus::Unsupported
+                    }
                 }
             }
             _ => RumbleStatus::NotConnected,
@@ -295,8 +373,23 @@ impl<S: PadSource> PadPoller<S> {
         if !self.active {
             return self.stop_pending(now);
         }
+        self.source.refresh();
+        while let Some(notice) = self.source.take_notice() {
+            emit(PadEvent::Notice(notice));
+        }
         let mut wait = EMPTY_TICK;
         for (i, slot) in self.slots.iter_mut().enumerate() {
+            // Cambió de mando entre dos lecturas, o pudo cambiar, sin que se viera irse al de antes.
+            if slot.state.is_some()
+                && let Some(doubt) = doubt(&mut self.source, i)
+            {
+                if slot.rumble_until.is_some() {
+                    emit(PadEvent::Rumble { slot: i, status: RumbleStatus::NotConnected });
+                }
+                *slot = Slot { rumble_until: slot.rumble_until, ..Default::default() };
+                emit(PadEvent::Gone { slot: i });
+                emit(doubt);
+            }
             let Some(before) = slot.state else {
                 if let Some(next) = slot.next_look.filter(|next| *next > now) {
                     wait = wait.min(next - now);
@@ -314,6 +407,9 @@ impl<S: PadSource> PadPoller<S> {
                             ..Default::default()
                         };
                         slot.nav = NavRepeat::starting_at(&state);
+                        if let Some(doubt) = doubt(&mut self.source, i) {
+                            emit(doubt);
+                        }
                         let model = self.source.model(i);
                         emit(PadEvent::Seen { slot: i, model, state });
                         wait = wait.min(CONNECTED_TICK);
@@ -389,13 +485,25 @@ pub struct PadReader {
 impl PadReader {
     /// Empieza en pausa. `emit` se llama desde el hilo propio.
     pub fn start(
-        source: impl PadSource + 'static,
+        source: impl PadSource + Send + 'static,
         emit: impl FnMut(PadEvent) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with(move || Some(source), emit)
+    }
+
+    /// Igual, con una fuente que nace, se usa y termina en el hilo propio. Si no hay ninguna,
+    /// avisa y el hilo acaba.
+    pub fn start_with<S: PadSource>(
+        make: impl FnOnce() -> Option<S> + Send + 'static,
+        mut emit: impl FnMut(PadEvent) + Send + 'static,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("tessel-mandos".to_owned())
-            .spawn(move || run(PadPoller::new(source), &rx, emit))?;
+            .spawn(move || match make() {
+                Some(source) => run(PadPoller::new(source), &rx, emit),
+                None => emit(PadEvent::Notice(PadNotice::Unavailable)),
+            })?;
         Ok(Self {
             tx: Some(tx),
             thread: Some(thread),
@@ -615,7 +723,9 @@ mod tests {
         for t in (0..2000).step_by(10) {
             bench.at(t);
         }
-        assert_eq!(bench.fake.reads(), [2, 200, 2, 2]);
+        let mut expected = [2; MAX_PADS];
+        expected[1] = 200;
+        assert_eq!(bench.fake.reads(), expected);
     }
 
     #[test]
@@ -867,6 +977,149 @@ mod tests {
             [PadEvent::Rumble { slot: 0, status: RumbleStatus::Failed }]
         );
         assert_eq!(bench.fake.motors(), [0; MAX_PADS]);
+    }
+
+    #[test]
+    fn a_pad_without_motors_says_so() {
+        /// Un mando que no vibra, en un hueco que dejó otro.
+        struct Still(bool, Option<PadNotice>);
+        impl PadSource for Still {
+            fn take_notice(&mut self) -> Option<PadNotice> {
+                self.1.take()
+            }
+            fn read(&mut self, slot: usize) -> Option<NormalizedPadState> {
+                (slot == 7).then(|| pad(0))
+            }
+            fn model(&mut self, _: usize) -> PhysicalGamepadModel {
+                PhysicalGamepadModel::GenericSdlHid
+            }
+            fn rumble(&mut self, _: usize, strength: u16) -> bool {
+                strength == 0
+            }
+            fn can_rumble(&self, _: usize) -> bool {
+                false
+            }
+            fn take_stranger(&mut self, _: usize) -> bool {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let source: Box<dyn PadSource> = Box::new(Still(true, Some(PadNotice::Twins)));
+        let mut poller = PadPoller::new(source);
+        poller.set_active(true);
+        let (now, mut events) = (Instant::now(), Vec::new());
+        poller.tick(now, &mut |event| events.push(event));
+        poller.rumble(7, now, &mut |event| events.push(event));
+        poller.tick(now + CONNECTED_TICK, &mut |event| events.push(event));
+        assert!(matches!(
+            events[..],
+            [
+                PadEvent::Notice(PadNotice::Twins),
+                PadEvent::Stranger { slot: 7 },
+                PadEvent::Seen { slot: 7, .. },
+                PadEvent::Rumble { slot: 7, status: RumbleStatus::Unsupported },
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_swap_between_two_reads_is_noticed() {
+        struct Swapped(Fake, bool);
+        impl PadSource for Swapped {
+            fn read(&mut self, slot: usize) -> Option<NormalizedPadState> {
+                self.0.read(slot)
+            }
+            fn model(&mut self, slot: usize) -> PhysicalGamepadModel {
+                self.0.model(slot)
+            }
+            fn rumble(&mut self, slot: usize, strength: u16) -> bool {
+                self.0.rumble(slot, strength)
+            }
+            fn take_stranger(&mut self, slot: usize) -> bool {
+                slot == 0 && std::mem::take(&mut self.1)
+            }
+        }
+        let fake = Fake::default();
+        fake.set(0, Some(pad(0)));
+        let mut poller = PadPoller::new(Swapped(fake.clone(), false));
+        poller.set_active(true);
+        let now = Instant::now();
+        poller.tick(now, &mut |_| {});
+        poller.rumble(0, now, &mut |_| {});
+        poller.source.1 = true;
+        fake.set(0, Some(pad(SOUTH)));
+        let mut events = Vec::new();
+        poller.tick(now + CONNECTED_TICK, &mut |event| events.push(event));
+        // Lo que el nuevo trae pulsado no cuenta, y no se queda vibrando.
+        assert_eq!(
+            events,
+            [
+                PadEvent::Rumble { slot: 0, status: RumbleStatus::NotConnected },
+                PadEvent::Gone { slot: 0 },
+                PadEvent::Stranger { slot: 0 },
+                PadEvent::Seen {
+                    slot: 0,
+                    model: PhysicalGamepadModel::XboxOneOrSeries,
+                    state: pad(SOUTH),
+                },
+            ]
+        );
+        assert_eq!(fake.motors()[0], 0);
+    }
+
+    /// Una fuente que duda de los mandos que se le digan.
+    #[derive(Default)]
+    struct Unsure {
+        fake: Fake,
+        lookalike: [bool; MAX_PADS],
+        stranger: [bool; MAX_PADS],
+    }
+
+    impl PadSource for Unsure {
+        fn read(&mut self, slot: usize) -> Option<NormalizedPadState> {
+            self.fake.read(slot)
+        }
+        fn model(&mut self, slot: usize) -> PhysicalGamepadModel {
+            self.fake.model(slot)
+        }
+        fn rumble(&mut self, slot: usize, strength: u16) -> bool {
+            self.fake.rumble(slot, strength)
+        }
+        fn take_stranger(&mut self, slot: usize) -> bool {
+            std::mem::take(&mut self.stranger[slot])
+        }
+        fn take_lookalike(&mut self, slot: usize) -> bool {
+            std::mem::take(&mut self.lookalike[slot])
+        }
+    }
+
+    #[test]
+    fn a_stranger_is_never_announced_as_a_lookalike() {
+        let mut source = Unsure::default();
+        source.fake.set(0, Some(pad(0)));
+        (source.stranger[0], source.lookalike[0]) = (true, true);
+        let mut poller = PadPoller::new(source);
+        poller.active = true;
+        let mut events = Vec::new();
+        for i in 0..2 {
+            poller.tick(Instant::now() + CONNECTED_TICK * i, &mut |event| events.push(event));
+        }
+        assert!(matches!(
+            events[..],
+            [PadEvent::Stranger { slot: 0 }, PadEvent::Seen { slot: 0, .. }]
+        ));
+    }
+
+    #[test]
+    fn without_a_source_the_thread_says_so_and_ends() {
+        let (tx, rx) = mpsc::channel();
+        let reader = PadReader::start_with(|| None::<Fake>, move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(next(), Ok(PadEvent::Notice(PadNotice::Unavailable)));
+        assert_eq!(next(), Err(RecvTimeoutError::Disconnected));
+        assert!(!reader.rumble(0));
     }
 
     #[test]

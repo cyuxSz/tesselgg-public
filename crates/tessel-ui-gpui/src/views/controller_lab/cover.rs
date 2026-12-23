@@ -5,7 +5,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use super::ControllerLabView;
 use crate::{
-    state::{DeviceKind, LINK_HINT, PADS_UNAVAILABLE, RECONNECT_HINT, SeatDevice},
+    state::{DeviceKind, GAMES_NOTE, LINK_HINT, PADS_UNAVAILABLE, RECONNECT_HINT, SeatDevice},
     views::{
         artwork::line_icon,
         color_alpha,
@@ -20,7 +20,7 @@ use crate::{
 const CARD_WIDTH: f32 = 236.;
 
 /// Texto de estado de un asiento y si necesita atención.
-pub(super) fn seat_status(device: Option<SeatDevice>) -> (&'static str, bool) {
+fn seat_status(device: Option<SeatDevice>) -> (&'static str, bool) {
     match device {
         None => (LINK_HINT, false),
         Some(device) if !device.connected => (RECONNECT_HINT, true),
@@ -51,6 +51,13 @@ impl ControllerLabView {
             .child(label)
     }
 
+    /// Igual, contando si falta confirmar que el mando es el mismo.
+    pub(super) fn seat_status(&self, seat: usize, cx: &App) -> (&'static str, bool) {
+        let session = self.stores.session.read(cx);
+        let (status, alert) = seat_status(session.device(seat));
+        (if alert { session.waiting_hint(seat) } else { status }, alert)
+    }
+
     /// Elegir o soltar el dispositivo de un asiento. Nunca abre el Controller Lab.
     pub(super) fn device_buttons(
         &self,
@@ -61,9 +68,21 @@ impl ControllerLabView {
         let session = self.stores.session.read(cx);
         let device = session.device(seat);
         let loose = session.loose_pads();
+        let unsure = session.unsure_pad(seat);
         let row = div().flex().flex_wrap().justify_center().gap(px(6.));
         if device.is_some() {
-            return row.child(
+            let answers = unsure.map(|pad| {
+                [("Es el mismo", true), ("Es otro", false)].map(|(label, same)| {
+                    let id = SharedString::from(format!("seat-{seat}-same-{same}"));
+                    Self::small_button(id, label.to_owned(), p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.stores.settle_pad(pad, same, cx);
+                        },
+                    ))
+                })
+            });
+            return row.children(answers.into_iter().flatten()).child(
                 Self::small_button(("seat-unlink", seat), "Desvincular".to_owned(), p).on_click(
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -101,7 +120,7 @@ impl ControllerLabView {
         let device = self.stores.session.read(cx).device(seat);
         let theme = self.stores.theme_atmosphere.read(cx);
         let (teso, profile) = (theme.teso.clone(), theme.seat_profile(seat));
-        let (status, alert) = seat_status(device);
+        let (status, alert) = self.seat_status(seat, cx);
         let free = device.is_none();
         let color = PLAYER_COLORS[seat];
         let hover = if free { p.ink_muted } else { color };
@@ -178,7 +197,7 @@ impl ControllerLabView {
 
     pub(super) fn render_cover(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
         let seats = self.stores.session.read(cx).shown_seats();
-        let available = tessel_win32_ffi::xinput::AVAILABLE;
+        let available = !self.stores.controller.read(cx).unavailable;
         div()
             .id("controller-cover-scroll")
             .size_full()
@@ -201,7 +220,8 @@ impl ControllerLabView {
                          Abre una tarjeta para probarlo y cambiar su mapeo."
                     } else {
                         PADS_UNAVAILABLE
-                    }),
+                    })
+                    .when(available, |el| el.child(div().text_size(px(12.)).child(GAMES_NOTE))),
             )
             .child(
                 div()

@@ -1,12 +1,12 @@
 //! Lo que los mandos hacen en la ventana: sentarse, recorrer el modo sofá y volver.
 
 use gpui_kit::*;
-use tessel_input::gamepad::{Direction, EAST, PadEvent, PadReader, PadSource, SOUTH};
+use tessel_input::gamepad::{Direction, EAST, PadEvent, PadNotice, PadReader, SOUTH};
 
 use super::MainWindow;
 use crate::{
-    mandos::XInputSource,
-    state::{ControllerStore, Link, NavSection, SEATS_FULL},
+    mandos,
+    state::{ControllerStore, Link, NavSection, SEATS_FULL, notice_text},
     views::sofa,
 };
 
@@ -17,7 +17,8 @@ enum SofaButton {
     Back,
 }
 
-/// A elige y B vuelve. Si llegan juntos gana A.
+/// El botón de abajo elige y el de la derecha vuelve, tengan la letra que tengan. Si llegan
+/// juntos gana elegir.
 fn sofa_button(buttons: u16) -> Option<SofaButton> {
     if buttons & SOUTH != 0 {
         Some(SofaButton::Choose)
@@ -44,17 +45,14 @@ impl MainWindow {
         })
         .detach();
 
-        let source = XInputSource;
-        if !source.available() {
-            return;
-        }
         let (tx, rx) = flume::unbounded();
-        let reader = PadReader::start(source, move |event| {
+        let reader = PadReader::start_with(mandos::source, move |event| {
             let _ = tx.send(event);
         });
         match reader {
             Ok(reader) => self.controller(cx, |controller| controller.attach(reader)),
             Err(error) => {
+                self.controller(cx, ControllerStore::no_source);
                 self.notify_once(format!("No se pudieron leer los mandos: {error}"), cx);
                 return;
             }
@@ -103,6 +101,14 @@ impl MainWindow {
             return;
         }
         let session = self.stores.session.clone();
+        if let PadEvent::Pressed { slot, .. } | PadEvent::Moved { slot, .. } = event
+            && session.read(cx).last_pad != Some(slot)
+        {
+            session.update(cx, |session, cx| {
+                session.last_pad = Some(slot);
+                cx.notify();
+            });
+        }
         match event {
             PadEvent::Seen { slot, model, .. } => {
                 let kind = model.into();
@@ -118,6 +124,43 @@ impl MainWindow {
                 session.pad_gone(slot);
                 cx.notify();
             }),
+            PadEvent::Stranger { slot } => session.update(cx, |session, cx| {
+                session.pad_replaced(slot);
+                cx.notify();
+            }),
+            PadEvent::Lookalike { slot } => session.update(cx, |session, cx| {
+                session.pad_lookalike(slot);
+                cx.notify();
+            }),
+            PadEvent::Notice(notice) => {
+                if notice == PadNotice::Unavailable {
+                    self.controller(cx, ControllerStore::no_source);
+                    session.update(cx, |_, cx| cx.notify());
+                }
+                if let Some(text) = notice_text(notice) {
+                    self.notify_once(text.to_owned(), cx);
+                }
+            }
+            // Mientras no se confirme quién es, solo sirve para contestar.
+            PadEvent::Pressed { slot, buttons } if session.read(cx).unsure[slot] => {
+                let link = session.update(cx, |session, cx| {
+                    cx.notify();
+                    session.unsure_pressed(slot, buttons)
+                });
+                if link.is_none() {
+                    // La pregunta se dibuja en el próximo cuadro; antes nadie puede contestarla.
+                    cx.on_next_frame(window, move |_, window, cx| {
+                        cx.on_next_frame(window, move |this, _, cx| {
+                            this.stores.session.update(cx, |session, _| session.question_shown(slot));
+                        });
+                        window.refresh();
+                    });
+                }
+                if link == Some(Link::Full) {
+                    self.notify_once(SEATS_FULL.to_owned(), cx);
+                }
+            }
+            PadEvent::Moved { slot, .. } if session.read(cx).unsure[slot] => {}
             PadEvent::Pressed { slot, buttons } => {
                 if session.read(cx).seat_of_pad(slot).is_some() {
                     self.sofa_press(buttons, window, cx);
@@ -246,7 +289,7 @@ impl MainWindow {
             || self.library_view.read(cx).collection_open()
     }
 
-    /// B del mando: cierra lo de encima y, sin nada encima, vuelve a la pantalla anterior.
+    /// Botón derecho del mando: cierra lo de encima y, sin nada encima, vuelve a la pantalla anterior.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.teso.update(cx, |teso, cx| teso.volver(window, cx)) {
             return;
