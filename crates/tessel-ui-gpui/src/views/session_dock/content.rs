@@ -7,6 +7,7 @@ use crate::{
         DeviceKind, DockState, DockStyle, GameCardModel, LINK_HINT, LaunchState, LaunchStatus,
         SessionStore,
     },
+    perfiles::{ASIENTOS, Carga},
     teso::Teso,
     views::{
         artwork::{cover_for_model, line_icon},
@@ -27,6 +28,8 @@ use super::{
 };
 
 const LINK_TIP: &str = "Pulsa un botón del mando, o haz clic para usar teclado y ratón";
+/// Lo que TesselGG hace, y lo que todavía no, con los perfiles.
+const PROFILES_NOTE: &str = "Cada perfil lleva su Teso y su mapeo. TesselGG aún no separa las partidas por perfil ni por juego: al abrirlo, el juego usa las de siempre.";
 const SOLO_ONLY: &str = "Este juego solo admite un jugador";
 
 /// Datos que comparten todas las piezas durante un dibujado.
@@ -37,13 +40,23 @@ struct Scene {
     players: usize,
     demo: bool,
     static_mode: bool,
-    teso: Teso,
+    tesos: [Teso; ASIENTOS],
+    /// Nombre del perfil de cada asiento.
+    nombres: [Option<String>; ASIENTOS],
     p: ThemePalette,
 }
 
 impl Scene {
     fn max_players(&self) -> Option<u8> {
         self.game.as_ref().and_then(GameCardModel::max_players)
+    }
+
+    /// «P1», o «P1 · Ana» con un perfil.
+    fn seat_name(&self, seat: usize) -> String {
+        match &self.nombres[seat] {
+            Some(nombre) => format!("P{} · {nombre}", seat + 1),
+            None => format!("P{}", seat + 1),
+        }
     }
 
     fn solo_only(&self) -> bool {
@@ -106,8 +119,49 @@ fn device_icon(kind: DeviceKind) -> &'static str {
     if kind == DeviceKind::KeyboardMouse { KB } else { PAD }
 }
 
+/// Vista dividida y utilidades: solo en grupo o en la muestra.
+fn shows_extras(scene: &Scene) -> bool {
+    scene.multi || scene.demo
+}
+
+fn action(
+    p: ThemePalette,
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    control(p, id)
+        .px(px(8.))
+        .bg(rgb(p.surface))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(active, |e| {
+            e.border_color(rgb(p.accent))
+                .bg(color_alpha(p.accent, 42))
+                .text_color(rgb(p.accent_text))
+        })
+        .child(line_icon(icon, if active { p.accent_text } else { p.ink }, 14))
+        .child(label)
+}
+
+fn note(p: ThemePalette, text: String) -> Div {
+    div()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(6.))
+        .bg(rgb(p.surface_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .text_size(px(12.))
+        .text_color(rgb(p.ink_muted))
+        .child(text)
+}
+
 impl SessionDockView {
     fn scene(&self, multi: bool, p: ThemePalette, cx: &mut Context<Self>) -> Scene {
+        let perfiles = self.stores.perfiles.read(cx);
+        let nombres = std::array::from_fn(|i| perfiles.en_asiento(i).map(|p| p.nickname.clone()));
         Scene {
             game: self.stores.selected_game(cx).cloned(),
             session: self.stores.session.read(cx).clone(),
@@ -115,7 +169,8 @@ impl SessionDockView {
             players: self.stores.players(cx).into(),
             demo: self.stores.catalog.read(cx).demo,
             static_mode: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
-            teso: self.stores.theme_atmosphere.read(cx).teso.clone(),
+            tesos: self.stores.tesos(cx),
+            nombres,
             p,
         }
     }
@@ -404,7 +459,7 @@ impl SessionDockView {
                 .flex_shrink_0()
                 .gap(px(6.))
                 .w(px(across * size + (across - 1.) * 6.))
-                .children(seats.iter().map(|&seat| asiento(seat, size, &scene.teso, None)))
+                .children(seats.iter().map(|&seat| asiento(seat, size, &scene.tesos[seat], None)))
         };
         let everyone: Vec<usize> = (0..scene.players).collect();
         let grip = self.grip(style, false, p, cx);
@@ -1058,7 +1113,110 @@ impl SessionDockView {
             }
             seats = seats.child(line);
         }
-        column().gap(px(8.)).child(header).child(seats)
+        column()
+            .gap(px(8.))
+            .child(header)
+            .child(seats)
+            // Donde hay extras, los perfiles van con ellos.
+            .when(!shows_extras(scene), |el| {
+                el.child(self.profiles_button(p, cx)).children(self.profiles_panel(scene, cx))
+            })
+    }
+
+    fn profiles_button(&self, p: ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        action(
+            p,
+            "show-profiles",
+            r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
+            "Perfiles",
+            self.show_profiles,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_profiles = !this.show_profiles;
+            this.choosing_seat = None;
+            cx.notify();
+        }))
+    }
+
+    /// El perfil activo y el de cada asiento. Dice lo que TesselGG todavía no hace con ellos.
+    fn profiles_panel(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.show_profiles {
+            return None;
+        }
+        let p = scene.p;
+        let store = self.stores.perfiles.read(cx);
+        let Some(active) = store.activo() else {
+            return Some(note(p, match &store.carga {
+                Carga::SinCarpeta => "Esta sesión no guarda perfiles.".to_owned(),
+                Carga::Cargando => "Abriendo tus perfiles…".to_owned(),
+                _ => "Tus perfiles no se pudieron abrir. Mira Tu Teso › Perfiles.".to_owned(),
+            }));
+        };
+        let active = format!("Perfil activo: {}", active.nickname);
+        let options: Vec<_> = store
+            .perfiles()
+            .iter()
+            .map(|perfil| (perfil.id.clone(), perfil.nickname.clone(), store.asiento_de(&perfil.id)))
+            .collect();
+        let mut panel = column().gap(px(6.)).child(note(p, active));
+        for seat in 0..scene.players {
+            let open = self.choosing_seat == Some(seat);
+            let name = scene.nombres[seat].clone().unwrap_or_else(|| "Sin perfil".to_owned());
+            panel = panel.child(
+                control(p, ("seat-profile", seat))
+                    .px(px(8.))
+                    .justify_between()
+                    .bg(rgb(p.surface))
+                    .when(open, |el| el.border_color(rgb(p.accent)))
+                    .aria_label(format!("Perfil de P{}: {name}", seat + 1))
+                    .child(div().min_w(px(0.)).truncate().child(format!("P{} · {name}", seat + 1)))
+                    .child(line_icon(if open { UP } else { DOWN }, p.ink_muted, 12))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choosing_seat = (!open).then_some(seat);
+                        cx.notify();
+                    })),
+            );
+            if !open {
+                continue;
+            }
+            let none = std::iter::once((None, "Sin perfil".to_owned(), None));
+            let some = options.iter().map(|(id, name, at)| (Some(id.clone()), name.clone(), *at));
+            let choices = none.chain(some).enumerate().map(|(i, (id, name, at))| {
+                let chosen = match &id {
+                    Some(_) => at == Some(seat),
+                    None => scene.nombres[seat].is_none(),
+                };
+                let taken = at.filter(|&at| at != seat);
+                let label = match taken {
+                    Some(at) => format!("{name} (en P{})", at + 1),
+                    None => name,
+                };
+                control(p, SharedString::from(format!("seat-{seat}-profile-{i}")))
+                    .h(px(28.))
+                    .max_w_full()
+                    .px(px(8.))
+                    .bg(rgb(p.surface))
+                    .when(chosen, |el| {
+                        el.border_color(rgb(p.accent))
+                            .bg(color_alpha(p.accent, 42))
+                            .text_color(rgb(p.accent_text))
+                    })
+                    .child(div().min_w(px(0.)).truncate().child(label))
+                    .when(taken.is_some(), |el| el.opacity(0.45).cursor_not_allowed())
+                    .when(taken.is_none(), |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.stores.perfiles.update(cx, |perfiles, cx| {
+                                perfiles.sentar(seat, id.as_deref());
+                                cx.notify();
+                            });
+                            this.choosing_seat = None;
+                            cx.notify();
+                        }))
+                    })
+            });
+            panel = panel.child(row().flex_wrap().gap(px(5.)).children(choices));
+        }
+        Some(panel.child(note(p, PROFILES_NOTE.to_owned())))
     }
 
     fn seat_card(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
@@ -1070,7 +1228,7 @@ impl SessionDockView {
             return self.free_seat(scene, seat, cx);
         };
         let waiting = !device.connected;
-        let teso = asiento(seat, look.avatar, &scene.teso, Some(device.kind.mando()));
+        let teso = asiento(seat, look.avatar, &scene.tesos[seat], Some(device.kind.mando()));
         let color = PLAYER_COLORS[seat];
         let unlink = control(p, ("seat-device", seat))
             .w_full()
@@ -1099,8 +1257,9 @@ impl SessionDockView {
             .text_size(px(if compact { 12. } else { 13. }))
             .line_height(px(16.))
             .font_weight(FontWeight::BOLD)
-            .whitespace_nowrap()
-            .child(format!("P{}", seat + 1));
+            .max_w_full()
+            .truncate()
+            .child(scene.seat_name(seat));
         let card = div()
             .flex()
             .min_w(px(0.))
@@ -1157,7 +1316,9 @@ impl SessionDockView {
                     div()
                         .text_size(px(if compact { 12. } else { 13. }))
                         .line_height(px(16.))
-                        .child(format!("P{}", seat + 1)),
+                        .max_w_full()
+                        .truncate()
+                        .child(scene.seat_name(seat)),
                 )
                 .child(
                     div()
@@ -1334,7 +1495,7 @@ impl SessionDockView {
     /// Vista dividida y utilidades. Vacío si no hay nada que enseñar.
     fn extras_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Option<Div> {
         let p = scene.p;
-        if !scene.multi && !scene.demo {
+        if !shows_extras(scene) {
             return None;
         }
         let mut extras = column().gap(px(8.));
@@ -1372,36 +1533,10 @@ impl SessionDockView {
                     ),
             );
         }
-        let action = |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
-            control(p, id)
-                .px(px(8.))
-                .bg(rgb(p.surface))
-                .font_weight(FontWeight::SEMIBOLD)
-                .whitespace_nowrap()
-                .when(active, |e| {
-                    e.border_color(rgb(p.accent))
-                        .bg(color_alpha(p.accent, 42))
-                        .text_color(rgb(p.accent_text))
-                })
-                .child(line_icon(
-                    icon,
-                    if active { p.accent_text } else { p.ink },
-                    14,
-                ))
-                .child(label)
-        };
-        let profiles = action(
-            "show-profiles",
-            r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
-            "Perfiles",
-            self.show_profiles,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.show_profiles = !this.show_profiles;
-            cx.notify();
-        }));
+        let profiles = self.profiles_button(p, cx);
         let can_repeat = self.previous.is_some();
         let repeat = action(
+            p,
             "repeat-last",
             r#"<path d="M3 3v6h6M3 9a9 9 0 1 1 0 6"/>"#,
             "Repetir última",
@@ -1416,6 +1551,7 @@ impl SessionDockView {
             el.on_click(cx.listener(|this, _, _, cx| this.repeat_last(cx)))
         });
         let changes = action(
+            p,
             "show-changes",
             r#"<path d="M3 3l18 18M3 21l18-18M15 3h6v6M15 21h6v-6"/>"#,
             "¿Qué cambió?",
@@ -1425,18 +1561,6 @@ impl SessionDockView {
             this.show_changes = !this.show_changes;
             cx.notify();
         }));
-        let note = |text: String| {
-            div()
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(rgb(p.surface_2))
-                .border_1()
-                .border_color(rgb(p.border))
-                .text_size(px(12.))
-                .text_color(rgb(p.ink_muted))
-                .child(text)
-        };
         extras = if dock_actions_need_compact(width, false) {
             extras.child(profiles).child(repeat)
         } else {
@@ -1450,16 +1574,9 @@ impl SessionDockView {
         Some(
             extras
                 .child(changes)
-                .when(self.show_profiles, |el| {
-                    // Guardar perfiles aún no existe: fuera de la demostración se dice tal cual.
-                    el.child(note(if scene.demo {
-                        "Perfil activo · Predeterminado".to_owned()
-                    } else {
-                        "Aún no hay perfiles guardados para este juego".to_owned()
-                    }))
-                })
+                .children(self.profiles_panel(scene, cx))
                 .when(self.show_changes, |el| {
-                    el.child(note(format!(
+                    el.child(note(p, format!(
                         "{} GB · {} hilos · {}",
                         self.ram_gb,
                         self.cpu_threads,

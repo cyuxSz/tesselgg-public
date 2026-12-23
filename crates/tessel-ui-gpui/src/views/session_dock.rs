@@ -176,7 +176,9 @@ type LastSession = (u8, u8, LaunchMode, u8, bool, bool);
 pub struct SessionDockView {
     stores: AppStores,
     command_tx: flume::Sender<BackendCommand>,
-    show_profiles: bool,
+    pub(super) show_profiles: bool,
+    /// El asiento al que se le está eligiendo perfil.
+    choosing_seat: Option<usize>,
     show_changes: bool,
     scroll: ScrollHandle,
     pub(super) audio_expanded: bool,
@@ -234,6 +236,7 @@ impl SessionDockView {
             stores,
             command_tx,
             show_profiles: false,
+            choosing_seat: None,
             show_changes: false,
             scroll: ScrollHandle::new(),
             audio_expanded: false,
@@ -287,6 +290,7 @@ impl SessionDockView {
             self.last_selected_game_id = current;
             self.menu = false;
             self.show_profiles = false;
+            self.choosing_seat = None;
             self.show_changes = false;
         }
         cx.notify();

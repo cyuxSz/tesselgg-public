@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Player, Readiness, Seat};
 use tessel_core::portable_mode::{user_data_dir, StoragePaths};
-use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
+use tessel_core::profile_migration::{self, legacy_profiles_dir};
 use tessel_core::profiles::{
     import_tesselprofile_confirmed, import_tesselprofile_safe, list_rollbacks, recovered_saves_notice, restore_rollback, ImportChoice, ProfileConflict,
     ProfileStore,
@@ -43,40 +43,17 @@ struct PendingImport {
     conflict: ProfileConflict,
 }
 
-/// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
-/// crea nada en la nueva, para que se pueda repetir.
-fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, String)> {
-    let mut notices = Vec::new();
-    if let Some(old) = legacy {
-        match migrate_legacy_profiles(old, dir)? {
-            LegacyMigration::NotNeeded | LegacyMigration::AlreadyDone => {}
-            LegacyMigration::Copied => notices.push(format!(
-                "Se copiaron los perfiles de {}; el original se conserva.",
-                old.display()
-            )),
-            LegacyMigration::BothHaveData => notices.push(format!(
-                "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
-                old.display()
-            )),
-            LegacyMigration::Untrusted => notices.push(format!(
-                "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
-                old.display()
-            )),
-        }
+/// Aquí las partidas recuperadas se avisan con texto, junto a lo demás.
+fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, Vec<String>)> {
+    let mut opened = profile_migration::open_profiles(dir, legacy)?;
+    if !opened.recovered.is_empty() {
+        opened.notices.push(format!("Aviso: {}", recovered_saves_notice(&opened.recovered)));
     }
-    let loaded = ProfileStore::open(dir)?;
-    if let Some(warning) = loaded.warning {
-        notices.push(format!("Aviso: {warning}"));
-    }
-    let mut status = format!(
-        "Perfiles cargados con verificación de recuperación ({}).",
-        dir.display()
-    );
-    for notice in notices {
-        status.push('\n');
-        status.push_str(&notice);
-    }
-    Ok((loaded.value, status))
+    Ok((opened.store, opened.notices))
+}
+
+fn loaded_status(dir: &Path) -> String {
+    format!("Perfiles cargados con verificación de recuperación ({}).", dir.display())
 }
 
 struct LauncherApp {
@@ -86,6 +63,7 @@ struct LauncherApp {
     store: ProfileStore,
     selected_profile_idx: usize,
     profile_status: String,
+    profile_notices: Vec<String>,
     games: Vec<SampleGame>,
     selected_game_idx: usize,
     seats: [SeatTileInfo; 4],
@@ -104,14 +82,15 @@ impl LauncherApp {
         legacy_profiles_dir: Option<PathBuf>,
         cover_cache: Option<CoverTextureCache>,
     ) -> Self {
-        let (store, profile_status, recovery_failed) =
+        let (store, profile_status, profile_notices, recovery_failed) =
             match open_profiles(&profiles_dir, legacy_profiles_dir.as_deref()) {
-                Ok((store, status)) => (store, status, false),
+                Ok((store, notices)) => (store, loaded_status(&profiles_dir), notices, false),
                 Err(err) => (
                     ProfileStore::default(),
                     format!(
                         "Recuperación de perfiles pendiente: {err:#}. No se cargaron perfiles de respaldo."
                     ),
+                    Vec::new(),
                     true,
                 ),
             };
@@ -170,6 +149,7 @@ impl LauncherApp {
             store,
             selected_profile_idx: 0,
             profile_status,
+            profile_notices,
             games,
             selected_game_idx: 0,
             seats,
@@ -283,19 +263,17 @@ impl LauncherApp {
         let selected_id = self.store.profiles.get(self.selected_profile_idx).map(|p| p.id.clone());
         // Con la aplicación abierta, un índice ilegible detiene la operación sin apartarlo:
         // los perfiles en memoria siguen siendo válidos.
-        let reopened = ProfileStore::load_with_recovered_saves(&self.profiles_dir).and_then(|(_, kept)| {
-            let (store, mut status) = open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())?;
-            if let Some(kept) = kept {
-                status = format!("Aviso: {} {status}", recovered_saves_notice(&kept));
-            }
-            Ok((store, status))
+        let reopened = ProfileStore::load_with_recovered_saves(&self.profiles_dir).and_then(|_| {
+            // Al abrir también se avisa de las partidas recuperadas.
+            open_profiles(&self.profiles_dir, self.legacy_profiles_dir.as_deref())
         });
         match reopened {
-            Ok((store, status)) => {
+            Ok((store, notices)) => {
                 self.store = store;
                 self.select_profile(selected_id.as_deref());
                 self.refresh_occupied_seat_labels();
-                self.profile_status = status;
+                self.profile_status = loaded_status(&self.profiles_dir);
+                self.profile_notices = notices;
                 true
             }
             Err(err) => {
@@ -491,6 +469,9 @@ impl eframe::App for LauncherApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.label(&self.profile_status);
+            for notice in &self.profile_notices {
+                ui.label(notice);
+            }
             self.draw_profile_controls(ui);
             ui.label(&self.manifest_status);
             ui.separator();
@@ -517,9 +498,21 @@ impl eframe::App for LauncherApp {
     }
 }
 
-/// Carpeta temporal que usaban las versiones anteriores.
-fn legacy_profiles_dir() -> PathBuf {
-    std::env::temp_dir().join("tesselgg-public-sandbox-profiles")
+/// La misma carpeta escrita de otra forma (relativa, con `..` o por un enlace) da la misma ruta.
+/// Puede no existir todavía, y no se crea.
+fn resolved(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        // `..` se aplica después de seguir los enlaces, como hace el sistema.
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+            result = result.canonicalize().unwrap_or(result);
+        }
+    }
+    result
 }
 
 fn storage_paths(args: &[String]) -> anyhow::Result<StoragePaths> {
@@ -544,7 +537,7 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             };
             match ProfileStore::load_with_recovered_saves(&dir) {
                 Ok((store, kept)) => {
-                    if let Some(kept) = kept {
+                    if !kept.is_empty() {
                         eprintln!("Aviso: {}", recovered_saves_notice(&kept));
                     }
                     println!("RECOVERY_OK profiles={}", store.profiles.len());
@@ -566,8 +559,17 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
                 Some(_) => return Some(Err(USAGE.into())),
             };
             let dir_path = Path::new(dir);
-            let mut store = match open_profiles(dir_path, None) {
-                Ok((store, _)) => store,
+            // En la carpeta que usa la ventana también hay que traer antes los perfiles anteriores.
+            let shared = storage_paths(args)
+                .is_ok_and(|paths| resolved(&paths.profiles_dir) == resolved(dir_path));
+            let legacy = shared.then(legacy_profiles_dir);
+            let mut store = match open_profiles(dir_path, legacy.as_deref()) {
+                Ok((store, notices)) => {
+                    for notice in notices {
+                        eprintln!("{notice}");
+                    }
+                    store
+                }
                 Err(e) => return Some(Err(format!("RECOVERY_ERR: {e}"))),
             };
             match import_tesselprofile_safe(dir_path, Path::new(zip_path), &mut store, choice) {
@@ -650,6 +652,21 @@ mod tests {
         let dock_r2 = app.current_readiness(&app.games[app.selected_game_idx]);
         assert_eq!(card_r2, dock_r2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_misma_carpeta_se_reconoce_aunque_se_escriba_distinto() {
+        let tmp = TempDir::new("rutas");
+        std::fs::create_dir(tmp.0.join("TesselGG")).unwrap();
+        // Los perfiles todavía no existen: tampoco se crean por preguntar.
+        let dir = tmp.0.join("TesselGG/profiles");
+        for alias in ["TesselGG/../TesselGG/profiles", "./TesselGG/profiles", "TesselGG/profiles/x/.."] {
+            assert_eq!(resolved(&tmp.0.join(alias)), resolved(&dir), "{alias}");
+        }
+        assert_ne!(resolved(&tmp.0.join("TesselGG")), resolved(&dir));
+        assert!(!dir.exists());
+        let relative = Path::new("TesselGG/profiles");
+        assert_eq!(resolved(relative), resolved(&std::env::current_dir().unwrap().join(relative)));
     }
 
     #[test]
@@ -790,7 +807,12 @@ mod tests {
         std::fs::write(old.join("host--p1-/saves/slot"), b"partida").unwrap();
         let app = LauncherApp::new(new.clone(), Some(old.clone()), None);
         assert!(!app.store.profiles.is_empty(), "{}", app.profile_status);
-        assert!(app.profile_status.contains("No se copiaron"), "{}", app.profile_status);
+        let warned = |app: &LauncherApp| app.profile_notices.iter().any(|n| n.contains("No se copiaron"));
+        let mut app = app;
+        assert!(warned(&app));
+        // El resultado de otra operación no tapa el aviso.
+        app.import_profile(tmp.0.join("no-existe.zip"), None);
+        assert!(app.profile_status.contains("rechazada") && warned(&app), "{}", app.profile_status);
         assert!(!new.join("host--p1-").exists());
         assert!(old.join("host--p1-/saves/slot").is_file());
     }

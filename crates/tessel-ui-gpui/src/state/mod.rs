@@ -9,7 +9,8 @@ pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
 pub use mandos::*;
 
 use crate::ambientes::AmbienteId;
-use crate::teso::Teso;
+use crate::perfiles::{self, Cambio, PerfilesStore};
+use crate::teso::{Teso, de_asiento};
 use crate::views::{
     filters::FilterCriteria,
     theme::ThemePalette,
@@ -643,10 +644,11 @@ pub struct ThemeAtmosphereStore {
     #[serde(alias = "static_mode")]
     pub reduce_motion: bool,
     pub fetch_store_covers: bool,
-    /// La mascota del usuario; se guarda como su código para compartir.
+    /// La mascota de quien juega sin perfil; se guarda como su código para compartir. Con un perfil
+    /// elegido manda la del perfil: ver `AppStores::mi_teso`.
     #[serde(deserialize_with = "known_or_default")]
     pub teso: Teso,
-    /// Mapeo de cada jugador, por asiento.
+    /// Mapeo de cada asiento sin perfil. Con un perfil manda el suyo: ver `AppStores::mapeo`.
     #[serde(deserialize_with = "saved_profiles")]
     pub seat_profiles: Vec<SeatProfile>,
 }
@@ -741,6 +743,7 @@ pub struct AppStores {
     pub audio_privacy: Entity<AudioPrivacyStore>,
     pub controller: Entity<ControllerStore>,
     pub theme_atmosphere: Entity<ThemeAtmosphereStore>,
+    pub perfiles: Entity<PerfilesStore>,
     /// Colecciones guardadas al abrir la app y dónde se guardan.
     pub collections: std::rc::Rc<crate::collections::Collections>,
     pub nav_section: NavSection,
@@ -777,6 +780,90 @@ impl AppStores {
             }
             cx.notify();
         });
+    }
+
+    /// El Teso del usuario: el de su perfil o, si no tiene, el de los ajustes.
+    pub fn mi_teso(&self, cx: &App) -> Teso {
+        let suyo = self.perfiles.read(cx).activo().and_then(perfiles::teso_de);
+        suyo.unwrap_or_else(|| self.theme_atmosphere.read(cx).teso.clone())
+    }
+
+    /// El Teso de cada asiento. Uno sin perfil conserva el de siempre.
+    pub fn tesos(&self, cx: &App) -> [Teso; perfiles::ASIENTOS] {
+        let store = self.perfiles.read(cx);
+        let suyo = |asiento| store.en_asiento(asiento).and_then(perfiles::teso_de);
+        let primero = suyo(0).unwrap_or_else(|| self.theme_atmosphere.read(cx).teso.clone());
+        std::array::from_fn(|i| suyo(i).unwrap_or_else(|| de_asiento(i, &primero).clone()))
+    }
+
+    /// Guarda el Teso en el perfil `id` o, sin él, en el del usuario. Si no hay perfiles porque la
+    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado.
+    pub fn guardar_teso(&self, id: Option<&str>, teso: Teso, cx: &mut App) -> Result<(), String> {
+        let store = self.perfiles.read(cx);
+        if let Some(motivo) = store.impedimento() {
+            return Err(motivo.to_owned());
+        }
+        let Some(id) = id.map(str::to_owned).or_else(|| store.activo().map(|p| p.id.clone())) else {
+            self.theme_atmosphere.update(cx, |tema, cx| {
+                if tema.teso != teso {
+                    tema.teso = teso;
+                    cx.notify();
+                }
+            });
+            return Ok(());
+        };
+        if store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso) {
+            return Ok(());
+        }
+        self.perfiles.update(cx, |store, cx| {
+            cx.notify();
+            if store.cambiar(Cambio::Teso(id, teso)) {
+                return Ok(());
+            }
+            Err(store.mensaje.as_ref().map_or_else(|| "No se guardó".to_owned(), |(texto, _)| texto.clone()))
+        })
+    }
+
+    /// Botones cambiados de un asiento: los de su perfil o, sin perfil, los del asiento.
+    pub fn mapeo(&self, asiento: usize, cx: &App) -> SeatProfile {
+        self.perfiles.read(cx).en_asiento(asiento).map_or_else(
+            || self.theme_atmosphere.read(cx).seat_profile(asiento),
+            perfiles::mapeo_de,
+        )
+    }
+
+    pub fn cambiar_mapeo(
+        &self,
+        asiento: usize,
+        teclado: bool,
+        cambio: CambioBoton,
+        cx: &mut App,
+    ) {
+        let store = self.perfiles.read(cx);
+        // Lo que se cambiara ahora en el primer asiento quedaría tapado por su perfil.
+        if store.carga == perfiles::Carga::Cargando {
+            let aviso = store.impedimento().unwrap_or_default().to_owned();
+            return self.session.update(cx, |session, cx| {
+                session.notice = Some(aviso);
+                cx.notify();
+            });
+        }
+        let Some(id) = store.en_asiento(asiento).map(|p| p.id.clone()) else {
+            return self.theme_atmosphere.update(cx, |theme, cx| {
+                cambio.aplicar(theme.seat_profile_mut(asiento).remaps_mut(teclado));
+                cx.notify();
+            });
+        };
+        let error = self.perfiles.update(cx, |store, cx| {
+            cx.notify();
+            if store.cambiar(Cambio::Mapeo { id, teclado, cambio }) { None } else { store.mensaje.clone() }
+        });
+        if let Some((error, _)) = error {
+            self.session.update(cx, |session, cx| {
+                session.notice = Some(error);
+                cx.notify();
+            });
+        }
     }
 
     pub fn unlink_seat(&self, seat: usize, cx: &mut App) {

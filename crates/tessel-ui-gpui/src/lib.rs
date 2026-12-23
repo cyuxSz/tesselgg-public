@@ -7,6 +7,7 @@ pub mod collections;
 pub mod fonts;
 mod mandos;
 pub mod perf;
+pub mod perfiles;
 pub mod settings;
 pub mod state;
 pub mod teso;
@@ -67,6 +68,11 @@ pub enum StartupView {
     Teso(u8),
     /// Todos los animales, mandos y tamaños.
     TesoHoja,
+    /// Los perfiles, con uno de sus diálogos: `perfiles` o `perfiles-<diálogo>`. Los diálogos solo
+    /// tienen datos de muestra.
+    Perfiles(u8),
+    /// Tablero completo con los perfiles de cada asiento a la vista.
+    DockPerfiles,
     /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
     Tablero {
         style: DockStyle,
@@ -107,7 +113,9 @@ impl StartupView {
             "sofa" => Self::Sofa,
             "teso" => Self::Teso(0),
             "teso-hoja" => Self::TesoHoja,
+            "dock-perfiles" => Self::DockPerfiles,
             _ => Self::teso_from_name(name)
+                .or_else(|| Self::perfiles_from_name(name))
                 .or_else(|| Self::board_from_name(name))
                 .unwrap_or(Self::Biblioteca),
         }
@@ -117,6 +125,15 @@ impl StartupView {
         let pestana = name.strip_prefix("teso-")?;
         let i = views::teso::PESTANAS.iter().position(|p| *p == pestana)?;
         Some(Self::Teso(i as u8))
+    }
+
+    fn perfiles_from_name(name: &str) -> Option<Self> {
+        let dialogo = match name.strip_prefix("perfiles")? {
+            "" => "",
+            resto => resto.strip_prefix('-').filter(|dialogo| !dialogo.is_empty())?,
+        };
+        let i = views::teso::DIALOGOS.iter().position(|d| *d == dialogo)?;
+        Some(Self::Perfiles(i as u8))
     }
 
     fn board_from_name(name: &str) -> Option<Self> {
@@ -359,6 +376,18 @@ pub fn run_app() {
             });
             let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
             let controller = cx.new(|_| ControllerStore::default());
+            let adopcion = settings.writable.then(|| perfiles::Adopcion {
+                teso: settings.theme.teso.clone(),
+                mapeo: settings.theme.seat_profile(0),
+            });
+            let perfiles = open_profiles(
+                explicit_demo,
+                collections_dir.as_deref().filter(|_| !startup_view.overrides_theme()),
+                adopcion,
+                &settings.theme.teso,
+                &session,
+                cx,
+            );
             let theme_atmosphere = cx.new(|_| settings.theme);
             let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
@@ -395,6 +424,7 @@ pub fn run_app() {
                 audio_privacy: audio_privacy.clone(),
                 controller: controller.clone(),
                 theme_atmosphere,
+                perfiles,
                 collections: std::rc::Rc::new(collections),
                 nav_section: startup_view.nav_section(demo),
             };
@@ -553,9 +583,7 @@ pub fn run_app() {
             };
 
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                if let Some(writer) = settings_writer {
-                    warn_before_closing(writer, &stores, window, cx);
-                }
+                warn_before_closing(settings_writer, &stores, window, cx);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
                     tessel_win32_ffi::window_ops::apply_window_theme(
@@ -618,6 +646,64 @@ pub fn run_app() {
         });
 }
 
+/// Abre los perfiles en otro hilo. Sin una carpeta estable no hay perfiles, y los de muestra solo
+/// existen con `--demo`.
+fn open_profiles(
+    demo: bool,
+    data_dir: Option<&Path>,
+    adopcion: Option<perfiles::Adopcion>,
+    teso: &teso::Teso,
+    session: &Entity<SessionStore>,
+    cx: &mut App,
+) -> Entity<perfiles::PerfilesStore> {
+    let (store, respuestas) = match data_dir {
+        _ if demo => (perfiles::PerfilesStore::de_muestra(teso), None),
+        None => (perfiles::PerfilesStore::sin_carpeta(), None),
+        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion)),
+    };
+    let store = cx.new(|_| store);
+    let Some(respuestas) = respuestas else {
+        return store;
+    };
+    let (perfiles, session) = (store.clone(), session.clone());
+    cx.spawn(async move |cx| {
+        while let Ok(respuesta) = respuestas.recv_async().await {
+            cx.update(|app| {
+                let aviso = perfiles.update(app, |perfiles, cx| {
+                    cx.notify();
+                    perfiles.recibir(respuesta)
+                });
+                if let Some(aviso) = aviso {
+                    session.update(app, |session, cx| {
+                        session.add_notice(&aviso);
+                        cx.notify();
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+    let closing = store.clone();
+    cx.on_app_quit(move |cx| {
+        // La ventana ya avisó al cerrarse; esto cubre las demás formas de salir.
+        if let Err(error) = closing.read(cx).terminar() {
+            eprintln!("{error}");
+        }
+        async {}
+    })
+    .detach();
+    store
+}
+
+/// La misma carpeta y la misma migración que el lanzador anterior.
+fn profile_dirs(data_dir: &Path, adopcion: Option<perfiles::Adopcion>) -> perfiles::Carpetas {
+    perfiles::Carpetas {
+        perfiles: data_dir.join("profiles"),
+        anterior: Some(tessel_core::profile_migration::legacy_profiles_dir()),
+        adopcion,
+    }
+}
+
 /// Guarda el tema al cambiar y al cerrar, y avisa si no se pudo.
 fn keep_settings(
     theme: &Entity<state::ThemeAtmosphereStore>,
@@ -656,15 +742,17 @@ fn keep_settings(
 
 /// Guarda antes de cerrar la ventana. Si no se puede, la deja abierta una vez para avisar.
 fn warn_before_closing(
-    writer: settings::SettingsWriter,
+    writer: Option<settings::SettingsWriter>,
     stores: &AppStores,
     window: &Window,
     cx: &App,
 ) {
     let theme = stores.theme_atmosphere.clone();
+    let perfiles = stores.perfiles.clone();
     let session = stores.session.clone();
     window.on_window_should_close(cx, move |_, cx| {
-        let flushed = writer.flush(theme.read(cx).clone());
+        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
+        let flushed = settings.and(perfiles.read(cx).terminar());
         let shown = session.read(cx).notice.as_deref();
         let Some(notice) = settings::closing_notice(flushed, shown) else {
             return true;
@@ -778,6 +866,28 @@ mod tests {
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
         assert_eq!(StartupView::from_name("teso-otro"), StartupView::Biblioteca);
+    }
+
+    #[::core::prelude::v1::test]
+    fn profile_views_open_each_dialog() {
+        for (i, dialogo) in views::teso::DIALOGOS.iter().enumerate() {
+            let name = if dialogo.is_empty() { "perfiles".to_owned() } else { format!("perfiles-{dialogo}") };
+            assert_eq!(StartupView::from_name(&name), StartupView::Perfiles(i as u8));
+        }
+        assert!(!StartupView::Perfiles(0).needs_samples() && !StartupView::Perfiles(0).overrides_theme());
+        for bad in ["perfiles-", "perfiles-otro", "perfilesquitar"] {
+            assert_eq!(StartupView::from_name(bad), StartupView::Biblioteca, "{bad}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn profiles_live_in_the_same_folder_as_the_older_launcher() {
+        let exe = tempfile::tempdir().unwrap();
+        let marker = tessel_core::portable_mode::PORTABLE_MARKER_FILE;
+        std::fs::write(exe.path().join(marker), b"").unwrap();
+        let (data, ..) = storage_dirs(Some(exe.path()), None).unwrap();
+        let older = tessel_core::portable_mode::StoragePaths::resolve(exe.path(), false, None).unwrap();
+        assert_eq!(profile_dirs(&data, None).perfiles, older.profiles_dir);
     }
 
     #[::core::prelude::v1::test]

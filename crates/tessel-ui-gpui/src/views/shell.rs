@@ -198,11 +198,15 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let demo = stores.catalog.read(cx).demo;
+        if let StartupView::Perfiles(i) = startup {
+            let dialogo = super::teso::DIALOGOS[usize::from(i)];
+            stores.perfiles.update(cx, |perfiles, _| perfiles.abrir_muestra(dialogo));
+        }
         if matches!(startup, StartupView::DockVacio | StartupView::Audio) {
             stores.session.update(cx, |session, _| {
                 session.dock = DockState::Completo;
             });
-        } else if startup == StartupView::DockLleno {
+        } else if matches!(startup, StartupView::DockLleno | StartupView::DockPerfiles) {
             stores.catalog.update(cx, |catalog, _| {
                 catalog.selected_game_id = demo.then(|| "minecraft-local".into());
             });
@@ -299,6 +303,7 @@ impl MainWindow {
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
         session_dock.update(cx, |dock, _| {
             dock.audio_expanded = startup == StartupView::Audio;
+            dock.show_profiles = startup == StartupView::DockPerfiles;
         });
         let filters_popover =
             cx.new(|cx| FiltersPopoverView::new(stores.clone(), command_tx.clone(), cx));
@@ -349,7 +354,7 @@ impl MainWindow {
         let section = Self::secondary_section(stores.nav_section).unwrap_or_default();
         let sections = cx.new(|cx| {
             let mut view = SectionsView::new(section, palette);
-            view.teso = stores.theme_atmosphere.read(cx).teso.clone();
+            view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
             view.demo = demo;
             view.track_code_field(startup == StartupView::AmigosAgregar, cx);
@@ -388,7 +393,7 @@ impl MainWindow {
         cx.observe(&theme_store, |this, _, cx| {
             let theme = this.stores.theme_atmosphere.read(cx);
             let static_mode = theme.reduce_motion || cx.reduce_motion();
-            let teso = theme.teso.clone();
+            let teso = this.stores.mi_teso(cx);
             super::artwork::set_static_mode_hint(static_mode);
             super::artwork::set_dark_mode_hint(theme.dark_mode);
             this.palette = theme.palette();
@@ -406,6 +411,17 @@ impl MainWindow {
             this.controller_lab
                 .update(cx, |view, cx| view.set_palette(palette, cx));
             this.library_view.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
+
+        cx.observe(&stores.perfiles, |this, _, cx| {
+            let teso = this.stores.mi_teso(cx);
+            this.session_dock.update(cx, |_, cx| cx.notify());
+            this.sections.update(cx, |view, cx| {
+                view.teso = teso;
+                cx.notify();
+            });
             cx.notify();
         })
         .detach();
@@ -1012,7 +1028,7 @@ impl MainWindow {
             return None;
         }
         let (shown, extra) = topbar_seats(self.stores.players(cx).into());
-        let teso = self.stores.theme_atmosphere.read(cx).teso.clone();
+        let tesos = self.stores.tesos(cx);
         let title = self
             .stores
             .selected_game(cx)
@@ -1046,7 +1062,7 @@ impl MainWindow {
             .role(Role::Button)
             .aria_label("Mostrar tablero")
             .tooltip(|_, cx| super::theme::hint("Mostrar tablero", cx))
-            .children((0..shown).map(|seat| asiento(seat, size, &teso, None)))
+            .children((0..shown).map(|seat| asiento(seat, size, &tesos[seat], None)))
             .when(extra > 0, |el| el.child(format!("+{extra}")))
             .when(with_title, |el| {
                 el.child(div().ml(px(4.)).w(px(80.)).truncate().child(title))

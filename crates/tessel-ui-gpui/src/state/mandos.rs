@@ -550,6 +550,36 @@ impl ControllerStore {
 
 pub type Remaps = HashMap<String, String>;
 
+pub fn remap_button(remaps: &mut Remaps, button: impl Into<String>, action: impl Into<String>) {
+    let button = button.into();
+    let action = action.into();
+
+    remaps.retain(|mapped_button, mapped_action| {
+        mapped_button == &button || mapped_action != &action
+    });
+    remaps.insert(button, action);
+}
+
+/// Lo que pidió el jugador con un botón. Se guarda esto y no el mapeo entero, que en pantalla puede
+/// estar atrasado: así no se deshace lo que otra ventana cambió en otros botones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CambioBoton {
+    Asignar { boton: String, accion: String },
+    /// Vuelve a lo de siempre.
+    Quitar(String),
+}
+
+impl CambioBoton {
+    pub fn aplicar(&self, remaps: &mut Remaps) {
+        match self {
+            Self::Asignar { boton, accion } => remap_button(remaps, boton, accion),
+            Self::Quitar(boton) => {
+                remaps.remove(boton);
+            }
+        }
+    }
+}
+
 /// Lo que cambió un jugador. El teclado va aparte para que un dispositivo no pise al otro.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SeatProfile {
@@ -643,6 +673,21 @@ mod tests {
         time::{Duration, Instant},
     };
     use tessel_input::gamepad::{PadPoller, PadSource};
+
+    #[test]
+    fn remap_button_replaces_duplicate_actions_without_panicking() {
+        let mut remaps = HashMap::new();
+
+        remap_button(&mut remaps, "A", "Confirmar");
+        remap_button(&mut remaps, "B", "Cancelar");
+        remap_button(&mut remaps, "X", "Confirmar");
+        remap_button(&mut remaps, "X", "Acción 1");
+
+        assert_eq!(remaps.get("A"), None);
+        assert_eq!(remaps.get("B").map(String::as_str), Some("Cancelar"));
+        assert_eq!(remaps.get("X").map(String::as_str), Some("Acción 1"));
+        assert_eq!(remaps.len(), 2);
+    }
 
     /// Mandos simulados conectados a una sesión, como lo hace la ventana.
     #[derive(Clone, Default)]

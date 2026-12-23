@@ -9348,6 +9348,7 @@ dependencies = [
  "gpui-kit",
  "icu_normalizer",
  "image",
+ "jiff 1.1.1",
  "rand 0.8.8",
  "raw-window-handle",
  "resvg",
