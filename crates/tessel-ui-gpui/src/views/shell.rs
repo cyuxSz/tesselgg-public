@@ -926,6 +926,7 @@ impl MainWindow {
                     ),
             )
             .when(hints, |el| {
+                let [choose, back] = self.stores.session.read(cx).sofa_labels();
                 let key = |button: &'static str, color: u32, action: &'static str| {
                     div()
                         .flex()
@@ -953,9 +954,9 @@ impl MainWindow {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.muted_color())
-                        .child(key("A", 0x39c87c, "Elegir"))
+                        .child(key(choose, 0x39c87c, "Elegir"))
                         .child(
-                            key("B", 0xff7c97, "Volver")
+                            key(back, 0xff7c97, "Volver")
                                 .when(!can_go_back, |el| el.opacity(0.35)),
                         ),
                 )
@@ -1456,6 +1457,11 @@ impl Render for MainWindow {
         let topbar = self.render_topbar(window, cx);
         let space = dock_space(&self.stores, window.viewport_size(), cx);
         let covered = space.bottom;
+        // Lo que se le pregunta a un mando va antes que un aviso, que espera su turno.
+        let session = self.stores.session.read(cx);
+        let question = session.question();
+        let asking = question.is_some();
+        let notice = question.or_else(|| session.notice.clone());
         let flight = self.render_flight(immediate, window, cx);
         let drop_target = self
             .dragging_card
@@ -1590,7 +1596,7 @@ impl Render for MainWindow {
                         .child(format!("✓  {title} en el tablero")),
                 )
             })
-            .when_some(self.stores.session.read(cx).notice.clone(), |el, notice| {
+            .when_some(notice, |el, notice| {
                 let session = self.stores.session.clone();
                 el.child(
                     div()
@@ -1617,10 +1623,12 @@ impl Render for MainWindow {
                                 .sofa()
                                 .cursor_pointer()
                                 .font_weight(FontWeight::BOLD)
-                                .child("Entendido")
+                                .child(if asking { "Ahora no" } else { "Entendido" })
                                 .on_click(move |_, _, cx| {
                                     session.update(cx, |session, cx| {
-                                        session.notice = None;
+                                        if session.asking.take().is_none() {
+                                            session.notice = None;
+                                        }
                                         cx.notify();
                                     })
                                 }),

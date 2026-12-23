@@ -23,6 +23,22 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 image = { workspace = true }
 rand = { workspace = true }
 raw-window-handle = "0.6"
+# Lee los mandos. Se compila desde su fuente y se enlaza dentro del ejecutable, sin video ni audio.
+sdl3 = { version = "=0.23.0", features = ["build-from-source-static"] }
+sdl3-sys = { version = "0.7.1", features = [
+    "no-sdl-audio",
+    "no-sdl-video",
+    "no-sdl-gpu",
+    "no-sdl-render",
+    "no-sdl-camera",
+    "no-sdl-haptic",
+    "no-sdl-power",
+    "no-sdl-sensor",
+    "no-sdl-dialog",
+    "no-sdl-tray",
+    # Sin video, en Linux SDL se niega a compilar si no se le dice que es a propósito.
+    "sdl-unix-console-build",
+] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

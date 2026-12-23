@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub const VID_MICROSOFT: u16 = 0x045E; pub const VID_SONY: u16 = 0x054C; pub const VID_NINTENDO: u16 = 0x057E;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PhysicalGamepadModel { Xbox360, XboxOneOrSeries, PlayStation4DualShock4, PlayStation5DualSense, Switch1ProController, Switch1JoyConPair, Switch2ProController, Switch2JoyConPair, GenericSdlHid }
+pub enum PhysicalGamepadModel { Xbox360, XboxOneOrSeries, PlayStation4DualShock4, PlayStation5DualSense, Switch1ProController, Switch1JoyConPair, Switch2ProController, Switch2JoyConPair, JoyConLeft, JoyConRight, GenericSdlHid }
 
 pub fn identify_gamepad_by_vid_pid(vid: u16, pid: u16) -> PhysicalGamepadModel {
     match (vid, pid) {
@@ -16,9 +16,11 @@ pub fn identify_gamepad_by_vid_pid(vid: u16, pid: u16) -> PhysicalGamepadModel {
         (VID_SONY, 0x05C4 | 0x09CC | 0x0BA0) => PhysicalGamepadModel::PlayStation4DualShock4,
         (VID_SONY, _) => PhysicalGamepadModel::PlayStation5DualSense,
         (VID_NINTENDO, 0x2009) => PhysicalGamepadModel::Switch1ProController,
-        (VID_NINTENDO, 0x2006 | 0x2007 | 0x200E) => PhysicalGamepadModel::Switch1JoyConPair,
+        (VID_NINTENDO, 0x2006 | 0x2067) => PhysicalGamepadModel::JoyConLeft,
+        (VID_NINTENDO, 0x2007 | 0x2066) => PhysicalGamepadModel::JoyConRight,
+        (VID_NINTENDO, 0x2008 | 0x200E) => PhysicalGamepadModel::Switch1JoyConPair,
         (VID_NINTENDO, 0x2069) => PhysicalGamepadModel::Switch2ProController,
-        (VID_NINTENDO, 0x2066 | 0x2067 | 0x2073) => PhysicalGamepadModel::Switch2JoyConPair,
+        (VID_NINTENDO, 0x2068 | 0x2073) => PhysicalGamepadModel::Switch2JoyConPair,
         (VID_NINTENDO, _) => PhysicalGamepadModel::Switch1ProController,
         _ => PhysicalGamepadModel::GenericSdlHid,
     }
