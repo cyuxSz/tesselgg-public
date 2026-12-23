@@ -135,18 +135,47 @@ impl Lienzo {
     }
 }
 
+/// Dónde suben las franjas de `barras` en una escena de `w` × `h`, para que los remates de encima
+/// caigan justo sobre ellas.
+pub struct Subida {
+    /// Borde izquierdo de cada franja.
+    pub x: [f32; 5],
+    pub ancho: f32,
+    /// De aquí hacia arriba van rectas.
+    pub hasta: f32,
+}
+
+impl Subida {
+    const SEPARACION: f32 = 3.;
+
+    pub fn new(w: f32, h: f32) -> Self {
+        let u = w.min(h);
+        let grueso = u * 0.045;
+        Self {
+            x: std::array::from_fn(|i| {
+                w * 0.7 + u * 0.16 + i as f32 * grueso + Self::SEPARACION / 2.
+            }),
+            ancho: grueso - Self::SEPARACION,
+            hasta: h * 0.5,
+        }
+    }
+
+    pub fn colores(p: &ThemePalette) -> [u32; 5] {
+        [p.accent, p.warn, p.ok, p.accent_text, p.border]
+    }
+}
+
 /// Franjas de color que cruzan abajo y doblan hacia arriba.
 fn barras(l: &mut Lienzo) {
-    let grueso = l.u * 0.045;
-    let (cx, cy) = (l.w * 0.7, l.h * 0.5);
-    let colores = [l.p.accent, l.p.warn, l.p.ok, l.p.accent_text, l.p.border];
-    for (i, color) in colores.into_iter().enumerate() {
-        let r = l.u * 0.16 + (i as f32 + 0.5) * grueso;
+    let subida = Subida::new(l.w, l.h);
+    let (cx, cy) = (l.w * 0.7, subida.hasta);
+    for (x, color) in subida.x.into_iter().zip(Subida::colores(&l.p)) {
+        let r = x + subida.ancho / 2. - cx;
         let color = l.c(color, 0.75);
         pon!(
             l,
             r#"<path d="M-10 {y:.1}H{cx:.1}A{r:.1} {r:.1} 0 0 0 {x:.1} {cy:.1}V-10" fill="none" stroke="{color}" stroke-width="{:.1}"/>"#,
-            grueso - 3.,
+            subida.ancho,
             y = cy + r,
             x = cx + r
         );

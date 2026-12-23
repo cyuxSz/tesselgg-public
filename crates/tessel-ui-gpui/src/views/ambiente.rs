@@ -7,9 +7,9 @@ use gpui_kit::*;
 
 use super::theme::{ThemePalette, mix};
 use crate::ambientes::{
-    Adorno, Movimiento, Textura, Trazo,
+    Adorno, Fondo, Movimiento, Textura, Trazo,
     contraste::Tintas,
-    dibujo::{Capa, LOSETA, MARGEN, tiene_capa_movil},
+    dibujo::{Capa, LOSETA, MARGEN, Subida, tiene_capa_movil},
     imagenes::{Clave, pedir},
 };
 
@@ -149,6 +149,7 @@ struct Colores {
     aviso: u32,
     borde: u32,
     tinta: u32,
+    barras: [u32; 5],
 }
 
 impl Colores {
@@ -159,6 +160,7 @@ impl Colores {
             aviso: p.warn,
             borde: p.border,
             tinta: p.ink,
+            barras: Subida::colores(p),
         }
     }
 
@@ -170,6 +172,7 @@ impl Colores {
             aviso: tintas.tinta(p.warn, 1.),
             borde: tintas.tinta(p.border, 1.),
             tinta: tintas.tinta(p.ink, 0.8),
+            barras: Subida::colores(p).map(|color| tintas.tinta(color, 1.)),
         }
     }
 }
@@ -204,19 +207,42 @@ pub(super) fn temblor(i: usize) -> f32 {
     ((v ^ (v >> 13)).wrapping_mul(0x5BD1_E995) >> 16) as f32 / 65_535.
 }
 
+/// Borde izquierdo y ancho de cada color del remate de barras, desde el inicio de un filo de `w`.
+/// Si detrás suben las franjas de la escena, cada color cae sobre la suya, y quien pinta recorta lo
+/// que se salga. Si no están, o cabe menos de la mitad, van juntos a la derecha.
+fn sitio_de_barras(escena: Option<&Subida>, x: f32, y: f32, w: f32) -> ([f32; 5], f32) {
+    if let Some(s) = escena
+        && y < s.hasta
+        && s.x[0] >= x
+        && s.x[2] + s.ancho <= x + w
+    {
+        return (s.x.map(|franja| franja - x), s.ancho);
+    }
+    (std::array::from_fn(|i| w - 176. + 30. * i as f32), 30.)
+}
+
+/// Las franjas de la escena que se ve en esta ventana, si las tiene.
+fn franjas(p: &ThemePalette, window: &Window) -> Option<Subida> {
+    let v = window.viewport_size();
+    // La escena se dibuja un poco más grande que la ventana.
+    let escena = Clave::new(*p, Capa::Fija, v.width.into(), v.height.into(), window.scale_factor());
+    (p.estilo.fondo == Fondo::Barras).then(|| Subida::new(escena.ancho as f32, escena.alto as f32))
+}
+
 /// Remate de 5 puntos de alto a lo largo de un filo.
-fn pintar_tira(adorno: Adorno, c: Colores, filo: Bounds<Pixels>, window: &mut Window) {
+fn pintar_tira(p: &ThemePalette, c: Colores, filo: Bounds<Pixels>, window: &mut Window) {
     let (x, y) = (filo.left(), filo.top());
     let (w, h): (f32, f32) = (filo.size.width.into(), filo.size.height.into());
     let cada = |paso: f32| (0..(w / paso) as usize).map(move |i| (i, i as f32 * paso));
     let en = |dx: f32, dy: f32| point(x + px(dx), y + px(dy));
-    match adorno {
+    match p.estilo.adorno {
         Adorno::Ninguno => {}
         Adorno::BarrasColor => {
-            for (i, color) in [c.acento, c.aviso, c.ok, c.borde].into_iter().enumerate() {
-                let desde = w - 176. + 38. * i as f32;
-                if desde > 0. {
-                    window.paint_quad(fill(caja(x + px(desde), y, 38., h), rgb(color)));
+            let (sitios, ancho) = sitio_de_barras(franjas(p, window).as_ref(), x.into(), y.into(), w);
+            for (desde, color) in sitios.into_iter().zip(c.barras) {
+                let ancho = ancho.min(w - desde);
+                if desde >= 0. && ancho > 0. {
+                    window.paint_quad(fill(caja(x + px(desde), y, ancho, h), rgb(color)));
                 }
             }
         }
@@ -538,7 +564,7 @@ pub(super) fn panel(p: ThemePalette, base: u32, radio: f32) -> impl IntoElement 
                 pintar_esquinas(p.estilo.adorno, c, dentro, window);
             }
             let ancho = (f32::from(bounds.size.width) - 2. * radio).max(0.);
-            pintar_tira(p.estilo.adorno, c, caja(bounds.left() + px(radio), bounds.top() + px(2.), ancho, 5.), window);
+            pintar_tira(&p, c, caja(bounds.left() + px(radio), bounds.top() + px(2.), ancho, 5.), window);
             pintar_trazo(&p, c.borde, bounds, radio, window);
         },
     )
@@ -564,7 +590,7 @@ pub(super) fn barra(p: ThemePalette, base: u32, filo: bool) -> impl IntoElement 
             pintar_textura(p, base, bounds, window);
             if filo {
                 let tira = caja(bounds.left(), bounds.bottom() - px(5.), bounds.size.width.into(), 5.);
-                pintar_tira(p.estilo.adorno, Colores::plenos(&p), tira, window);
+                pintar_tira(&p, Colores::plenos(&p), tira, window);
             }
         },
     )
@@ -587,6 +613,27 @@ mod tests {
             let (inicio, fin) = (desplazamiento(*movimiento, 0.), desplazamiento(*movimiento, 1.));
             assert_eq!(inicio, (0., 0., 1.));
             assert!((inicio.0 - fin.0).abs() < 0.01 && (inicio.1 - fin.1).abs() < 0.01);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_color_strip_sits_on_the_bars_of_the_scene() {
+        for (w, h) in [(1024., 640.), (1920., 1088.), (3840., 2176.), (1000., 832.)] {
+            let s = Subida::new(w, h);
+            // La barra de arriba y un panel que empieza más a la derecha.
+            for x in [96., 140.] {
+                let (sitios, ancho) = sitio_de_barras(Some(&s), x, 80., w - x);
+                assert_eq!(ancho, s.ancho);
+                for (sitio, franja) in sitios.into_iter().zip(s.x) {
+                    assert!((x + sitio - franja).abs() < 0.01);
+                }
+            }
+            // Más abajo las franjas ya doblaron, y en un panel angosto no caben: a la derecha.
+            for (x, y, ancho) in [(96., h * 0.6, w - 96.), (100., 80., 300.)] {
+                let juntas = sitio_de_barras(None, x, y, ancho);
+                assert_eq!(sitio_de_barras(Some(&s), x, y, ancho), juntas);
+                assert_eq!(juntas.0[4] + juntas.1, ancho - 26.);
+            }
         }
     }
 
