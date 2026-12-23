@@ -2,7 +2,7 @@
 //! Copia única de los perfiles que versiones anteriores guardaban en la carpeta temporal.
 //! El origen nunca se modifica y el destino aparece completo, con un solo cambio de nombre.
 use crate::authorized_backup::{copy_tree_except, ordinary, verify_tree_except};
-use crate::profiles::{IMPORT_LOCK, lock_without_recovery};
+use crate::profiles::{IMPORT_LOCK, create_private_dir, lock_without_recovery};
 use crate::safe_store::write_atomic_with;
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File};
@@ -160,7 +160,8 @@ fn migrate_with(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    fs::create_dir(&partial)?;
+    // Privada desde antes de copiar y también al publicarla: nadie más puede entrar a su contenido.
+    create_private_dir(&partial)?;
     copy_tree_except(old, &partial, SKIP).context("No se pudieron copiar los perfiles anteriores")?;
     verify_tree_except(old, &partial, SKIP)
         .context("La copia de los perfiles anteriores no coincide con el original")?;
@@ -275,6 +276,11 @@ mod tests {
 
         assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
         assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&f.new)?.permissions().mode() & 0o777, 0o700);
+        }
         assert!(!f.new.join("host--p1-/saves/resto").exists());
         assert!(!partial.exists());
         Ok(())
