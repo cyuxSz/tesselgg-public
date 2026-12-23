@@ -237,7 +237,7 @@ pub fn closing_notice(flushed: Result<(), String>, shown: Option<&str>) -> Optio
 mod tests {
     use super::*;
     use crate::ambientes::{AmbienteId, Catalogo};
-    use crate::state::{CardWidth, CollectionStyle, DockStyle, SeatProfile};
+    use crate::state::{CardWidth, CollectionStyle, DockStyle, OnLaunch, SeatProfile};
     use crate::teso::{modelo::ANIMALES, Teso};
 
     fn custom() -> ThemeAtmosphereStore {
@@ -248,6 +248,7 @@ mod tests {
             collection_style: CollectionStyle::Tarjeta,
             dock_style: DockStyle::Libro,
             card_width: CardWidth::Delgado,
+            on_launch: OnLaunch::Minimize,
             atmosphere: AmbienteId::AURORA_BOREAL,
             intensity_pct: 73,
             retro_lines_pct: 36,
@@ -350,6 +351,7 @@ mod tests {
             ThemeAtmosphereStore {
                 dock_style: DockStyle::Mesa,
                 card_width: CardWidth::Ancho,
+                on_launch: OnLaunch::Hide,
                 atmosphere: AmbienteId::ESTANDAR,
                 retro_lines_pct: 15,
                 animated_background: false,
@@ -468,6 +470,31 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_choice_for_opening_a_game_is_kept_and_an_odd_one_uses_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        for on_launch in OnLaunch::ALL {
+            let chosen = ThemeAtmosphereStore { on_launch, ..custom() };
+            save(dir.path(), &chosen).unwrap();
+            assert_eq!(load(dir.path()).theme, chosen);
+        }
+        for odd in [r#""Cerrar""#, r#""""#, r#""hide""#, "7", "null", "[]"] {
+            let mut json = serde_json::to_value(custom()).unwrap();
+            json["on_launch"] = serde_json::from_str(odd).unwrap();
+            fs::write(dir.path().join(SETTINGS_FILE), json.to_string()).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable, "{odd}");
+            assert_eq!(loaded.theme, ThemeAtmosphereStore { on_launch: OnLaunch::Hide, ..custom() });
+        }
+        // Los ajustes de antes no lo traían.
+        let mut json = serde_json::to_value(custom()).unwrap();
+        json.as_object_mut().unwrap().remove("on_launch").unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), json.to_string()).unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.notice.is_none() && loaded.writable);
+        assert_eq!(loaded.theme, ThemeAtmosphereStore { on_launch: OnLaunch::Hide, ..custom() });
     }
 
     #[test]

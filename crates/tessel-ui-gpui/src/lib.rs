@@ -8,6 +8,7 @@ pub mod fonts;
 mod mandos;
 pub mod perf;
 pub mod perfiles;
+mod segundo_plano;
 pub mod settings;
 pub mod state;
 pub mod teso;
@@ -338,8 +339,24 @@ fn session_for_startup(explicit_demo: bool) -> SessionStore {
     session
 }
 
+/// Abierta sin pedir nada especial. Una vista de captura o de prueba siempre abre su propia ventana.
+fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> bool {
+    !forced_view
+        && !args.into_iter().any(|arg| {
+            arg == "--demo" || arg.starts_with("--vista=") || arg.starts_with("--ambiente=")
+        })
+}
+
 pub fn run_app() {
     perf::init_process_start();
+    let stable = resolve_user_storage_dirs();
+    // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
+    if let Some((data_dir, ..)) = &stable
+        && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some())
+        && segundo_plano::mostrar_la_escondida(data_dir)
+    {
+        return;
+    }
     let startup_view = startup_view_from_process();
     let explicit_demo = std::env::args().any(|arg| arg == "--demo");
     let demo = startup_view.needs_samples() || explicit_demo;
@@ -349,7 +366,6 @@ pub fn run_app() {
             gpui_kit::base::init(cx);
             fonts::register(cx);
 
-            let stable = resolve_user_storage_dirs();
             // En una sesión temporal no se confirma un guardado que se perdería al cerrar.
             let collections_dir = stable.as_ref().map(|(data_dir, ..)| data_dir.clone());
             let (storage, mut settings) = open_storage(stable, &std::env::temp_dir());
@@ -389,6 +405,8 @@ pub fn run_app() {
                 cx,
             );
             let theme_atmosphere = cx.new(|_| settings.theme);
+            let theme_for_games = theme_atmosphere.clone();
+            let own_data = collections_dir.clone();
             let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
@@ -554,6 +572,10 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
+                        bridge::BackendEvent::Partida { turno, estado } => {
+                            let on_launch = theme_for_games.read(app).on_launch;
+                            segundo_plano::aviso(turno, estado, on_launch, app);
+                        }
                         bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
                                 session.finish_cover(game_id, error);
@@ -584,6 +606,7 @@ pub fn run_app() {
 
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 warn_before_closing(settings_writer, &stores, window, cx);
+                segundo_plano::conectar(own_data.as_deref(), window, cx);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
                     tessel_win32_ffi::window_ops::apply_window_theme(
@@ -761,6 +784,8 @@ fn warn_before_closing(
             session.notice = Some(notice);
             cx.notify();
         });
+        // «Salir» desde el ícono: el aviso no se vería con la ventana escondida.
+        segundo_plano::mostrar_si_oculta(cx);
         false
     });
 }
@@ -777,6 +802,16 @@ mod tests {
         let demo = catalog_for_startup(true);
         assert_eq!(demo.games.len(), 14);
         assert!(!demo.is_scanning && demo.demo);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_a_plain_start_wakes_the_hidden_window() {
+        let plain = |args: &[&str], forced| is_plain_start(args.iter().map(|arg| (*arg).to_owned()), forced);
+        assert!(plain(&[], false) && plain(&["--otra-cosa"], false));
+        for arg in ["--demo", "--vista=ajustes", "--ambiente=Anime"] {
+            assert!(!plain(&[arg], false), "{arg}");
+        }
+        assert!(!plain(&[], true));
     }
 
     #[::core::prelude::v1::test]

@@ -591,6 +591,27 @@ impl CardWidth {
     }
 }
 
+/// Qué hace la ventana cuando el juego lanzado ya está abierto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnLaunch {
+    #[default]
+    Hide,
+    Minimize,
+    Keep,
+}
+
+impl OnLaunch {
+    pub const ALL: [Self; 3] = [Self::Hide, Self::Minimize, Self::Keep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hide => "Esconder junto al reloj",
+            Self::Minimize => "Minimizar",
+            Self::Keep => "Dejar abierta",
+        }
+    }
+}
+
 /// Fuerza (%) y nombre de cada nivel de las líneas de Retro TV.
 pub const RETRO_LEVELS: [(u8, &str); 5] = [
     (0, "Apagado"),
@@ -632,6 +653,9 @@ pub struct ThemeAtmosphereStore {
     pub dock_style: DockStyle,
     #[serde(deserialize_with = "known_or_default")]
     pub card_width: CardWidth,
+    /// «Al abrir un juego».
+    #[serde(deserialize_with = "known_or_default")]
+    pub on_launch: OnLaunch,
     #[serde(deserialize_with = "known_or_default")]
     pub atmosphere: AmbienteId,
     pub intensity_pct: u8,
@@ -662,6 +686,7 @@ impl Default for ThemeAtmosphereStore {
             collection_style: CollectionStyle::Original,
             dock_style: DockStyle::Mesa,
             card_width: CardWidth::Ancho,
+            on_launch: OnLaunch::Hide,
             atmosphere: AmbienteId::RETRO_TV,
             intensity_pct: 50,
             retro_lines_pct: RETRO_DEFAULT,

@@ -10,7 +10,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::ambientes::{self, Ambiente, AmbienteId, carga};
 use crate::bridge::BackendCommand;
-use crate::state::{AppStores, CardWidth, CollectionStyle, DockStyle, RETRO_LEVELS};
+use crate::state::{AppStores, CardWidth, CollectionStyle, DockStyle, OnLaunch, RETRO_LEVELS};
 use crate::views::sofa::{self, SofaTarget};
 use crate::views::{
     ambiente, artwork,
@@ -1056,6 +1056,22 @@ impl SettingsPopoverLayer {
                         .on_click(move |_, _, cx| {
                             store.update(cx, |t, cx| {
                                 t.dock_style = style;
+                                cx.notify();
+                            })
+                        })
+                }),
+            )))
+            // Los nombres son largos: uno por renglón.
+            .child(section("Al abrir un juego").child(group().flex_col().children(
+                OnLaunch::ALL.map(|choice| {
+                    let store = store.clone();
+                    let id = format!("on-launch-{}", choice.label());
+                    segment(id.into(), choice.label().into(), theme.on_launch == choice)
+                        .flex_none()
+                        .w_full()
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |t, cx| {
+                                t.on_launch = choice;
                                 cx.notify();
                             })
                         })

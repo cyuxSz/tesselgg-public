@@ -1,0 +1,180 @@
+//! Qué procesos hay abiertos. Solo mira: nunca abre un proceso con permiso para cambiarlo.
+
+use std::{collections::HashMap, path::PathBuf, time::SystemTime};
+
+/// Momento en unidades de Windows: centenas de nanosegundos desde 1601.
+pub type FileTime = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub parent: u32,
+    /// Nombre del programa, sin carpeta.
+    pub name: String,
+    /// Cuándo se abrió. `None` si Windows no deja verlo.
+    pub started: Option<FileTime>,
+    /// Ruta del programa. `None` si Windows no deja verla.
+    pub path: Option<PathBuf>,
+}
+
+pub fn now() -> FileTime {
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH + (since.as_nanos() / 100) as u64
+}
+
+/// Lista de procesos que recuerda los ya vistos: al renovarla solo se consultan los nuevos.
+#[derive(Debug, Default)]
+pub struct ProcessTable {
+    known: HashMap<u32, ProcessInfo>,
+}
+
+impl ProcessTable {
+    /// Los procesos abiertos ahora, por identificador. `None` si este sistema no los da.
+    pub fn refresh(&mut self) -> Option<&HashMap<u32, ProcessInfo>> {
+        let mut before = std::mem::take(&mut self.known);
+        for (pid, parent, name) in snapshot()? {
+            let info = match before.remove(&pid) {
+                Some(info) if info.parent == parent && info.name == name => info,
+                _ => {
+                    let (started, path) = details(pid);
+                    ProcessInfo { pid, parent, name, started, path }
+                }
+            };
+            self.known.insert(pid, info);
+        }
+        Some(&self.known)
+    }
+}
+
+/// Si ese proceso está abierto. `None` si no se puede saber.
+#[cfg(windows)]
+pub fn is_running(pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return Some(false);
+    }
+    // SAFETY: el identificador que devuelve se cierra aquí mismo, después de leerlo.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(process) => {
+            let ended = times(process).map(|(_, ended)| ended != 0);
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+            ended.map(|ended| !ended)
+        }
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => Some(false),
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_running(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Cuándo se abrió y cuándo terminó, o 0 si sigue.
+#[cfg(windows)]
+fn times(process: windows::Win32::Foundation::HANDLE) -> Option<(FileTime, FileTime)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: las cuatro salidas son locales.
+    unsafe { GetProcessTimes(process, &mut started, &mut ended, &mut kernel, &mut user) }.ok()?;
+    let join = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some((join(started), join(ended)))
+}
+
+#[cfg(windows)]
+fn details(pid: u32) -> (Option<FileTime>, Option<PathBuf>) {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    // SAFETY: `path` mide `len` caracteres y el proceso se cierra al terminar de leerlo.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, None);
+        };
+        let started = times(process).map(|(started, _)| started);
+        let mut path = vec![0u16; 32 * 1024];
+        let mut len = path.len() as u32;
+        let read =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        let path = read.is_ok().then(|| std::ffi::OsString::from_wide(&path[..len as usize]).into());
+        (started, path)
+    }
+}
+
+#[cfg(not(windows))]
+fn details(_pid: u32) -> (Option<FileTime>, Option<PathBuf>) {
+    (None, None)
+}
+
+/// Identificador, padre y nombre de cada proceso.
+#[cfg(windows)]
+fn snapshot() -> Option<Vec<(u32, u32, String)>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    // SAFETY: `entry` declara su tamaño y la foto se cierra al terminar.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry =
+            PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            // Sin hilos ya terminó: solo queda porque alguien lo sigue mirando.
+            if entry.cntThreads > 0 {
+                let name = &entry.szExeFile;
+                let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                let name = String::from_utf16_lossy(&name[..end]);
+                found.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+#[cfg(not(windows))]
+fn snapshot() -> Option<Vec<(u32, u32, String)>> {
+    None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_child_is_seen_with_its_parent_and_path_until_it_ends() {
+        let me = std::process::id();
+        let mut table = ProcessTable::default();
+        let own = table.refresh().unwrap()[&me].clone();
+        assert_eq!(own.path.unwrap().canonicalize().unwrap(), std::env::current_exe().unwrap().canonicalize().unwrap());
+        assert!(own.started.unwrap() < now());
+
+        // Espera a que se cierre su entrada.
+        let mut child = Command::new("cmd").arg("/K").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let seen = table.refresh().unwrap()[&pid].clone();
+        assert_eq!((seen.parent, seen.name.to_lowercase().as_str()), (me, "cmd.exe"));
+        assert!(seen.started.unwrap() >= own.started.unwrap());
+        assert_eq!(is_running(pid), Some(true));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        // `child` sigue sujetándolo, pero ya terminó.
+        assert!(!table.refresh().unwrap().contains_key(&pid));
+        assert_eq!(is_running(pid), Some(false));
+        assert_eq!(is_running(0), Some(false));
+    }
+}

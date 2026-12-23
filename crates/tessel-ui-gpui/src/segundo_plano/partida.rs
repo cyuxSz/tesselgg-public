@@ -1,0 +1,417 @@
+//! Cuándo empezó y cuándo terminó un juego, a partir de lo que se ve cada vez que se mira.
+//! Es lógica pura: el reloj y los procesos llegan de fuera.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use tessel_win32_ffi::process_list::{FileTime, ProcessInfo};
+
+/// Un programa que se cierra antes solo abría otro, o falló al empezar.
+pub const CONFIRMAR: Duration = Duration::from_secs(3);
+/// Un lanzador puede cerrarse un momento antes de que aparezca lo que abrió.
+pub const GRACIA: Duration = Duration::from_secs(5);
+/// Da tiempo a que la tienda arranque y prepare el juego.
+pub const PLAZO: Duration = Duration::from_secs(120);
+
+/// Lo que se ve al mirar una vez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vista {
+    Corre,
+    NoCorre,
+    NoSeSabe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Estado {
+    Esperando,
+    Jugando,
+    /// Estaba abierto y ya no hay forma de saber si sigue.
+    Desconocido,
+    Terminado,
+    /// No empezó en un plazo razonable.
+    NoEmpezo,
+}
+
+impl Estado {
+    /// Ya no hace falta seguir mirando.
+    pub fn es_final(self) -> bool {
+        matches!(self, Self::Terminado | Self::NoEmpezo)
+    }
+}
+
+#[derive(Debug)]
+pub struct Partida {
+    inicio: Instant,
+    estado: Estado,
+    /// Desde cuándo se ve lo que haría cambiar de estado.
+    desde: Option<Instant>,
+}
+
+impl Partida {
+    pub fn new(ahora: Instant) -> Self {
+        Self { inicio: ahora, estado: Estado::Esperando, desde: None }
+    }
+
+    pub fn estado(&self) -> Estado {
+        self.estado
+    }
+
+    /// Apunta lo visto y devuelve el estado solo si cambió.
+    pub fn ver(&mut self, vista: Vista, ahora: Instant) -> Option<Estado> {
+        let mut dura = |plazo| {
+            let desde = *self.desde.get_or_insert(ahora);
+            ahora.saturating_duration_since(desde) >= plazo
+        };
+        let nuevo = match (self.estado, vista) {
+            (Estado::Esperando, Vista::Corre) if dura(CONFIRMAR) => Estado::Jugando,
+            (Estado::Esperando, Vista::Corre) => return None,
+            (Estado::Esperando, _) => {
+                self.desde = None;
+                if ahora.saturating_duration_since(self.inicio) < PLAZO {
+                    return None;
+                }
+                Estado::NoEmpezo
+            }
+            (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) if dura(GRACIA) => Estado::Terminado,
+            (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) => return None,
+            (Estado::Jugando | Estado::Desconocido, Vista::Corre) => Estado::Jugando,
+            (Estado::Jugando | Estado::Desconocido, Vista::NoSeSabe) => Estado::Desconocido,
+            (Estado::Terminado | Estado::NoEmpezo, _) => return None,
+        };
+        self.desde = None;
+        let cambio = nuevo != self.estado;
+        self.estado = nuevo;
+        cambio.then_some(nuevo)
+    }
+}
+
+/// Programas que un juego puede abrir y que siguen abiertos después: no son el juego.
+const AJENOS: [&str; 14] = [
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "galaxyclient.exe",
+    "galaxyclient helper.exe",
+    "battle.net.exe",
+    "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+];
+
+/// Un proceso del juego. Si termina, otro puede heredar su número.
+#[derive(Clone, Copy, Debug)]
+struct Miembro {
+    creado: Option<FileTime>,
+    /// La primera vez que ya no estaba.
+    fin: Option<FileTime>,
+}
+
+/// Los procesos de un juego: el que se abrió, los que abren ellos y los de su carpeta.
+#[derive(Debug, Default)]
+pub struct Familia {
+    carpeta: Option<PathBuf>,
+    /// Lo que ya estaba abierto antes de lanzarlo no es de esta partida.
+    antes: HashSet<(u32, Option<FileTime>)>,
+    miembros: HashMap<u32, Miembro>,
+}
+
+impl Familia {
+    /// `carpeta` es la de instalación, ya sin enlaces. Una unidad entera no distingue nada.
+    pub fn new(carpeta: Option<PathBuf>, antes: Option<&HashMap<u32, ProcessInfo>>) -> Self {
+        Self {
+            carpeta: carpeta.filter(|carpeta| carpeta.is_absolute() && carpeta.parent().is_some()),
+            antes: antes.into_iter().flat_map(HashMap::values).map(|p| (p.pid, p.started)).collect(),
+            miembros: HashMap::new(),
+        }
+    }
+
+    pub fn tiene_carpeta(&self) -> bool {
+        self.carpeta.is_some()
+    }
+
+    /// Si queda algún proceso del juego. `propio` es el que abrimos, mientras sigue abierto.
+    pub fn mirar(
+        &mut self,
+        propio: Option<u32>,
+        procesos: Option<&HashMap<u32, ProcessInfo>>,
+        ahora: FileTime,
+    ) -> Vista {
+        let Some(procesos) = procesos else {
+            return if propio.is_some() { Vista::Corre } else { Vista::NoSeSabe };
+        };
+        for (pid, miembro) in &mut self.miembros {
+            let sigue = procesos.get(pid).is_some_and(|p| p.started == miembro.creado);
+            if !sigue && propio != Some(*pid) {
+                miembro.fin.get_or_insert(ahora);
+            }
+        }
+        // El orden de la lista no dice nada: se repite hasta que no aparece ninguno más.
+        loop {
+            let nuevos: Vec<_> = procesos
+                .values()
+                .filter(|p| self.miembros.get(&p.pid).is_none_or(|m| m.fin.is_some()))
+                .filter(|p| self.es_del_juego(p, propio))
+                .map(|p| (p.pid, Miembro { creado: p.started, fin: None }))
+                .collect();
+            if nuevos.is_empty() {
+                break;
+            }
+            self.miembros.extend(nuevos);
+        }
+        if propio.is_some() || self.miembros.values().any(|m| m.fin.is_none()) {
+            Vista::Corre
+        } else {
+            Vista::NoCorre
+        }
+    }
+
+    fn es_del_juego(&self, proceso: &ProcessInfo, propio: Option<u32>) -> bool {
+        if propio == Some(proceso.pid) {
+            return true;
+        }
+        if proceso.pid == std::process::id() || self.antes.contains(&(proceso.pid, proceso.started)) {
+            return false;
+        }
+        if let (Some(carpeta), Some(ruta)) = (&self.carpeta, &proceso.path)
+            && esta_dentro(carpeta, ruta)
+        {
+            return true;
+        }
+        if AJENOS.iter().any(|ajeno| proceso.name.eq_ignore_ascii_case(ajeno)) {
+            return false;
+        }
+        // El padre pudo terminar, y su número ser ahora de otro que no tiene que ver.
+        self.miembros.get(&proceso.parent).is_some_and(|padre| match (proceso.started, padre.fin) {
+            (_, None) => proceso.started >= padre.creado || proceso.started.is_none(),
+            (Some(creado), Some(fin)) => padre.creado.is_none_or(|p| creado >= p) && creado <= fin,
+            (None, Some(_)) => false,
+        })
+    }
+}
+
+/// Compara sin mirar el disco. Windows no distingue mayúsculas en las rutas.
+fn esta_dentro(carpeta: &Path, ruta: &Path) -> bool {
+    let mut partes = ruta.components();
+    let igual = carpeta.components().all(|una| {
+        partes.next().is_some_and(|otra| {
+            let (una, otra) = (una.as_os_str(), otra.as_os_str());
+            una == otra
+                || cfg!(windows) && una.to_string_lossy().to_lowercase() == otra.to_string_lossy().to_lowercase()
+        })
+    });
+    igual && partes.next().is_some()
+}
+
+/// Lo que Steam publica de un juego: si está abierto Steam, y si dice que el juego corre.
+pub fn vista_de_steam(steam_abierto: Option<bool>, dice_que_corre: Option<bool>) -> Vista {
+    match (steam_abierto, dice_que_corre) {
+        // Cerrado o caído no actualiza lo que dejó escrito.
+        (Some(true), Some(true)) => Vista::Corre,
+        (Some(true), Some(false)) => Vista::NoCorre,
+        _ => Vista::NoSeSabe,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mira una vez por segundo y devuelve los cambios con el segundo en que ocurrieron.
+    fn correr(vistas: impl IntoIterator<Item = Vista>) -> Vec<(u64, Estado)> {
+        let inicio = Instant::now();
+        let mut partida = Partida::new(inicio);
+        (0..)
+            .zip(vistas)
+            .filter_map(|(s, vista)| Some((s, partida.ver(vista, inicio + Duration::from_secs(s))?)))
+            .collect()
+    }
+
+    fn varias(partes: &[(Vista, usize)]) -> Vec<Vista> {
+        partes.iter().flat_map(|(vista, veces)| vec![*vista; *veces]).collect()
+    }
+
+    use Vista::{Corre, NoCorre, NoSeSabe};
+
+    #[test]
+    fn a_game_starts_once_confirmed_and_ends_after_the_grace() {
+        assert_eq!(
+            correr(varias(&[(Corre, 60), (NoCorre, 20)])),
+            [(3, Estado::Jugando), (65, Estado::Terminado)]
+        );
+        // La tienda tarda en abrirlo.
+        assert_eq!(correr(varias(&[(NoSeSabe, 20), (NoCorre, 30), (Corre, 5)])), [(53, Estado::Jugando)]);
+    }
+
+    #[test]
+    fn a_game_that_never_starts_is_given_up() {
+        for nada in [NoCorre, NoSeSabe] {
+            assert_eq!(correr(vec![nada; 300]), [(PLAZO.as_secs(), Estado::NoEmpezo)]);
+        }
+        // Se cierra al empezar, una y otra vez: tampoco cuenta.
+        let falla = varias(&[(Corre, 2), (NoCorre, 3)]).repeat(40);
+        assert_eq!(correr(falla), [(PLAZO.as_secs() + 2, Estado::NoEmpezo)]);
+    }
+
+    #[test]
+    fn a_gap_between_launcher_and_game_is_not_the_end() {
+        let vistas = varias(&[(Corre, 30), (NoCorre, 4), (Corre, 30), (NoCorre, 4), (Corre, 5)]);
+        assert_eq!(correr(vistas), [(3, Estado::Jugando)]);
+        // Uno que solo abre a otro y se cierra enseguida: se espera al de verdad.
+        let vistas = varias(&[(Corre, 1), (NoCorre, 15), (Corre, 10)]);
+        assert_eq!(correr(vistas), [(19, Estado::Jugando)]);
+    }
+
+    #[test]
+    fn what_cannot_be_known_is_never_the_end() {
+        assert_eq!(
+            correr(varias(&[(Corre, 10), (NoSeSabe, 5000)])),
+            [(3, Estado::Jugando), (10, Estado::Desconocido)]
+        );
+        // Si luego se vuelve a saber, sigue el curso normal.
+        assert_eq!(
+            correr(varias(&[(Corre, 10), (NoSeSabe, 10), (Corre, 10), (NoSeSabe, 10), (NoCorre, 10)])),
+            [
+                (3, Estado::Jugando),
+                (10, Estado::Desconocido),
+                (20, Estado::Jugando),
+                (30, Estado::Desconocido),
+                (45, Estado::Terminado),
+            ]
+        );
+        // Una duda en medio reinicia la cuenta del final.
+        let vistas = varias(&[(Corre, 10), (NoCorre, 4), (NoSeSabe, 1), (NoCorre, 4)]);
+        assert_eq!(correr(vistas).last(), Some(&(14, Estado::Desconocido)));
+    }
+
+    #[test]
+    fn steam_is_only_believed_while_it_is_open() {
+        assert_eq!(vista_de_steam(Some(true), Some(true)), Corre);
+        assert_eq!(vista_de_steam(Some(true), Some(false)), NoCorre);
+        assert_eq!(vista_de_steam(Some(true), None), NoSeSabe);
+        for abierto in [Some(false), None] {
+            for dice in [Some(true), Some(false), None] {
+                assert_eq!(vista_de_steam(abierto, dice), NoSeSabe);
+            }
+        }
+    }
+
+    const JUEGO: &str = if cfg!(windows) { r"C:\Juegos\Uno" } else { "/juegos/Uno" };
+
+    fn proceso(pid: u32, parent: u32, creado: u64, ruta: &str) -> ProcessInfo {
+        let ruta = PathBuf::from(ruta);
+        ProcessInfo {
+            pid,
+            parent,
+            name: ruta.file_name().unwrap().to_string_lossy().into_owned(),
+            started: Some(creado),
+            path: Some(ruta),
+        }
+    }
+
+    fn en_carpeta(nombre: &str) -> String {
+        Path::new(JUEGO).join(nombre).to_string_lossy().into_owned()
+    }
+
+    fn lista(procesos: &[ProcessInfo]) -> HashMap<u32, ProcessInfo> {
+        procesos.iter().map(|p| (p.pid, p.clone())).collect()
+    }
+
+    fn familia(antes: &[ProcessInfo]) -> Familia {
+        Familia::new(Some(JUEGO.into()), Some(&lista(antes)))
+    }
+
+    #[test]
+    fn a_launcher_that_closes_leaves_its_game_running() {
+        let mut f = familia(&[]);
+        let lanzador = proceso(10, 1, 100, &en_carpeta("lanzador.exe"));
+        // El juego vive en otra carpeta y se abre a través de uno intermedio.
+        let medio = proceso(11, 10, 110, "/otra/medio.exe");
+        let juego = proceso(12, 11, 120, "/otra/juego.exe");
+        assert_eq!(f.mirar(Some(10), Some(&lista(&[lanzador, medio, juego.clone()])), 200), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[juego.clone()])), 300), Corre);
+        // El número del intermedio pasa a otro programa, que abre lo suyo.
+        let otro = proceso(11, 1, 350, "/otra/ajeno.exe");
+        let hijo = proceso(13, 11, 360, "/otra/hijo.exe");
+        assert_eq!(f.mirar(None, Some(&lista(&[juego, otro.clone(), hijo.clone()])), 400), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[otro, hijo])), 500), NoCorre);
+    }
+
+    #[test]
+    fn a_child_born_just_before_its_parent_ended_still_counts() {
+        let mut f = familia(&[]);
+        assert_eq!(f.mirar(Some(10), Some(&lista(&[proceso(10, 1, 100, "/x/l.exe")])), 200), Corre);
+        // Entre una mirada y otra abrió el juego y se cerró.
+        assert_eq!(f.mirar(None, Some(&lista(&[proceso(12, 10, 210, "/x/j.exe")])), 300), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[])), 400), NoCorre);
+    }
+
+    #[test]
+    fn a_store_game_is_found_by_its_folder() {
+        let vieja = proceso(5, 1, 50, &en_carpeta("servicio.exe"));
+        let tienda = proceso(6, 1, 60, "/tienda/EpicGamesLauncher.exe");
+        let mut f = familia(&[vieja.clone(), tienda.clone()]);
+        // Lo que ya estaba abierto no es el juego recién lanzado.
+        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), tienda.clone()])), 100), NoCorre);
+        let vecino = proceso(7, 6, 105, &format!("{JUEGO} 2/juego.exe"));
+        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), vecino.clone()])), 110), NoCorre);
+        let juego = proceso(8, 6, 120, &en_carpeta("bin/juego.exe"));
+        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), vecino, juego])), 130), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[vieja, tienda])), 200), NoCorre);
+        // El mismo número que uno de antes, pero más nuevo, sí cuenta.
+        assert_eq!(f.mirar(None, Some(&lista(&[proceso(5, 1, 250, &en_carpeta("j.exe"))])), 300), Corre);
+    }
+
+    #[test]
+    fn stores_and_browsers_opened_by_the_game_do_not_keep_it_open() {
+        let mut f = familia(&[]);
+        let juego = proceso(10, 1, 100, &en_carpeta("j.exe"));
+        let steam = proceso(11, 10, 110, "/steam/Steam.exe");
+        let suyo = proceso(12, 11, 115, "/steam/otro.exe");
+        let web = proceso(13, 10, 120, "/web/msedge.exe");
+        let fuera = [steam, suyo, web];
+        let todos: Vec<_> = fuera.iter().cloned().chain([juego]).collect();
+        assert_eq!(f.mirar(Some(10), Some(&lista(&todos)), 200), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&fuera)), 300), NoCorre);
+    }
+
+    #[test]
+    fn hidden_details_are_not_invented() {
+        // Sin lista solo se sabe del que abrimos.
+        let mut f = familia(&[]);
+        assert_eq!(f.mirar(Some(10), None, 100), Corre);
+        assert_eq!(f.mirar(None, None, 200), NoSeSabe);
+        // Windows no deja ver la ruta del juego, pero lo abrió el nuestro.
+        let mut f = familia(&[]);
+        let propio = proceso(10, 1, 100, "/x/l.exe");
+        let mut oculto = proceso(11, 10, 110, "/x/j.exe");
+        (oculto.started, oculto.path) = (None, None);
+        assert_eq!(f.mirar(Some(10), Some(&lista(&[propio, oculto.clone()])), 200), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[oculto])), 300), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[])), 400), NoCorre);
+    }
+
+    #[test]
+    fn a_folder_that_says_nothing_is_not_used() {
+        let raiz = if cfg!(windows) { r"C:\" } else { "/" };
+        for carpeta in [raiz, "", "relativa"] {
+            assert!(!Familia::new(Some(carpeta.into()), None).tiene_carpeta(), "{carpeta}");
+        }
+        assert!(familia(&[]).tiene_carpeta());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_ignore_case() {
+        assert!(esta_dentro(Path::new(r"C:\Juegos\Ñandú"), Path::new(r"c:\juegos\ÑANDÚ\bin\j.exe")));
+        assert!(!esta_dentro(Path::new(r"C:\Juegos\Uno"), Path::new(r"C:\Juegos\Uno")));
+        assert!(!esta_dentro(Path::new(r"C:\Juegos\Uno"), Path::new(r"C:\Juegos")));
+    }
+}
