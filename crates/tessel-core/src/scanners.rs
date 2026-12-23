@@ -40,24 +40,20 @@ pub struct UnifiedGameEntry {
 }
 
 pub fn normalize_title_key(title: &str) -> String {
-    let normalized: String = title
+    title
         .to_lowercase()
         .chars()
         .filter(|c| c.is_alphanumeric())
-        .collect();
-    if !normalized.is_empty() {
-        normalized
-    } else {
-        title.trim().to_lowercase()
-    }
+        .collect()
 }
 
 pub fn unify_discovered_games(games: Vec<DiscoveredGame>) -> Vec<UnifiedGameEntry> {
     let mut grouped: BTreeMap<String, Vec<DiscoveredGame>> = BTreeMap::new();
     for g in games {
-        let key = normalize_title_key(&g.title);
+        let mut key = normalize_title_key(&g.title);
         if key.is_empty() {
-            continue;
+            // Sin letras ni números: el id de la tienda; ':' no aparece en claves normalizadas.
+            key = format!("id:{}", g.id);
         }
         grouped.entry(key).or_default().push(g);
     }
@@ -318,6 +314,15 @@ pub fn scan_custom_folder(folder: &Path) -> Vec<DiscoveredGame> {
     out
 }
 
+/// Auxiliares conocidos de informes de fallos; "crash" a secas puede ser parte del título.
+fn is_crash_helper(file_name: &str) -> bool {
+    const HELPERS: &[&str] = &[
+        "crashreport", "crashhandler", "crashpad", "crashsender", "crashdump", "crashupload", "crashservice",
+    ];
+    let compact: String = file_name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    HELPERS.iter().any(|h| compact.contains(h))
+}
+
 fn guess_exe(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
     for e in fs::read_dir(dir).ok()?.flatten() {
@@ -326,16 +331,14 @@ fn guess_exe(dir: &Path) -> Option<PathBuf> {
             continue;
         }
         let l = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if ["unins", "crash", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b)) {
+        if ["unins", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b)) || is_crash_helper(&l) {
             continue;
         }
-        let Ok(ft) = e.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
+        let Ok(meta) = fs::metadata(&p) else { continue; };
+        if !meta.is_file() {
             continue;
         }
-        let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+        let sz = meta.len();
         if best.as_ref().map(|(s, _)| sz > *s).unwrap_or(true) {
             best = Some((sz, p));
         }
@@ -386,6 +389,51 @@ mod tests {
         assert_eq!(unified.len(), 1);
         assert_eq!(unified[0].editions.len(), 2);
         assert!(unified[0].preferred_cover.is_some());
+    }
+
+    fn local_game(id: &str, title: &str) -> DiscoveredGame {
+        DiscoveredGame {
+            id: id.into(),
+            title: title.into(),
+            source: GameSource::LocalCustom,
+            install_dir: PathBuf::new(),
+            exe_path: None,
+            steam_app_id: None,
+            cover_path: None,
+        }
+    }
+
+    #[test]
+    fn keeps_games_with_non_ascii_or_symbol_only_titles_apart() {
+        let titles = ["上海", "上海2", "北京2", "!!!", "???"];
+        let games = titles.iter().enumerate().map(|(i, t)| local_game(&format!("local-{i}"), t)).collect();
+        let unified = unify_discovered_games(games);
+        assert_eq!(unified.len(), titles.len());
+        assert!(unified.iter().all(|u| u.editions.len() == 1 && !u.canonical_id.is_empty()));
+
+        let merged = unify_discovered_games(vec![local_game("a", "上海 2"), local_game("b", "上海:2")]);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn custom_folder_ignores_crash_helpers_and_directories_but_keeps_crash_titles() {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("tessel-guess-exe-{}-{n}", std::process::id()));
+        let game = root.join("Crash_Bandicoot");
+        let helpers = root.join("Helpers");
+        let directory = root.join("Directory");
+        for dir in [&game, &helpers, &directory.join("cache.exe")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join("CrashBandicoot.exe"), b"exe").unwrap();
+        for name in ["CrashReportClient.exe", "UnityCrashHandler64.exe", "crashpad_handler.exe", "crash_reporter.exe"] {
+            fs::write(helpers.join(name), b"a larger helper").unwrap();
+            fs::write(game.join(name), b"a larger helper").unwrap();
+        }
+        let found = scan_custom_folder(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].exe_path, Some(game.join("CrashBandicoot.exe")));
     }
 
     #[test]

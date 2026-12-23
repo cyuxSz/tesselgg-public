@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 use tessel_core::handler::SessionMode;
 use tessel_core::room_validation::{current_unix_secs, validate_room_code_raw, validate_room_fields, DEFAULT_ROOM_TTL_SECS};
+use tessel_core::safe_store::{load_toml, save_toml, Loaded};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TailscalePeer {
@@ -24,8 +24,8 @@ pub struct FriendEntry { pub id: String, pub nickname: String, pub tailscale_ip:
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FriendStore { #[serde(default)] pub friends: Vec<FriendEntry> }
 impl FriendStore {
-    pub fn load(file: &Path) -> Self { fs::read_to_string(file).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-    pub fn save(&self, file: &Path) -> Result<()> { fs::write(file, toml::to_string_pretty(self)?)?; Ok(()) }
+    pub fn load(file: &Path) -> Result<Loaded<Self>> { load_toml(file) }
+    pub fn save(&self, file: &Path) -> Result<()> { save_toml(file, self) }
     pub fn upsert(&mut self, e: FriendEntry) { if let Some(ex) = self.friends.iter_mut().find(|f| f.tailscale_ip == e.tailscale_ip || f.id == e.id) { *ex = e; } else { self.friends.push(e); } }
 }
 
@@ -81,4 +81,26 @@ fn b64d(inp: &str) -> Result<Vec<u8>> {
         i += 4;
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn una_lista_de_amigos_danada_se_aparta_antes_de_guardar() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tessel-amigos-{}-{}", std::process::id(), current_unix_secs()));
+        std::fs::create_dir(&dir)?;
+        let file = dir.join("friends.toml");
+        std::fs::write(&file, b"friends = [")?;
+        let loaded = FriendStore::load(&file)?;
+        assert!(loaded.warning.is_some());
+        loaded.value.save(&file)?;
+        let mut kept = Vec::new();
+        for entry in std::fs::read_dir(&dir)? { kept.push(std::fs::read(entry?.path())?); }
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|raw| raw == b"friends = ["));
+        Ok(())
+    }
 }
