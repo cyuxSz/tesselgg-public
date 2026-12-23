@@ -7,7 +7,8 @@ import tempfile
 import tomllib
 import unittest
 
-POLICY = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "deny-licenses.toml"
+ROOT = Path(__file__).resolve().parents[2]
+POLICY = ROOT / "scripts" / "ci" / "deny-licenses.toml"
 CARGO = shutil.which("cargo")
 DENY = os.environ.get("CARGO_DENY") or shutil.which("cargo-deny")
 EXPECTED = {
@@ -22,11 +23,38 @@ class Policy(unittest.TestCase):
         with POLICY.open("rb") as f:
             cfg = tomllib.load(f)
         self.assertEqual(set(cfg), {"licenses"})
-        self.assertEqual(cfg["licenses"].keys(), {"allow", "confidence-threshold"})
+        self.assertEqual(cfg["licenses"].keys(), {"allow", "confidence-threshold", "exceptions"})
         licenses = cfg["licenses"]["allow"]
         self.assertEqual(len(licenses), len(EXPECTED))
         self.assertEqual(set(licenses), EXPECTED)
         self.assertEqual(cfg["licenses"]["confidence-threshold"], 0.8)
+        # Every own crate declares its layer, and only those under the GPL are excepted.
+        declared = {}
+        shared = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["license"]
+        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
+            package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+            own = package["license"]
+            declared[package["name"]] = own if isinstance(own, str) else shared
+        self.assertEqual(shared, "GPL-3.0-or-later")
+        self.assertEqual(declared.pop("tessel-handlers"), "MIT OR Apache-2.0")
+        self.assertEqual(set(declared.values()), {"GPL-3.0-or-later"})
+        self.assertEqual(
+            cfg["licenses"]["exceptions"],
+            [{"crate": name, "allow": ["GPL-3.0-or-later"]} for name in sorted(declared)])
+        # The exceptions go by name: no outside crate may take one of these names.
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+        self.assertEqual(
+            [(p["name"], p.get("source")) for p in lock if p["name"] in declared],
+            [(name, None) for name in sorted(declared)])
+
+    def test_license_texts_are_present(self):
+        handlers = ROOT / "crates" / "tessel-handlers"
+        for path, title in (
+            (ROOT / "LICENSE", "GNU GENERAL PUBLIC LICENSE"),
+            (handlers / "LICENSE-APACHE", "Apache License"),
+            (handlers / "LICENSE-MIT", "MIT License"),
+        ):
+            self.assertIn(title, path.read_text(encoding="utf-8")[:200], path.name)
 
 
 @unittest.skipUnless(CARGO and DENY, "cargo and cargo-deny required; set CARGO_DENY to the binary if needed")
