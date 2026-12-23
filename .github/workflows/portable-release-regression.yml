@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - '.github/workflows/portable-release-regression.yml'
+      - '.github/workflows/**'
       - 'scripts/ci/**'
       - 'scripts/package_release.ps1'
       - 'scripts/test_and_run.ps1'
@@ -64,3 +64,7 @@ jobs:
         if: ${{ !cancelled() && steps.fixture_tools.outcome == 'success' }}
         shell: bash
         run: python3 -B -m unittest discover -v -s tests/release -p test_audit_workspace.py
+      - name: Check workflow contracts
+        if: ${{ !cancelled() && steps.fixture_tools.outcome == 'success' }}
+        shell: bash
+        run: python3 -B -m unittest discover -v -s tests/release -p test_security_audit_workflow.py

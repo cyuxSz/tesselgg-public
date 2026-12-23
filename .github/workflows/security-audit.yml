@@ -49,11 +49,11 @@ jobs:
           # La acción Docker de upstream no se ejecuta en el runner Windows.
           cargo install cargo-deny --version '=0.22.3' --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (Test-Path -LiteralPath 'scripts/ci/deny-licenses.toml' -PathType Leaf) {
-            cargo deny --all-features --config scripts/ci/deny-licenses.toml check
-          } else {
-            cargo deny --all-features check
+          # Sin la política el resultado no dice nada de las licencias: se falla en vez de usar otra.
+          if (-not (Test-Path -LiteralPath 'scripts/ci/deny-licenses.toml' -PathType Leaf)) {
+            throw 'Falta scripts/ci/deny-licenses.toml.'
           }
+          cargo deny --all-features --config scripts/ci/deny-licenses.toml check
 
       # Los fallos de cargo-deny mantienen el job en rojo, pero no ocultan cargo-audit ni las pruebas.
       - name: Ejecutar cargo-audit del workspace (excepciones exactas en el script)

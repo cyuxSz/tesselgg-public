@@ -27,6 +27,9 @@ class SecurityAuditWorkflowContractTest(unittest.TestCase):
         commands = self.commands("Ejecutar cargo-deny en Windows (nativo, sin Docker)")
         self.assertIn("cargo install cargo-deny --version '=0.22.3' --locked", commands)
         self.assertIn("cargo deny --all-features --config scripts/ci/deny-licenses.toml check", commands)
+        # Sin la política el paso falla; nunca se revisa con otra configuración.
+        self.assertIn("throw 'Falta scripts/ci/deny-licenses.toml.'", commands)
+        self.assertEqual(sum(line.startswith("cargo deny ") for line in commands), 1)
 
     def test_lockfile_guard_gates_audit_and_tests_without_masking_results(self) -> None:
         self.assertIn("id: lockfile_guard", self.text)
