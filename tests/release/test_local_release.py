@@ -90,6 +90,16 @@ class LocalTools(unittest.TestCase):
         self.assertNotEqual(self.pack().returncode, 0)
         self.assertFalse((self.root / "out").exists())
 
+    def test_linked_licence_fails_before_any_output(self):
+        licence = self.root / "LICENSE"
+        licence.unlink()
+        try:
+            licence.symlink_to(self.root / "private-canary.txt")
+        except OSError:
+            self.skipTest("this account cannot create symbolic links")
+        self.assertNotEqual(self.pack(out="linked").returncode, 0)
+        self.assertFalse((self.root / "linked").exists())
+
     def test_unrelated_input_refused(self):
         self.assertNotEqual(self.pack(self.root / "private-canary.txt").returncode, 0)
         self.assertFalse((self.root / "out").exists())

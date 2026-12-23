@@ -23,8 +23,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'Cargo.lock') -PathType Leaf))
     throw 'A workspace Cargo.lock is required; no package was created.'
 }
 $license = Join-Path $root 'LICENSE'
-if (-not (Test-Path -LiteralPath $license -PathType Leaf) -or (Get-Item -LiteralPath $license).Length -eq 0) {
-    throw 'The LICENSE text is required; no package was created.'
+if (-not (Test-Path -LiteralPath $license -PathType Leaf) -or (Get-Item -LiteralPath $license).Length -eq 0 -or
+    ((Get-Item -LiteralPath $license).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'The LICENSE text must be a regular, non-empty file; no package was created.'
 }
 # Select the workspace CLI, not a dependency with the same name.
 $metadataJson = & cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path $manifest
