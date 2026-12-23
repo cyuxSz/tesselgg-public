@@ -39,9 +39,19 @@ class LocalTools(unittest.TestCase):
                                "-File", str(SCRIPTS / name), *map(str, args)],
                               cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
 
-    def pack(self, exe=None, out="out"):
+    def pack(self, exe=None, out="out", *more):
         return self.run_script("package_release.ps1", "-Executable", exe or self.exe,
-                               "-Workspace", self.root, "-OutputDirectory", self.root / out)
+                               "-Workspace", self.root, "-OutputDirectory", self.root / out, *more)
+
+    def test_a_fork_names_its_own_source(self):
+        url = "https://example.org/fork/tree/v1.2.3"
+        result = self.pack(None, "fork", "-SourceUrl", url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(result.stdout.strip()) as z:
+            source = z.read("SOURCE.txt").decode("utf-8")
+        self.assertIn(f"Source code of this version: {url}\n", source)
+        self.assertNotIn("tesselgg-public", source)
+        self.assertNotEqual(self.pack(None, "bad", "-SourceUrl", "aqui").returncode, 0)
 
     def test_archive_identity_member_and_reproducibility(self):
         archives = []

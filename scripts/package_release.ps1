@@ -3,7 +3,9 @@
 param(
     [Parameter(Mandatory = $true)][string] $Executable,
     [Parameter(Mandatory = $true)][string] $OutputDirectory,
-    [string] $Workspace = (Split-Path -Parent $PSScriptRoot)
+    [string] $Workspace = (Split-Path -Parent $PSScriptRoot),
+    # A fork must pass where its own source is: the notice has to match the binary it ships with.
+    [ValidatePattern('^https://\S+$')][string] $SourceUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,11 +34,12 @@ if ($cli.Count -ne 1 -or $cli[0].version -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-
     throw 'Expected one versioned tessel-cli workspace member.'
 }
 
+if (-not $SourceUrl) { $SourceUrl = "https://github.com/cyuxSz/tesselgg-public/tree/v$($cli[0].version)" }
 # GPL-3.0, section 6: the binary travels with its licence and says where its exact source is.
 $source = @"
 TesselGG $($cli[0].version)
 License: GPL-3.0-or-later. The full text is in LICENSE.
-Source code of this version: https://github.com/cyuxSz/tesselgg-public/tree/v$($cli[0].version)
+Source code of this version: $SourceUrl
 "@ -replace "`r`n", "`n"
 $members = @(
     @{ Name = 'tesselgg.exe'; Bytes = [IO.File]::ReadAllBytes($exe.FullName) },

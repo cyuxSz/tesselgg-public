@@ -41,6 +41,11 @@ class Policy(unittest.TestCase):
         self.assertEqual(
             cfg["licenses"]["exceptions"],
             [{"crate": name, "allow": ["GPL-3.0-or-later"]} for name in sorted(declared)])
+        # The exceptions go by name: no outside crate may take one of these names.
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+        self.assertEqual(
+            [(p["name"], p.get("source")) for p in lock if p["name"] in declared],
+            [(name, None) for name in sorted(declared)])
 
     def test_license_texts_are_present(self):
         handlers = ROOT / "crates" / "tessel-handlers"
