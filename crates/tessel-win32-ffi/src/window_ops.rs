@@ -8,15 +8,18 @@ impl MonitorInfo { pub fn rect(&self) -> DisplayRect { DisplayRect { x: self.x, 
 
 #[cfg(windows)]
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::core::BOOL;
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
     unsafe extern "system" fn cb(hm: HMONITOR, _hdc: HDC, _r: *mut RECT, lp: LPARAM) -> BOOL {
-        let list = &mut *(lp.0 as *mut Vec<MonitorInfo>);
-        let mut info = MONITORINFOEXW::default(); info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hm, &mut info.monitorInfo as *mut _).as_bool() {
-            let r = info.monitorInfo.rcMonitor;
-            let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
-            list.push(MonitorInfo { index: list.len(), name: String::from_utf16_lossy(&info.szDevice[..end]), x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, is_primary: (info.monitorInfo.dwFlags & 1) != 0 });
+        unsafe {
+            let list = &mut *(lp.0 as *mut Vec<MonitorInfo>);
+            let mut info = MONITORINFOEXW::default(); info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hm, &mut info.monitorInfo as *mut _).as_bool() {
+                let r = info.monitorInfo.rcMonitor;
+                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+                list.push(MonitorInfo { index: list.len(), name: String::from_utf16_lossy(&info.szDevice[..end]), x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, is_primary: (info.monitorInfo.dwFlags & 1) != 0 });
+            }
         }
         BOOL(1)
     }

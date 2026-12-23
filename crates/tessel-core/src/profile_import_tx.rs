@@ -1,0 +1,945 @@
+//! Owns only the save tree, baseline, and profile index. Other profile files never move.
+//! This protocol assumes no writes to the live saves or index except through this import
+//! while it runs. Atomicity here is about errors/process death, not loss of power.
+use super::profile_import_dir;
+use crate::delta_sync::create_rollback_snapshot_in;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+const LOCK: &str = ".tessel-import-v1.lock";
+const ACTIVE: &str = ".tessel-import-v1.pending";
+const PLAN: &str = "profile-import-v1.toml";
+const SAVES: &str = "saves";
+const BASELINE: &str = "last_synced_manifest.toml";
+const INDEX: &str = "profiles.toml";
+
+// Check ordinary paths without following links/junctions. Never adopt a special file,
+// and never copy anything outside the saved-game tree as part of rollback preparation.
+fn ordinary(path: &Path, directory: bool) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Ruta no local: {}",
+            path.display()
+        );
+    }
+    ensure!(
+        if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        },
+        "Tipo de archivo inesperado: {}",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn copy_saves(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir(dst)?;
+    if !ordinary(src, true)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_saves(&from, &to)?;
+        } else {
+            ensure!(
+                ordinary(&from, false)?,
+                "Partida desaparecida: {}",
+                from.display()
+            );
+            fs::copy(&from, &to)?;
+        }
+    }
+    fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    id: String,
+    had_dir: bool,
+    had_saves: bool,
+    had_baseline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollback_archive: Option<String>,
+}
+
+impl Plan {
+    fn snapshot_paths(&self, next: &Path, live: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+        let Some(name) = self.rollback_archive.as_deref() else {
+            return Ok(None);
+        };
+        // The journal records just the generated filename, not a supplied path.
+        let valid = name
+            .strip_prefix("rollback_")
+            .and_then(|part| part.strip_suffix(".zip"))
+            .and_then(|part| part.split_once('_'))
+            .is_some_and(|(time, nonce)| {
+                !time.is_empty()
+                    && time.bytes().all(|b| b.is_ascii_digit())
+                    && nonce.len() == 16
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        ensure!(valid, "El diario contiene un nombre de respaldo inválido");
+        Ok(Some((next.join(name), live.join(name))))
+    }
+}
+
+fn new_sibling(root: &Path, label: &str) -> PathBuf {
+    root.join(format!(
+        ".tessel-import-{label}-{:032x}",
+        rand::random::<u128>()
+    ))
+}
+
+pub(super) fn has_state(root: &Path) -> Result<bool> {
+    Ok(ordinary(&root.join(LOCK), false)? || ordinary(&root.join(ACTIVE), true)?)
+}
+
+pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
+    let path = root.join(LOCK);
+    // Exclusive locks on some file systems (e.g. Linux NFS) need write access.
+    // Reopen the existing file without creating or truncating it.
+    let open_existing = || File::options().read(true).write(true).open(&path);
+    let guard = if ordinary(&path, false)? {
+        open_existing()?
+    } else {
+        match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && ordinary(&path, false)? => {
+                open_existing()?
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    guard
+        .try_lock()
+        .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
+    recover(root)?;
+    Ok(guard)
+}
+
+pub(super) struct Stage {
+    root: PathBuf,
+    live: PathBuf,
+    scratch: PathBuf,
+    next: PathBuf,
+    plan: Plan,
+    original_index: Option<String>,
+    moved: bool,
+}
+
+fn read_index(root: &Path) -> Result<Option<String>> {
+    let path = root.join(INDEX);
+    if ordinary(&path, false)? {
+        return Ok(Some(fs::read_to_string(path)?));
+    }
+    Ok(None)
+}
+
+impl Stage {
+    pub(super) fn new(root: &Path, id: &str) -> Result<Self> {
+        let live = profile_import_dir(root, id)?;
+        let original_index = read_index(root)?;
+        let plan = Plan {
+            id: id.to_owned(),
+            had_dir: ordinary(&live, true)?,
+            had_saves: ordinary(&live.join(SAVES), true)
+                .context("No se pudo preparar el respaldo de las partidas")?,
+            had_baseline: ordinary(&live.join(BASELINE), false)?,
+            rollback_archive: None,
+        };
+        let scratch = new_sibling(root, "build");
+        create_private_dir(&scratch)?;
+        let next = scratch.join("next");
+        let stage = Self {
+            root: root.to_owned(),
+            live,
+            scratch,
+            next,
+            plan,
+            original_index,
+            moved: false,
+        };
+        fs::create_dir(stage.next())?;
+        Ok(stage)
+    }
+
+    pub(super) fn check_store(&self, current: &super::ProfileStore) -> Result<()> {
+        if let Some(raw) = &self.original_index {
+            let disk: super::ProfileStore =
+                toml::from_str(raw).context("Índice de perfiles inválido")?;
+            ensure!(
+                disk.profiles == current.profiles
+                    || (disk.profiles.is_empty()
+                        && disk.with_initial_profiles().profiles == current.profiles),
+                "El índice de perfiles cambió; recarga antes de importar"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_index_unchanged(&self) -> Result<()> {
+        ensure!(
+            read_index(&self.root)? == self.original_index,
+            "El índice de perfiles cambió durante la importación"
+        );
+        Ok(())
+    }
+
+    pub(super) fn next(&self) -> &Path {
+        &self.next
+    }
+
+    pub(super) fn create_snapshot(&mut self) -> Result<()> {
+        // Read the old live saves, but keep the only new backup in private staging
+        // until the journal owns all pending filesystem changes.
+        if let Some(zip) = create_rollback_snapshot_in(&self.live, self.next())? {
+            let name = zip
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("Falta el nombre del respaldo provisional")?;
+            self.plan.rollback_archive = Some(name.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_existing_saves(&self) -> Result<()> {
+        copy_saves(&self.live.join(SAVES), &self.next.join(SAVES))
+    }
+
+    pub(super) fn commit(self) -> Result<()> {
+        self.commit_with(|from, to| fs::rename(from, to))
+    }
+
+    fn install_journal(&mut self) -> Result<PathBuf> {
+        fs::copy(self.next.join(INDEX), self.scratch.join("expected-index"))?;
+        fs::write(self.scratch.join(PLAN), toml::to_string(&self.plan)?)?;
+        let active = self.root.join(ACTIVE);
+        ensure!(!ordinary(&active, true)?, "Hay otra importación pendiente");
+        fs::rename(&self.scratch, &active)?;
+        self.moved = true;
+        Ok(active)
+    }
+
+    // Rename is injectable to exercise normal I/O failures at every commit boundary.
+    fn commit_with(
+        mut self,
+        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.check_index_unchanged()?;
+        let active = self.install_journal()?;
+        let live = &self.live;
+        let next = active.join("next");
+        let result = (|| -> Result<()> {
+            if !self.plan.had_dir {
+                fs::create_dir(live)?;
+            }
+            for (slot, prior) in [
+                (SAVES, self.plan.had_saves),
+                (BASELINE, self.plan.had_baseline),
+            ] {
+                if prior {
+                    rename(&live.join(slot), &active.join(slot))?;
+                }
+                rename(&next.join(slot), &live.join(slot))?;
+            }
+            if let Some((staged, visible)) = self.plan.snapshot_paths(&next, live)? {
+                ensure!(ordinary(&staged, false)?, "Falta el respaldo provisional");
+                ensure!(
+                    !ordinary(&visible, false)?,
+                    "Ya existe un respaldo con ese nombre"
+                );
+                rename(&staged, &visible)?;
+            }
+            // The ONLY commit point. Until this succeeds, the live index was never
+            // opened for writing. The absence of next/profiles.toml is the receipt.
+            self.check_index_unchanged()?;
+            rename(&next.join(INDEX), &self.root.join(INDEX))?;
+            Ok(())
+        })();
+        if let Err(cause) = result {
+            if let Err(undo) = recover(&self.root) {
+                bail!("Importación detenida ({cause:#}); recuperación pendiente ({undo:#})");
+            }
+            return Err(cause).context("No se importó el perfil: se restauró el estado anterior");
+        }
+        // Cleanup cannot turn a successful commit into a reported failure. If it
+        // fails, a later recovery sees the receipt and retries without rolling back.
+        let _ = retire(&self.root);
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = fs::remove_dir_all(&self.scratch);
+        }
+    }
+}
+
+fn retire(root: &Path) -> Result<()> {
+    let done = new_sibling(root, "retired");
+    fs::rename(root.join(ACTIVE), &done)?;
+    // Detach the journal before best-effort GC, so interrupted cleanup is harmless.
+    let _ = fs::remove_dir_all(done);
+    Ok(())
+}
+
+fn recover(root: &Path) -> Result<()> {
+    let active = root.join(ACTIVE);
+    if !ordinary(&active, true)? {
+        return Ok(());
+    }
+    ensure!(
+        ordinary(&active.join(PLAN), false)?,
+        "Falta el plan de recuperación"
+    );
+    let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
+    let live = profile_import_dir(root, &plan.id)?;
+    let next = active.join("next");
+    ensure!(ordinary(&next, true)?, "Faltan los datos de recuperación");
+    let snapshot = plan.snapshot_paths(&next, &live)?;
+    if ordinary(&next.join(INDEX), false)? {
+        for (name, prior, dir) in [
+            (BASELINE, plan.had_baseline, false),
+            (SAVES, plan.had_saves, true),
+        ] {
+            let old = active.join(name);
+            let new = next.join(name);
+            let target = live.join(name);
+            let has_old = ordinary(&old, dir)?;
+            let has_new = ordinary(&new, dir)?;
+            let has_target = ordinary(&target, dir)?;
+            if !has_new {
+                ensure!(
+                    has_target && (has_old || !prior),
+                    "Estado ambiguo al restaurar {name}"
+                );
+                fs::rename(&target, &new)?;
+            }
+            if has_old {
+                ensure!(
+                    prior && !(has_target && has_new),
+                    "Copia ambigua al restaurar {name}"
+                );
+                fs::rename(&old, &target)?;
+            } else if has_new {
+                ensure!(has_target == prior, "Estado inesperado de {name}");
+            }
+        }
+        if let Some((staged, visible)) = &snapshot {
+            if !ordinary(staged, false)? {
+                ensure!(
+                    ordinary(visible, false)?,
+                    "Falta el respaldo pendiente de revertir"
+                );
+                fs::rename(visible, staged)?;
+            }
+        }
+        if !plan.had_dir && ordinary(&live, true)? {
+            fs::remove_dir(live)?; // only if empty, never delete unrelated data.
+        }
+    } else {
+        ensure!(
+            ordinary(&root.join(INDEX), false)?
+                && ordinary(&live.join(SAVES), true)?
+                && ordinary(&live.join(BASELINE), false)?,
+            "El destino confirmado está incompleto"
+        );
+        if let Some((staged, visible)) = &snapshot {
+            ensure!(
+                !ordinary(staged, false)? && ordinary(visible, false)?,
+                "El respaldo confirmado está incompleto"
+            );
+        }
+        ensure!(
+            fs::read(root.join(INDEX))? == fs::read(active.join("expected-index"))?,
+            "El índice confirmado cambió; se conserva el diario"
+        );
+    }
+    retire(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::{PlayerProfile, ProfileStore, import_tesselprofile_safe};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::process::{Command, Stdio, exit};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let root = new_sibling(&std::env::temp_dir(), "test");
+            create_private_dir(&root)?;
+            Ok(Self(root))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn version(old: bool) -> PlayerProfile {
+        let mut p = PlayerProfile::new("local", 1);
+        p.nickname = if old { "antes" } else { "después" }.to_string();
+        p
+    }
+
+    fn seed(root: &Path, existing: bool) -> Result<()> {
+        ProfileStore {
+            profiles: vec![version(true)],
+        }
+        .save(root)?;
+        if existing {
+            let live = root.join("local");
+            fs::create_dir_all(live.join(SAVES))?;
+            fs::write(live.join("saves/slot"), b"viejo")?;
+            fs::write(live.join(BASELINE), "anterior")?;
+            fs::write(live.join("intacto"), "no participa")?;
+        }
+        Ok(())
+    }
+
+    fn seed_with_history(root: &Path) -> Result<()> {
+        seed(root, true)?;
+        let other = root.join("other-profile");
+        fs::create_dir_all(other.join("saves"))?;
+        fs::write(other.join("saves/another-slot"), b"partida de otro perfil")?;
+        fs::write(other.join("note"), b"archivo no relacionado")?;
+        let mut store = ProfileStore::load(root);
+        store.upsert(PlayerProfile::new("Other profile", 9));
+        store.save(root)?;
+        crate::delta_sync::create_rollback_snapshot(&root.join("local"))?;
+        Ok(())
+    }
+
+    // Capture all ordinary live trees (including index, backups and empty dirs).
+    // Only the fixture's control files and importer workspaces at the root are excluded.
+    fn live_image(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+        fn visit(
+            root: &Path,
+            dir: &Path,
+            out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+        ) -> Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_str().context("non-UTF8 test fixture")?;
+                if dir == root
+                    && (matches!(name, LOCK | ACTIVE | "synthetic-test" | "ready-to-stop")
+                        || name.starts_with(".tessel-import-build-")
+                        || name.starts_with(".tessel-import-retired-"))
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let relative = path.strip_prefix(root)?.to_path_buf();
+                if entry.file_type()?.is_dir() {
+                    out.insert(relative, None);
+                    visit(root, &path, out)?;
+                } else {
+                    out.insert(relative, Some(fs::read(path)?));
+                }
+            }
+            Ok(())
+        }
+        let mut tree = BTreeMap::new();
+        visit(root, root, &mut tree)?;
+        Ok(tree)
+    }
+
+    #[test]
+    fn extraction_failure_after_snapshot_before_journal_keeps_the_whole_live_tree() -> Result<()> {
+        let f = Fixture::new()?;
+        seed_with_history(&f.0)?;
+        let occupied = f.0.join("local/saves/occupied");
+        fs::create_dir(&occupied)?;
+        fs::write(occupied.join("original"), b"keep this directory")?;
+        let bundle = f.0.join("fixture-tesselprofile.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&bundle)?);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("profile.toml", opts)?;
+        zip.write_all(toml::to_string(&version(false))?.as_bytes())?;
+        zip.start_file("saves/slot", opts)?;
+        zip.write_all(b"a normal replacement")?;
+        zip.start_file("saves/occupied", opts)?;
+        zip.write_all(b"a normal file with a local directory collision")?;
+        zip.finish()?;
+        let before = live_image(&f.0)?;
+        let mut store = ProfileStore::load(&f.0);
+        let previous = store.clone();
+        assert!(import_tesselprofile_safe(&f.0, &bundle, &mut store).is_err());
+        assert_eq!(store.profiles, previous.profiles);
+        assert!(!f.0.join(ACTIVE).exists());
+        ensure!(
+            live_image(&f.0)? == before,
+            "live tree changed before installing the journal"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_write_failure_has_no_effect_on_live_profiles() -> Result<()> {
+        let f = Fixture::new()?;
+        seed_with_history(&f.0)?;
+        let before = live_image(&f.0)?;
+        let _guard = lock_and_recover(&f.0)?;
+        let mut stage = Stage::new(&f.0, "local")?;
+        stage.copy_existing_saves()?;
+        // Model an ordinary output directory error after preparing all input.
+        fs::rename(stage.next(), stage.scratch.join("held-next"))?;
+        fs::write(stage.next(), b"an ordinary file occupies the output path")?;
+        assert!(stage.create_snapshot().is_err());
+        assert!(stage.plan.rollback_archive.is_none());
+        drop(stage);
+        assert!(!f.0.join(ACTIVE).exists());
+        ensure!(
+            live_image(&f.0)? == before,
+            "snapshot write changed live bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_publish_or_index_io_failure_does_not_leave_a_visible_backup() -> Result<()> {
+        for fail_snapshot in [true, false] {
+            let f = Fixture::new()?;
+            seed_with_history(&f.0)?;
+            let before = live_image(&f.0)?;
+            let _guard = lock_and_recover(&f.0)?;
+            let mut stage = prepare(&f.0)?;
+            stage.create_snapshot()?;
+            let name = stage
+                .plan
+                .rollback_archive
+                .as_ref()
+                .context("expected a staged backup")?;
+            let visible = stage.live.join(name);
+            assert!(stage.next().join(name).is_file());
+            assert!(!visible.exists());
+            let index = f.0.join(INDEX);
+            let fail_at = if fail_snapshot { &visible } else { &index };
+            let mut hit = false;
+            let failure = stage.commit_with(|from, to| {
+                if to == fail_at {
+                    hit = true;
+                    assert!(f.0.join(ACTIVE).is_dir());
+                    assert_eq!(visible.is_file(), !fail_snapshot);
+                    Err(ErrorKind::PermissionDenied.into())
+                } else {
+                    fs::rename(from, to)
+                }
+            });
+            assert!(hit && failure.is_err());
+            assert!(!f.0.join(ACTIVE).exists());
+            ensure!(
+                live_image(&f.0)? == before,
+                "rollback left data or a snapshot behind"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn process_exits_around_snapshot_promotion_recover_old_or_confirmed_state() -> Result<()> {
+        for cut in [4, 5, 6] {
+            let f = Fixture::new()?;
+            seed_with_history(&f.0)?;
+            fs::write(f.0.join("synthetic-test"), b"test")?;
+            let before = live_image(&f.0)?;
+            let run = worker(&f.0, cut)?
+                .env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1")
+                .output()?;
+            assert_eq!(run.status.code(), Some(77), "{run:?}");
+            let active = f.0.join(ACTIVE);
+            let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
+            let (staged, visible) = plan
+                .snapshot_paths(&active.join("next"), &f.0.join("local"))?
+                .context("expected journal snapshot")?;
+            assert_eq!(staged.is_file(), cut == 4);
+            assert_eq!(visible.is_file(), cut >= 5);
+
+            let old_index = before
+                .get(Path::new(INDEX))
+                .and_then(Option::as_deref)
+                .context("expected an old index")?;
+            let mut expected: ProfileStore = toml::from_str(std::str::from_utf8(old_index)?)?;
+            if cut == 6 {
+                expected.upsert(version(false));
+            }
+            assert_eq!(
+                after_child_exits(|| ProfileStore::load_after_import_recovery(&f.0))?.profiles,
+                expected.profiles
+            );
+            assert!(!active.exists());
+            if cut == 6 {
+                let mut zip = zip::ZipArchive::new(File::open(visible)?)?;
+                use std::io::Read;
+                let mut old = Vec::new();
+                zip.by_name("saves/slot")?.read_to_end(&mut old)?;
+                assert_eq!(old, b"viejo");
+                assert_eq!(fs::read(f.0.join("local/saves/slot"))?, b"nuevo");
+                let after = live_image(&f.0)?;
+                for (path, old_bytes) in &before {
+                    if ![
+                        Path::new(INDEX),
+                        Path::new("local/saves/slot"),
+                        Path::new("local").join(BASELINE).as_path(),
+                    ]
+                    .contains(&path.as_path())
+                    {
+                        assert_eq!(after.get(path), Some(old_bytes), "unrelated entry {path:?}");
+                    }
+                }
+            } else {
+                ensure!(
+                    live_image(&f.0)? == before,
+                    "recovery changed the previous live tree"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn child_exit_after_snapshot_before_journal_keeps_the_whole_live_tree() -> Result<()> {
+        let f = Fixture::new()?;
+        seed_with_history(&f.0)?;
+        fs::write(f.0.join("synthetic-test"), b"test")?;
+        let before = live_image(&f.0)?;
+        let run = worker(&f.0, 0)?
+            .env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1")
+            .output()?;
+        assert_eq!(run.status.code(), Some(77), "{run:?}");
+        assert!(!f.0.join(ACTIVE).exists());
+        after_child_exits(|| ProfileStore::load_after_import_recovery(&f.0))?;
+        ensure!(
+            live_image(&f.0)? == before,
+            "live tree changed before installing the journal"
+        );
+        Ok(())
+    }
+
+    fn prepare(root: &Path) -> Result<Stage> {
+        let s = Stage::new(root, "local")?;
+        s.copy_existing_saves()?;
+        fs::write(s.next().join("saves/slot"), "nuevo")?;
+        fs::write(s.next().join(BASELINE), "nuevo índice de partidas")?;
+        let mut next_store = ProfileStore::load(root);
+        next_store.upsert(version(false));
+        next_store.save(s.next())?;
+        Ok(s)
+    }
+
+    fn assert_result(root: &Path, existing: bool, committed: bool) -> Result<()> {
+        let live = root.join("local");
+        assert_eq!(live.exists(), existing || committed);
+        if existing || committed {
+            assert_eq!(
+                fs::read(live.join("saves/slot"))?,
+                if committed { b"nuevo" } else { b"viejo" }
+            );
+            assert_eq!(
+                fs::read_to_string(live.join(BASELINE))?,
+                if committed {
+                    "nuevo índice de partidas"
+                } else {
+                    "anterior"
+                }
+            );
+        }
+        if existing {
+            assert_eq!(fs::read(live.join("intacto"))?, b"no participa");
+        }
+        assert_eq!(ProfileStore::load(root).profiles, vec![version(!committed)]);
+        assert!(!root.join(ACTIVE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_rename_error_rolls_back_each_boundary_for_new_and_existing_profiles() -> Result<()>
+    {
+        for existing in [false, true] {
+            let n = if existing { 5 } else { 3 };
+            for fail_at in 1..=n {
+                let f = Fixture::new()?;
+                seed(&f.0, existing)?;
+                let mut calls = 0;
+                let err = prepare(&f.0)?
+                    .commit_with(|a, b| {
+                        calls += 1;
+                        if calls == fail_at {
+                            Err(ErrorKind::PermissionDenied.into())
+                        } else {
+                            fs::rename(a, b)
+                        }
+                    })
+                    .unwrap_err();
+                assert!(err.to_string().contains("se restauró"));
+                assert_result(&f.0, existing, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_at_cut(root: &Path) -> std::io::Result<()> {
+        if std::env::var_os("TESSEL_FIXTURE_PAUSE_ON_CUT").is_none() {
+            exit(77);
+        }
+        fs::write(root.join("ready-to-stop"), b"ready")?;
+        loop {
+            thread::park();
+        }
+    }
+
+    // Only use after verifying that the fixture owner exited. OS-level lock
+    // release can lag process exit. This does not change the app's busy behavior.
+    fn after_child_exits<T>(mut reopen: impl FnMut() -> Result<T>) -> Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match reopen() {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn worker(root: &Path, cut: usize) -> Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", "profiles::import_tx::tests::import_worker"])
+            .env("TESSEL_FIXTURE_IMPORT_ROOT", root)
+            .env("TESSEL_FIXTURE_IMPORT_CUT", cut.to_string())
+            .env_remove("TESSEL_FIXTURE_PAUSE_ON_CUT")
+            .env_remove("TESSEL_FIXTURE_BEFORE_JOURNAL")
+            .env_remove("TESSEL_FIXTURE_WITH_SNAPSHOT");
+        Ok(command)
+    }
+
+    // Subprocess entry point used only by the crash tests below. Process exit drops
+    // neither our Stage nor Rust destructors and releases the kernel-held lock.
+    #[test]
+    fn import_worker() -> Result<()> {
+        let Some(root) = std::env::var_os("TESSEL_FIXTURE_IMPORT_ROOT") else {
+            return Ok(());
+        };
+        let root = PathBuf::from(root);
+        ensure!(
+            root.starts_with(std::env::temp_dir())
+                && fs::read(root.join("synthetic-test"))? == b"test"
+        );
+        let cut: usize = std::env::var("TESSEL_FIXTURE_IMPORT_CUT")?.parse()?;
+        let _guard = lock_and_recover(&root)?;
+        if std::env::var_os("TESSEL_FIXTURE_BEFORE_JOURNAL").is_some() {
+            let mut stage = Stage::new(&root, "local")?;
+            stage.copy_existing_saves()?;
+            stage.create_snapshot()?;
+            let archive = stage
+                .plan
+                .rollback_archive
+                .as_ref()
+                .context("expected a staged backup")?;
+            ensure!(stage.next().join(archive).is_file());
+            exit(77);
+        }
+        let mut stage = prepare(&root)?;
+        if std::env::var_os("TESSEL_FIXTURE_WITH_SNAPSHOT").is_some() {
+            stage.create_snapshot()?;
+        }
+        let mut calls = 0;
+        stage.commit_with(|a, b| {
+            if cut == 0 {
+                return stop_at_cut(&root);
+            }
+            fs::rename(a, b)?;
+            calls += 1;
+            if calls == cut {
+                return stop_at_cut(&root);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reopening_after_actual_process_exit_observes_only_old_or_committed_state() -> Result<()> {
+        for existing in [true, false] {
+            let count = if existing { 5 } else { 3 };
+            for cut in 0..=count {
+                let f = Fixture::new()?;
+                seed(&f.0, existing)?;
+                fs::write(f.0.join("synthetic-test"), b"test")?;
+                let status = worker(&f.0, cut)?.output()?;
+                assert_eq!(status.status.code(), Some(77), "{status:?}");
+                assert!(f.0.join(ACTIVE).is_dir(), "cut {cut}");
+                let committed = cut == count;
+                for _ in 0..2 {
+                    let store =
+                        after_child_exits(|| ProfileStore::load_after_import_recovery(&f.0))?;
+                    assert_eq!(store.profiles, vec![version(!committed)]);
+                    assert_result(&f.0, existing, committed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_after_killing_a_child_and_reopens_the_same_lock_for_writing() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        let lock = f.0.join(LOCK);
+        let marker = b"existing lock must survive";
+        fs::write(&lock, marker)?;
+        #[cfg(unix)]
+        let metadata = fs::metadata(&lock)?;
+        fs::write(f.0.join("synthetic-test"), b"test")?;
+
+        let ready = f.0.join("ready-to-stop");
+        let mut child = worker(&f.0, 1)?
+            .env("TESSEL_FIXTURE_PAUSE_ON_CUT", "1")
+            .stdout(Stdio::null())
+            .spawn()?;
+        let reached = (|| -> Result<bool> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if ready.try_exists()? {
+                    return Ok(true);
+                }
+                if child.try_wait()?.is_some() {
+                    return Ok(false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(false)
+        })();
+        let denied = reached.as_ref().is_ok_and(|&value| value)
+            && lock_and_recover(&f.0).err().is_some_and(|err| {
+                matches!(
+                    err.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                )
+            });
+        let killed = child.kill();
+        let status = child.wait()?;
+        assert!(
+            reached? && denied,
+            "the child must hold the lock and have started committing"
+        );
+        killed?;
+        assert!(!status.success());
+        assert!(f.0.join(ACTIVE).is_dir());
+        assert!(!f.0.join("local").join(SAVES).exists());
+
+        let guard = after_child_exits(|| lock_and_recover(&f.0))?;
+        // A same-length resize must have a writable handle even if local flock
+        // would accept O_RDONLY. It does not change the synthetic marker bytes.
+        guard
+            .set_len(marker.len() as u64)
+            .context("existing lock must open for writing")?;
+        drop(guard);
+        assert_eq!(fs::read(&lock)?, marker);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after = fs::metadata(&lock)?;
+            assert_eq!((metadata.dev(), metadata.ino()), (after.dev(), after.ino()));
+        }
+        assert_result(&f.0, true, false)
+    }
+
+    #[test]
+    fn index_changed_mid_import_is_not_overwritten_and_saves_roll_back() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        let mut once = true;
+        let external = ProfileStore {
+            profiles: vec![PlayerProfile::new("Otros", 2)],
+        };
+        let e = prepare(&f.0)?
+            .commit_with(|from, to| {
+                fs::rename(from, to)?;
+                if once {
+                    once = false;
+                    fs::write(f.0.join(INDEX), toml::to_string(&external).unwrap())?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("cambió"));
+        assert_eq!(ProfileStore::load(&f.0).profiles, external.profiles);
+        assert_eq!(fs::read(f.0.join("local/saves/slot"))?, b"viejo");
+        assert_eq!(fs::read(f.0.join("local").join(BASELINE))?, b"anterior");
+        assert!(!f.0.join(ACTIVE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_import_does_not_run_while_the_first_holds_the_lock() -> Result<()> {
+        let f = Fixture::new()?;
+        let held = lock_and_recover(&f.0)?;
+        assert!(lock_and_recover(&f.0).is_err());
+        drop(held);
+        lock_and_recover(&f.0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_pending_directory_blocks_opening_and_is_not_deleted() -> Result<()> {
+        let f = Fixture::new()?;
+        fs::create_dir(f.0.join(ACTIVE))?;
+        let note = f.0.join(ACTIVE).join("note");
+        fs::write(&note, b"no tocar")?;
+        assert!(ProfileStore::load_after_import_recovery(&f.0).is_err());
+        assert_eq!(fs::read(note)?, b"no tocar");
+        Ok(())
+    }
+}
