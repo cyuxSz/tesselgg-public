@@ -340,9 +340,11 @@ pub fn contar(n: usize, uno: &str, varios: &str) -> String {
 
 /// Fecha y hora de esta PC.
 fn fecha(segundos: u64) -> String {
-    use chrono::{Local, TimeZone};
-    let momento = i64::try_from(segundos).ok().and_then(|s| Local.timestamp_opt(s, 0).single());
-    momento.map_or_else(|| "Fecha desconocida".to_owned(), |m| m.format("%d/%m/%Y %H:%M:%S").to_string())
+    let momento = i64::try_from(segundos).ok().and_then(|s| jiff::Timestamp::from_second(s).ok());
+    momento.map_or_else(
+        || "Fecha desconocida".to_owned(),
+        |m| m.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%d/%m/%Y %H:%M:%S").to_string(),
+    )
 }
 
 /// El último cambio que no se guardó y el número de su pedido.
