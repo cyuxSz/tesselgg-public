@@ -66,7 +66,8 @@ impl SearchBarMotion {
     }
 
     pub fn set_expanded(&mut self, target: bool, immediate: bool, now: Instant) -> bool {
-        if self.expanded == target && self.started_at.is_none() {
+        // Se llama en cada cuadro: hacia el mismo destino sigue la animación en curso.
+        if self.expanded == target && !(immediate && self.started_at.is_some()) {
             return false;
         }
         if self.started_at.is_some() {
@@ -1502,7 +1503,10 @@ impl Render for MainWindow {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
                 if opens_search(ks) {
-                    this.open_search(window, cx);
+                    // Con Modos abierto el teclado es suyo.
+                    if !this.modes_modal.read(cx).open {
+                        this.open_search(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -1655,6 +1659,20 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_search_bar_does_not_restart_towards_the_same_target() {
+        let t0 = Instant::now();
+        let mut motion = SearchBarMotion::new(false);
+        motion.set_expanded(true, false, t0);
+        for ms in (0..SEARCH_TRANSITION_MS as u64).step_by(16) {
+            let now = t0 + Duration::from_millis(ms);
+            assert!(!motion.set_expanded(true, false, now));
+            assert!(motion.sample(now, false).1);
+        }
+        let end = t0 + Duration::from_millis(SEARCH_TRANSITION_MS as u64);
+        assert_eq!(motion.sample(end, false), (1., false));
+    }
 
     #[::core::prelude::v1::test]
     fn search_opens_with_a_click_or_ctrl_k_and_grows_from_the_icon() {

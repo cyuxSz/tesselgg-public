@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use tessel_win32_ffi::registry::{Hive, read_string, subkeys};
 
@@ -14,6 +14,8 @@ const UNINSTALL_KEYS: [(Hive, &str); 3] = [
     (Hive::LocalMachine, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
     (Hive::CurrentUser, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
 ];
+
+const MAX_EPIC_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Programa que Windows ofrece desinstalar.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,6 +44,20 @@ pub(crate) fn local_path(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches('"').trim();
     let path = if cfg!(windows) { PathBuf::from(raw.replace('/', "\\")) } else { PathBuf::from(raw) };
     (path.is_absolute() && !path.to_string_lossy().starts_with(r"\\")).then_some(path)
+}
+
+/// Si, por cómo está escrita, la ruta no es de un disco de este equipo. Mirar una de red ya podría
+/// enviar credenciales, así que se pregunta antes de tocarla. Las relativas no salen del equipo.
+pub fn is_network_path(path: &Path) -> bool {
+    cfg!(windows)
+        && match path.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            }
+            // Sin disco: `\??\UNC\…` también llega a la red.
+            Some(Component::RootDir) => true,
+            _ => false,
+        }
 }
 
 /// Programa de un valor como `"C:\Juego\juego.exe",0`.
@@ -151,6 +167,28 @@ pub fn epic_data_dirs() -> Vec<PathBuf> {
     existing_dirs(candidates)
 }
 
+/// Carpetas de los juegos que el lanzador de Epic da por instalados. Salen de su propio registro y
+/// no del manifiesto de cada juego: sirven para comprobar lo que diga ese manifiesto.
+pub fn epic_installed_dirs() -> Vec<PathBuf> {
+    let base = if cfg!(windows) {
+        Some(env_dir("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")))
+    } else if cfg!(target_os = "macos") {
+        env_dir("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        None
+    };
+    base.map_or_else(Vec::new, |base| {
+        epic_dirs_in(&base.join("Epic").join("UnrealEngineLauncher").join("LauncherInstalled.dat"))
+    })
+}
+
+fn epic_dirs_in(record: &Path) -> Vec<PathBuf> {
+    let Some(raw) = read_limited(record, MAX_EPIC_RECORD_BYTES) else { return Vec::new() };
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
+    let games = raw["InstallationList"].as_array().map_or(&[][..], Vec::as_slice);
+    games.iter().filter_map(|game| local_path(game["InstallLocation"].as_str()?)).collect()
+}
+
 /// Programas que Windows ofrece desinstalar; vacío en otros sistemas.
 pub fn uninstall_entries() -> Vec<UninstallEntry> {
     let mut entries = Vec::new();
@@ -237,6 +275,52 @@ mod tests {
         assert!(read_limited(&file, 3).is_none());
         assert!(read_limited(dir.path(), 4).is_none());
         assert!(read_limited(&dir.path().join("no"), 4).is_none());
+    }
+
+    #[test]
+    fn paths_outside_the_local_disks_are_recognized_without_touching_them() {
+        for local in [r"C:\Juegos\a.exe", "c:/Juegos", r"\\?\C:\Juegos", "juego.exe", r"..\juego.exe", ""] {
+            assert!(!is_network_path(Path::new(local)), "{local}");
+        }
+        for remote in [
+            r"\\servidor\juegos\a.exe",
+            "//servidor/juegos/a.exe",
+            r"\/servidor\juegos",
+            r"\\?\UNC\servidor\juegos",
+            "//?/UNC/servidor/juegos",
+            r"\\.\UNC\servidor\juegos",
+            r"\??\UNC\servidor\juegos",
+            r"\\?\GLOBALROOT\Device\Mup\servidor\juegos",
+        ] {
+            assert_eq!(is_network_path(Path::new(remote)), cfg!(windows), "{remote}");
+        }
+    }
+
+    #[test]
+    fn epic_folders_come_from_the_launcher_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("LauncherInstalled.dat");
+        assert!(epic_dirs_in(&record).is_empty());
+        let (one, two) = (dir.path().join("Uno"), dir.path().join("Dos ñ"));
+        let game = |location: serde_json::Value| {
+            serde_json::json!({"InstallLocation": location, "AppName": "Quail"})
+        };
+        let mixed = serde_json::json!({"InstallationList": [
+            game(one.to_str().into()),
+            {"AppName": "Sin carpeta"},
+            game(7.into()),
+            game("".into()),
+            game("relativa".into()),
+            game(r"\\servidor\juegos".into()),
+            "suelto",
+            game(two.to_str().into()),
+        ]});
+        fs::write(&record, mixed.to_string()).unwrap();
+        assert_eq!(epic_dirs_in(&record), [one, two]);
+        for useless in ["", "roto", "[]", "{}", r#"{"InstallationList":{}}"#, r#"{"InstallationList":[]}"#] {
+            fs::write(&record, useless).unwrap();
+            assert!(epic_dirs_in(&record).is_empty(), "{useless}");
+        }
     }
 
     #[test]

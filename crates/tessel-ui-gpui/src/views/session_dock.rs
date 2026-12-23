@@ -17,6 +17,8 @@ use crate::{
     views::theme::ThemePalette,
 };
 
+use tessel_core::scanners::GameSource;
+
 use super::{
     color_alpha,
     u7_data::{steam_app_id_for_u7, store_id_for_u7},
@@ -49,6 +51,46 @@ impl LaunchMode {
 
 const MULTI_UNAVAILABLE: &str =
     "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
+
+/// La tienda de la edición que se abre. La del juego puede ser otra, y de ella dependen las
+/// comprobaciones del programa.
+fn edition_source(game: &GameCardModel) -> GameSource {
+    game.editions.first().map_or(game.source, |edition| edition.source)
+}
+
+fn launch_command(game: &GameCardModel) -> BackendCommand {
+    let edition = game.editions.first();
+    BackendCommand::LaunchGame {
+        game_id: game.canonical_id.clone(),
+        title: game.title.clone(),
+        source: edition_source(game),
+        install_dir: edition.map(|edition| edition.install_dir.clone()),
+        exe_path: edition.and_then(|edition| edition.exe_path.clone()),
+        steam_app_id: edition.and_then(|edition| edition.steam_app_id),
+        store_id: edition
+            .map(|edition| edition.id.clone())
+            .unwrap_or_else(|| game.canonical_id.clone()),
+    }
+}
+
+fn install_command(game: &GameCardModel) -> BackendCommand {
+    let edition = game.editions.first();
+    BackendCommand::InstallGame {
+        game_id: game.canonical_id.clone(),
+        title: game.title.clone(),
+        source: edition_source(game),
+        steam_app_id: edition
+            .and_then(|e| e.steam_app_id)
+            .or_else(|| steam_app_id_for_u7(&game.canonical_id)),
+        store_id: edition.map(|e| e.id.clone()).unwrap_or_else(|| {
+            if game.sample().is_some() {
+                store_id_for_u7(&game.canonical_id).to_owned()
+            } else {
+                game.canonical_id.clone()
+            }
+        }),
+    }
+}
 
 /// Qué hace el botón principal del tablero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +170,8 @@ pub(super) fn drop_panel(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -
     )
 }
 
-type LastSession = (u8, u8, LaunchMode, u8, bool);
+/// RAM, hilos, modo de lanzamiento, jugadores, si estaba en grupo y si era el anfitrión.
+type LastSession = (u8, u8, LaunchMode, u8, bool, bool);
 
 pub struct SessionDockView {
     stores: AppStores,
@@ -313,18 +356,7 @@ impl SessionDockView {
             self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
             return;
         }
-        let edition = game.editions.first();
-
-        let result = self.command_tx.try_send(BackendCommand::LaunchGame {
-            game_id: game.canonical_id.clone(),
-            title: game.title.clone(),
-            source: game.source.clone(),
-            exe_path: edition.and_then(|edition| edition.exe_path.clone()),
-            steam_app_id: edition.and_then(|edition| edition.steam_app_id.clone()),
-            store_id: edition
-                .map(|edition| edition.id.clone())
-                .unwrap_or_else(|| game.canonical_id.clone()),
-        });
+        let result = self.command_tx.try_send(launch_command(game));
 
         if result.is_ok() {
             // Desde aquí los mandos son del juego.
@@ -337,6 +369,7 @@ impl SessionDockView {
                 self.cpu_threads,
                 self.launch_mode,
                 s.player_count,
+                s.multi_mode,
                 s.is_host,
             ));
         }
@@ -348,32 +381,12 @@ impl SessionDockView {
     }
 
     fn install_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
-        let edition = game.editions.first();
-        let steam_app_id = edition
-            .and_then(|e| e.steam_app_id)
-            .or_else(|| steam_app_id_for_u7(&game.canonical_id));
-        let store_id = edition
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| {
-                if game.sample().is_some() {
-                    store_id_for_u7(&game.canonical_id).to_owned()
-                } else {
-                    game.canonical_id.clone()
-                }
-            });
-
-        let result = self.command_tx.try_send(BackendCommand::InstallGame {
-            game_id: game.canonical_id.clone(),
-            title: game.title.clone(),
-            source: game.source,
-            steam_app_id,
-            store_id,
-        });
+        let result = self.command_tx.try_send(install_command(game));
 
         let (state, message) = match result {
             Ok(()) => (
                 LaunchState::Pending,
-                format!("Abriendo {} para instalar…", game.source.label()),
+                format!("Abriendo {} para instalar…", edition_source(game).label()),
             ),
             Err(error) => (
                 LaunchState::Failed,
@@ -404,7 +417,10 @@ impl SessionDockView {
                 }
                 Ok(Err(error)) => {
                     let message = format!("No se pudo abrir el selector de archivos: {error}");
-                    this.set_launch(&game_id, LaunchState::Failed, message, false, cx);
+                    this.stores.session.update(cx, |session, cx| {
+                        session.finish_cover(game_id, Some(message));
+                        cx.notify();
+                    });
                 }
                 _ => {}
             });
@@ -437,7 +453,7 @@ impl SessionDockView {
     }
 
     fn repeat_last(&mut self, cx: &mut Context<Self>) {
-        let Some((ram, cpu, mode, count, host)) = self.previous else {
+        let Some((ram, cpu, mode, count, multi, host)) = self.previous else {
             return;
         };
         self.ram_gb = ram;
@@ -445,7 +461,7 @@ impl SessionDockView {
         self.launch_mode = mode;
         self.toggle_host(host, cx);
         self.stores.session.update(cx, |session, cx| {
-            session.set_player_count(count);
+            session.restore_table(count, multi);
             cx.notify();
         });
     }
@@ -612,6 +628,43 @@ impl Render for SessionDockView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_store_sent_is_the_one_of_the_edition_that_opens() {
+        use std::path::PathBuf;
+        use tessel_core::scanners::DiscoveredGame;
+        let mut game = GameCardModel {
+            canonical_id: "juego".to_owned(),
+            title: "Juego".to_owned(),
+            source: GameSource::Steam,
+            editions: vec![DiscoveredGame {
+                id: "gog-1".to_owned(),
+                title: "Juego".to_owned(),
+                source: GameSource::GogGalaxy,
+                install_dir: PathBuf::from("gog"),
+                exe_path: Some(PathBuf::from("otra/juego.exe")),
+                steam_app_id: None,
+                cover_path: None,
+                cover_url: None,
+            }],
+            preferred_cover: None,
+            thumbnail_path: None,
+            installed: true,
+            multiplayer: None,
+            hours_played: None,
+        };
+        let sources = |game: &GameCardModel| match (launch_command(game), install_command(game)) {
+            (
+                BackendCommand::LaunchGame { source: launch, .. },
+                BackendCommand::InstallGame { source: install, .. },
+            ) => [launch, install],
+            _ => panic!("órdenes cambiadas"),
+        };
+        assert_eq!(sources(&game), [GameSource::GogGalaxy; 2]);
+        // Sin ediciones solo queda la del juego.
+        game.editions.clear();
+        assert_eq!(sources(&game), [GameSource::Steam; 2]);
+    }
 
     #[::core::prelude::v1::test]
     fn multiplayer_never_pretends_to_launch() {

@@ -100,12 +100,16 @@ impl Editor {
 
     // ---- Adornos ----
 
+    // Cambiar de adorno termina antes el gesto: lo que falte de él no es para el nuevo.
+
     pub fn elegir(&mut self, indice: Option<usize>) {
+        self.terminar_gesto();
         self.elegido = indice.filter(|i| *i < self.actual.adornos().len());
     }
 
     /// Pasa al adorno siguiente o al anterior, dando la vuelta.
     pub fn elegir_vecino(&mut self, paso: isize) {
+        self.terminar_gesto();
         let total = self.actual.adornos().len() as isize;
         if total > 0 {
             let desde = self
@@ -182,6 +186,10 @@ impl Editor {
         });
     }
 
+    pub fn en_gesto(&self) -> bool {
+        self.gesto.is_some()
+    }
+
     pub fn empezar_gesto(&mut self) {
         if self.gesto.is_none() {
             self.gesto = Some(self.actual.clone());
@@ -253,6 +261,39 @@ mod tests {
         editor.empezar_gesto();
         editor.terminar_gesto();
         assert!(editor.puede_rehacer(), "un clic sin mover no es un cambio");
+    }
+
+    #[test]
+    fn choosing_another_add_on_ends_the_drag() {
+        type Cambio = fn(&mut Editor);
+        let cambios: [Cambio; 7] = [
+            |e| e.elegir_vecino(1),
+            |e| e.elegir(Some(1)),
+            |e| e.elegir(None),
+            Editor::quitar,
+            Editor::al_frente,
+            |e| assert!(e.duplicar()),
+            |e| e.cambiar_parte(Parte::Boca, 3),
+        ];
+        for (i, cambio) in cambios.into_iter().enumerate() {
+            let mut editor = con_adornos(2);
+            editor.elegir(Some(0));
+            let otro = editor.actual().adornos()[1];
+            let antes = editor.actual().clone();
+            editor.empezar_gesto();
+            editor.cambiar_adorno(|a| a.mover_a(3., 5.));
+            let movido = editor.actual().clone();
+            cambio(&mut editor);
+            assert!(!editor.en_gesto(), "{i}");
+            assert!(editor.actual().adornos().contains(&otro), "{i}");
+            // El arrastre queda en el historial como un solo paso.
+            if editor.actual() != &movido {
+                editor.deshacer();
+            }
+            assert_eq!(editor.actual(), &movido, "{i}");
+            editor.deshacer();
+            assert_eq!(editor.actual(), &antes, "{i}");
+        }
     }
 
     #[test]

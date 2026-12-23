@@ -393,6 +393,8 @@ pub struct SessionStore {
     pub swap_abxy: bool,
     pub lan_enabled: bool,
     pub last_launch: Option<LaunchStatus>,
+    /// Juego y motivo por el que no se pudo poner su carátula. No tiene que ver con abrirlo.
+    pub cover_error: Option<(String, String)>,
     /// Aviso general de la app, por ejemplo un archivo de ajustes dañado.
     pub notice: Option<String>,
 }
@@ -413,6 +415,7 @@ impl Default for SessionStore {
             swap_abxy: true,
             lan_enabled: false,
             last_launch: None,
+            cover_error: None,
             notice: None,
         }
     }
@@ -473,8 +476,33 @@ impl SessionStore {
         }
     }
 
+    /// Una carátula buena borra el error de la anterior del mismo juego.
+    pub fn finish_cover(&mut self, game_id: String, error: Option<String>) {
+        match error {
+            Some(error) => self.cover_error = Some((game_id, error)),
+            None => {
+                self.cover_error.take_if(|(failed, _)| *failed == game_id);
+            }
+        }
+    }
+
+    /// Suma un aviso sin tapar el que ya hubiera.
+    pub fn add_notice(&mut self, text: &str) {
+        self.notice = Some(match self.notice.take() {
+            Some(shown) => format!("{shown}\n{text}"),
+            None => text.to_owned(),
+        });
+    }
+
+    /// Vuelve a la mesa del último lanzamiento.
+    pub fn restore_table(&mut self, player_count: u8, multi_mode: bool) {
+        self.set_player_count(player_count);
+        self.multi_mode = multi_mode;
+    }
+
     /// Olvida el resultado de otro juego.
     pub fn clear_launch_unless(&mut self, selected: Option<&str>) {
+        self.cover_error.take_if(|(failed, _)| Some(failed.as_str()) != selected);
         if self.last_launch.as_ref().map(|status| status.game_id.as_str()) != selected {
             self.last_launch = None;
         }
@@ -713,6 +741,8 @@ pub struct AppStores {
     pub audio_privacy: Entity<AudioPrivacyStore>,
     pub controller: Entity<ControllerStore>,
     pub theme_atmosphere: Entity<ThemeAtmosphereStore>,
+    /// Colecciones guardadas al abrir la app y dónde se guardan.
+    pub collections: std::rc::Rc<crate::collections::Collections>,
     pub nav_section: NavSection,
 }
 
@@ -999,6 +1029,36 @@ mod tests {
             catalog.search_query = query.into();
             assert_eq!(catalog.visible_games(0).len(), found, "{query}");
         }
+    }
+
+    #[test]
+    fn cover_errors_are_separate_from_launching() {
+        let mut session = SessionStore::default();
+        session.set_launch("a", LaunchState::Done, "Se lanzó".into(), false);
+        let launched = session.last_launch.clone();
+        session.finish_cover("a".into(), Some("no sirve".into()));
+        assert_eq!(session.last_launch, launched);
+        // La de otro juego no lo borra; la buena del mismo, sí.
+        session.finish_cover("b".into(), None);
+        assert!(session.cover_error.is_some());
+        session.finish_cover("a".into(), None);
+        assert!(session.cover_error.is_none() && session.last_launch == launched);
+
+        session.finish_cover("a".into(), Some("no sirve".into()));
+        session.clear_launch_unless(Some("a"));
+        assert!(session.cover_error.is_some());
+        session.clear_launch_unless(Some("b"));
+        assert!(session.cover_error.is_none());
+    }
+
+    #[test]
+    fn repeating_the_last_table_restores_its_mode() {
+        let mut session = SessionStore::default();
+        session.restore_table(4, true);
+        assert_eq!((session.player_count, session.players(None)), (4, 4));
+        // La última fue de una persona: el modo grupo de ahora no se queda.
+        session.restore_table(1, false);
+        assert!(!session.multi_mode && session.players(None) == 1);
     }
 
     #[test]

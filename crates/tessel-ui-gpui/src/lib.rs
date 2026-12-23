@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod ambientes;
 pub mod bridge;
+pub mod collections;
 pub mod fonts;
 mod mandos;
 pub mod perf;
@@ -20,7 +21,7 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use state::{
     AppStores, AudioPrivacyStore, CatalogStore, ControllerStore, DockState, DockStyle, GameSource,
-    LaunchState, SessionStore,
+    SessionStore,
 };
 
 pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
@@ -188,7 +189,7 @@ impl StartupView {
 type StorageDirs = (PathBuf, PathBuf, PathBuf);
 
 const TEMPORARY_SESSION: &str = "No se encontró tu carpeta de usuario. Esta sesión es temporal: \
-     los ajustes y las portadas no se conservarán.";
+     los ajustes, las colecciones y las portadas no se conservarán.";
 const TEMP_DIR_ATTEMPTS: usize = 16;
 
 fn resolve_user_storage_dirs() -> Option<StorageDirs> {
@@ -331,8 +332,10 @@ pub fn run_app() {
             gpui_kit::base::init(cx);
             fonts::register(cx);
 
-            let (storage, mut settings) =
-                open_storage(resolve_user_storage_dirs(), &std::env::temp_dir());
+            let stable = resolve_user_storage_dirs();
+            // En una sesión temporal no se confirma un guardado que se perdería al cerrar.
+            let collections_dir = stable.as_ref().map(|(data_dir, ..)| data_dir.clone());
+            let (storage, mut settings) = open_storage(stable, &std::env::temp_dir());
 
             if let Some((data_dir, ..)) = &storage {
                 ambientes::carga::usar_carpeta(ambientes::carga::carpeta(data_dir));
@@ -357,12 +360,21 @@ pub fn run_app() {
             let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
             let controller = cx.new(|_| ControllerStore::default());
             let theme_atmosphere = cx.new(|_| settings.theme);
+            let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
                 && !startup_view.overrides_theme()
                 && forced.is_none()
             {
-                keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
+                let writer = keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
+                settings_writer = Some(writer);
+            }
+            let collections = collections::open(
+                collections_dir.as_deref(),
+                collections::previous_file().as_deref(),
+            );
+            if let Some(notice) = &collections.notice {
+                session.update(cx, |session, _| session.add_notice(notice));
             }
             let (bridge_dirs, raster_dir) = match storage {
                 Some((data, covers, raster)) => (Some((data, covers)), Some(raster)),
@@ -383,6 +395,7 @@ pub fn run_app() {
                 audio_privacy: audio_privacy.clone(),
                 controller: controller.clone(),
                 theme_atmosphere,
+                collections: std::rc::Rc::new(collections),
                 nav_section: startup_view.nav_section(demo),
             };
 
@@ -511,14 +524,9 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
-                        bridge::BackendEvent::CoverImportFailed { game_id } => {
+                        bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
-                                session.set_launch(
-                                    &game_id,
-                                    LaunchState::Failed,
-                                    "No se pudo usar esa imagen como carátula".to_owned(),
-                                    false,
-                                );
+                                session.finish_cover(game_id, error);
                                 cx.notify();
                             });
                         }
@@ -545,6 +553,9 @@ pub fn run_app() {
             };
 
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(writer) = settings_writer {
+                    warn_before_closing(writer, &stores, window, cx);
+                }
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
                     tessel_win32_ffi::window_ops::apply_window_theme(
@@ -613,14 +624,18 @@ fn keep_settings(
     session: &Entity<SessionStore>,
     dir: PathBuf,
     cx: &mut App,
-) {
+) -> settings::SettingsWriter {
     let (writer, errors) = settings::SettingsWriter::start(dir);
     let on_change = writer.clone();
     cx.observe(theme, move |theme, cx| on_change.save(theme.read(cx).clone()))
         .detach();
     let theme = theme.clone();
+    let on_quit = writer.clone();
     cx.on_app_quit(move |cx| {
-        writer.flush(theme.read(cx).clone());
+        // La ventana ya avisó al cerrarse; esto cubre las demás formas de salir.
+        if let Err(error) = on_quit.flush(theme.read(cx).clone()) {
+            eprintln!("{error}");
+        }
         async {}
     })
     .detach();
@@ -636,6 +651,30 @@ fn keep_settings(
         }
     })
     .detach();
+    writer
+}
+
+/// Guarda antes de cerrar la ventana. Si no se puede, la deja abierta una vez para avisar.
+fn warn_before_closing(
+    writer: settings::SettingsWriter,
+    stores: &AppStores,
+    window: &Window,
+    cx: &App,
+) {
+    let theme = stores.theme_atmosphere.clone();
+    let session = stores.session.clone();
+    window.on_window_should_close(cx, move |_, cx| {
+        let flushed = writer.flush(theme.read(cx).clone());
+        let shown = session.read(cx).notice.as_deref();
+        let Some(notice) = settings::closing_notice(flushed, shown) else {
+            return true;
+        };
+        session.update(cx, |session, cx| {
+            session.notice = Some(notice);
+            cx.notify();
+        });
+        false
+    });
 }
 
 #[cfg(test)]

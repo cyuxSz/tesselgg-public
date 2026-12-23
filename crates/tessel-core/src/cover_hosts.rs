@@ -4,23 +4,35 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
+use url::Url;
 
 use crate::cover_fetch::is_valid_https_cover_url;
+use crate::scanners::GameSource;
 
 const MAX_REDIRECTS: usize = 5;
 
-/// Dominios de las tiendas; valen también sus subdominios.
-const STORE_DOMAINS: [&str; 5] =
-    ["steamstatic.com", "epicgames.com", "unrealengine.com", "gog.com", "gog-statics.com"];
+/// Dominios de imágenes de cada tienda; valen también sus subdominios. Battle.net no publica
+/// portadas en el equipo, así que no tiene ninguno.
+const STORE_DOMAINS: [(GameSource, &[&str]); 3] = [
+    (GameSource::Steam, &["steamstatic.com"]),
+    (GameSource::EpicGames, &["epicgames.com", "unrealengine.com"]),
+    (GameSource::GogGalaxy, &["gog.com", "gog-statics.com"]),
+];
 
-pub(crate) fn is_store_host(host: &str) -> bool {
+/// La tienda a la que pertenece un servidor.
+pub(crate) fn store_of_host(host: &str) -> Option<GameSource> {
     let host = host.to_ascii_lowercase();
-    STORE_DOMAINS.iter().any(|domain| {
-        host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-    })
+    let belongs = |domain: &&str| {
+        host.strip_suffix(*domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    STORE_DOMAINS.iter().find(|(_, domains)| domains.iter().any(belongs)).map(|(store, _)| *store)
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -89,19 +101,36 @@ impl Resolve for PublicResolver {
     }
 }
 
-/// Cada salto cumple lo mismo que la dirección original.
-fn check_redirect(next: &str, previous: usize) -> Result<(), &'static str> {
-    if previous > MAX_REDIRECTS {
+/// Cada salto cumple lo mismo que la dirección original y sigue en la misma tienda.
+fn check_redirect(next: &Url, previous: &[Url]) -> Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECTS {
         return Err("too many cover redirects");
     }
-    if !is_valid_https_cover_url(next) {
+    if !is_valid_https_cover_url(next.as_str()) {
         return Err("cover redirect to a host that is not a store");
+    }
+    let store = |url: &Url| url.host_str().and_then(store_of_host);
+    if previous.first().is_some_and(|first| store(first) != store(next)) {
+        return Err("cover redirect to another store");
     }
     Ok(())
 }
 
-pub(crate) fn redirect_policy() -> Policy {
-    Policy::custom(|attempt| match check_redirect(attempt.url().as_str(), attempt.previous().len()) {
+/// Un salto es otra petición: si el usuario apagó las portadas mientras tanto, no se hace.
+fn check_live_redirect(
+    live: &AtomicBool,
+    next: &Url,
+    previous: &[Url],
+) -> Result<(), &'static str> {
+    if !live.load(Ordering::Relaxed) {
+        return Err("store covers were turned off");
+    }
+    check_redirect(next, previous)
+}
+
+/// `live` es el ajuste vivo del usuario; se mira en cada salto.
+pub(crate) fn redirect_policy(live: Arc<AtomicBool>) -> Policy {
+    Policy::custom(move |attempt| match check_live_redirect(&live, attempt.url(), attempt.previous()) {
         Ok(()) => attempt.follow(),
         Err(reason) => attempt.error(reason),
     })
@@ -179,13 +208,38 @@ mod tests {
     }
 
     #[test]
+    fn turning_covers_off_stops_the_next_redirect() {
+        let first = Url::parse("https://cdn1.epicgames.com/a.jpg").unwrap();
+        let next = Url::parse("https://cdn2.unrealengine.com/a.jpg").unwrap();
+        let bad = Url::parse("https://example.com/a.jpg").unwrap();
+        let live = AtomicBool::new(true);
+        let hop = |next: &Url| check_live_redirect(&live, next, std::slice::from_ref(&first));
+        assert!(hop(&next).is_ok());
+        assert!(hop(&bad).is_err());
+        live.store(false, Ordering::Relaxed);
+        assert!(hop(&next).is_err());
+        live.store(true, Ordering::Relaxed);
+        assert!(hop(&next).is_ok());
+    }
+
+    #[test]
     fn redirects_stay_inside_the_stores() {
-        let ok = "https://cdn2.unrealengine.com/a.jpg";
-        assert!(check_redirect(ok, 1).is_ok());
-        assert!(check_redirect(ok, MAX_REDIRECTS).is_ok());
-        assert!(check_redirect(ok, MAX_REDIRECTS + 1).is_err());
-        for bad in ["https://example.com/a.jpg", "https://192.168.1.1/", "http://cdn1.epicgames.com/a.jpg"] {
-            assert!(check_redirect(bad, 1).is_err(), "{bad}");
+        let url = |raw: &str| Url::parse(raw).unwrap();
+        let first = url("https://cdn1.epicgames.com/a.jpg");
+        let ok = url("https://cdn2.unrealengine.com/a.jpg");
+        let hops = |count| vec![first.clone(); count];
+        assert!(check_redirect(&ok, &hops(1)).is_ok());
+        assert!(check_redirect(&ok, &hops(MAX_REDIRECTS)).is_ok());
+        assert!(check_redirect(&ok, &hops(MAX_REDIRECTS + 1)).is_err());
+        for bad in [
+            "https://example.com/a.jpg",
+            "https://192.168.1.1/",
+            "https://[::1]/a.jpg",
+            "http://cdn1.epicgames.com/a.jpg",
+            // Otra tienda.
+            "https://images.gog.com/a.jpg",
+        ] {
+            assert!(check_redirect(&url(bad), &hops(1)).is_err(), "{bad}");
         }
     }
 }

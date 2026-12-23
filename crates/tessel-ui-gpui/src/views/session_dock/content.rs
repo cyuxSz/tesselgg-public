@@ -65,6 +65,12 @@ impl Scene {
         (status.game_id == game.canonical_id)
             .then_some((status, status.state == LaunchState::Failed))
     }
+
+    /// Por qué no se pudo cambiar la carátula de este juego.
+    fn cover_error(&self) -> Option<&str> {
+        let (failed, error) = self.session.cover_error.as_ref()?;
+        (*failed == self.game.as_ref()?.canonical_id).then_some(error.as_str())
+    }
 }
 
 fn launch_text(message: &str, failed: bool) -> String {
@@ -73,6 +79,27 @@ fn launch_text(message: &str, failed: bool) -> String {
     } else {
         message.to_owned()
     }
+}
+
+fn cover_status(scene: &Scene) -> Option<Div> {
+    let error = scene.cover_error()?;
+    Some(status_row(scene.p, true).child(launch_text(error, true)))
+}
+
+/// Resultado de una acción; si falló, dentro de un recuadro de error.
+fn status_row(p: ThemePalette, failed: bool) -> Div {
+    row()
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_color(rgb(if failed { p.danger } else { p.ink_muted }))
+        .when(failed, |el| {
+            el.px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(color_alpha(p.danger, 118))
+                .bg(color_alpha(p.danger, 32))
+        })
 }
 
 fn device_icon(kind: DeviceKind) -> &'static str {
@@ -316,12 +343,14 @@ impl SessionDockView {
             .as_ref()
             .map_or("Sin juego".into(), |game| game.title.clone().into());
         // Bajo el título van los jugadores o el resultado del lanzamiento.
-        let (note, note_color) = match scene.launch() {
-            Some((status, failed)) => (
+        let (note, note_color) = match (scene.launch(), scene.cover_error()) {
+            // Un lanzamiento que falló importa más; si no, se enseña el error de la carátula.
+            (None | Some((_, false)), Some(error)) => (launch_text(error, true), p.danger),
+            (Some((status, failed)), _) => (
                 launch_text(&status.message, failed),
                 if failed { p.danger } else { p.ink_muted },
             ),
-            None => (scene.players_label(), p.ink_muted),
+            (None, None) => (scene.players_label(), p.ink_muted),
         };
         let heading = |lines: usize| {
             column()
@@ -869,6 +898,7 @@ impl SessionDockView {
             .child(top)
             .children(self.readiness(scene))
             .children(self.launch_status(scene, cx))
+            .children(cover_status(scene))
             .child(steps)
     }
 
@@ -926,18 +956,7 @@ impl SessionDockView {
         let game = scene.game.clone()?;
         let (status, failed) = scene.launch()?;
         Some(
-            row()
-                .gap(px(10.))
-                .text_size(px(12.))
-                .text_color(rgb(if failed { p.danger } else { p.ink_muted }))
-                .when(failed, |el| {
-                    el.px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(color_alpha(p.danger, 118))
-                        .bg(color_alpha(p.danger, 32))
-                })
+            status_row(p, failed)
                 .child(
                     div()
                         .flex_1()
