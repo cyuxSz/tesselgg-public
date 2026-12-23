@@ -5,6 +5,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use super::ControllerLabView;
 use crate::{
+    perfiles::mapeo_en_texto,
     state::{DeviceKind, GAMES_NOTE, LINK_HINT, PADS_UNAVAILABLE, RECONNECT_HINT, SeatDevice},
     views::{
         artwork::line_icon,
@@ -118,8 +119,11 @@ impl ControllerLabView {
 
     fn seat_card(&self, seat: usize, p: &ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
         let device = self.stores.session.read(cx).device(seat);
-        let theme = self.stores.theme_atmosphere.read(cx);
-        let (teso, profile) = (theme.teso.clone(), theme.seat_profile(seat));
+        let mapping = match self.stores.perfiles.read(cx).en_asiento(seat) {
+            Some(profile) => format!("{} · {}", profile.nickname, mapeo_en_texto(profile)),
+            None => self.stores.mapeo(seat, cx).label().replacen("Perfil", "Sin perfil · Mapeo", 1),
+        };
+        let teso = &self.stores.tesos(cx)[seat];
         let (status, alert) = self.seat_status(seat, cx);
         let free = device.is_none();
         let color = PLAYER_COLORS[seat];
@@ -132,7 +136,7 @@ impl ControllerLabView {
                 .text_color(rgb(color))
                 .child(text)
         };
-        let avatar = asiento(seat, 96., &teso, device.map(|d| d.kind.mando()));
+        let avatar = asiento(seat, 96., teso, device.map(|d| d.kind.mando()));
         div()
             .id(("pad-card", seat))
             .sofa()
@@ -191,7 +195,7 @@ impl ControllerLabView {
                     p.ok
                 },
             ))
-            .child(line(profile.label(), p.ink_muted))
+            .child(line(mapping, p.ink_muted))
             .child(self.device_buttons(seat, p, cx).mt_auto().pt(px(4.)))
     }
 

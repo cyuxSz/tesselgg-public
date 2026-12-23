@@ -24,6 +24,7 @@ const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
 const RETIRED: &str = ".tessel-import-retired-";
 const CONFLICT: &str = "conflict-";
+const EXPECTED: &str = "expected-index";
 /// Lists, inside a retired import, the saves the user still has to be told about.
 const NOTICE: &str = "recovered-saves-v1.notice";
 
@@ -187,6 +188,21 @@ fn new_sibling(root: &Path, label: &str) -> PathBuf {
     ))
 }
 
+/// Whether `name` is `prefix` plus the random part that `new_sibling` adds.
+fn generated(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|nonce| {
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn is_conflict(name: &str) -> bool {
+    name.strip_prefix(CONFLICT)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn has_state(root: &Path) -> Result<bool> {
     Ok(ordinary(&root.join(LOCK), false)? || ordinary(&root.join(ACTIVE), true)?)
 }
@@ -275,11 +291,7 @@ fn noticed_saves(retired: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for name in fs::read_to_string(notice)?.lines() {
         // Only the generated names, never a path taken from the file.
-        let known = name == "next"
-            || name
-                .strip_prefix(CONFLICT)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        ensure!(known, "Aviso de partidas recuperadas inválido");
+        ensure!(name == "next" || is_conflict(name), "Aviso de partidas recuperadas inválido");
         let saves = retired.join(name).join(SAVES);
         if ordinary(&saves, true)? {
             found.push(saves);
@@ -301,6 +313,106 @@ pub(super) fn recovered_saves(root: &Path) -> Result<Vec<PathBuf>> {
     }
     found.sort();
     Ok(found)
+}
+
+/// Finished imports whose save trees are still kept, without those that have a pending notice.
+/// One whose notice cannot be read is not listed: nobody has been told about it yet. Neither is
+/// one that `retire` did not leave exactly so, because whatever is listed can be deleted.
+pub(super) fn kept_copies(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| owns_retired(&path, name).unwrap_or(false))
+            && noticed_saves(&path).is_ok_and(|saves| saves.is_empty())
+        {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether every entry of `directory` is one that `expected` names, with its type (`true` for a
+/// directory). A link or an entry of another type is an error.
+fn holds_only(directory: &Path, expected: impl Fn(&str) -> Option<bool>) -> Result<bool> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let Some(is_dir) = entry.file_name().to_str().and_then(&expected) else {
+            return Ok(false);
+        };
+        ordinary(&entry.path(), is_dir)?;
+    }
+    Ok(true)
+}
+
+/// Proof that a finished import left this directory: a generated name, the owner record of its
+/// preparation, a valid journal and only what an import creates. Anything else is not ours.
+fn owns_retired(path: &Path, name: &str) -> Result<bool> {
+    if !generated(name, RETIRED) || !ordinary(path, true)? {
+        return Ok(false);
+    }
+    for record in [OWNER, PLAN, EXPECTED] {
+        if !ordinary(&path.join(record), false)? {
+            return Ok(false);
+        }
+    }
+    if !generated(&fs::read_to_string(path.join(OWNER))?, BUILD) {
+        return Ok(false);
+    }
+    let plan: Plan = toml::from_str(&fs::read_to_string(path.join(PLAN))?)?;
+    super::validate_profile_id(&plan.id)?;
+    let backup = plan.rollback_archive.as_deref();
+    ensure!(
+        backup.is_none_or(|name| snapshot_time(name).is_some()),
+        "El diario contiene un nombre de respaldo inválido"
+    );
+    let slot = |name: &str| match name {
+        SAVES => Some(true),
+        BASELINE => Some(false),
+        _ => None,
+    };
+    if !holds_only(path, |name| match name {
+        OWNER | PLAN | EXPECTED | NOTICE => Some(false),
+        "next" => Some(true),
+        name if is_conflict(name) => Some(true),
+        name => slot(name),
+    })? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let ours = match entry.file_name().to_str() {
+            Some("next") => holds_only(&entry.path(), |name| {
+                if name == INDEX || Some(name) == backup {
+                    Some(false)
+                } else {
+                    slot(name)
+                }
+            })?,
+            Some(name) if is_conflict(name) => holds_only(&entry.path(), slot)?,
+            _ => true,
+        };
+        if !ours {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Delete one of `kept_copies`. The records go last: if a save cannot be deleted, what is left
+/// is still recognized and can be retried.
+pub(super) fn delete_copy(copy: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(copy)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(copy)
 }
 
 /// Stop reporting the saves of one retired import. The saves themselves are not touched.
@@ -492,7 +604,7 @@ impl Stage {
     fn install_journal(&mut self) -> Result<PathBuf> {
         #[cfg(unix)]
         self.restrict_staged_index()?;
-        fs::copy(self.next.join(INDEX), self.scratch.join("expected-index"))?;
+        fs::copy(self.next.join(INDEX), self.scratch.join(EXPECTED))?;
         self.plan.staged_saves = saves_image(&self.next.join(SAVES))?.as_ref().map(digest);
         fs::write(self.scratch.join(PLAN), toml::to_string(&self.plan)?)?;
         let active = self.root.join(ACTIVE);
@@ -688,7 +800,7 @@ fn recover(root: &Path) -> Result<Option<PathBuf>> {
         // The live index may already hold later profile changes, so do not compare
         // its contents: the consumed staged index is what proves the commit.
         ensure!(
-            ordinary(&active.join("expected-index"), false)?,
+            ordinary(&active.join(EXPECTED), false)?,
             "Falta el comprobante de la importación confirmada"
         );
     }
@@ -1007,6 +1119,115 @@ mod tests {
         let mut sent = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut sent)?;
         assert_eq!(sent, b"viejo");
+        Ok(())
+    }
+
+    /// A real finished import, with everything a retired one can hold.
+    /// Its path is resolved, as `ProfileStore` lists and compares them.
+    fn retired_copy(root: &Path) -> Result<PathBuf> {
+        let root = &root.canonicalize()?;
+        seed_with_history(root)?;
+        let guard = lock_and_recover(root)?;
+        let mut stage = prepare(root)?;
+        // Only the fixture saves a whole store there.
+        fs::remove_file(stage.next().join(LOCK))?;
+        stage.create_snapshot(false)?;
+        let slot = stage.live.join("saves/slot");
+        let index = root.join(INDEX);
+        // Rolled back with a change of the game: the backup and the index stay inside too.
+        let failure = stage.commit_with(|from, to| {
+            if to == index {
+                fs::write(&slot, b"progress in the new tree")?;
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        });
+        assert!(failure.is_err());
+        let copy = retired(root)?.remove(0);
+        fs::create_dir_all(copy.join("conflict-0").join(SAVES))?;
+        fs::write(copy.join("conflict-0").join(BASELINE), b"")?;
+        assert_eq!(kept_copies(root)?, Vec::<PathBuf>::new());
+        dismiss_recovered(root, &copy.join("next").join(SAVES))?;
+        drop(guard);
+        assert_eq!(kept_copies(root)?, [copy.clone()]);
+        Ok(copy)
+    }
+
+    #[test]
+    fn only_a_directory_that_an_import_left_can_be_cleaned() -> Result<()> {
+        let nonce = "0123456789abcdef".repeat(2);
+        type Change<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+        let changes: [(&str, Change); 14] = [
+            ("without owner", &|c| fs::remove_file(c.join(OWNER))),
+            ("with the owner of another place", &|c| {
+                fs::write(c.join(OWNER), "another directory")
+            }),
+            ("with an incomplete owner", &|c| fs::write(c.join(OWNER), BUILD)),
+            ("without journal", &|c| fs::remove_file(c.join(PLAN))),
+            ("with an unreadable journal", &|c| fs::write(c.join(PLAN), "id = [")),
+            ("with a journal of an invalid profile", &|c| {
+                let plan = fs::read_to_string(c.join(PLAN))?;
+                fs::write(c.join(PLAN), plan.replace("\"local\"", "\"../local\""))
+            }),
+            ("without receipt", &|c| fs::remove_file(c.join(EXPECTED))),
+            ("with a foreign file", &|c| fs::write(c.join("tesis.docx"), b"no tocar")),
+            ("with a foreign directory", &|c| fs::create_dir(c.join("fotos"))),
+            ("with a foreign file in next", &|c| fs::write(c.join("next/nota"), b"no tocar")),
+            ("with another backup in next", &|c| {
+                fs::write(c.join("next/rollback_1_0123456789abcdef.zip"), b"no tocar")
+            }),
+            ("with a foreign file in a conflict", &|c| {
+                fs::write(c.join("conflict-0/nota"), b"no tocar")
+            }),
+            ("with something that only looks like a conflict", &|c| {
+                fs::create_dir(c.join("conflict-mio"))
+            }),
+            ("with a file in place of the saves", &|c| {
+                fs::remove_dir_all(c.join("next").join(SAVES))?;
+                fs::write(c.join("next").join(SAVES), b"no tocar")
+            }),
+        ];
+        for (what, change) in changes {
+            let f = Fixture::new()?;
+            let copy = retired_copy(&f.0)?;
+            change(&copy)?;
+            assert_eq!(ProfileStore::kept_copies(&f.0)?, Vec::<PathBuf>::new(), "{what}");
+            let cleaned =
+                after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &[copy.clone()]))?;
+            assert!(cleaned == 0 && copy.join("next").is_dir(), "{what}");
+        }
+        // The same directory under a name that was not generated.
+        for name in ["", "mias", &nonce[1..], &format!("{nonce}0"), &nonce.to_uppercase()] {
+            let f = Fixture::new()?;
+            let copy = retired_copy(&f.0)?;
+            let renamed = f.0.join(format!("{RETIRED}{name}"));
+            fs::rename(copy, &renamed)?;
+            assert_eq!(ProfileStore::kept_copies(&f.0)?, Vec::<PathBuf>::new(), "{name:?}");
+        }
+        // A bare directory with a generated name, and the untouched one.
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        let bare = f.0.canonicalize()?.join(format!("{RETIRED}{nonce}"));
+        fs::create_dir_all(bare.join(SAVES))?;
+        fs::write(bare.join("saves/slot"), b"no tocar")?;
+        let shown = [copy.clone(), bare.clone()];
+        assert_eq!(after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?, 1);
+        assert!(!copy.exists());
+        assert_eq!(fs::read(bare.join("saves/slot"))?, b"no tocar");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cleanup_that_stops_halfway_can_be_retried() -> Result<()> {
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        // As left by a deletion that failed on a later save tree.
+        fs::remove_dir_all(copy.join("next"))?;
+        fs::remove_dir_all(copy.join("conflict-0"))?;
+        assert_eq!(ProfileStore::kept_copies(&f.0)?, [copy.clone()]);
+        let shown = [copy.clone()];
+        assert_eq!(after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?, 1);
+        assert!(!copy.exists());
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::authorized_backup::ordinary;
-use crate::safe_store::{save_toml, write_atomic_with};
+use crate::safe_store::{publish, save_toml};
 use crate::zip_guard::ZipExtractPolicy;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct SaveFileRecord { pub rel_path: String, pub sha256: String, pub size_bytes: u64 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)] pub struct SaveManifest { pub profile_id: String, pub generated_at_unix: u64, #[serde(default)] pub files: BTreeMap<String, SaveFileRecord> }
-struct SaveFile { rel: String, path: PathBuf, size: u64 }
+pub(crate) struct SaveFile { rel: String, path: PathBuf, size: u64 }
 
 fn unix_now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
@@ -31,7 +31,7 @@ impl Write for HashWriter {
 }
 
 /// Lista las partidas en orden y sin seguir enlaces.
-fn list_saves(saves_dir: &Path) -> Result<Vec<SaveFile>> {
+pub(crate) fn list_saves(saves_dir: &Path) -> Result<Vec<SaveFile>> {
     let mut files = Vec::new();
     if saves_dir.try_exists()? {
         ordinary(saves_dir).with_context(|| format!("La carpeta de partidas no es local: {}", saves_dir.display()))?;
@@ -115,10 +115,10 @@ fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
 const BUNDLE_METADATA_ENTRIES: usize = 2;
 
 /// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla.
-pub fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path) -> Result<usize> {
+pub fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
     let files = list_saves(&pdir.join("saves"))?;
     ZipExtractPolicy::PROFILE_STRICT.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), BUNDLE_METADATA_ENTRIES)?;
-    write_atomic_with(out, |file| {
+    publish(out, replace, |file| {
         let mut manifest = SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files: BTreeMap::new() };
         let mut zip = ZipWriter::new(file);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

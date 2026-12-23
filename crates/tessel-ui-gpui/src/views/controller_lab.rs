@@ -12,7 +12,7 @@ use super::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
-use crate::state::{AppStores, DeviceKind, GlyphScheme, Remaps};
+use crate::state::{AppStores, CambioBoton, DeviceKind, GlyphScheme, Remaps};
 use crate::views::theme::{ThemePalette, shape};
 use tessel_input::{controller_profiles::NormalizedPadState, gamepad::{RumbleStatus, stick_position}};
 
@@ -113,20 +113,6 @@ pub fn face_button_labels(scheme: GlyphScheme, swap_abxy: bool) -> Vec<String> {
     };
 
     labels.iter().map(|label| (*label).to_owned()).collect()
-}
-
-pub fn remap_button(
-    remaps: &mut HashMap<String, String>,
-    button: impl Into<String>,
-    action: impl Into<String>,
-) {
-    let button = button.into();
-    let action = action.into();
-
-    remaps.retain(|mapped_button, mapped_action| {
-        mapped_button == &button || mapped_action != &action
-    });
-    remaps.insert(button, action);
 }
 
 pub fn reset_remaps(remaps: &mut HashMap<String, String>) {
@@ -453,6 +439,7 @@ impl ControllerLabView {
         cx.observe(&stores.session, |_, _, cx| cx.notify()).detach();
         cx.observe(&stores.theme_atmosphere, |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&stores.perfiles, |_, _, cx| cx.notify()).detach();
         Self {
             stores,
             seat: None,
@@ -507,9 +494,7 @@ impl ControllerLabView {
         self.swap_abxy = self.stores.session.read(cx).swap_abxy;
         self.remaps = self
             .stores
-            .theme_atmosphere
-            .read(cx)
-            .seat_profile(seat)
+            .mapeo(seat, cx)
             .remaps(layout == InputLayout::KeyboardMouse)
             .clone();
         self.live = device
@@ -517,15 +502,12 @@ impl ControllerLabView {
             .and_then(|device| self.stores.controller.read(cx).live[device.pad?]);
     }
 
-    fn change_remaps(&self, change: impl FnOnce(&mut Remaps), cx: &mut Context<Self>) {
+    fn change_remaps(&self, change: CambioBoton, cx: &mut Context<Self>) {
         let Some(seat) = self.seat else {
             return;
         };
         let keyboard = self.layout == InputLayout::KeyboardMouse;
-        self.stores.theme_atmosphere.update(cx, |theme, cx| {
-            change(theme.seat_profile_mut(seat).remaps_mut(keyboard));
-            cx.notify();
-        });
+        self.stores.cambiar_mapeo(seat, keyboard, change, cx);
     }
 
     fn test_rumble(&self, cx: &mut Context<Self>) {
@@ -547,18 +529,12 @@ impl ControllerLabView {
     }
 
     fn remap_selected(&mut self, action: &str, cx: &mut Context<Self>) {
-        let button = self.selected().to_owned();
-        self.change_remaps(|remaps| remap_button(remaps, button, action), cx);
+        let (boton, accion) = (self.selected().to_owned(), action.to_owned());
+        self.change_remaps(CambioBoton::Asignar { boton, accion }, cx);
     }
 
     fn reset_selected(&mut self, cx: &mut Context<Self>) {
-        let button = self.selected().to_owned();
-        self.change_remaps(
-            |remaps| {
-                remaps.remove(&button);
-            },
-            cx,
-        );
+        self.change_remaps(CambioBoton::Quitar(self.selected().to_owned()), cx);
     }
 
     fn selected(&self) -> &str {
@@ -1609,21 +1585,6 @@ mod tests {
             face_button_labels(GlyphScheme::Generic, false),
             vec!["1", "2", "3", "4"]
         );
-    }
-
-    #[::core::prelude::v1::test]
-    fn remap_button_replaces_duplicate_actions_without_panicking() {
-        let mut remaps = HashMap::new();
-
-        remap_button(&mut remaps, "A", "Confirmar");
-        remap_button(&mut remaps, "B", "Cancelar");
-        remap_button(&mut remaps, "X", "Confirmar");
-        remap_button(&mut remaps, "X", "Acción 1");
-
-        assert_eq!(remaps.get("A"), None);
-        assert_eq!(remaps.get("B").map(String::as_str), Some("Cancelar"));
-        assert_eq!(remaps.get("X").map(String::as_str), Some("Acción 1"));
-        assert_eq!(remaps.len(), 2);
     }
 
     #[::core::prelude::v1::test]
