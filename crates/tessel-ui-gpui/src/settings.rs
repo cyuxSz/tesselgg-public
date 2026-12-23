@@ -15,6 +15,12 @@ use crate::state::{ThemeAtmosphereStore, read_profiles};
 
 pub const SETTINGS_FILE: &str = "ajustes.json";
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const COVERS_OFF: &str = "Las portadas de internet quedan apagadas por si las habías apagado; \
+     puedes encenderlas en Ajustes.";
+const CLOSE_AGAIN: &str = "Cierra otra vez para salir sin guardar.";
+
+/// Quien espera un guardado y su resultado.
+type Ack = Sender<Result<(), String>>;
 
 pub struct Loaded {
     pub theme: ThemeAtmosphereStore,
@@ -30,17 +36,28 @@ pub fn load(dir: &Path) -> Loaded {
         notice,
         writable,
     };
+    // Había ajustes y no se pueden leer: quizá el usuario había apagado las portadas de internet.
+    let unknown = |notice: String, writable| {
+        let mut loaded = defaults(Some(format!("{notice} {COVERS_OFF}")), writable);
+        loaded.theme.fetch_store_covers = false;
+        loaded
+    };
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return defaults(None, true),
-        Err(error) => {
-            return defaults(
-                Some(format!("No se pudieron leer los ajustes: {error}")),
-                false,
-            )
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // La sesión que apartó los dañados pudo cerrarse sin llegar a guardar otros.
+            return if has_damaged_copy(dir) {
+                unknown("Los ajustes anteriores estaban dañados y se usan los de fábrica.".into(), true)
+            } else {
+                defaults(None, true)
+            };
         }
+        Err(error) => return unknown(format!("No se pudieron leer los ajustes: {error}."), false),
     };
-    if let Ok(mut theme) = serde_json::from_slice::<ThemeAtmosphereStore>(&bytes) {
+    // Una lista también se leería, pero nunca la escribió esta app.
+    let parsed = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+        .and_then(|_| serde_json::from_slice::<ThemeAtmosphereStore>(&bytes));
+    if let Ok(mut theme) = parsed {
         theme.intensity_pct = theme.intensity_pct.min(100);
         let (notice, writable) = if profiles_were_damaged(&bytes) {
             keep_damaged_copy(dir, &path)
@@ -56,19 +73,25 @@ pub fn load(dir: &Path) -> Loaded {
 
     let aside = damaged_name();
     match fs::rename(&path, dir.join(&aside)) {
-        Ok(()) => defaults(
-            Some(format!(
+        Ok(()) => unknown(
+            format!(
                 "Los ajustes estaban dañados. Se apartaron en «{aside}» y se usan los de fábrica."
-            )),
+            ),
             true,
         ),
-        Err(error) => defaults(
-            Some(format!(
-                "Los ajustes están dañados y no se pudieron apartar: {error}"
-            )),
+        Err(error) => unknown(
+            format!("Los ajustes están dañados y no se pudieron apartar: {error}."),
             false,
         ),
     }
+}
+
+const DAMAGED_PREFIX: &str = "ajustes.danado-";
+
+fn has_damaged_copy(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(DAMAGED_PREFIX))
+    })
 }
 
 fn damaged_name() -> String {
@@ -76,7 +99,7 @@ fn damaged_name() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("ajustes.danado-{stamp}.json")
+    format!("{DAMAGED_PREFIX}{stamp}.json")
 }
 
 /// Si al leer el mapeo de los mandos hubo que descartar algo.
@@ -149,13 +172,13 @@ pub fn save(dir: &Path, theme: &ThemeAtmosphereStore) -> io::Result<()> {
 /// Guarda en otro hilo y junta los cambios seguidos, como al arrastrar la intensidad.
 #[derive(Clone)]
 pub struct SettingsWriter {
-    tx: Sender<(ThemeAtmosphereStore, Option<Sender<()>>)>,
+    tx: Sender<(ThemeAtmosphereStore, Option<Ack>)>,
 }
 
 impl SettingsWriter {
-    /// Devuelve también el canal por el que llegan los errores al guardar.
+    /// Devuelve también el canal por el que llegan los errores al guardar, salvo los de `flush`.
     pub fn start(dir: PathBuf) -> (Self, Receiver<String>) {
-        let (tx, rx) = flume::unbounded::<(ThemeAtmosphereStore, Option<Sender<()>>)>();
+        let (tx, rx) = flume::unbounded::<(ThemeAtmosphereStore, Option<Ack>)>();
         let (error_tx, error_rx) = flume::unbounded();
         thread::Builder::new()
             .name("tessel-settings".to_owned())
@@ -167,17 +190,18 @@ impl SettingsWriter {
                         theme = newer;
                         acks.extend(ack);
                     }
-                    if saved.as_ref() != Some(&theme) {
-                        match save(&dir, &theme) {
-                            Ok(()) => saved = Some(theme),
-                            Err(error) => {
-                                let _ = error_tx
-                                    .send(format!("No se pudieron guardar los ajustes: {error}"));
-                            }
-                        }
+                    let result = if saved.as_ref() == Some(&theme) {
+                        Ok(())
+                    } else {
+                        save(&dir, &theme)
+                            .map(|()| saved = Some(theme))
+                            .map_err(|error| format!("No se pudieron guardar los ajustes: {error}"))
+                    };
+                    if let (Err(error), true) = (&result, acks.is_empty()) {
+                        let _ = error_tx.send(error.clone());
                     }
                     for ack in acks {
-                        let _ = ack.send(());
+                        let _ = ack.send(result.clone());
                     }
                 }
             })
@@ -189,13 +213,24 @@ impl SettingsWriter {
         let _ = self.tx.send((theme, None));
     }
 
-    /// Guarda y espera a que esté en disco. Se usa al cerrar.
-    pub fn flush(&self, theme: ThemeAtmosphereStore) {
+    /// Guarda y espera a que esté en disco. Se usa al cerrar. Tardar demasiado también es un error.
+    pub fn flush(&self, theme: ThemeAtmosphereStore) -> Result<(), String> {
         let (ack, done) = flume::bounded(1);
-        if self.tx.send((theme, Some(ack))).is_ok() {
-            let _ = done.recv_timeout(FLUSH_TIMEOUT);
-        }
+        self.tx
+            .send((theme, Some(ack)))
+            .map_err(|_| "No se pudieron guardar los ajustes: el guardado se detuvo".to_owned())?;
+        done.recv_timeout(FLUSH_TIMEOUT).unwrap_or_else(|_| {
+            Err("No se pudo confirmar que los ajustes se guardaran: el disco no responde".to_owned())
+        })
     }
+}
+
+/// Aviso que detiene el cierre, o `None` si se puede cerrar: todo quedó guardado, o el usuario
+/// insiste con el aviso (`shown`) todavía a la vista.
+pub fn closing_notice(flushed: Result<(), String>, shown: Option<&str>) -> Option<String> {
+    let notice = format!("{}. {CLOSE_AGAIN}", flushed.err()?);
+    let insists = shown.is_some_and(|shown| shown.ends_with(CLOSE_AGAIN));
+    (!insists).then_some(notice)
 }
 
 #[cfg(test)]
@@ -462,16 +497,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SETTINGS_FILE), b"{\"dark_mode\":").unwrap();
         let loaded = load(dir.path());
-        assert_eq!(loaded.theme, ThemeAtmosphereStore::default());
+        // No se sabe si las portadas de internet estaban apagadas: quedan apagadas y se dice.
+        let safe = ThemeAtmosphereStore { fetch_store_covers: false, ..Default::default() };
+        assert_eq!(loaded.theme, safe);
         assert!(loaded.writable);
         let names = files(dir.path());
         assert_eq!(names.len(), 1);
         assert!(names[0].starts_with("ajustes.danado-"));
-        assert!(loaded.notice.unwrap().contains(&names[0]));
+        let notice = loaded.notice.unwrap();
+        assert!(notice.contains(&names[0]) && notice.contains(COVERS_OFF));
+        // Si se cierra sin guardar, la próxima vez tampoco se encienden solas.
+        let again = load(dir.path());
+        assert!(again.writable && again.notice.unwrap().contains(COVERS_OFF));
+        assert_eq!(again.theme, safe);
         assert_eq!(
             fs::read(dir.path().join(&names[0])).unwrap(),
             b"{\"dark_mode\":"
         );
+        // Una vez guardados, vale lo que el usuario eligió.
+        save(dir.path(), &ThemeAtmosphereStore::default()).unwrap();
+        let chosen = load(dir.path());
+        assert!(chosen.notice.is_none() && chosen.theme.fetch_store_covers);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_understood_keep_internet_covers_off() {
+        let whole = serde_json::to_vec(&ThemeAtmosphereStore::default()).unwrap();
+        let odd = br#"{"dark_mode":false,"fetch_store_covers":"no"}"#;
+        for bytes in [&b""[..], b"null", b"[]", b"\xff\xfe", odd, &whole[..whole.len() - 1]] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SETTINGS_FILE), bytes).unwrap();
+            let loaded = load(dir.path());
+            assert!(!loaded.theme.fetch_store_covers, "{bytes:?}");
+            assert!(loaded.notice.unwrap().contains(COVERS_OFF));
+        }
+        // Tampoco si el archivo no se puede leer; y entonces no se pisa.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(SETTINGS_FILE)).unwrap();
+        let loaded = load(dir.path());
+        assert!(!loaded.theme.fetch_store_covers && !loaded.writable);
+        assert!(loaded.notice.unwrap().contains(COVERS_OFF));
+
+        // Un archivo sano y viejo, de antes de ese ajuste, no pudo apagarlas.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), "{}").unwrap();
+        assert!(load(dir.path()).theme.fetch_store_covers);
     }
 
     #[test]
@@ -484,7 +554,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        writer.flush(custom());
+        assert_eq!(writer.flush(custom()), Ok(()));
         assert_eq!(load(dir.path()).theme, custom());
         assert!(errors.is_empty());
     }
@@ -495,7 +565,21 @@ mod tests {
         let blocked = dir.path().join("archivo");
         fs::write(&blocked, b"").unwrap();
         let (writer, errors) = SettingsWriter::start(blocked);
-        writer.flush(custom());
-        assert!(errors.try_recv().unwrap().contains("No se pudieron guardar"));
+        // Al cerrar, el error llega a quien esperaba y no se repite por el otro canal.
+        let error = writer.flush(custom()).unwrap_err();
+        assert!(error.contains("No se pudieron guardar") && errors.is_empty());
+        writer.save(custom());
+        let error = errors.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(error.contains("No se pudieron guardar"));
+    }
+
+    #[test]
+    fn closing_warns_once_when_settings_are_not_saved() {
+        assert_eq!(closing_notice(Ok(()), None), None);
+        let notice = closing_notice(Err("Falló".into()), Some("Otro aviso")).unwrap();
+        assert!(notice.contains("Falló"));
+        // Con el aviso a la vista, cerrar otra vez cierra. Si ya lo quitó, se avisa de nuevo.
+        assert_eq!(closing_notice(Err("Falló".into()), Some(&notice)), None);
+        assert!(closing_notice(Err("Falló".into()), None).is_some());
     }
 }

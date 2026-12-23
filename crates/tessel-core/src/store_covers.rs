@@ -11,7 +11,8 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::cover_fetch::is_valid_https_cover_url;
+use crate::cover_fetch::is_store_cover_url;
+use crate::scanners::GameSource;
 use crate::store_paths::read_limited;
 
 /// De más a menos preferida: primero las verticales.
@@ -209,7 +210,7 @@ impl EpicCatalog {
                 .images
                 .into_iter()
                 .filter_map(Lenient::known)
-                .filter(|image| is_valid_https_cover_url(&image.url))
+                .filter(|image| is_store_cover_url(GameSource::EpicGames, &image.url))
                 .filter_map(|image| {
                     let rank = EPIC_IMAGES.iter().position(|kind| *kind == image.kind)?;
                     Some((rank, image.url))
@@ -385,6 +386,7 @@ mod tests {
                 {"type":"DieselGameBoxTall","url":"http://cdn1.epicgames.com/alta.jpg"},
                 {"type":"DieselGameBoxTall","url":"https://127.0.0.1/alta.jpg"},
                 {"type":"DieselGameBoxTall","url":"https://example.com/alta.jpg"},
+                {"type":"DieselGameBoxTall","url":"https://images.gog.com/alta.jpg"},
                 {"type":"DieselGameBox","url":"https://cdn1.epicgames.com/ancha.jpg"}]},
             {"id":"c","namespace":"n","keyImages":[
                 {"type":"DieselGameBoxLogo","url":"https://cdn1.epicgames.com/logo.png"}]}

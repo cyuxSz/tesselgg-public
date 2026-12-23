@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use flume::Sender;
@@ -340,15 +339,12 @@ impl FilterCriteria {
             return false;
         }
 
+        let unknown = game.multiplayer.is_none() || (multiplayer && !has_handler);
         let matches_compat = match self.compat {
             CompatFilter::Any => true,
-            CompatFilter::Ready => {
-                game.installed && (!multiplayer || connected_pads > 0 || has_handler)
-            }
+            CompatFilter::Ready => game.installed && !unknown,
             CompatFilter::Missing => !game.installed || (multiplayer && connected_pads == 0),
-            CompatFilter::Unknown => {
-                game.multiplayer.is_none() || (multiplayer && !has_handler)
-            }
+            CompatFilter::Unknown => unknown,
         };
         matches_compat
     }
@@ -386,35 +382,6 @@ impl SmartCollection {
     }
 }
 
-fn smart_collections_storage_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)?;
-    Some(base.join("TesselGG").join("smart_collections.json"))
-}
-
-fn load_smart_collections() -> Vec<SmartCollection> {
-    let Some(path) = smart_collections_storage_path() else {
-        return Vec::new();
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<SmartCollection>>(&bytes).unwrap_or_default()
-}
-
-fn save_smart_collections(collections: &[SmartCollection]) {
-    let Some(path) = smart_collections_storage_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_vec_pretty(collections) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FiltersEvent {
     Closed,
@@ -448,6 +415,7 @@ impl FiltersPopoverView {
         cx: &mut Context<Self>,
     ) -> Self {
         let criteria = stores.catalog.read(cx).criteria.clone();
+        let saved_collections = stores.collections.saved.clone();
 
         cx.observe(&stores.catalog, |this, _, cx| {
             let scanning = this.stores.catalog.read(cx).is_scanning;
@@ -467,7 +435,7 @@ impl FiltersPopoverView {
             command_tx,
             open: false,
             criteria,
-            saved_collections: load_smart_collections(),
+            saved_collections,
             active_collection_id: None,
             saving_collection: false,
             draft_name: String::new(),
@@ -550,14 +518,34 @@ impl FiltersPopoverView {
             self.criteria.clone(),
             self.saved_collections.len() + 1,
         );
+        let mut next = self.saved_collections.clone();
+        next.push(created.clone());
+        // Si no se guarda, el formulario sigue abierto con lo escrito.
+        if !self.store_collections(next, cx) {
+            return None;
+        }
         self.active_collection_id = Some(created.id.clone());
-        self.saved_collections.push(created.clone());
-        save_smart_collections(&self.saved_collections);
         self.saving_collection = false;
         self.draft_name.clear();
         self.feedback_notice = Some(format!("Colección «{name}» guardada (AUTO)"));
         cx.notify();
         Some(created)
+    }
+
+    /// Escribe la lista y solo entonces la usa. Si falla, lo dice y deja la que había.
+    fn store_collections(&mut self, next: Vec<SmartCollection>, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if let Err(error) = self.stores.collections.save(&next) {
+            self.feedback_notice = None;
+            let notice = format!("No se pudieron guardar las colecciones: {error}");
+            self.stores.session.update(cx, |session, cx| {
+                session.notice = Some(notice);
+                cx.notify();
+            });
+            return false;
+        }
+        self.saved_collections = next;
+        true
     }
 
     fn apply_saved_collection(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -576,12 +564,15 @@ impl FiltersPopoverView {
             cx.notify();
             return;
         }
-        self.saved_collections.retain(|c| c.id != id);
+        self.confirm_delete_id = None;
+        let mut next = self.saved_collections.clone();
+        next.retain(|c| c.id != id);
+        if !self.store_collections(next, cx) {
+            return;
+        }
         if self.active_collection_id.as_deref() == Some(id) {
             self.active_collection_id = None;
         }
-        self.confirm_delete_id = None;
-        save_smart_collections(&self.saved_collections);
         self.feedback_notice = Some("Colección automática eliminada".to_owned());
         cx.notify();
     }
@@ -1576,6 +1567,32 @@ mod tests {
         let games = catalog.visible_games(0);
         assert_eq!(games[0].title, "Fortnite");
         assert_eq!(games.last().unwrap().title, "Juego real");
+    }
+
+    #[::core::prelude::v1::test]
+    fn unknown_compatibility_is_never_ready() {
+        let ready = FilterCriteria { compat: CompatFilter::Ready, ..Default::default() };
+        let unknown = FilterCriteria { compat: CompatFilter::Unknown, ..Default::default() };
+        let mut games = CatalogStore::with_samples().games;
+        for multiplayer in [None, Some(true), Some(false)] {
+            // Un juego real: instalado, pero sin nadie que lo haya comprobado.
+            games.push(GameCardModel {
+                canonical_id: "real".into(),
+                installed: true,
+                multiplayer,
+                ..games[0].clone()
+            });
+        }
+        for pads in [0, 2] {
+            for game in &games {
+                let both = ready.matches_game(game, pads) && unknown.matches_game(game, pads);
+                assert!(!both, "{} {pads}", game.title);
+            }
+            assert!(games.iter().any(|game| ready.matches_game(game, pads)));
+            let [none, multi, solo] = &games[games.len() - 3..] else { unreachable!() };
+            assert!(!ready.matches_game(none, pads) && !ready.matches_game(multi, pads));
+            assert!(ready.matches_game(solo, pads));
+        }
     }
 
     #[::core::prelude::v1::test]

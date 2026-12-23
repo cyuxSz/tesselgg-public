@@ -1,18 +1,24 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::HashMap,
     fs,
-    io::Cursor,
+    io::{self, Cursor},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
-use url::Url;
+use sha2::{Digest, Sha256};
+use url::{Host, Url};
 
-use crate::cover_hosts::{PublicResolver, is_store_host, redirect_policy};
+use crate::cover_hosts::{PublicResolver, redirect_policy, store_of_host};
+use crate::safe_store::lock_file;
 use crate::scanners::GameSource;
 
 pub const USER_AGENT: &str = "TesselGG";
@@ -31,9 +37,11 @@ pub struct CoverFetchRequest {
     pub manifest_cover_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CoverFetchConfig {
     pub enabled: bool,
+    /// El ajuste vivo del usuario. Se mira antes de cada petición y de cada reintento.
+    pub live: Option<Arc<AtomicBool>>,
     pub max_retries: u8,
     pub backoff_base: Duration,
     pub miss_ttl: Duration,
@@ -43,10 +51,17 @@ impl Default for CoverFetchConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            live: None,
             max_retries: 2,
             backoff_base: Duration::from_millis(250),
             miss_ttl: MISS_TTL,
         }
+    }
+}
+
+impl CoverFetchConfig {
+    fn allows_network(&self) -> bool {
+        self.enabled && self.live.as_ref().is_none_or(|live| live.load(Ordering::Relaxed))
     }
 }
 
@@ -76,6 +91,12 @@ pub enum CoverFetchError {
     Io(String),
 }
 
+impl From<io::Error> for CoverFetchError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
 pub trait CoverFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> FetchResponse;
 }
@@ -87,6 +108,12 @@ pub struct ReqwestCoverFetcher {
 
 impl ReqwestCoverFetcher {
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_live(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// `live` es el ajuste vivo del usuario, el mismo de `CoverFetchConfig`: si se apaga a mitad
+    /// de una petición, no se sigue ninguna redirección.
+    pub fn with_live(live: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(MAX_CONCURRENT_DOWNLOADS)
             .thread_name("tessel-cover-net")
@@ -96,7 +123,7 @@ impl ReqwestCoverFetcher {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .https_only(true)
-            .redirect(redirect_policy())
+            .redirect(redirect_policy(live))
             // Un proxy resolvería el nombre por su cuenta y se saltaría `PublicResolver`.
             .no_proxy()
             .dns_resolver(PublicResolver)
@@ -183,25 +210,68 @@ pub fn sanitize_cover_id(raw: &str) -> String {
     }
 }
 
+/// Nombre de carpeta de un identificador. Si al limpiarlo se pierde algo, lleva una huella del
+/// original: `上海` y `北京` se limpian igual y no pueden compartir carpeta.
+pub fn cover_folder_name(id: &str) -> String {
+    let clean = sanitize_cover_id(id);
+    if clean == id {
+        return clean;
+    }
+    let hash = Sha256::digest(id.as_bytes());
+    let hash: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{clean}-{hash}")
+}
+
 /// Clave determinista `<tienda>-<id>` sin traversal ni duplicación de prefijo de tienda.
 pub fn cover_cache_key(source: GameSource, id: &str) -> String {
     let slug = store_slug(source);
-    let sanitized = sanitize_cover_id(id);
-    let prefix = format!("{slug}-");
-    let stripped = sanitized.strip_prefix(&prefix).unwrap_or(&sanitized);
-    let final_id = if stripped.is_empty() { "game" } else { stripped };
-    format!("{slug}-{final_id}")
+    let own = id.strip_prefix(slug).and_then(|rest| rest.strip_prefix('-')).unwrap_or(id);
+    format!("{slug}-{}", cover_folder_name(own))
 }
 
 pub const PERMANENT_COVERS_DIR: &str = "portadas";
 const COVER_EXTENSIONS: [&str; 4] = ["jpg", "png", "webp", "jpeg"];
 const SOURCE_META_FILE: &str = "source.meta";
+/// Con punto delante no puede ser la carpeta de ningún juego.
+const LOCKS_DIR: &str = ".bloqueos";
+/// Guardar una portada dura mucho menos; pasado esto, la otra ventana está colgada.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// Carpeta permanente por juego en `<datos>/portadas/<game_id>/`.
 pub fn permanent_cover_dir(data_dir: &Path, game_id: &str) -> PathBuf {
-    data_dir
-        .join(PERMANENT_COVERS_DIR)
-        .join(sanitize_cover_id(game_id))
+    data_dir.join(PERMANENT_COVERS_DIR).join(cover_folder_name(game_id))
+}
+
+/// Carpeta que usaban las versiones anteriores, sin huella: varios juegos podían compartirla.
+pub fn legacy_cover_dir(data_dir: &Path, game_id: &str) -> PathBuf {
+    data_dir.join(PERMANENT_COVERS_DIR).join(sanitize_cover_id(game_id))
+}
+
+/// Un solo cambio a la vez en la portada de cada juego, también entre dos ventanas del programa.
+/// `change` recibe un error si no se pudo bloquear a las demás ventanas: entonces no debe guardar.
+/// Tampoco puede llamar a otra función que guarde portadas de ese juego.
+pub fn with_cover_lock<R>(
+    data_dir: &Path,
+    game_id: &str,
+    change: impl FnOnce(io::Result<()>) -> R,
+) -> R {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = permanent_cover_dir(data_dir, game_id);
+        Arc::clone(locks.get_or_insert_default().entry(dir).or_default())
+    };
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let shared = cover_lock_path(data_dir, game_id);
+    match reject_link(shared.parent().unwrap_or(data_dir)).and_then(|()| lock_file(&shared, LOCK_WAIT)) {
+        Ok(_shared) => change(Ok(())),
+        Err(error) => change(Err(error)),
+    }
+}
+
+fn cover_lock_path(data_dir: &Path, game_id: &str) -> PathBuf {
+    let name = format!("{}.lock", cover_folder_name(game_id));
+    data_dir.join(PERMANENT_COVERS_DIR).join(LOCKS_DIR).join(name)
 }
 
 /// Ruta del archivo original permanente `<datos>/portadas/<game_id>/cover.<ext>`.
@@ -218,7 +288,10 @@ pub fn permanent_cover_path(data_dir: &Path, game_id: &str, ext: &str) -> PathBu
 
 /// Busca la portada original permanente existente en `<datos>/portadas/<game_id>/cover.<ext>`.
 pub fn find_permanent_cover(data_dir: &Path, game_id: &str) -> Option<PathBuf> {
-    let dir = permanent_cover_dir(data_dir, game_id);
+    find_cover_in(&permanent_cover_dir(data_dir, game_id))
+}
+
+fn find_cover_in(dir: &Path) -> Option<PathBuf> {
     for ext in COVER_EXTENSIONS {
         let candidate = dir.join(format!("cover.{ext}"));
         if candidate.is_file() {
@@ -240,16 +313,28 @@ pub fn miss_marker_path(cache_dir: &Path, source: GameSource, id: &str) -> PathB
     cache_dir.join("covers").join(format!("{key}.miss"))
 }
 
-/// Valida que la URL sea HTTPS estricta, sin credenciales ni puerto propio, y de una tienda conocida.
-pub fn is_valid_https_cover_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw.trim()) else {
-        return false;
-    };
-    parsed.scheme() == "https"
+/// Tienda dueña de una dirección HTTPS estricta, sin credenciales ni puerto propio.
+fn store_of_cover_url(raw: &str) -> Option<GameSource> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let strict = parsed.scheme() == "https"
         && parsed.username().is_empty()
         && parsed.password().is_none()
-        && parsed.port().is_none()
-        && parsed.host_str().is_some_and(is_store_host)
+        && parsed.port().is_none();
+    match parsed.host()? {
+        // Una IP, también entre corchetes, nunca es una tienda.
+        Host::Domain(host) if strict => store_of_host(host),
+        _ => None,
+    }
+}
+
+/// Valida que la URL sea HTTPS estricta y de una tienda conocida.
+pub fn is_valid_https_cover_url(raw: &str) -> bool {
+    store_of_cover_url(raw).is_some()
+}
+
+/// Lo mismo, pero de esa tienda en concreto: un manifiesto no puede mandar a los servidores de otra.
+pub fn is_store_cover_url(source: GameSource, raw: &str) -> bool {
+    store_of_cover_url(raw) == Some(source)
 }
 
 /// Selecciona únicamente URLs oficiales según la tienda:
@@ -285,7 +370,7 @@ pub fn candidate_urls(req: &CoverFetchRequest) -> Vec<String> {
         }
         GameSource::EpicGames | GameSource::GogGalaxy | GameSource::BattleNet => {
             match req.manifest_cover_url.as_deref() {
-                Some(url) if is_valid_https_cover_url(url) => vec![url.trim().to_owned()],
+                Some(url) if is_store_cover_url(req.source, url) => vec![url.trim().to_owned()],
                 _ => Vec::new(),
             }
         }
@@ -341,7 +426,7 @@ pub fn write_miss_marker(miss_path: &Path, now: SystemTime) -> std::io::Result<(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    fs::write(miss_path, ts.to_string())
+    write_exclusive(miss_path, ts.to_string().as_bytes())
 }
 
 pub fn is_miss_active(miss_path: &Path, now: SystemTime, ttl: Duration) -> bool {
@@ -375,6 +460,60 @@ fn extension_for_format(format: ImageFormat) -> Option<&'static str> {
     }
 }
 
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn reject_link(path: &Path) -> io::Result<()> {
+    if is_link(path) {
+        return Err(io::Error::other(format!("{} is a link", path.display())));
+    }
+    Ok(())
+}
+
+/// Crea un archivo nuevo en `path`. Un resto anterior se quita y, si es un enlace, se quita el
+/// enlace y no aquello a lo que apunta. Si alguien pone otro justo después, falla sin seguirlo.
+fn create_exclusive(path: &Path) -> io::Result<fs::File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => fs::OpenOptions::new().write(true).create_new(true).open(path),
+    }
+}
+
+/// Crea `path` con lo que haya en `from`. Si se corta a la mitad quita lo que creó, y solo eso.
+fn write_exclusive(path: &Path, mut from: impl io::Read) -> io::Result<()> {
+    let mut file = create_exclusive(path)?;
+    let written = io::copy(&mut from, &mut file);
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written.map(|_| ())
+}
+
+/// Guarda aparte lo que hay en `path` y recuerda dónde quedó, para poder devolverlo a su sitio.
+fn set_aside(
+    path: PathBuf,
+    keep: bool,
+    moved: &mut Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<()> {
+    reject_link(&path)?;
+    if path.is_file() {
+        let mut aside = path.clone().into_os_string();
+        aside.push(".bak");
+        let aside = PathBuf::from(aside);
+        if keep {
+            write_exclusive(&aside, fs::File::open(&path)?)?;
+        } else {
+            fs::rename(&path, &aside)?;
+        }
+        moved.push((path, aside));
+    }
+    Ok(())
+}
+
+/// Guarda juntas la imagen y su procedencia: si algo falla queda la portada anterior con la suya.
+/// Se llama con el bloqueo del juego.
 fn save_permanent_cover_bytes(
     data_dir: &Path,
     game_id: &str,
@@ -384,31 +523,53 @@ fn save_permanent_cover_bytes(
     let (format, _decoded) = validate_cover_image_with_format(bytes)?;
     let ext = extension_for_format(format).ok_or(CoverFetchError::InvalidImage)?;
     let dir = permanent_cover_dir(data_dir, game_id);
-    fs::create_dir_all(&dir).map_err(|e| CoverFetchError::Io(e.to_string()))?;
-
     let dest = dir.join(format!("cover.{ext}"));
+    let meta = dir.join(SOURCE_META_FILE);
     let tmp = dir.join(format!("cover.{ext}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| CoverFetchError::Io(e.to_string()))?;
+    let meta_tmp = dir.join(format!("{SOURCE_META_FILE}.tmp"));
 
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
-    }
-    fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        CoverFetchError::Io(e.to_string())
-    })?;
+    // Si la carpeta del juego es un enlace, todo se escribiría o se borraría en otra parte.
+    reject_link(&dir)?;
+    fs::create_dir_all(&dir)?;
 
-    for other_ext in COVER_EXTENSIONS {
-        if other_ext != ext {
-            let stale = dir.join(format!("cover.{other_ext}"));
-            if stale.is_file() {
-                let _ = fs::remove_file(stale);
+    let mut moved = Vec::new();
+    // Lo que creó este guardado: si falla se quita, y nada más.
+    let mut created = Vec::new();
+    let saved: std::io::Result<()> = (|| {
+        write_exclusive(&tmp, bytes)?;
+        created.push(&tmp);
+        write_exclusive(&meta_tmp, source_meta.as_bytes())?;
+        created.push(&meta_tmp);
+        // La procedencia sale primera y vuelve última, y siempre hay alguna imagen: si el
+        // programa se corta a la mitad, queda una portada sin dueño conocido y ninguna descarga
+        // la reemplaza.
+        set_aside(meta.clone(), false, &mut moved)?;
+        set_aside(dest.clone(), true, &mut moved)?;
+        fs::rename(&tmp, &dest)?;
+        created.push(&dest);
+        for other in COVER_EXTENSIONS.into_iter().filter(|other| *other != ext) {
+            set_aside(dir.join(format!("cover.{other}")), false, &mut moved)?;
+        }
+        fs::rename(&meta_tmp, &meta)
+    })();
+    match saved {
+        Ok(()) => {
+            for (_, aside) in moved {
+                let _ = fs::remove_file(aside);
             }
+            Ok(dest)
+        }
+        Err(error) => {
+            for path in created {
+                let _ = fs::remove_file(path);
+            }
+            // Primero las imágenes: la procedencia, que se apartó primero, vuelve al final.
+            for (path, aside) in moved.into_iter().rev() {
+                let _ = fs::rename(aside, path);
+            }
+            Err(CoverFetchError::Io(error.to_string()))
         }
     }
-
-    let _ = fs::write(dir.join(SOURCE_META_FILE), source_meta);
-    Ok(dest)
 }
 
 /// Importa o reemplaza explícitamente la portada permanente del usuario en `<datos>/portadas/<game_id>/cover.<ext>`.
@@ -426,7 +587,7 @@ pub fn import_permanent_cover(
         return Err(CoverFetchError::TooLarge);
     }
     let bytes = fs::read(source_path).map_err(|e| CoverFetchError::Io(e.to_string()))?;
-    save_permanent_cover_bytes(data_dir, game_id, &bytes, "user")
+    replace_permanent_cover_bytes(data_dir, game_id, &bytes)
 }
 
 /// Reemplaza la portada permanente con bytes ya leídos (acción explícita del usuario).
@@ -435,7 +596,10 @@ pub fn replace_permanent_cover_bytes(
     game_id: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, CoverFetchError> {
-    save_permanent_cover_bytes(data_dir, game_id, bytes, "user")
+    with_cover_lock(data_dir, game_id, |held| {
+        held?;
+        save_permanent_cover_bytes(data_dir, game_id, bytes, "user")
+    })
 }
 
 /// Importa una portada descubierta localmente por el escáner una sola vez si el juego aún no tiene
@@ -456,18 +620,34 @@ pub fn import_scanner_cover_if_missing(
         return Err(CoverFetchError::TooLarge);
     }
     let bytes = fs::read(source_path).map_err(|e| CoverFetchError::Io(e.to_string()))?;
-    save_permanent_cover_bytes(data_dir, game_id, &bytes, "scanner")
+    save_if_missing(data_dir, game_id, &bytes, "scanner")
 }
 
-/// Copia la portada guardada con un identificador anterior del mismo juego, con su procedencia.
-/// La anterior se queda donde estaba.
+/// Si mientras tanto llegó otra portada, se queda esa.
+fn save_if_missing(
+    data_dir: &Path,
+    game_id: &str,
+    bytes: &[u8],
+    source_meta: &str,
+) -> Result<PathBuf, CoverFetchError> {
+    with_cover_lock(data_dir, game_id, |held| match find_permanent_cover(data_dir, game_id) {
+        Some(existing) => Ok(existing),
+        None => {
+            held?;
+            save_permanent_cover_bytes(data_dir, game_id, bytes, source_meta)
+        }
+    })
+}
+
+/// Copia la portada guardada en la carpeta sin huella de un identificador anterior del mismo
+/// juego, con su procedencia. La anterior se queda donde estaba.
 pub fn adopt_permanent_cover(data_dir: &Path, old_id: &str, game_id: &str) -> Option<PathBuf> {
-    let old = find_permanent_cover(data_dir, old_id)?;
+    let old = find_cover_in(&legacy_cover_dir(data_dir, old_id))?;
     let bytes = crate::store_paths::read_limited(&old, MAX_COVER_BYTES as u64)?;
     // Sin procedencia conocida se trata como elegida por el usuario: nada la reemplaza.
     let meta = fs::read_to_string(old.with_file_name(SOURCE_META_FILE))
         .unwrap_or_else(|_| "user".to_owned());
-    save_permanent_cover_bytes(data_dir, game_id, &bytes, &meta).ok()
+    save_if_missing(data_dir, game_id, &bytes, &meta).ok()
 }
 
 fn should_refresh_store_cover(data_dir: &Path, game_id: &str, req: &CoverFetchRequest) -> bool {
@@ -484,7 +664,7 @@ fn should_refresh_store_cover(data_dir: &Path, game_id: &str, req: &CoverFetchRe
         return false;
     };
     match req.manifest_cover_url.as_deref().map(str::trim) {
-        Some(new_url) if is_valid_https_cover_url(new_url) => new_url != recorded_url,
+        Some(new_url) if is_store_cover_url(req.source, new_url) => new_url != recorded_url,
         _ => false,
     }
 }
@@ -503,12 +683,12 @@ pub fn fetch_cover_with_fetcher(
 ) -> CoverFetchOutcome {
     let existing = find_permanent_cover(data_dir, game_id);
     if let Some(ref existing_path) = existing {
-        if !should_refresh_store_cover(data_dir, game_id, req) || !config.enabled {
+        if !should_refresh_store_cover(data_dir, game_id, req) || !config.allows_network() {
             return CoverFetchOutcome::Cached(existing_path.clone());
         }
     }
 
-    if !config.enabled {
+    if !config.allows_network() {
         return CoverFetchOutcome::SkippedDisabled;
     }
 
@@ -530,13 +710,29 @@ pub fn fetch_cover_with_fetcher(
     for url in &urls {
         let mut attempt: u8 = 0;
         loop {
+            if !config.allows_network() {
+                return find_permanent_cover(data_dir, game_id)
+                    .map_or(CoverFetchOutcome::SkippedDisabled, CoverFetchOutcome::Cached);
+            }
             match fetcher.fetch(url) {
                 FetchResponse::Ok(bytes) => {
                     let meta = format!("store:{url}");
-                    if let Ok(saved) = save_permanent_cover_bytes(data_dir, game_id, &bytes, &meta)
-                    {
+                    // Durante la descarga el usuario pudo poner la suya: se mira otra vez.
+                    let saved: Result<_, CoverFetchError> = with_cover_lock(data_dir, game_id, |held| {
+                        match find_permanent_cover(data_dir, game_id) {
+                            Some(current) if !should_refresh_store_cover(data_dir, game_id, req) => {
+                                Ok(CoverFetchOutcome::Cached(current))
+                            }
+                            _ => {
+                                held?;
+                                save_permanent_cover_bytes(data_dir, game_id, &bytes, &meta)
+                                    .map(CoverFetchOutcome::Downloaded)
+                            }
+                        }
+                    });
+                    if let Ok(outcome) = saved {
                         let _ = fs::remove_file(&miss_path);
-                        return CoverFetchOutcome::Downloaded(saved);
+                        return outcome;
                     }
                     all_not_found = false;
                     break;
@@ -564,8 +760,8 @@ pub fn fetch_cover_with_fetcher(
         }
     }
 
-    if let Some(existing_path) = existing {
-        return CoverFetchOutcome::Cached(existing_path);
+    if let Some(current) = find_permanent_cover(data_dir, game_id) {
+        return CoverFetchOutcome::Cached(current);
     }
 
     if all_not_found {
@@ -649,8 +845,7 @@ pub fn fetch_covers_batch<F, Cb>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct FakeFetcher {
         responses: Mutex<HashMap<String, Vec<FetchResponse>>>,
@@ -738,22 +933,28 @@ mod tests {
         assert_eq!(cover_cache_key(GameSource::Steam, "steam-620"), "steam-620");
         assert_eq!(
             cover_cache_key(GameSource::EpicGames, "../Mi Juego/..\\evil"),
-            "epic-mi_juego____evil"
+            "epic-mi_juego____evil-ece4c40d9ea7e63a"
         );
-        assert_eq!(cover_cache_key(GameSource::GogGalaxy, ""), "gog-game");
-        assert_eq!(
-            cover_cache_key(GameSource::BattleNet, "StarCraft II"),
-            "battlenet-starcraft_ii"
+        assert!(cover_cache_key(GameSource::GogGalaxy, "").starts_with("gog-game-"));
+        assert!(
+            cover_cache_key(GameSource::BattleNet, "StarCraft II")
+                .starts_with("battlenet-starcraft_ii-")
         );
 
-        let path = cover_file_path(Path::new("datos"), GameSource::Steam, "../620");
+        let path = cover_file_path(Path::new("datos"), GameSource::Steam, "620");
         assert!(path.ends_with(
             Path::new("portadas")
                 .join("steam-620")
                 .join("cover.jpg")
         ));
 
-        let perm = permanent_cover_path(Path::new("datos"), "../portal-2", "png");
+        for id in ["../portal-2", "..", "a/b", r"a\b", "上海"] {
+            let dir = permanent_cover_dir(Path::new("datos"), id);
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            assert_eq!(dir, Path::new("datos").join("portadas").join(name));
+            assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)), "{name}");
+        }
+        let perm = permanent_cover_path(Path::new("datos"), "portal-2", "png");
         assert!(perm.ends_with(
             Path::new("portadas")
                 .join("portal-2")
@@ -816,17 +1017,23 @@ mod tests {
             };
             assert!(candidate_urls(&bad_local).is_empty());
 
-            // HTTPS oficial del manifiesto -> aceptado
-            let ok = CoverFetchRequest {
-                source: src,
-                store_id: "sample".into(),
-                steam_app_id: None,
-                manifest_cover_url: Some("https://cdn1.epicgames.com/art/cover.jpg".into()),
-            };
-            assert_eq!(
-                candidate_urls(&ok),
-                vec!["https://cdn1.epicgames.com/art/cover.jpg"]
-            );
+            // HTTPS del manifiesto -> solo desde los servidores de esa misma tienda
+            for (owner, url) in [
+                (GameSource::Steam, "https://cdn.cloudflare.steamstatic.com/cover.jpg"),
+                (GameSource::EpicGames, "https://cdn1.epicgames.com/art/cover.jpg"),
+                (GameSource::EpicGames, "https://cdn2.unrealengine.com/cover.jpg"),
+                (GameSource::GogGalaxy, "https://images.gog.com/cover.jpg"),
+                (GameSource::GogGalaxy, "https://images-1.gog-statics.com/cover.jpg"),
+            ] {
+                let req = CoverFetchRequest {
+                    source: src,
+                    store_id: "sample".into(),
+                    steam_app_id: None,
+                    manifest_cover_url: Some(url.into()),
+                };
+                let expected = if owner == src { vec![url] } else { Vec::new() };
+                assert_eq!(candidate_urls(&req), expected, "{src:?} {url}");
+            }
         }
 
         // Local siempre vacío
@@ -1098,6 +1305,319 @@ mod tests {
         assert_eq!(after_user, CoverFetchOutcome::Cached(imported));
         assert_eq!(fetcher.call_log().len(), calls_before);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Entrega una imagen después de hacer algo, como si pasara durante la descarga.
+    struct During<F: Fn() + Send + Sync>(Mutex<Vec<FetchResponse>>, AtomicUsize, F);
+
+    impl<F: Fn() + Send + Sync> CoverFetcher for During<F> {
+        fn fetch(&self, _: &str) -> FetchResponse {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            (self.2)();
+            self.0.lock().unwrap().pop().unwrap_or(FetchResponse::NotFound)
+        }
+    }
+
+    fn steam_request(id: u32) -> CoverFetchRequest {
+        CoverFetchRequest {
+            source: GameSource::Steam,
+            store_id: id.to_string(),
+            steam_app_id: Some(id),
+            manifest_cover_url: None,
+        }
+    }
+
+    fn quick() -> CoverFetchConfig {
+        CoverFetchConfig { backoff_base: Duration::ZERO, ..Default::default() }
+    }
+
+    fn owner(data_dir: &Path, id: &str) -> Option<String> {
+        fs::read_to_string(permanent_cover_dir(data_dir, id).join(SOURCE_META_FILE)).ok()
+    }
+
+    #[test]
+    fn different_ids_never_share_a_folder() {
+        // Lo que no pierde nada conserva su carpeta de siempre.
+        for plain in ["fortnite", "portal-2", "steam-620", "a_b", "game"] {
+            assert_eq!(cover_folder_name(plain), plain);
+        }
+        let ids = [
+            "game", "上海", "北京", "上海2", "北京2", "2", "id:epic-Quail", "id:epic-quail", "", "_a", "a",
+            "pokémon", "pokèmon",
+        ];
+        let names: std::collections::HashSet<_> = ids.iter().map(|id| cover_folder_name(id)).collect();
+        assert_eq!(names.len(), ids.len());
+        // Fija: si cambiara, se perderían las portadas ya guardadas.
+        assert_eq!(cover_folder_name("上海"), "game-4906a49adc5c472b");
+    }
+
+    #[test]
+    fn a_cover_and_its_owner_are_saved_together_or_not_at_all() {
+        let root = temp_cache_dir("juntas");
+        let custom = root.join("mia.jpg");
+        fs::write(&custom, valid_jpg_bytes(40, 60)).unwrap();
+        let png = valid_png_bytes(40, 60);
+
+        // Una carpeta donde va un archivo hace fallar cada paso del guardado.
+        for blocked in ["source.meta", "source.meta.tmp", "cover.jpg", "cover.jpg.tmp", "cover.png.bak"] {
+            let data = root.join(blocked.replace('.', "-"));
+            let dir = permanent_cover_dir(&data, "a");
+            save_permanent_cover_bytes(&data, "a", &png, "store:x").unwrap();
+            if blocked == "source.meta" {
+                fs::remove_file(dir.join(blocked)).unwrap();
+            }
+            fs::create_dir_all(dir.join(blocked).join("ocupada")).unwrap();
+            let failed = import_permanent_cover(&data, "a", &custom);
+            assert!(matches!(failed, Err(CoverFetchError::Io(_))), "{blocked}: {failed:?}");
+            assert_eq!(fs::read(dir.join("cover.png")).unwrap(), png, "{blocked}");
+            if blocked != "source.meta" {
+                assert_eq!(owner(&data, "a").as_deref(), Some("store:x"), "{blocked}");
+            }
+            assert!(!dir.join("cover.jpg").is_file(), "{blocked}");
+        }
+
+        let data = root.join("bien");
+        save_permanent_cover_bytes(&data, "a", &png, "store:x").unwrap();
+        let saved = import_permanent_cover(&data, "a", &custom).unwrap();
+        assert_eq!(owner(&data, "a").as_deref(), Some("user"));
+        assert_eq!(fs::read_dir(saved.parent().unwrap()).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Enlace a un archivo. En Windows sin permiso para crearlo devuelve `false`.
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn saving_a_cover_never_writes_through_a_link() {
+        let root = temp_cache_dir("enlaces");
+        let (jpg, png) = (valid_jpg_bytes(40, 60), valid_png_bytes(40, 60));
+
+        // Nombres de paso: un enlace duro o simbólico puesto ahí se quita sin tocar el otro archivo.
+        for (at, name) in ["cover.png.tmp", "source.meta.tmp", "source.meta.bak", "cover.png.bak"]
+            .into_iter()
+            .enumerate()
+        {
+            for symbolic in [false, true] {
+                let data = root.join(format!("paso-{at}-{symbolic}"));
+                let dir = permanent_cover_dir(&data, "a");
+                let other = root.join(format!("ajeno-{at}-{symbolic}"));
+                fs::write(&other, b"no tocar").unwrap();
+                save_permanent_cover_bytes(&data, "a", &valid_png_bytes(20, 30), "store:x").unwrap();
+                if !symbolic {
+                    fs::hard_link(&other, dir.join(name)).unwrap();
+                } else if !link_file(&other, &dir.join(name)) {
+                    continue;
+                }
+                save_permanent_cover_bytes(&data, "a", &png, "user").unwrap();
+                assert_eq!(fs::read(&other).unwrap(), b"no tocar", "{name}");
+                assert_eq!(fs::read(dir.join("cover.png")).unwrap(), png, "{name}");
+                assert_eq!(owner(&data, "a").as_deref(), Some("user"), "{name}");
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "{name}");
+            }
+        }
+
+        // Los archivos guardados: si son un enlace se avisa y no cambia nada.
+        for name in ["source.meta", "cover.png", "cover.jpg"] {
+            let data = root.join(format!("guardado-{name}"));
+            let dir = permanent_cover_dir(&data, "a");
+            let other = root.join(format!("ajeno-{name}"));
+            fs::write(&other, b"no tocar").unwrap();
+            save_permanent_cover_bytes(&data, "a", &jpg, "store:x").unwrap();
+            let _ = fs::remove_file(dir.join(name));
+            if !link_file(&other, &dir.join(name)) {
+                continue;
+            }
+            let failed = save_permanent_cover_bytes(&data, "a", &png, "user");
+            assert!(matches!(failed, Err(CoverFetchError::Io(_))), "{name}: {failed:?}");
+            assert_eq!(fs::read(&other).unwrap(), b"no tocar", "{name}");
+            assert!(is_link(&dir.join(name)), "{name}");
+            if name != "source.meta" {
+                assert_eq!(owner(&data, "a").as_deref(), Some("store:x"), "{name}");
+            }
+        }
+
+        // La marca de «sin portada» tampoco escribe en otro archivo.
+        let (other, miss) = (root.join("ajeno-marca"), root.join("a.miss"));
+        fs::write(&other, b"no tocar").unwrap();
+        fs::hard_link(&other, &miss).unwrap();
+        write_miss_marker(&miss, SystemTime::now()).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"no tocar");
+        assert!(is_miss_active(&miss, SystemTime::now(), MISS_TTL));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Enlace a una carpeta. En Windows, una unión: no pide permisos especiales.
+    fn link_dir(target: &Path, link: &Path) {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_failed_save_removes_only_what_it_created() {
+        let root = temp_cache_dir("limpieza");
+        let names = ["cover.png.tmp", "source.meta.tmp", "cover.png.bak", "source.meta.bak"];
+
+        // La carpeta del juego lleva a otra: lo que haya allí con esos nombres no es nuestro.
+        let (data, elsewhere) = (root.join("datos"), root.join("otra"));
+        fs::create_dir_all(&elsewhere).unwrap();
+        for name in names {
+            fs::write(elsewhere.join(name), b"no tocar").unwrap();
+        }
+        link_dir(&elsewhere, &permanent_cover_dir(&data, "a"));
+        let failed = replace_permanent_cover_bytes(&data, "a", &valid_png_bytes(40, 60));
+        assert!(matches!(failed, Err(CoverFetchError::Io(_))), "{failed:?}");
+        for name in names {
+            assert_eq!(fs::read(elsewhere.join(name)).unwrap(), b"no tocar", "{name}");
+        }
+
+        // Falla en el primer paso: un resto que no llegó a reemplazar sigue ahí.
+        let dir = permanent_cover_dir(&data, "b");
+        fs::create_dir_all(dir.join("cover.png.tmp").join("ocupada")).unwrap();
+        fs::write(dir.join("source.meta.tmp"), b"resto").unwrap();
+        assert!(replace_permanent_cover_bytes(&data, "b", &valid_png_bytes(40, 60)).is_err());
+        assert_eq!(fs::read(dir.join("source.meta.tmp")).unwrap(), b"resto");
+
+        // Falla en el último: no queda nada de lo creado.
+        let dir = permanent_cover_dir(&data, "c");
+        fs::create_dir_all(dir.join("source.meta").join("ocupada")).unwrap();
+        assert!(replace_permanent_cover_bytes(&data, "c", &valid_png_bytes(40, 60)).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Una copia que se corta tampoco deja su mitad.
+        struct Cut;
+        impl io::Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("corte"))
+            }
+        }
+        assert!(write_exclusive(&root.join("a.bak"), Cut).is_err());
+        assert!(!root.join("a.bak").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_windows_never_save_the_same_cover_at_once() {
+        let root = temp_cache_dir("dos-ventanas");
+        let (data, cache) = (root.join("datos"), root.join("cache"));
+        let mine = valid_png_bytes(40, 60);
+        // La otra ventana está guardando la imagen del usuario.
+        let other = lock_file(&cover_lock_path(&data, "a"), Duration::ZERO).unwrap();
+        thread::scope(|scope| {
+            let download = scope.spawn(|| {
+                let reply = FetchResponse::Ok(valid_jpg_bytes(80, 120));
+                let fetcher = During(Mutex::new(vec![reply]), AtomicUsize::new(0), || ());
+                fetch_cover_with_fetcher(
+                    &data, &cache, "a", &steam_request(7), &quick(), SystemTime::now(), &fetcher,
+                )
+            });
+            // Otro juego no espera.
+            replace_permanent_cover_bytes(&data, "b", &mine).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(!download.is_finished() && find_permanent_cover(&data, "a").is_none());
+            let saved = save_permanent_cover_bytes(&data, "a", &mine, "user").unwrap();
+            drop(other);
+            assert_eq!(download.join().unwrap(), CoverFetchOutcome::Cached(saved.clone()));
+            assert_eq!(fs::read(saved).unwrap(), mine);
+            assert_eq!(owner(&data, "a").as_deref(), Some("user"));
+        });
+
+        // Si no se puede bloquear no se guarda, y se dice.
+        for linked in [false, true] {
+            let data = root.join(format!("sin-bloqueo-{linked}"));
+            let locks = data.join(PERMANENT_COVERS_DIR).join(LOCKS_DIR);
+            if linked {
+                fs::create_dir_all(root.join("ajena")).unwrap();
+                link_dir(&root.join("ajena"), &locks);
+            } else {
+                fs::create_dir_all(locks.parent().unwrap()).unwrap();
+                fs::write(&locks, b"").unwrap();
+            }
+            let failed = replace_permanent_cover_bytes(&data, "a", &mine);
+            assert!(matches!(failed, Err(CoverFetchError::Io(_))), "{failed:?}");
+            assert!(!permanent_cover_dir(&data, "a").exists());
+        }
+        assert_eq!(fs::read_dir(root.join("ajena")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_game_folder_that_is_a_link_is_rejected() {
+        let root = temp_cache_dir("carpeta-enlace");
+        let (data, elsewhere) = (root.join("datos"), root.join("otra"));
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("cover.png"), b"no tocar").unwrap();
+        link_dir(&elsewhere, &permanent_cover_dir(&data, "a"));
+        let failed = save_permanent_cover_bytes(&data, "a", &valid_png_bytes(40, 60), "user");
+        assert!(matches!(failed, Err(CoverFetchError::Io(_))), "{failed:?}");
+        assert_eq!(fs::read(elsewhere.join("cover.png")).unwrap(), b"no tocar");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_download_never_replaces_a_cover_imported_meanwhile() {
+        let root = temp_cache_dir("carrera");
+        let (data, cache) = (root.join("datos"), root.join("cache"));
+        let custom = root.join("mia.png");
+        fs::write(&custom, valid_png_bytes(40, 60)).unwrap();
+        let import = || {
+            import_permanent_cover(&data, "a", &custom).unwrap();
+        };
+        // Tanto si llega la de la tienda como si no hay ninguna.
+        for reply in [FetchResponse::Ok(valid_jpg_bytes(80, 120)), FetchResponse::NotFound] {
+            let _ = fs::remove_dir_all(&data);
+            let fetcher = During(Mutex::new(vec![reply]), AtomicUsize::new(0), import);
+            let outcome = fetch_cover_with_fetcher(
+                &data, &cache, "a", &steam_request(7), &quick(), SystemTime::now(), &fetcher,
+            );
+            let mine = permanent_cover_path(&data, "a", "png");
+            assert_eq!(outcome, CoverFetchOutcome::Cached(mine.clone()));
+            assert_eq!(fs::read(mine).unwrap(), fs::read(&custom).unwrap());
+            assert_eq!(owner(&data, "a").as_deref(), Some("user"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turning_covers_off_stops_the_batch_in_progress() {
+        let root = temp_cache_dir("apagar");
+        let (data, cache) = (root.join("datos"), root.join("cache"));
+        let live = Arc::new(AtomicBool::new(true));
+        let config = CoverFetchConfig { live: Some(Arc::clone(&live)), ..quick() };
+        let fetch = |id: u32, reply: FetchResponse| {
+            let off = || live.store(false, Ordering::Relaxed);
+            let fetcher = During(Mutex::new(vec![reply]), AtomicUsize::new(0), off);
+            let outcome = fetch_cover_with_fetcher(
+                &data, &cache, "a", &steam_request(id), &config, SystemTime::now(), &fetcher,
+            );
+            (outcome, fetcher.1.into_inner())
+        };
+        // Se apaga durante la primera petición: ni se reintenta ni se prueba otra dirección.
+        for reply in [FetchResponse::TransientError("corte".into()), FetchResponse::NotFound] {
+            live.store(true, Ordering::Relaxed);
+            assert_eq!(fetch(7, reply), (CoverFetchOutcome::SkippedDisabled, 1));
+        }
+        // Y los que faltaban no piden nada, ni queda anotado que no tengan portada.
+        assert_eq!(fetch(7, FetchResponse::NotFound), (CoverFetchOutcome::SkippedDisabled, 0));
+        assert!(!miss_marker_path(&cache, GameSource::Steam, "7").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -276,11 +276,16 @@ impl TesoView {
         self.cerrar(window, cx);
     }
 
-    /// Todo cambio pasa por aquí: limpia el aviso y repinta.
+    /// Todo cambio pasa por aquí: limpia el aviso y repinta. Si terminó el gesto en curso, el mouse
+    /// suelta lo que arrastraba.
     fn editar<T>(&mut self, cx: &mut Context<Self>, cambio: impl FnOnce(&mut Editor) -> T) -> T {
         self.aviso = None;
         cx.notify();
-        cambio(&mut self.editor)
+        let resultado = cambio(&mut self.editor);
+        if !self.editor.en_gesto() {
+            self.arrastre = None;
+        }
+        resultado
     }
 
     fn sumar(&mut self, cx: &mut Context<Self>, cambio: impl FnOnce(&mut Editor) -> bool) {
@@ -306,7 +311,7 @@ impl TesoView {
             .unwrap_or_default();
         self.aviso = Some(match Teso::desde_codigo(&texto) {
             Ok(teso) => {
-                self.editor.poner(teso);
+                self.editar(cx, |e| e.poner(teso));
                 ("Teso cargado del código.".to_owned(), false)
             }
             Err(error) => (error.to_string(), true),

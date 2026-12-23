@@ -131,7 +131,7 @@ pub fn register_game_thumbnail(game_id: &str, path: PathBuf) {
     });
 }
 
-/// Inserta una imagen ya decodificada fuera del hilo de UI en la caché LRU (máx. 64).
+/// Inserta una imagen ya decodificada fuera del hilo de UI en la caché LRU (64, o las que se dibujen a la vez).
 pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending_decodes.remove(&cache_key);
@@ -146,6 +146,18 @@ pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) 
             }
         }
     });
+}
+
+/// Hace sitio en memoria para las portadas que se dibujan a la vez: con menos, cada cuadro echaría
+/// las que necesita el siguiente.
+pub(super) fn reserve_covers(drawn: usize) {
+    // El tablero y la carta que vuela también usan alguna.
+    let wanted = drawn + 16;
+    COVER_RUNTIME.with_borrow_mut(|rt| rt.lru.set_capacity(wanted.max(MAX_MEMORY_COVERS)));
+    ICON_PRINTS.with_borrow_mut(|prints| prints.set_capacity(wanted.max(MAX_MEMORY_COVERS)));
+    // Las ilustraciones comparten sitio con otros dibujos de la interfaz.
+    let vectors = (wanted + MAX_VECTOR_CACHE_ENTRIES / 2).max(MAX_VECTOR_CACHE_ENTRIES);
+    RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.set_capacity(vectors));
 }
 
 /// Marca si un juego está descargando su portada desde la nube (para skeleton mientras carga).

@@ -5,16 +5,43 @@
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Valor cargado y, si hubo que apartar un archivo dañado, el aviso para mostrar.
 #[derive(Debug, Clone, Default)]
 pub struct Loaded<T> {
     pub value: T,
     pub warning: Option<String>,
+}
+
+/// Bloqueo entre ventanas del programa. Dura lo que dure el archivo devuelto, también si el
+/// programa se corta. Espera como mucho `wait` y no escribe nada en `path`.
+pub fn lock_file(path: &Path, wait: Duration) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(io::Error::other(format!("{} es un enlace", path.display())));
+    }
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let busy = "otra ventana del programa los está usando";
+                return Err(io::Error::new(ErrorKind::TimedOut, busy));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 /// Escribe en un temporal vecino y lo publica solo si `write` termina bien.
@@ -101,6 +128,19 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn el_bloqueo_es_de_uno_solo_y_se_suelta_al_cerrar() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nueva").join("a.lock");
+        let held = lock_file(&path, Duration::ZERO)?;
+        assert_eq!(lock_file(&path, Duration::ZERO).unwrap_err().kind(), ErrorKind::TimedOut);
+        drop(held);
+        lock_file(&path, Duration::ZERO)?;
+        // Un archivo donde va la carpeta: no hay bloqueo, y se dice.
+        assert!(lock_file(&path.join("b.lock"), Duration::ZERO).is_err());
+        Ok(())
     }
 
     #[test]

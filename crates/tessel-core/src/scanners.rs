@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::cover_fetch::is_valid_https_cover_url;
+use crate::cover_fetch::is_store_cover_url;
 use crate::store_covers::{EpicCatalog, best_cover, steam_covers};
 use crate::store_paths::{self, UninstallEntry, exe_from_icon, local_path, read_limited};
 
@@ -304,14 +304,16 @@ fn scan_epic_data(data_dir: &Path) -> Vec<DiscoveredGame> {
         };
         let cover_url = m
             .cover_url
-            .filter(|url| is_valid_https_cover_url(url))
+            .filter(|url| is_store_cover_url(GameSource::EpicGames, url))
             .or_else(|| catalog.cover_url(m.namespace.as_deref(), m.item.as_deref()?));
+        // Una carpeta de red no se mira: el juego sale igual y lo abre Epic.
+        let remote = store_paths::is_network_path(&d);
         out.push(DiscoveredGame {
             id,
             title,
             source: GameSource::EpicGames,
-            exe_path: m.exe.map(|r| d.join(r)).or_else(|| guess_exe(&d)),
-            cover_path: find_local_cover_in_dir(&d),
+            exe_path: if remote { None } else { m.exe.map(|r| d.join(r)).or_else(|| guess_exe(&d)) },
+            cover_path: if remote { None } else { find_local_cover_in_dir(&d) },
             install_dir: d,
             steam_app_id: None,
             cover_url,
@@ -603,6 +605,37 @@ mod tests {
         fs::write(&catalog, encoded).unwrap();
         for game in [0, 2] {
             assert_eq!(scan()[game].cover_url.as_deref(), Some("https://cdn1.epicgames.com/alta.jpg"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn epic_games_in_a_network_folder_are_listed_without_looking_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // La carpeta existe: si se mirara, saldrían su portada y su programa.
+        let game = dir.path().join("Juego");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("cover.jpg"), b"x").unwrap();
+        fs::write(game.join("juego.exe"), b"x").unwrap();
+        let plain = game.to_str().unwrap();
+        let manifests = dir.path().join("Manifests");
+        fs::create_dir(&manifests).unwrap();
+        let scan = |location: &str, exe: Option<&str>| {
+            let raw = serde_json::json!({
+                "DisplayName": "Juego", "InstallLocation": location, "AppName": "Quail",
+                "LaunchExecutable": exe,
+            });
+            fs::write(manifests.join("a.item"), raw.to_string()).unwrap();
+            scan_epic_data(dir.path()).remove(0)
+        };
+        let local = scan(plain, None);
+        assert!(local.cover_path.is_some() && local.exe_path.is_some());
+        for remote in [format!(r"\\.\{plain}"), format!(r"\??\{plain}")] {
+            for exe in [None, Some("juego.exe")] {
+                let found = scan(&remote, exe);
+                assert_eq!((found.id.as_str(), found.exe_path, found.cover_path), ("epic-Quail", None, None));
+                assert_eq!(found.install_dir, Path::new(&remote));
+            }
         }
     }
 

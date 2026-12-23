@@ -44,6 +44,11 @@ impl<V: Clone> CoverLruCache<V> {
         self.max_entries
     }
 
+    /// Cambia el límite. Si baja, lo que sobra sale con la próxima entrada.
+    pub fn set_capacity(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -128,6 +133,28 @@ pub fn decode_cover_render_image(path: &Path) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_page_that_fits_is_decoded_only_once() {
+        // Tres cuadros de la misma página: cuántas portadas hubo que decodificar.
+        let decoded = |capacity: usize| {
+            let mut lru = CoverLruCache::new(MAX_MEMORY_COVERS);
+            lru.set_capacity(capacity);
+            let mut misses = 0;
+            for _ in 0..3 {
+                for id in 0..100 {
+                    let key = format!("juego-{id}");
+                    if lru.get(&key).is_none() {
+                        misses += 1;
+                        lru.insert(key, id);
+                    }
+                }
+            }
+            misses
+        };
+        assert_eq!(decoded(MAX_MEMORY_COVERS), 300);
+        assert_eq!(decoded(100), 100);
+    }
 
     #[test]
     fn memory_keys_normalize_separators_and_sanitize_game_id() {

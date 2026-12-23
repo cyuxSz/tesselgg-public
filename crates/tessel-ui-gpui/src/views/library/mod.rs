@@ -306,6 +306,8 @@ impl EventEmitter<CardChosen> for LibraryView {}
 
 pub struct LibraryView {
     scroll: ScrollHandle,
+    /// Dónde empieza la lista larga a la vista, sin contar el desplazamiento.
+    list_top: std::rc::Rc<std::cell::Cell<f32>>,
     tear: Option<(CollectionKind, bool, Instant, f32)>,
     zip: Option<Zip>,
     stores: AppStores,
@@ -340,6 +342,7 @@ impl LibraryView {
             command_tx,
             open_collection: None,
             scroll: ScrollHandle::new(),
+            list_top: Default::default(),
             tear: None,
             zip: None,
             view_mode: LibraryViewMode::Fan,
@@ -1352,7 +1355,20 @@ impl LibraryView {
         let gap = cards::GRID_GAP;
         let (cols, width) =
             cards::grid_columns(avail_w, self.stores.theme_atmosphere.read(cx).card_width);
-        let mut grid = div().w_full().flex().flex_col().gap(px(gap));
+        let step = cards::grid_card_height(width) + gap;
+        let view = f32::from(viewport.height);
+        let rows = entries.len().div_ceil(cols);
+        let drawn = self.rows_to_draw(rows, step, cols, view);
+        // Las filas que no se dibujan dejan su hueco: la lista mide y se desplaza igual.
+        let mut grid = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .pt(px(drawn.start as f32 * step))
+            .pb(px((rows - drawn.end) as f32 * step))
+            .child(self.watch_rows(rows, step, drawn.clone(), view));
         if entries.is_empty() {
             grid = grid.child(
                 div()
@@ -1362,7 +1378,7 @@ impl LibraryView {
                     .child(NO_MATCHES),
             );
         }
-        for chunk in entries.chunks(cols) {
+        for chunk in entries.chunks(cols).skip(drawn.start).take(drawn.len()) {
             let mut row = div().w_full().flex().gap(px(gap));
             for entry in chunk {
                 let selected = selected_id == Some(entry.id.as_str());
@@ -1386,6 +1402,7 @@ impl LibraryView {
     fn render_details_table(
         &self,
         entries: &[CollectionEntry],
+        viewport: Size<Pixels>,
         is_loading_list: bool,
         static_mode: bool,
         palette: &ThemePalette,
@@ -1610,8 +1627,20 @@ impl LibraryView {
                 );
         }
 
+        // La miniatura de 35, el aire de arriba y abajo y la línea que separa las filas.
+        const ROW: f32 = 35. + 2. * 8. + 1.;
         let last_idx = entries.len().saturating_sub(1);
-        for (idx, entry) in entries.iter().enumerate() {
+        let view = f32::from(viewport.height);
+        let drawn = self.rows_to_draw(entries.len(), ROW, 1, view);
+        let mut list = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pt(px(drawn.start as f32 * ROW))
+            .pb(px((entries.len() - drawn.end) as f32 * ROW))
+            .child(self.watch_rows(entries.len(), ROW, drawn.clone(), view));
+        for (idx, entry) in entries.iter().enumerate().skip(drawn.start).take(drawn.len()) {
             let id = entry.id.clone();
             let id_btn = entry.id.clone();
             let title = entry.title.clone();
@@ -1655,6 +1684,8 @@ impl LibraryView {
                 .id(SharedString::from(format!("collection-game-row-{id}")))
                 .group(row_group)
                 .w_full()
+                .flex_shrink_0()
+                .h(px(if idx < last_idx { ROW } else { ROW - 1. }))
                 .px(px(14.0))
                 .py(px(8.0))
                 .flex()
@@ -1736,8 +1767,9 @@ impl LibraryView {
             if idx < last_idx {
                 row = row.border_b_1().border_color(rgb(palette.border));
             }
-            table = table.child(row);
+            list = list.child(row);
         }
+        table = table.child(list);
 
         div()
             .w_full()
@@ -2043,7 +2075,14 @@ impl LibraryView {
                 ));
         } else {
             let body = if self.details_mode {
-                self.render_details_table(entries, is_loading_list, static_mode, palette, cx)
+                self.render_details_table(
+                    entries,
+                    viewport,
+                    is_loading_list,
+                    static_mode,
+                    palette,
+                    cx,
+                )
             } else {
                 self.render_games_grid(
                     entries,
@@ -2268,6 +2307,7 @@ impl LibraryView {
                 .gap(px(16.0))
                 .child(self.render_details_table(
                     entries,
+                    viewport,
                     is_loading_list,
                     static_mode,
                     palette,

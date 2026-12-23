@@ -276,6 +276,27 @@ impl Teso {
         teso
     }
 
+    /// Las partes que se distinguen en el dibujo: sin los colores de lo que no lleva, y sin las
+    /// manchas del mismo color que su pelaje.
+    fn a_la_vista(&self) -> [u8; Parte::TODAS.len()] {
+        let mut partes = self.partes;
+        if self.parte(Parte::Pelo) == 0 {
+            partes[Parte::ColorPelo as usize] = 0;
+        }
+        if self.parte(Parte::Manchas) == 0
+            || self.parte(Parte::ColorManchas) == self.parte(Parte::Color)
+        {
+            partes[Parte::Manchas as usize] = 0;
+            partes[Parte::ColorManchas as usize] = 0;
+        }
+        partes
+    }
+
+    /// Si los dos se ven iguales, aunque cambie algo que no se nota.
+    pub fn se_ve_como(&self, otro: &Self) -> bool {
+        self.a_la_vista() == otro.a_la_vista() && self.adornos == otro.adornos
+    }
+
     pub fn sin_adornos(&self) -> Self {
         Self {
             partes: self.partes,
@@ -376,7 +397,7 @@ pub fn de_asiento(asiento: usize, propio: &Teso) -> &Teso {
     let fijo = |i: usize| LISTOS.get(i).map_or_else(|| &EXTRA[i - LISTOS.len()], |t| &t.1);
     let suyo = fijo(asiento);
     // El usuario puede haber elegido justo ese: queda libre el predeterminado.
-    if suyo == propio { fijo(0) } else { suyo }
+    if suyo.se_ve_como(propio) { fijo(0) } else { suyo }
 }
 
 #[cfg(test)]
@@ -412,6 +433,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn seats_differ_in_what_can_be_seen() {
+        use crate::teso::{dibujo::svg, Vista};
+        let fijos: Vec<Teso> =
+            LISTOS.iter().map(|t| t.1.clone()).chain(EXTRA.iter().cloned()).collect();
+        let mut ocultos = 0;
+        for base in &fijos {
+            for parte in [Parte::ColorPelo, Parte::ColorManchas] {
+                for color in 0..parte.cantidad() {
+                    let propio = base.con(parte, color);
+                    let dibujo = svg(&propio, Vista::Busto, 64);
+                    ocultos += usize::from(propio != *base && dibujo == svg(base, Vista::Busto, 64));
+                    for asiento in 1..8 {
+                        let otro = de_asiento(asiento, &propio);
+                        assert!(!otro.se_ve_como(&propio), "{asiento} {propio:?}");
+                        assert_ne!(svg(otro, Vista::Busto, 64), dibujo, "{asiento} {propio:?}");
+                    }
+                }
+            }
+        }
+        assert!(ocultos > 0);
+
+        // Manchas del color del pelaje: hay manchas, pero no se ven.
+        let liso = &EXTRA[1];
+        let camuflado = liso
+            .con(Parte::Manchas, 2)
+            .con(Parte::ColorManchas, liso.parte(Parte::Color));
+        assert!(camuflado.se_ve_como(liso));
+        assert!((1..8).all(|asiento| !de_asiento(asiento, &camuflado).se_ve_como(&camuflado)));
+        // Un color que sí se ve distingue.
+        assert!(!liso.se_ve_como(&liso.con(Parte::ColorPelo, 1)));
     }
 
     #[test]

@@ -7,7 +7,7 @@ pub(crate) mod thumbnails;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -21,9 +21,10 @@ use flume::{Receiver, Sender};
 use gpui_kit::{App, Entity, RenderImage};
 use tessel_core::{
     cover_fetch::{
-        adopt_permanent_cover, candidate_urls, fetch_covers_batch, find_permanent_cover,
-        import_permanent_cover, import_scanner_cover_if_missing, sanitize_cover_id,
-        CoverFetchConfig, CoverFetchError, CoverFetchRequest, ReqwestCoverFetcher,
+        adopt_permanent_cover, candidate_urls, cover_folder_name, fetch_covers_batch,
+        find_permanent_cover, import_permanent_cover, import_scanner_cover_if_missing,
+        is_store_cover_url, sanitize_cover_id, with_cover_lock, CoverFetchConfig, CoverFetchError,
+        CoverFetchRequest, ReqwestCoverFetcher,
     },
     scanners::{
         legacy_epic_id, scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource,
@@ -74,6 +75,8 @@ pub enum BackendCommand {
         game_id: String,
         title: String,
         source: GameSource,
+        /// Carpeta de la edición elegida; su programa no puede estar fuera.
+        install_dir: Option<PathBuf>,
         exe_path: Option<PathBuf>,
         steam_app_id: Option<u32>,
         store_id: String,
@@ -113,8 +116,10 @@ pub enum BackendEvent {
         ok: bool,
         message: String,
     },
-    CoverImportFailed {
+    /// Terminó de usarse una imagen del usuario como carátula; `error` dice qué falló.
+    CoverImportFinished {
         game_id: String,
+        error: Option<String>,
     },
     StoreLogoReady {
         source: GameSource,
@@ -152,6 +157,9 @@ type CoverDirs = Option<(PathBuf, PathBuf)>;
 pub struct BackendBridge {
     pub cmd_tx: Sender<BackendCommand>,
     pub evt_rx: Receiver<BackendEvent>,
+    /// El ajuste vivo de las portadas de internet.
+    #[cfg(test)]
+    fetch_enabled: Arc<AtomicBool>,
 }
 
 impl BackendBridge {
@@ -167,12 +175,22 @@ impl BackendBridge {
         let (work_tx, cmd_rx) = flume::unbounded();
         let (evt_tx, evt_rx) = flume::unbounded();
 
-        // Lanzar e instalar tienen hilo propio: no esperan al escaneo ni a las portadas.
+        // Hasta conocer el ajuste del usuario no se descarga nada.
+        let fetch_enabled = Arc::new(AtomicBool::new(false));
+
+        // Lanzar e instalar tienen hilo propio: no esperan al escaneo ni a las portadas. Tampoco
+        // espera apagar las portadas: los lotes en curso lo miran antes de cada petición.
         let launch_evt_tx = evt_tx.clone();
+        let live_fetch = Arc::clone(&fetch_enabled);
+        #[cfg(test)]
+        let seen_by_tests = Arc::clone(&fetch_enabled);
         thread::Builder::new()
             .name("tessel-launcher".to_owned())
             .spawn(move || {
                 while let Ok(command) = all_rx.recv() {
+                    if let BackendCommand::SetFetchStoreCovers(enabled) = command {
+                        live_fetch.store(enabled, Ordering::Relaxed);
+                    }
                     if let Some(command) = run_launch_command(command, &launch_evt_tx) {
                         let _ = work_tx.send(command);
                     }
@@ -180,12 +198,11 @@ impl BackendBridge {
             })
             .expect("launcher worker must start");
 
-        let fetch_enabled = Arc::new(AtomicBool::new(true));
-
         thread::Builder::new()
             .name("tessel-backend-bridge".to_owned())
             .spawn(move || {
                 let mut last_cloud_targets: Vec<CloudCoverTarget> = Vec::new();
+                let mut covers_on = false;
 
                 while let Ok(command) = cmd_rx.recv() {
                     match command {
@@ -194,7 +211,7 @@ impl BackendBridge {
                                 scan(),
                                 dirs.as_ref(),
                                 &evt_tx,
-                                fetch_enabled.load(Ordering::Relaxed),
+                                &fetch_enabled,
                             );
                             last_cloud_targets = targets;
                         }
@@ -219,7 +236,7 @@ impl BackendBridge {
                                 });
                         }
                         BackendCommand::SetFetchStoreCovers(enabled) => {
-                            let previous = fetch_enabled.swap(enabled, Ordering::Relaxed);
+                            let previous = std::mem::replace(&mut covers_on, enabled);
                             if let Some((data_dir, cache_dir)) = &dirs
                                 && enabled
                                 && !previous
@@ -256,39 +273,11 @@ impl BackendBridge {
                             game_id,
                             source_path,
                         } => {
-                            let thumbnail = dirs.as_ref().and_then(|(data_dir, cache_dir)| {
-                                let saved_path =
-                                    import_permanent_cover(data_dir, &game_id, &source_path)
-                                        .ok()?;
-                                let stale = thumbnails::thumbnail_path(cache_dir, &game_id);
-                                let _ = fs::remove_file(stale);
-                                thumbnails::prepare_thumbnail(
-                                    cache_dir,
-                                    &game_id,
-                                    Some(&saved_path),
-                                )
-                            });
-                            match thumbnail {
-                                Some(thumbnail_path) => {
-                                    let cache_key =
-                                        cover_cache::memory_cache_key(&game_id, &thumbnail_path);
-                                    let decoded =
-                                        cover_cache::decode_cover_render_image(&thumbnail_path);
-                                    let _ = evt_tx.send(BackendEvent::CoverDecoded {
-                                        cache_key,
-                                        game_id: game_id.clone(),
-                                        image: decoded,
-                                    });
-                                    let _ = evt_tx.send(BackendEvent::ThumbnailReady {
-                                        game_id,
-                                        thumbnail_path,
-                                    });
-                                }
-                                None => {
-                                    let _ = evt_tx
-                                        .send(BackendEvent::CoverImportFailed { game_id });
-                                }
-                            }
+                            let error =
+                                import_user_cover(dirs.as_ref(), &game_id, &source_path, &evt_tx)
+                                    .err();
+                            let _ = evt_tx
+                                .send(BackendEvent::CoverImportFinished { game_id, error });
                         }
                         BackendCommand::DecodeCover {
                             cache_key,
@@ -317,7 +306,12 @@ impl BackendBridge {
             })
             .expect("backend bridge worker must start");
 
-        Self { cmd_tx, evt_rx }
+        Self {
+            cmd_tx,
+            evt_rx,
+            #[cfg(test)]
+            fetch_enabled: seen_by_tests,
+        }
     }
 }
 
@@ -331,12 +325,27 @@ fn run_launch_command(
             game_id,
             title,
             source,
+            install_dir,
             exe_path,
             steam_app_id,
             store_id,
         } => (
             game_id,
-            launch_game(&title, &source, exe_path.as_deref(), steam_app_id, &store_id),
+            launch_game(
+                &title,
+                &source,
+                install_dir.as_deref(),
+                exe_path.as_deref().filter(|exe| {
+                    opens_directly(
+                        &source,
+                        install_dir.as_deref(),
+                        exe,
+                        store_paths::epic_installed_dirs,
+                    )
+                }),
+                steam_app_id,
+                &store_id,
+            ),
         ),
         BackendCommand::InstallGame {
             game_id,
@@ -356,6 +365,59 @@ fn run_launch_command(
         message,
     });
     None
+}
+
+/// Guarda la imagen elegida por el usuario y la muestra. El error distingue lo que falló.
+fn import_user_cover(
+    dirs: Option<&(PathBuf, PathBuf)>,
+    game_id: &str,
+    source_path: &Path,
+    evt_tx: &Sender<BackendEvent>,
+) -> Result<(), String> {
+    let (data_dir, cache_dir) = dirs
+        .ok_or("Esta sesión no tiene carpeta de datos: la carátula no se puede guardar")?;
+    import_permanent_cover(data_dir, game_id, source_path).map_err(|error| match error {
+        CoverFetchError::Io(error) => format!("No se pudo guardar la carátula: {error}"),
+        CoverFetchError::TooLarge => "La imagen pesa más de 8 MB".to_owned(),
+        _ => "No se pudo usar esa imagen como carátula".to_owned(),
+    })?;
+    if show_cover((data_dir, cache_dir), game_id, None, true, evt_tx) {
+        Ok(())
+    } else {
+        Err("La carátula se guardó, pero no se pudo preparar su miniatura".to_owned())
+    }
+}
+
+/// Prepara la miniatura de la portada guardada (o de `other`, si no hay) y la manda a la
+/// interfaz. Con el bloqueo del juego: una descarga no pisa la miniatura de una importación.
+fn show_cover(
+    (data_dir, cache_dir): (&Path, &Path),
+    game_id: &str,
+    other: Option<&Path>,
+    renew: bool,
+    evt_tx: &Sender<BackendEvent>,
+) -> bool {
+    // La miniatura se rehace sola: si otra ventana retiene el bloqueo, se muestra igual.
+    with_cover_lock(data_dir, game_id, |_| {
+        if renew {
+            let _ = fs::remove_file(thumbnails::thumbnail_path(cache_dir, game_id));
+        }
+        let saved = find_permanent_cover(data_dir, game_id);
+        let cover = saved.as_deref().or(other);
+        let Some(thumbnail_path) = thumbnails::prepare_thumbnail(cache_dir, game_id, cover) else {
+            return false;
+        };
+        let _ = evt_tx.send(BackendEvent::CoverDecoded {
+            cache_key: cover_cache::memory_cache_key(game_id, &thumbnail_path),
+            game_id: game_id.to_owned(),
+            image: cover_cache::decode_cover_render_image(&thumbnail_path),
+        });
+        let _ = evt_tx.send(BackendEvent::ThumbnailReady {
+            game_id: game_id.to_owned(),
+            thumbnail_path,
+        });
+        true
+    })
 }
 
 /// La edición cuya tienda ofrece una portada oficial; si ninguna, la primera.
@@ -381,11 +443,13 @@ fn cloud_target(game: &GameCardModel) -> CloudCoverTarget {
     })
 }
 
-/// Carpetas donde pudo quedar la portada de cada juego de Epic cuando su identificador salía del
-/// título. Si dos juegos compartían carpeta no se sabe de cuál es, y se deja donde está.
-fn legacy_epic_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
+/// Identificadores con los que pudo guardarse antes la portada de cada juego: el suyo, cuando la
+/// carpeta no llevaba huella, y los de Epic que salían del título. Si dos juegos compartían
+/// carpeta no se sabe de cuál es, y se deja donde está.
+fn legacy_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
     let mut found: Vec<(&str, String)> = Vec::new();
     for game in games {
+        found.push((&game.canonical_id, game.canonical_id.clone()));
         for edition in game.editions.iter().filter(|e| e.source == GameSource::EpicGames) {
             let legacy = legacy_epic_id(&edition.title);
             if legacy != edition.id {
@@ -397,6 +461,11 @@ fn legacy_epic_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
     let mut owners: HashMap<String, HashSet<&str>> = HashMap::new();
     for (game_id, legacy) in &found {
         owners.entry(sanitize_cover_id(legacy)).or_default().insert(*game_id);
+    }
+    // La carpeta que hoy es de un juego no se reparte a otro.
+    for game in games {
+        let current = cover_folder_name(&game.canonical_id);
+        owners.entry(current).or_default().insert(&game.canonical_id);
     }
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for (game_id, legacy) in &found {
@@ -411,12 +480,12 @@ fn scan_libraries(
     raw: Vec<DiscoveredGame>,
     dirs: Option<&(PathBuf, PathBuf)>,
     evt_tx: &Sender<BackendEvent>,
-    fetch_cloud_enabled: bool,
+    fetch_enabled: &Arc<AtomicBool>,
 ) -> Vec<CloudCoverTarget> {
     let unified = unify_discovered_games(raw);
 
     let games: Vec<GameCardModel> = unified.iter().filter_map(game_card_from_entry).collect();
-    let status = "Bibliotecas escaneadas correctamente".to_owned();
+    let mut status = "Bibliotecas escaneadas correctamente".to_owned();
     let Some((data_dir, cache_dir)) = dirs else {
         let icons = icon_programs(&games, |game| game.preferred_cover.is_some());
         let _ = evt_tx.send(BackendEvent::ScanCompleted { games, status });
@@ -426,7 +495,8 @@ fn scan_libraries(
 
     let mut local_covers: Vec<(String, PathBuf)> = Vec::new();
     let mut cloud_targets: Vec<CloudCoverTarget> = Vec::new();
-    let legacy_covers = legacy_epic_covers(&games);
+    let legacy_covers = legacy_covers(&games);
+    let mut foreign_covers = 0;
 
     for game in &games {
         let id = &game.canonical_id;
@@ -453,10 +523,19 @@ fn scan_libraries(
         });
         match local {
             Some(cover) => local_covers.push((id.clone(), cover)),
-            None => cloud_targets.push(cloud_target(game)),
+            None => {
+                let target = cloud_target(game);
+                foreign_covers += usize::from(is_foreign_cover(&target));
+                cloud_targets.push(target);
+            }
         }
     }
 
+    if foreign_covers > 0 {
+        status += &format!(
+            ". Portadas sin descargar porque su servidor no es de la tienda: {foreign_covers}"
+        );
+    }
     let with_cover: HashSet<&str> = local_covers.iter().map(|(id, _)| id.as_str()).collect();
     let icons = icon_programs(&games, |game| with_cover.contains(game.canonical_id.as_str()));
 
@@ -470,31 +549,10 @@ fn scan_libraries(
     send_game_icons(Some(cache_dir), icons, evt_tx);
 
     for (game_id, cover_path) in local_covers {
-        if let Some(thumbnail_path) =
-            thumbnails::prepare_thumbnail(cache_dir, &game_id, Some(&cover_path))
-        {
-            let cache_key = cover_cache::memory_cache_key(&game_id, &thumbnail_path);
-            let decoded = cover_cache::decode_cover_render_image(&thumbnail_path);
-            if evt_tx
-                .send(BackendEvent::CoverDecoded {
-                    cache_key,
-                    game_id: game_id.clone(),
-                    image: decoded,
-                })
-                .is_err()
-            {
-                return cloud_targets;
-            }
-            if evt_tx
-                .send(BackendEvent::ThumbnailReady {
-                    game_id,
-                    thumbnail_path,
-                })
-                .is_err()
-            {
-                return cloud_targets;
-            }
+        if evt_tx.is_disconnected() {
+            return cloud_targets;
         }
+        show_cover((data_dir, cache_dir), &game_id, Some(&cover_path), false, evt_tx);
     }
 
     if !cloud_targets.is_empty() {
@@ -502,12 +560,21 @@ fn scan_libraries(
             data_dir.clone(),
             cache_dir.clone(),
             cloud_targets.clone(),
-            Arc::new(AtomicBool::new(fetch_cloud_enabled)),
+            Arc::clone(fetch_enabled),
             evt_tx.clone(),
         );
     }
 
     cloud_targets
+}
+
+/// El manifiesto trae una portada, pero en un servidor que no es de su tienda.
+fn is_foreign_cover(target: &CloudCoverTarget) -> bool {
+    target.steam_app_id.is_none()
+        && target
+            .manifest_cover_url
+            .as_deref()
+            .is_some_and(|url| !is_store_cover_url(target.source, url))
 }
 
 /// Programas de los juegos de Battle.net sin portada: esa tienda no deja ninguna en el equipo.
@@ -553,23 +620,8 @@ fn spawn_cloud_cover_batch(
             let mut network_targets: Vec<CloudCoverTarget> = Vec::new();
 
             for target in targets {
-                if let Some(permanent) = find_permanent_cover(&data_dir, &target.game_id) {
-                    if let Some(thumbnail_path) =
-                        thumbnails::prepare_thumbnail(&cache_dir, &target.game_id, Some(&permanent))
-                    {
-                        let cache_key =
-                            cover_cache::memory_cache_key(&target.game_id, &thumbnail_path);
-                        let decoded = cover_cache::decode_cover_render_image(&thumbnail_path);
-                        let _ = evt_tx.send(BackendEvent::CoverDecoded {
-                            cache_key,
-                            game_id: target.game_id.clone(),
-                            image: decoded,
-                        });
-                        let _ = evt_tx.send(BackendEvent::ThumbnailReady {
-                            game_id: target.game_id.clone(),
-                            thumbnail_path,
-                        });
-                    }
+                if find_permanent_cover(&data_dir, &target.game_id).is_some() {
+                    show_cover((&data_dir, &cache_dir), &target.game_id, None, false, &evt_tx);
                     if target.manifest_cover_url.is_some() && allow_network {
                         network_targets.push(target);
                     }
@@ -582,7 +634,7 @@ fn spawn_cloud_cover_batch(
                 return;
             }
 
-            let Ok(fetcher) = ReqwestCoverFetcher::new() else {
+            let Ok(fetcher) = ReqwestCoverFetcher::with_live(Arc::clone(&fetch_enabled)) else {
                 return;
             };
             let fetcher = Arc::new(fetcher);
@@ -605,10 +657,10 @@ fn spawn_cloud_cover_batch(
                 })
                 .collect();
 
-            let cache_for_cb = cache_dir.clone();
+            let dirs_for_cb = (data_dir.clone(), cache_dir.clone());
             let evt_for_cb = evt_tx.clone();
             let cfg = CoverFetchConfig {
-                enabled: fetch_enabled.load(Ordering::Relaxed),
+                live: Some(fetch_enabled),
                 ..Default::default()
             };
 
@@ -618,24 +670,9 @@ fn spawn_cloud_cover_batch(
                 requests,
                 cfg,
                 fetcher,
-                move |game_id, downloaded_path| {
-                    if let Some(thumbnail_path) = thumbnails::prepare_thumbnail(
-                        &cache_for_cb,
-                        &game_id,
-                        Some(&downloaded_path),
-                    ) {
-                        let cache_key = cover_cache::memory_cache_key(&game_id, &thumbnail_path);
-                        let decoded = cover_cache::decode_cover_render_image(&thumbnail_path);
-                        let _ = evt_for_cb.send(BackendEvent::CoverDecoded {
-                            cache_key,
-                            game_id: game_id.clone(),
-                            image: decoded,
-                        });
-                        let _ = evt_for_cb.send(BackendEvent::ThumbnailReady {
-                            game_id,
-                            thumbnail_path,
-                        });
-                    }
+                move |game_id, _| {
+                    let (data_dir, cache_dir) = &dirs_for_cb;
+                    show_cover((data_dir, cache_dir), &game_id, None, false, &evt_for_cb);
                 },
             );
 
@@ -730,17 +767,44 @@ fn install_game(
 fn launch_game(
     title: &str,
     source: &GameSource,
+    install_dir: Option<&Path>,
     exe_path: Option<&Path>,
     steam_app_id: Option<u32>,
     store_id: &str,
 ) -> (bool, String) {
     if let Some(exe) = exe_path {
         if exe.exists() {
-            return match validate_executable(exe) {
+            // La ruta viene de un archivo de la tienda que otro programa pudo cambiar.
+            let pinned = if matches!(source, GameSource::GogGalaxy | GameSource::EpicGames) {
+                match install_dir.map_or(Ok(None), |dir| pin_inside(dir, exe)) {
+                    Ok(Some(pinned)) => Some(pinned),
+                    Ok(None) => {
+                        return (
+                            false,
+                            format!(
+                                "No se lanzó «{title}»: su programa está fuera de la carpeta donde \
+                                 {} lo instaló",
+                                source.label()
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        return (
+                            false,
+                            format!("No se lanzó «{title}»: no se pudo comprobar su programa: {error}"),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            // Se abre la ruta comprobada, no la original. `pinned` sigue vivo hasta después.
+            let run = pinned.as_ref().map_or(exe, |pinned| &pinned.path);
+            return match validate_executable(exe).and_then(|()| validate_executable(run)) {
                 Ok(()) => {
-                    let parent = exe.parent().unwrap_or_else(|| Path::new("."));
+                    let parent = run.parent().unwrap_or_else(|| Path::new("."));
 
-                    match Command::new(exe).current_dir(parent).spawn() {
+                    match Command::new(run).current_dir(parent).spawn() {
                         Ok(_) => (true, format!("Se lanzó «{title}» correctamente")),
                         Err(error) => (false, format!("No se pudo lanzar «{title}»: {error}")),
                     }
@@ -802,6 +866,81 @@ fn launch_game(
             false,
             format!("No se pudo lanzar «{title}»: no hay un ejecutable válido"),
         ),
+    }
+}
+
+/// Si el programa de una tienda se puede abrir sin pasar por ella. No, si está en la red (mirarlo ya
+/// podría enviar credenciales) o si Epic tiene su lista de instalados y esa carpeta no aparece.
+fn opens_directly(
+    source: &GameSource,
+    install_dir: Option<&Path>,
+    exe: &Path,
+    epic_dirs: impl FnOnce() -> Vec<PathBuf>,
+) -> bool {
+    if !matches!(source, GameSource::GogGalaxy | GameSource::EpicGames) {
+        return true;
+    }
+    if store_paths::is_network_path(exe) || install_dir.is_some_and(store_paths::is_network_path) {
+        return false;
+    }
+    let (GameSource::EpicGames, Some(dir)) = (source, install_dir) else { return true };
+    let known = epic_dirs();
+    known.is_empty()
+        || dir.canonicalize().is_ok_and(|dir| {
+            known.iter().any(|known| known.canonicalize().is_ok_and(|known| known == dir))
+        })
+}
+
+/// Si `path` queda dentro de `dir` después de resolver enlaces y `..`.
+fn is_inside(dir: &Path, path: &Path) -> bool {
+    match (dir.canonicalize(), path.canonicalize()) {
+        (Ok(dir), Ok(path)) => path != dir && path.starts_with(dir),
+        _ => false,
+    }
+}
+
+/// Un programa ya comprobado. Mientras existe, Windows no deja cambiar el archivo ni mover las
+/// carpetas que lo contienen; en otros sistemas solo garantiza que `path` no pasa por enlaces.
+struct PinnedExe {
+    path: PathBuf,
+    _held: fs::File,
+}
+
+/// Sujeta el programa y comprueba que está dentro de `dir`; `None` si queda fuera.
+fn pin_inside(dir: &Path, exe: &Path) -> io::Result<Option<PinnedExe>> {
+    if !is_inside(dir, exe) {
+        return Ok(None);
+    }
+    let real = exe.canonicalize()?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // Los demás pueden leerlo y ejecutarlo, pero no escribirlo, borrarlo ni renombrarlo.
+        const FILE_SHARE_READ: u32 = 0x1;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    }
+    let held = options.open(&real)?;
+    // Pudo cambiar antes de sujetarlo: lo que vale es lo que se ve ahora.
+    if real.canonicalize()? != real || !is_inside(dir, &real) {
+        return Ok(None);
+    }
+    Ok(Some(PinnedExe { path: plain_path(real), _held: held }))
+}
+
+/// Quita el prefijo `\\?\` que Windows añade al resolver una ruta, porque muchos juegos no lo
+/// entienden. Si sin él la ruta no lleva al mismo sitio, lo deja.
+fn plain_path(real: PathBuf) -> PathBuf {
+    let plain = real.to_str().and_then(|text| {
+        let rest = text.strip_prefix(r"\\?\")?;
+        Some(match rest.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(rest),
+        })
+    });
+    match plain {
+        Some(plain) if plain.canonicalize().is_ok_and(|same| same == real) => plain,
+        _ => real,
     }
 }
 
@@ -934,6 +1073,7 @@ mod tests {
                 game_id: "a".into(),
                 title: "A".into(),
                 source: GameSource::LocalCustom,
+                install_dir: None,
                 exe_path: None,
                 steam_app_id: None,
                 store_id: String::new(),
@@ -999,10 +1139,54 @@ mod tests {
             }
             _ => panic!("falta la miniatura"),
         }
+        let mut next = bridge.evt_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(next, BackendEvent::CoverImportFinished { error: None, .. }));
+        next = import(bad);
         assert!(matches!(
-            import(bad),
-            BackendEvent::CoverImportFailed { .. }
+            next,
+            BackendEvent::CoverImportFinished { error: Some(why), .. } if why.contains("esa imagen")
         ));
+    }
+
+    #[test]
+    fn a_saved_cover_without_a_thumbnail_is_not_called_a_bad_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = picture(dir.path().join("buena.png"), 60, 90);
+        // Un archivo donde va la carpeta de miniaturas.
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        fs::write(&dirs.1, b"").unwrap();
+        let (tx, _rx) = flume::unbounded();
+        let error = import_user_cover(Some(&dirs), "a", &good, &tx).unwrap_err();
+        assert!(error.contains("se guardó") && error.contains("miniatura"), "{error}");
+        assert!(find_permanent_cover(&dirs.0, "a").is_some());
+
+        // Y si lo que falla es guardar, tampoco es culpa de la imagen.
+        let dirs = (dirs.1, dir.path().join("cache2"));
+        let error = import_user_cover(Some(&dirs), "a", &good, &tx).unwrap_err();
+        assert!(error.contains("No se pudo guardar"), "{error}");
+    }
+
+    #[test]
+    fn turning_covers_off_does_not_wait_for_the_scan() {
+        let (release, blocked) = flume::bounded::<()>(0);
+        let seen = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&seen);
+        let bridge = BackendBridge::start_with_scanner(None, move || {
+            let _ = blocked.recv();
+            done.store(true, Ordering::SeqCst);
+            Vec::new()
+        });
+        for on in [true, false] {
+            bridge.cmd_tx.send(BackendCommand::ScanLibraries).unwrap();
+            bridge.cmd_tx.send(BackendCommand::SetFetchStoreCovers(on)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while bridge.fetch_enabled.load(Ordering::Relaxed) != on {
+                assert!(std::time::Instant::now() < deadline, "esperó al escaneo");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(!seen.load(Ordering::SeqCst));
+        drop(release);
     }
 
     #[test]
@@ -1042,7 +1226,7 @@ mod tests {
 
         let next = || bridge.evt_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(next(), BackendEvent::ScanCompleted { games, .. } if games.len() == 1));
-        assert!(matches!(next(), BackendEvent::CoverImportFailed { .. }));
+        assert!(matches!(next(), BackendEvent::CoverImportFinished { error: Some(_), .. }));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -1103,12 +1287,126 @@ mod tests {
 
     #[test]
     fn rejects_launches_without_valid_launch_data() {
-        assert!(!launch_game("Steam", &GameSource::Steam, None, None, "").0);
-        assert!(!launch_game("Steam", &GameSource::Steam, None, Some(0), "").0);
-        assert!(!launch_game("Epic", &GameSource::EpicGames, None, None, "../game").0);
-        assert!(!launch_game("GOG", &GameSource::GogGalaxy, None, None, "").0);
-        assert!(!launch_game("Battle.net", &GameSource::BattleNet, None, None, "").0);
-        assert!(!launch_game("Local", &GameSource::LocalCustom, None, None, "").0);
+        assert!(!launch_game("Steam", &GameSource::Steam, None, None, None, "").0);
+        assert!(!launch_game("Steam", &GameSource::Steam, None, None, Some(0), "").0);
+        assert!(!launch_game("Epic", &GameSource::EpicGames, None, None, None, "../game").0);
+        assert!(!launch_game("Epic", &GameSource::EpicGames, None, None, None, "epic-rocket league").0);
+        assert!(!launch_game("GOG", &GameSource::GogGalaxy, None, None, None, "").0);
+        assert!(!launch_game("Battle.net", &GameSource::BattleNet, None, None, None, "").0);
+        assert!(!launch_game("Local", &GameSource::LocalCustom, None, None, None, "").0);
+    }
+
+    #[test]
+    fn store_programs_outside_their_folder_are_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Juego");
+        fs::create_dir_all(game.join("bin")).unwrap();
+        fs::create_dir_all(dir.path().join("Juego 2")).unwrap();
+        // Ninguno es un programa de verdad: aunque la comprobación fallara, no se abre nada.
+        let exe = |path: PathBuf| {
+            fs::write(&path, b"nada").unwrap();
+            path
+        };
+        let inside = exe(game.join("bin").join("juego.exe"));
+        let outside = exe(dir.path().join("otro.exe"));
+        let sibling = exe(dir.path().join("Juego 2").join("juego.exe"));
+        assert!(is_inside(&game, &inside));
+        assert!(is_inside(&game, &game.join("bin/../bin/juego.exe")));
+        assert!(!is_inside(&game, &game));
+
+        let escaped = game.join("..").join("otro.exe");
+        for source in [GameSource::GogGalaxy, GameSource::EpicGames] {
+            for bad in [&outside, &sibling, &escaped] {
+                assert!(bad.exists() && !is_inside(&game, bad));
+                let (ok, why) = launch_game("X", &source, Some(&game), Some(bad), None, "x");
+                assert!(!ok && why.contains("fuera de la carpeta"), "{bad:?}: {why}");
+            }
+            // Sin carpeta conocida tampoco.
+            for unknown in [None, Some(Path::new("")), Some(Path::new("no-existe"))] {
+                let (ok, why) = launch_game("X", &source, unknown, Some(&inside), None, "x");
+                assert!(!ok && why.contains("fuera de la carpeta"), "{why}");
+            }
+        }
+
+        // Un enlace dentro de la carpeta que lleva a otra parte.
+        let link = game.join("enlace");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("Juego 2"), &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &dir.path().join("Juego 2")])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let linked = link.join("juego.exe");
+        assert!(linked.is_file() && !is_inside(&game, &linked));
+        assert!(pin_inside(&game, &linked).unwrap().is_none());
+
+        // Si el enlace no sale de la carpeta, se abre la ruta verdadera y no la del enlace.
+        let pinned = pin_inside(&link, &linked).unwrap().unwrap();
+        assert_eq!(pinned.path.canonicalize().unwrap(), sibling.canonicalize().unwrap());
+        assert!(!pinned.path.to_string_lossy().contains("enlace"), "{:?}", pinned.path);
+        assert!(!pinned.path.to_string_lossy().starts_with(r"\\?\"), "{:?}", pinned.path);
+    }
+
+    #[test]
+    fn unknown_or_network_programs_are_left_to_their_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, other) = (dir.path().join("Juego"), dir.path().join("Otro"));
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let exe = game.join("juego.exe");
+        let opens = |source, folder: &Path, exe: &Path, known: Vec<PathBuf>| {
+            opens_directly(&source, Some(folder), exe, || known)
+        };
+        assert!(opens(GameSource::EpicGames, &game, &exe, vec![other.clone(), game.join("../Juego")]));
+        assert!(!opens(GameSource::EpicGames, &game, &exe, vec![other.clone()]));
+        // Sin la lista de Epic basta con que esté dentro de su carpeta.
+        assert!(opens(GameSource::EpicGames, &game, &exe, vec![]));
+        assert!(opens(GameSource::GogGalaxy, &game, &exe, vec![other]));
+        #[cfg(windows)]
+        for source in [GameSource::EpicGames, GameSource::GogGalaxy] {
+            let share = Path::new(r"\\servidor.invalid\juegos");
+            assert!(!opens(source, share, &share.join("a.exe"), vec![]));
+            assert!(!opens(source, &game, &share.join("a.exe"), vec![]));
+        }
+        // Lo que añadió el usuario puede estar donde quiera.
+        assert!(opens(GameSource::LocalCustom, &game, Path::new(r"\\nas\a.exe"), vec![]));
+    }
+
+    #[test]
+    fn a_checked_program_cannot_be_swapped_before_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Juego");
+        fs::create_dir_all(game.join("bin")).unwrap();
+        let exe = game.join("bin").join("juego.exe");
+        // Un programa del sistema que termina solo y no hace nada.
+        #[cfg(windows)]
+        let harmless = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\hostname.exe");
+        #[cfg(unix)]
+        let harmless = ["/bin/true", "/usr/bin/true"].map(PathBuf::from).into_iter().find(|p| p.exists()).unwrap();
+        fs::copy(harmless, &exe).unwrap();
+
+        let pinned = pin_inside(&game, &exe).unwrap().unwrap();
+        #[cfg(windows)]
+        {
+            assert!(fs::write(&exe, b"otro").is_err());
+            assert!(fs::remove_file(&exe).is_err());
+            assert!(fs::rename(&exe, game.join("bin").join("viejo.exe")).is_err());
+            assert!(fs::rename(game.join("bin"), game.join("bin2")).is_err());
+            assert!(fs::rename(&game, dir.path().join("Juego 2")).is_err());
+        }
+        // Y sujeto se puede abrir.
+        let parent = pinned.path.parent().unwrap();
+        let output = Command::new(&pinned.path).current_dir(parent).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        drop(pinned);
+        // Después queda libre para que la tienda lo actualice.
+        fs::rename(&game, dir.path().join("Juego 2")).unwrap();
     }
 
     fn picture(path: PathBuf, width: u32, height: u32) -> PathBuf {
@@ -1133,7 +1431,7 @@ mod tests {
     /// Escanea sin red y devuelve lo que se pediría y los juegos con miniatura.
     fn scan(dirs: &(PathBuf, PathBuf), games: Vec<DiscoveredGame>) -> (Vec<CloudCoverTarget>, Vec<String>) {
         let (tx, rx) = flume::unbounded();
-        let targets = scan_libraries(games, Some(dirs), &tx, false);
+        let targets = scan_libraries(games, Some(dirs), &tx, &Arc::new(AtomicBool::new(false)));
         drop(tx);
         let ready = rx
             .iter()
@@ -1190,8 +1488,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dirs = (dir.path().join("datos"), dir.path().join("cache"));
         let saved = |id: &str| tessel_core::cover_fetch::permanent_cover_dir(&dirs.0, id);
-        let old = picture(saved("id:epic-!!!").join("cover.png"), 60, 90);
-        fs::write(saved("id:epic-!!!").join("source.meta"), "user").unwrap();
+        // Antes la carpeta no llevaba huella.
+        let shared = tessel_core::cover_fetch::legacy_cover_dir(&dirs.0, "id:epic-!!!");
+        let old = picture(shared.join("cover.png"), 60, 90);
+        fs::write(shared.join("source.meta"), "user").unwrap();
         let first = found("epic-Quail", "!!!", GameSource::EpicGames);
         let second = found("epic-Heron", "???", GameSource::EpicGames);
 
@@ -1209,6 +1509,51 @@ mod tests {
         picture(saved("fortnite").join("cover.png"), 60, 90);
         let game = found("epic-Fortnite", "Fortnite", GameSource::EpicGames);
         assert_eq!(scan(&dirs, vec![game]).1, ["fortnite"]);
+    }
+
+    #[test]
+    fn covers_saved_without_a_fingerprint_are_kept_if_they_have_one_owner() {
+        use tessel_core::cover_fetch::{legacy_cover_dir, permanent_cover_dir};
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        let old = picture(legacy_cover_dir(&dirs.0, "上海").join("cover.png"), 60, 90);
+        assert!(old.ends_with("portadas/game/cover.png"));
+        let game = |id: &str, title: &str| found(id, title, GameSource::LocalCustom);
+        let shanghai = game("local-1", "上海");
+
+        // Con otro juego que usaba la misma carpeta, o que la usa hoy, no se sabe de quién es.
+        assert!(scan(&dirs, vec![shanghai.clone(), game("local-2", "北京")]).1.is_empty());
+        assert_eq!(scan(&dirs, vec![shanghai.clone(), game("local-3", "Game")]).1, ["game"]);
+        assert!(!permanent_cover_dir(&dirs.0, "上海").exists());
+
+        // Sola, la conserva; y desde entonces es suya aunque aparezca el otro.
+        assert_eq!(scan(&dirs, vec![shanghai.clone()]).1, ["上海"]);
+        assert!(old.is_file());
+        assert_eq!(scan(&dirs, vec![shanghai, game("local-2", "北京")]).1, ["上海"]);
+        // Sin procedencia se trata como puesta por el usuario.
+        let meta = permanent_cover_dir(&dirs.0, "上海").join("source.meta");
+        assert_eq!(fs::read_to_string(meta).unwrap(), "user");
+    }
+
+    #[test]
+    fn covers_on_foreign_servers_are_counted_in_the_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        let gog = |id: &str, url: &str| DiscoveredGame {
+            cover_url: Some(url.to_owned()),
+            ..found(id, id, GameSource::GogGalaxy)
+        };
+        let games = vec![
+            gog("gog-1", "https://images.gog.com/a.jpg"),
+            gog("gog-2", "https://example.com/a.jpg"),
+            gog("gog-3", "https://cdn1.epicgames.com/a.jpg"),
+        ];
+        let (tx, rx) = flume::unbounded();
+        scan_libraries(games, Some(&dirs), &tx, &Arc::new(AtomicBool::new(false)));
+        match rx.recv().unwrap() {
+            BackendEvent::ScanCompleted { status, .. } => assert!(status.ends_with(": 2"), "{status}"),
+            _ => panic!("falta el resultado del escaneo"),
+        }
     }
 
     #[test]

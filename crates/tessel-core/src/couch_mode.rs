@@ -58,7 +58,7 @@ impl CouchSessionState {
         Self {
             focus: CouchFocusTarget::QuickResume,
             quick_resume,
-            library_len: library_len.max(1),
+            library_len,
             occupied_seats: BTreeSet::new(),
             joined_seat: None,
         }
@@ -255,6 +255,16 @@ mod tests {
 
         state.handle_action(CouchNavAction::Down).unwrap();
         assert_eq!(state.focus, CouchFocusTarget::Modes);
+    }
+
+    #[test]
+    fn an_empty_library_stays_empty() {
+        let mut state = CouchSessionState::new(None, 0);
+        assert_eq!(state.library_len, 0);
+        state.handle_action(CouchNavAction::Down).unwrap();
+        state.handle_action(CouchNavAction::Right).unwrap();
+        assert_eq!(state.focus, CouchFocusTarget::LibraryGrid { index: 0 });
+        assert_eq!(state.handle_action(CouchNavAction::Confirm).unwrap(), None);
     }
 
     #[test]
