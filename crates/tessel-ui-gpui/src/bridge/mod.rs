@@ -9,9 +9,9 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread,
@@ -33,7 +33,14 @@ use tessel_core::{
     store_paths::{self, Destination},
 };
 
-use crate::state::{CatalogStore, GameCardModel};
+use crate::{
+    segundo_plano::{
+        partida::Estado,
+        pausa,
+        vigia::{self, Seguimiento},
+    },
+    state::{CatalogStore, GameCardModel},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudCoverTarget {
@@ -72,6 +79,8 @@ pub enum BackendCommand {
         path: PathBuf,
     },
     LaunchGame {
+        /// Número de este lanzamiento; vuelve en los avisos `Partida`.
+        turno: u64,
         game_id: String,
         title: String,
         source: GameSource,
@@ -115,6 +124,11 @@ pub enum BackendEvent {
         game_id: String,
         ok: bool,
         message: String,
+    },
+    /// Cambió lo que se sabe del juego lanzado en ese turno.
+    Partida {
+        turno: u64,
+        estado: Estado,
     },
     /// Terminó de usarse una imagen del usuario como carátula; `error` dice qué falló.
     CoverImportFinished {
@@ -187,11 +201,13 @@ impl BackendBridge {
         thread::Builder::new()
             .name("tessel-launcher".to_owned())
             .spawn(move || {
+                // El último lanzamiento: los hilos que miran los anteriores se detienen.
+                let vigente = Arc::new(AtomicU64::new(0));
                 while let Ok(command) = all_rx.recv() {
                     if let BackendCommand::SetFetchStoreCovers(enabled) = command {
                         live_fetch.store(enabled, Ordering::Relaxed);
                     }
-                    if let Some(command) = run_launch_command(command, &launch_evt_tx) {
+                    if let Some(command) = run_launch_command(command, &launch_evt_tx, &vigente) {
                         let _ = work_tx.send(command);
                     }
                 }
@@ -284,6 +300,7 @@ impl BackendBridge {
                             game_id,
                             path,
                         } => {
+                            pausa::esperar();
                             let image = cover_cache::decode_cover_render_image(&path);
                             let _ = evt_tx.send(BackendEvent::CoverDecoded {
                                 cache_key,
@@ -319,9 +336,12 @@ impl BackendBridge {
 fn run_launch_command(
     command: BackendCommand,
     evt_tx: &Sender<BackendEvent>,
+    vigente: &Arc<AtomicU64>,
 ) -> Option<BackendCommand> {
+    let mut partida = None;
     let (game_id, (ok, message)) = match command {
         BackendCommand::LaunchGame {
+            turno,
             game_id,
             title,
             source,
@@ -329,24 +349,41 @@ fn run_launch_command(
             exe_path,
             steam_app_id,
             store_id,
-        } => (
-            game_id,
-            launch_game(
+        } => {
+            // Desde aquí el juego anterior ya no mueve la ventana.
+            vigente.store(turno, Ordering::SeqCst);
+            let exe = exe_path.as_deref().filter(|exe| {
+                opens_directly(
+                    &source,
+                    install_dir.as_deref(),
+                    exe,
+                    store_paths::epic_installed_dirs,
+                )
+            });
+            let steam = steam_app_id.filter(|id| *id > 0 && source == GameSource::Steam);
+            // Antes de abrirlo, para distinguir lo que ya estaba abierto.
+            let seguimiento = Seguimiento::preparar(
+                install_dir.as_deref(),
+                steam,
+                exe.is_some_and(Path::exists),
+            );
+            let opened = open_game(
                 &title,
                 &source,
                 install_dir.as_deref(),
-                exe_path.as_deref().filter(|exe| {
-                    opens_directly(
-                        &source,
-                        install_dir.as_deref(),
-                        exe,
-                        store_paths::epic_installed_dirs,
-                    )
-                }),
+                exe,
                 steam_app_id,
                 &store_id,
-            ),
-        ),
+            );
+            let result = match opened {
+                Ok((hijo, message)) => {
+                    partida = Some((turno, seguimiento.con_hijo(hijo)));
+                    (true, message)
+                }
+                Err(message) => (false, message),
+            };
+            (game_id, result)
+        }
         BackendCommand::InstallGame {
             game_id,
             title,
@@ -364,6 +401,13 @@ fn run_launch_command(
         ok,
         message,
     });
+    // Después del resultado: los avisos del juego llegan siempre detrás.
+    if let Some((turno, seguimiento)) = partida {
+        let evt_tx = evt_tx.clone();
+        vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado| {
+            evt_tx.send(BackendEvent::Partida { turno, estado }).is_ok()
+        });
+    }
     None
 }
 
@@ -397,6 +441,7 @@ fn show_cover(
     renew: bool,
     evt_tx: &Sender<BackendEvent>,
 ) -> bool {
+    pausa::esperar();
     // La miniatura se rehace sola: si otra ventana retiene el bloqueo, se muestra igual.
     with_cover_lock(data_dir, game_id, |_| {
         if renew {
@@ -525,6 +570,8 @@ fn scan_libraries(
     let mut foreign_covers = 0;
 
     for game in &games {
+        // Comprobar una portada es decodificarla: con un juego abierto puede esperar.
+        pausa::esperar();
         let id = &game.canonical_id;
         let legacy = legacy_covers.get(id).map_or(&[][..], Vec::as_slice);
         let mut permanent = find_permanent_cover(data_dir, id);
@@ -618,6 +665,7 @@ fn send_game_icons(
     evt_tx: &Sender<BackendEvent>,
 ) {
     for (game_id, exe) in programs {
+        pausa::esperar();
         let key = format!("juego-{game_id}");
         if let Some(icon) = store_icons::cached_icon(cache_dir, &key, &exe, store_icons::extract) {
             let icon = store_icons::render_image(icon);
@@ -789,6 +837,7 @@ fn install_game(
     }
 }
 
+#[cfg(test)]
 fn launch_game(
     title: &str,
     source: &GameSource,
@@ -797,6 +846,21 @@ fn launch_game(
     steam_app_id: Option<u32>,
     store_id: &str,
 ) -> (bool, String) {
+    match open_game(title, source, install_dir, exe_path, steam_app_id, store_id) {
+        Ok((_, message)) => (true, message),
+        Err(message) => (false, message),
+    }
+}
+
+/// Abre el juego. Devuelve su proceso solo si se abrió un programa y no la tienda.
+fn open_game(
+    title: &str,
+    source: &GameSource,
+    install_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    steam_app_id: Option<u32>,
+    store_id: &str,
+) -> Result<(Option<Child>, String), String> {
     if let Some(exe) = exe_path {
         if exe.exists() {
             // La ruta viene de un archivo de la tienda que otro programa pudo cambiar.
@@ -804,20 +868,16 @@ fn launch_game(
                 match install_dir.map_or(Ok(None), |dir| pin_inside(dir, exe)) {
                     Ok(Some(pinned)) => Some(pinned),
                     Ok(None) => {
-                        return (
-                            false,
-                            format!(
-                                "No se lanzó «{title}»: su programa está fuera de la carpeta donde \
-                                 {} lo instaló",
-                                source.label()
-                            ),
-                        );
+                        return Err(format!(
+                            "No se lanzó «{title}»: su programa está fuera de la carpeta donde \
+                             {} lo instaló",
+                            source.label()
+                        ));
                     }
                     Err(error) => {
-                        return (
-                            false,
-                            format!("No se lanzó «{title}»: no se pudo comprobar su programa: {error}"),
-                        );
+                        return Err(format!(
+                            "No se lanzó «{title}»: no se pudo comprobar su programa: {error}"
+                        ));
                     }
                 }
             } else {
@@ -825,16 +885,11 @@ fn launch_game(
             };
             // Se abre la ruta comprobada, no la original. `pinned` sigue vivo hasta después.
             let run = pinned.as_ref().map_or(exe, |pinned| &pinned.path);
-            return match validate_executable(exe).and_then(|()| validate_executable(run)) {
-                Ok(()) => {
-                    let parent = run.parent().unwrap_or_else(|| Path::new("."));
-
-                    match Command::new(run).current_dir(parent).spawn() {
-                        Ok(_) => (true, format!("Se lanzó «{title}» correctamente")),
-                        Err(error) => (false, format!("No se pudo lanzar «{title}»: {error}")),
-                    }
-                }
-                Err(message) => (false, message),
+            validate_executable(exe).and_then(|()| validate_executable(run))?;
+            let parent = run.parent().unwrap_or_else(|| Path::new("."));
+            return match Command::new(run).current_dir(parent).spawn() {
+                Ok(child) => Ok((Some(child), format!("Se lanzó «{title}» correctamente"))),
+                Err(error) => Err(format!("No se pudo lanzar «{title}»: {error}")),
             };
         }
     }
@@ -844,15 +899,14 @@ fn launch_game(
         .strip_prefix("gog-")
         .or_else(|| store_id.strip_prefix("epic-"))
         .unwrap_or(store_id);
-    match source {
+    let (ok, message) = match source {
         GameSource::Steam => {
             let app_id = match steam_app_id {
                 Some(id) if id > 0 => id,
                 _ => {
-                    return (
-                        false,
-                        format!("No se pudo lanzar «{title}»: el Steam App ID no es válido"),
-                    );
+                    return Err(format!(
+                        "No se pudo lanzar «{title}»: el Steam App ID no es válido"
+                    ));
                 }
             };
 
@@ -863,10 +917,9 @@ fn launch_game(
         }
         GameSource::EpicGames => {
             if !is_safe_store_id(store_id) {
-                return (
-                    false,
-                    format!("No se pudo lanzar «{title}»: el identificador de Epic no es válido"),
-                );
+                return Err(format!(
+                    "No se pudo lanzar «{title}»: el identificador de Epic no es válido"
+                ));
             }
 
             open_uri(
@@ -876,10 +929,9 @@ fn launch_game(
         }
         GameSource::GogGalaxy => {
             if !is_safe_store_id(store_id) {
-                return (
-                    false,
-                    format!("No se pudo lanzar «{title}»: el identificador de GOG no es válido"),
-                );
+                return Err(format!(
+                    "No se pudo lanzar «{title}»: el identificador de GOG no es válido"
+                ));
             }
 
             open_uri(
@@ -887,11 +939,11 @@ fn launch_game(
                 &format!("Se abrió GOG Galaxy para lanzar «{title}»"),
             )
         }
-        GameSource::BattleNet | GameSource::LocalCustom => (
-            false,
-            format!("No se pudo lanzar «{title}»: no hay un ejecutable válido"),
-        ),
-    }
+        GameSource::BattleNet | GameSource::LocalCustom => {
+            return Err(format!("No se pudo lanzar «{title}»: no hay un ejecutable válido"));
+        }
+    };
+    if ok { Ok((None, message)) } else { Err(message) }
 }
 
 /// Tiendas cuyos programas solo se abren si están dentro de la carpeta donde instalaron el juego.
@@ -1100,6 +1152,7 @@ mod tests {
         bridge
             .cmd_tx
             .send(BackendCommand::LaunchGame {
+                turno: 1,
                 game_id: "a".into(),
                 title: "A".into(),
                 source: GameSource::LocalCustom,
@@ -1133,6 +1186,52 @@ mod tests {
             bridge.evt_rx.recv_timeout(wait),
             Ok(BackendEvent::ScanCompleted { .. })
         ));
+    }
+
+    #[test]
+    fn a_failed_launch_says_nothing_about_the_game_and_stops_the_previous_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Juego");
+        fs::create_dir_all(&game).unwrap();
+        // Existe, pero no es un programa: Windows no lo abre.
+        let broken = game.join("juego.exe");
+        fs::write(&broken, b"nada").unwrap();
+        let (tx, rx) = flume::unbounded();
+        let vigente = Arc::new(AtomicU64::new(0));
+        for (turno, source, exe_path) in [
+            (1, GameSource::GogGalaxy, Some(broken)),
+            (2, GameSource::LocalCustom, None),
+            (3, GameSource::Steam, None),
+        ] {
+            let launch = BackendCommand::LaunchGame {
+                turno,
+                game_id: "a".into(),
+                title: "A".into(),
+                source,
+                install_dir: Some(game.clone()),
+                exe_path,
+                steam_app_id: None,
+                store_id: String::new(),
+            };
+            assert!(run_launch_command(launch, &tx, &vigente).is_none());
+            assert!(matches!(rx.try_recv(), Ok(BackendEvent::LaunchResult { ok: false, .. })));
+            // Quien miraba el anterior ve que ya no es el suyo.
+            assert_eq!(vigente.load(Ordering::SeqCst), turno);
+        }
+        // Instalar no es jugar: no cambia el juego que se mira.
+        let install = BackendCommand::InstallGame {
+            game_id: "b".into(),
+            title: "B".into(),
+            source: GameSource::LocalCustom,
+            steam_app_id: None,
+            store_id: String::new(),
+        };
+        run_launch_command(install, &tx, &vigente);
+        assert_eq!(vigente.load(Ordering::SeqCst), 3);
+        assert!(matches!(rx.try_recv(), Ok(BackendEvent::LaunchResult { ok: false, .. })));
+        // Nadie sigue a un juego que no abrió: no queda ningún hilo con el canal.
+        drop(tx);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(flume::RecvTimeoutError::Disconnected)));
     }
 
     #[test]

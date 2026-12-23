@@ -22,6 +22,7 @@ use crate::{
         },
         BackendCommand,
     },
+    segundo_plano::pausa,
     state::{GameCardModel, NavSection},
 };
 
@@ -85,6 +86,8 @@ thread_local! {
     static GAME_ICONS: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::default();
     static ICON_PRINTS: RefCell<CoverLruCache<Arc<RenderImage>>> =
         RefCell::new(CoverLruCache::new(MAX_MEMORY_COVERS));
+    /// Cartas ya inclinadas, por imagen y ángulo.
+    static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(80));
 }
 
 /// Conecta el pool de hilos en segundo plano para rasterizar SVGs / leer caché PNG en disco.
@@ -94,12 +97,34 @@ pub fn attach_raster_dispatcher(dispatcher: RasterDispatcher) {
     });
 }
 
+/// Suelta todas las imágenes que se pueden volver a preparar y las devuelve, para liberar también
+/// sus texturas. Lo pedido sigue en camino.
+pub(crate) fn release_images() -> Vec<Arc<RenderImage>> {
+    let mut out = COVER_RUNTIME.with_borrow_mut(|rt| rt.lru.take_all());
+    out.extend(RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.take_all()));
+    out.extend(ICON_PRINTS.with_borrow_mut(CoverLruCache::take_all));
+    out.extend(TILTS.with_borrow_mut(CoverLruCache::take_all));
+    SYMBOLS.with_borrow_mut(|symbols| {
+        out.extend(symbols.values_mut().filter_map(|symbol| symbol.image.take()));
+    });
+    // Un símbolo o una carta inclinada puede estar en dos sitios.
+    let mut seen = HashSet::new();
+    out.retain(|image| seen.insert(Arc::as_ptr(image)));
+    out
+}
+
 /// Inserta un raster completado fuera del hilo de UI en la caché LRU correspondiente.
 pub fn insert_raster_result(result: RasterResult) {
+    store_raster(result, !pausa::activa());
+}
+
+/// Sin `keep` solo anota que llegó: se vuelve a pedir cuando haga falta.
+fn store_raster(result: RasterResult, keep: bool) {
     crate::perf::record_raster_hit(result.source == RasterSource::DiskCache);
     RASTER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending.remove(&result.key);
         match result.image {
+            Some(_) if !keep => {}
             Some(bitmap) => {
                 rt.failed.remove(&result.key);
                 rt.arrived_at.insert(result.key.clone(), Instant::now());
@@ -133,9 +158,15 @@ pub fn register_game_thumbnail(game_id: &str, path: PathBuf) {
 
 /// Inserta una imagen ya decodificada fuera del hilo de UI en la caché LRU (64, o las que se dibujen a la vez).
 pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) {
+    store_cover(cache_key, image, !pausa::activa());
+}
+
+/// Sin `keep` solo anota que llegó: se vuelve a pedir cuando haga falta.
+fn store_cover(cache_key: String, image: Option<Arc<RenderImage>>, keep: bool) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending_decodes.remove(&cache_key);
         match image {
+            Some(_) if !keep => {}
             Some(bitmap) => {
                 rt.failed_decodes.remove(&cache_key);
                 rt.arrived_at.insert(cache_key.clone(), Instant::now());
@@ -1490,7 +1521,6 @@ pub(crate) fn card_media(
     };
     let tilted = if angle != 0. {
         thread_local! {
-            static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(80));
             static PENDING: RefCell<HashSet<String>> = RefCell::default();
         }
         let key = format!("{:?}/{angle:.1}", bitmap.id);
@@ -1511,7 +1541,7 @@ pub(crate) fn card_media(
             cx.spawn(async move |view, cx| {
                 let rotated = task.await;
                 PENDING.with_borrow_mut(|pending| pending.remove(&key));
-                if let Some(image) = rotated {
+                if let Some(image) = rotated.filter(|_| !pausa::activa()) {
                     TILTS.with_borrow_mut(|cache| {
                         cache.insert(last, image.clone());
                         cache.insert(key, image);
@@ -2089,6 +2119,49 @@ mod tests {
         assert_eq!(f32::from(straight.origin.x), 0.);
         assert!((f32::from(straight.origin.y) + 40.).abs() < 0.01);
         assert!((f32::from(straight.size.height) - 480.).abs() < 0.01);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_hidden_window_keeps_no_covers_and_asks_for_them_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"x").unwrap();
+        let (tx, orders) = flume::unbounded();
+        attach_cover_bridge(tx);
+        let image = || {
+            let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        };
+        let key = memory_cache_key("a", &path);
+        let raster = |keep| {
+            let result = RasterResult {
+                key: "dibujo".into(),
+                is_cover: false,
+                image: Some(image()),
+                source: RasterSource::Resvg,
+            };
+            store_raster(result, keep);
+        };
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_none());
+        assert_eq!(orders.drain().count(), 1);
+        store_cover(key.clone(), Some(image()), true);
+        raster(true);
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_some());
+
+        assert_eq!(release_images().len(), 2);
+        assert!(release_images().is_empty());
+        // Lo que ya venía en camino tampoco se guarda.
+        store_cover(key.clone(), Some(image()), false);
+        raster(false);
+        assert!(release_images().is_empty());
+
+        // Al volver se pide otra vez, una sola, y mientras tanto se ve que está cargando.
+        let (cover, loading) = resolve_cached_cover("a", Some(&path));
+        assert!(cover.is_none() && loading);
+        let _ = resolve_cached_cover("a", Some(&path));
+        assert_eq!(orders.drain().count(), 1);
+        store_cover(key, Some(image()), true);
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_some());
     }
 
     #[::core::prelude::v1::test]

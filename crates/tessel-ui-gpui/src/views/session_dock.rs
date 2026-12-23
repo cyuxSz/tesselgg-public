@@ -58,9 +58,11 @@ fn edition_source(game: &GameCardModel) -> GameSource {
     game.editions.first().map_or(game.source, |edition| edition.source)
 }
 
-fn launch_command(game: &GameCardModel) -> BackendCommand {
+/// `turno` distingue los avisos de este lanzamiento de los de uno anterior.
+fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
     let edition = game.editions.first();
     BackendCommand::LaunchGame {
+        turno,
         game_id: game.canonical_id.clone(),
         title: game.title.clone(),
         source: edition_source(game),
@@ -371,7 +373,8 @@ impl SessionDockView {
             self.pick_program(game.clone(), install_dir, cx);
             return;
         }
-        let result = self.command_tx.try_send(launch_command(game));
+        let turno = crate::segundo_plano::nuevo_turno(cx);
+        let result = self.command_tx.try_send(launch_command(game, turno));
 
         if result.is_ok() {
             // Desde aquí los mandos son del juego.
@@ -710,7 +713,7 @@ mod tests {
             multiplayer: None,
             hours_played: None,
         };
-        let sources = |game: &GameCardModel| match (launch_command(game), install_command(game)) {
+        let sources = |game: &GameCardModel| match (launch_command(game, 1), install_command(game)) {
             (
                 BackendCommand::LaunchGame { source: launch, .. },
                 BackendCommand::InstallGame { source: install, .. },

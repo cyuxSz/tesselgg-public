@@ -21,6 +21,8 @@ use image::{
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 
+use crate::segundo_plano::pausa;
+
 const MAX_RASTER_PNG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RASTER_DIMENSION: u32 = 4096;
 const MAX_RASTER_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -449,6 +451,8 @@ pub fn start_raster_workers(
                     break;
                 };
 
+                // Con la ventana escondida nadie lo vería todavía.
+                pausa::esperar();
                 let output = load_or_rasterize_svg(
                     dir_clone.as_deref(),
                     &req.key,

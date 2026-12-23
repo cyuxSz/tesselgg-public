@@ -62,6 +62,35 @@ pub fn read_string(_hive: Hive, _subkey: &str, _value: &str) -> Option<String> {
     None
 }
 
+/// Número de 32 bits de un valor. `None` si no existe o es de otro tipo.
+#[cfg(windows)]
+pub fn read_u32(hive: Hive, subkey: &str, value: &str) -> Option<u32> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::HSTRING;
+
+    let mut number = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: `number` mide `bytes` y las cadenas viven durante toda la llamada.
+    let status = unsafe {
+        RegGetValueW(
+            root(hive),
+            &HSTRING::from(subkey),
+            &HSTRING::from(value),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut number).cast()),
+            Some(&mut bytes),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(number)
+}
+
+#[cfg(not(windows))]
+pub fn read_u32(_hive: Hive, _subkey: &str, _value: &str) -> Option<u32> {
+    None
+}
+
 /// Nombres de las claves que hay dentro de otra.
 #[cfg(windows)]
 pub fn subkeys(hive: Hive, subkey: &str) -> Vec<String> {
@@ -127,6 +156,8 @@ mod tests {
         assert!(std::path::Path::new(&root).is_dir(), "{root}");
         // Un número no es un texto.
         assert_eq!(read_string(Hive::LocalMachine, version, "InstallDate"), None);
+        assert!(read_u32(Hive::LocalMachine, version, "InstallDate").is_some());
+        assert_eq!(read_u32(Hive::LocalMachine, version, "SystemRoot"), None);
         let names = subkeys(Hive::LocalMachine, r"SOFTWARE\Microsoft");
         assert!(names.iter().any(|name| name.eq_ignore_ascii_case("Windows NT")));
     }

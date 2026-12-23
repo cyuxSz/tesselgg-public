@@ -92,6 +92,12 @@ impl<V: Clone> CoverLruCache<V> {
         self.order.clear();
     }
 
+    /// La vacía y devuelve lo que tenía, para soltar también sus texturas.
+    pub fn take_all(&mut self) -> Vec<V> {
+        self.order.clear();
+        self.entries.drain().map(|(_, value)| value).collect()
+    }
+
     fn touch(&mut self, key: &str) {
         self.order.retain(|existing| existing != key);
         self.order.push_back(key.to_owned());

@@ -13,7 +13,8 @@ use gpui_kit::{App, RenderImage};
 
 use super::dibujo::{self, Capa};
 use crate::{
-    bridge::raster_cache::load_or_rasterize_svg, teso::imagenes::Cache, views::theme::ThemePalette,
+    bridge::raster_cache::load_or_rasterize_svg, segundo_plano::pausa, teso::imagenes::Cache,
+    views::theme::ThemePalette,
 };
 
 /// Alcanza para las dos capas de una ventana grande, sus texturas y las miniaturas.
@@ -139,6 +140,7 @@ fn trabajar(pedidos: Receiver<Clave>, hechos: Sender<Hecho>) {
                 let _ = hechos.send((viejo, None));
             }
             let clave = cola.remove(0);
+            pausa::esperar();
             // Lo que no se puede dibujar queda pendiente: así no se vuelve a intentar sin fin.
             let Some(imagen) = dibujar(&clave) else {
                 continue;
@@ -150,14 +152,22 @@ fn trabajar(pedidos: Receiver<Clave>, hechos: Sender<Hecho>) {
     }
 }
 
-/// Guarda lo que llegó y devuelve las imágenes expulsadas.
-fn recibir(hechos: Vec<Hecho>) -> Vec<Arc<RenderImage>> {
+/// Suelta las imágenes. Lo pedido sigue en camino y se vuelve a pedir si hace falta.
+pub(crate) fn vaciar() -> Vec<Arc<RenderImage>> {
+    ESTADO.with_borrow_mut(|estado| estado.cache.vaciar())
+}
+
+/// Guarda lo que llegó y devuelve las imágenes expulsadas. Si no se deben `guardar`, todas.
+fn recibir(hechos: Vec<Hecho>, guardar: bool) -> Vec<Arc<RenderImage>> {
     ESTADO.with_borrow_mut(|estado| {
         let mut fuera = Vec::new();
         for (clave, imagen) in hechos {
             estado.pendientes.remove(&clave);
-            if let Some(imagen) = imagen {
-                fuera.extend(estado.cache.insert(clave, imagen, clave.bytes()));
+            match imagen {
+                Some(imagen) if guardar => {
+                    fuera.extend(estado.cache.insert(clave, imagen, clave.bytes()));
+                }
+                sobra => fuera.extend(sobra),
             }
         }
         fuera
@@ -180,7 +190,7 @@ pub fn arrancar(cx: &mut App) {
             let mut nuevos = vec![primero];
             nuevos.extend(hechos.try_iter());
             cx.update(|app| {
-                for imagen in recibir(nuevos) {
+                for imagen in recibir(nuevos, !pausa::activa()) {
                     app.drop_image(imagen, None);
                 }
                 // También tras un descarte: esa capa pudo volver a hacer falta.
@@ -209,7 +219,7 @@ mod tests {
         assert!(pedir(clave(300.)).is_none() && pedir(clave(310.)).is_none());
         assert_eq!(rx.len(), 1);
         let imagen = dibujar(&rx.recv().unwrap()).unwrap();
-        recibir(vec![(clave(300.), Some(imagen))]);
+        recibir(vec![(clave(300.), Some(imagen))], true);
         // Quieto: ni se pide ni se dibuja nada más.
         for _ in 0..5 {
             assert_eq!(pedir(clave(300.)).unwrap().0, clave(300.));
@@ -221,6 +231,16 @@ mod tests {
         // De otro ambiente no se reutiliza nada.
         let otra = Catalogo::de_fabrica().ambientes[4].paleta(false);
         assert!(pedir(Clave::new(otra, Capa::Fija, 300., 200., 1.)).is_none());
+
+        // Escondida la ventana no queda nada; al volver se pide otra vez, una sola.
+        assert_eq!(vaciar().len(), 1);
+        while rx.try_recv().is_ok() {}
+        assert!(pedir(clave(300.)).is_none() && pedir(clave(300.)).is_none());
+        let imagen = dibujar(&rx.try_recv().unwrap()).unwrap();
+        assert!(rx.is_empty());
+        assert_eq!(recibir(vec![(clave(300.), Some(imagen))], false).len(), 1);
+        assert!(pedir(clave(300.)).is_none());
+        assert_eq!(rx.len(), 1);
     }
 
     #[test]
