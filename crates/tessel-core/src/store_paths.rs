@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use tessel_win32_ffi::registry::{Hive, read_string, subkeys};
@@ -27,37 +27,197 @@ pub struct UninstallEntry {
     pub location: String,
 }
 
-/// Lee un archivo normal, sin seguir enlaces, solo si no pasa de `max` bytes.
-pub(crate) fn read_limited(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max {
+/// Cada paso parte de la carpeta ya abierta y no de su ruta: un cambio a mitad no lleva a otro sitio.
+#[cfg(windows)]
+mod handles {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    pub(super) fn open_dir(dir: &Path) -> io::Result<File> {
+        // Sin esto Windows no abre carpetas.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)
+    }
+
+    pub(super) fn open_in(dir: &File, name: &OsStr) -> io::Result<File> {
+        tessel_win32_ffi::open_dir::open(dir, name)
+    }
+}
+
+#[cfg(unix)]
+mod handles {
+    use super::*;
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::ffi::OsStr;
+
+    pub(super) fn open_dir(dir: &Path) -> io::Result<File> {
+        File::open(dir)
+    }
+
+    pub(super) fn open_in(dir: &File, name: &OsStr) -> io::Result<File> {
+        // `NONBLOCK`: abrir una tubería no se queda esperando.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        Ok(openat(dir, name, flags, Mode::empty())?.into())
+    }
+}
+
+/// Abre un archivo normal de dentro de `root`. Ni él ni las carpetas intermedias pueden ser
+/// enlaces; `root` sí, porque es la carpeta que se eligió.
+fn open_inside(root: &Path, relative: &Path) -> io::Result<File> {
+    let mut current = handles::open_dir(root)?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        current = handles::open_in(&current, name)?;
+        let kind = current.metadata()?.file_type();
+        let expected = if parts.peek().is_some() { kind.is_dir() } else { kind.is_file() };
+        if kind.is_symlink() || !expected {
+            return Err(io::Error::other(format!("{} is not a plain file", relative.display())));
+        }
+    }
+    if !current.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(current)
+}
+
+/// Abre un archivo normal sin seguirlo si es un enlace.
+pub(crate) fn open_plain(path: &Path) -> io::Result<File> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    open_inside(dir, Path::new(name))
+}
+
+fn read_opened(file: File, max: u64) -> Option<Vec<u8>> {
+    let size = file.metadata().ok()?.len();
+    if size > max {
         return None;
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(size as usize);
     // Puede crecer entre la medida y la lectura.
-    File::open(path).ok()?.take(max + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= max).then_some(bytes)
+}
+
+/// Lee un archivo normal, sin seguirlo si es un enlace, solo si no pasa de `max` bytes.
+pub(crate) fn read_limited(path: &Path, max: u64) -> Option<Vec<u8>> {
+    read_opened(open_plain(path).ok()?, max)
+}
+
+/// Como `read_limited`, y tampoco sigue enlaces en las carpetas que hay entre `root` y el archivo.
+pub(crate) fn read_limited_inside(root: &Path, relative: &Path, max: u64) -> Option<Vec<u8>> {
+    read_opened(open_inside(root, relative).ok()?, max)
 }
 
 /// Ruta absoluta de este equipo; una de red podría tardar o enviar credenciales.
 pub(crate) fn local_path(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches('"').trim();
     let path = if cfg!(windows) { PathBuf::from(raw.replace('/', "\\")) } else { PathBuf::from(raw) };
-    (path.is_absolute() && !path.to_string_lossy().starts_with(r"\\")).then_some(path)
+    let local = path.is_absolute()
+        && !path.to_string_lossy().starts_with(r"\\")
+        && !is_network_path(&path);
+    local.then_some(path)
 }
 
-/// Si, por cómo está escrita, la ruta no es de un disco de este equipo. Mirar una de red ya podría
-/// enviar credenciales, así que se pregunta antes de tocarla. Las relativas no salen del equipo.
+/// Si la ruta no es de un disco de este equipo, por cómo está escrita o porque su letra es una
+/// unidad de red. Mirar una de red ya podría enviar credenciales, así que se pregunta antes de
+/// tocarla. Las relativas no salen del equipo.
 pub fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, tessel_win32_ffi::selected_file::remote_drive)
+}
+
+fn is_network_path_with(path: &Path, remote_drive: impl Fn(u8) -> bool) -> bool {
     cfg!(windows)
         && match path.components().next() {
-            Some(Component::Prefix(prefix)) => {
-                !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            }
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => remote_drive(letter),
+                // Un disco montado en una carpeta, sin letra.
+                Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
+                _ => true,
+            },
             // Sin disco: `\??\UNC\…` también llega a la red.
             Some(Component::RootDir) => true,
             _ => false,
         }
+}
+
+/// Límite de enlaces seguidos: uno puede llevar a otro, o a sí mismo.
+const MAX_LINKS: usize = 40;
+
+/// Adónde lleva el primer enlace de la ruta, con lo que quede detrás; `None` si no hay ninguno.
+fn follow_first_link(path: &Path) -> io::Result<Option<PathBuf>> {
+    let mut seen = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        seen.push(part);
+        if !matches!(part, Component::Normal(_)) || !fs::symlink_metadata(&seen)?.is_symlink() {
+            continue;
+        }
+        let mut next = seen.parent().unwrap_or(&seen).join(fs::read_link(&seen)?);
+        next.extend(parts);
+        return Ok(Some(next));
+    }
+    Ok(None)
+}
+
+/// Adónde lleva una ruta después de seguir sus enlaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// Algo de este equipo que existe, con su ruta verdadera. Quien lo lea después debe usar esta
+    /// ruta: por la original se volvería a pasar por enlaces que ya pudieron cambiar.
+    Local(PathBuf),
+    /// Sale a la red, directamente o por un enlace. No se ha mirado.
+    Network,
+    /// No existe, no es absoluta o no se pudo comprobar.
+    Unknown,
+}
+
+/// Sigue los enlaces de una ruta sin salir nunca a la red: cada uno se comprueba antes de seguirlo.
+pub fn destination(path: &Path) -> Destination {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        if is_network_path(&path) {
+            return Destination::Network;
+        }
+        if !path.is_absolute() {
+            return Destination::Unknown;
+        }
+        match follow_first_link(&path) {
+            Ok(Some(next)) => {
+                path = next;
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => return Destination::Unknown,
+        }
+        let Ok(real) = fs::canonicalize(&path) else { return Destination::Unknown };
+        let real = match real.to_str().and_then(|real| real.strip_prefix(r"\\?\")) {
+            Some(plain) if Path::new(plain).is_absolute() => PathBuf::from(plain),
+            _ => real,
+        };
+        return if is_network_path(&real) { Destination::Network } else { Destination::Local(real) };
+    }
+    Destination::Unknown
+}
+
+/// Ruta verdadera de algo de este equipo. `None` si no existe o si, directamente o por un enlace,
+/// sale a la red.
+pub(crate) fn resolve_local(path: &Path) -> Option<PathBuf> {
+    match destination(path) {
+        Destination::Local(real) => Some(real),
+        Destination::Network | Destination::Unknown => None,
+    }
+}
+
+/// Ruta verdadera de un programa, solo si está dentro de la carpeta `dir` de este equipo.
+pub(crate) fn program_inside(dir: &Path, exe: &Path) -> Option<PathBuf> {
+    let (dir, exe) = (resolve_local(dir)?, resolve_local(exe)?);
+    (exe.starts_with(&dir) && exe.is_file()).then_some(exe)
 }
 
 /// Programa de un valor como `"C:\Juego\juego.exe",0`.
@@ -69,23 +229,15 @@ pub(crate) fn exe_from_icon(raw: &str) -> Option<PathBuf> {
     };
     let path = local_path(path)?;
     let is_exe = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-    (is_exe && path.is_file()).then_some(path)
+    (is_exe && resolve_local(&path)?.is_file()).then_some(path)
 }
 
-/// Carpetas que existen, sin repetir y con su nombre real.
+/// Carpetas de este equipo que existen, sin repetir y con su nombre real.
 fn existing_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for dir in candidates.into_iter().filter(|dir| dir.is_dir()) {
-        let real = match fs::canonicalize(&dir) {
-            Ok(real) => match real.to_string_lossy().strip_prefix(r"\\?\") {
-                Some(plain) if !plain.starts_with("UNC\\") => PathBuf::from(plain),
-                Some(_) => dir,
-                None => real.clone(),
-            },
-            Err(_) => dir,
-        };
-        if !found.contains(&real) {
-            found.push(real);
+    for dir in candidates.into_iter().filter_map(|dir| resolve_local(&dir)) {
+        if dir.is_dir() && !found.contains(&dir) {
+            found.push(dir);
         }
     }
     found
@@ -182,8 +334,13 @@ pub fn epic_installed_dirs() -> Vec<PathBuf> {
     })
 }
 
+/// La carpeta del registro tampoco puede ser un enlace.
 fn epic_dirs_in(record: &Path) -> Vec<PathBuf> {
-    let Some(raw) = read_limited(record, MAX_EPIC_RECORD_BYTES) else { return Vec::new() };
+    let raw = record.parent().and_then(|dir| {
+        let root = dir.parent()?;
+        read_limited_inside(root, record.strip_prefix(root).ok()?, MAX_EPIC_RECORD_BYTES)
+    });
+    let Some(raw) = raw else { return Vec::new() };
     let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
     let games = raw["InstallationList"].as_array().map_or(&[][..], Vec::as_slice);
     games.iter().filter_map(|game| local_path(game["InstallLocation"].as_str()?)).collect()
@@ -211,6 +368,17 @@ pub fn uninstall_entries() -> Vec<UninstallEntry> {
     entries
 }
 
+/// Carpeta donde está instalado el lanzador de Epic al que pertenece `exe`.
+fn epic_launcher_dir(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    let mut tail = parent.components().rev().map(|part| part.as_os_str().to_ascii_lowercase());
+    let nested = tail.next().is_some_and(|name| name == "win64" || name == "win32")
+        && tail.next().is_some_and(|name| name == "binaries")
+        && tail.next().is_some_and(|name| name == "portal");
+    let dir = if nested { parent.ancestors().nth(3)? } else { parent };
+    Some(dir.to_path_buf())
+}
+
 /// Programa de la tienda instalado en este equipo. `None` si no está o el sistema no es Windows.
 pub fn client_executable(source: GameSource) -> Option<PathBuf> {
     if !cfg!(windows) {
@@ -219,9 +387,10 @@ pub fn client_executable(source: GameSource) -> Option<PathBuf> {
     let in_program_files = |tail: &str| -> Vec<PathBuf> {
         program_files().into_iter().map(|dir| dir.join(tail)).collect()
     };
-    let candidates: Vec<PathBuf> = match source {
+    // Cada programa, con la carpeta de la instalación a la que pertenece.
+    let candidates: Vec<(PathBuf, PathBuf)> = match source {
         GameSource::Steam => {
-            steam_roots().into_iter().map(|dir| dir.join("steam.exe")).collect()
+            steam_roots().into_iter().map(|dir| (dir.join("steam.exe"), dir)).collect()
         }
         GameSource::EpicGames => {
             let updater = r"SOFTWARE\WOW6432Node\EpicGames\Epic Games Updater";
@@ -237,6 +406,7 @@ pub fn client_executable(source: GameSource) -> Option<PathBuf> {
             .chain(in_program_files(r"Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"))
             .chain(in_program_files(r"Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe"))
             .chain(local.map(|dir| dir.join(r"Epic Games\Launcher\EpicGamesLauncher.exe")))
+            .filter_map(|exe| Some((exe.clone(), epic_launcher_dir(&exe)?)))
             .collect()
         }
         GameSource::GogGalaxy => [
@@ -245,8 +415,8 @@ pub fn client_executable(source: GameSource) -> Option<PathBuf> {
         ]
         .into_iter()
         .filter_map(|key| local_path(&read_string(Hive::LocalMachine, key, "client")?))
-        .map(|dir| dir.join("GalaxyClient.exe"))
-        .chain(in_program_files(r"GOG Galaxy\GalaxyClient.exe"))
+        .chain(in_program_files("GOG Galaxy"))
+        .map(|dir| (dir.join("GalaxyClient.exe"), dir))
         .collect(),
         GameSource::BattleNet => UNINSTALL_KEYS
             .into_iter()
@@ -254,12 +424,12 @@ pub fn client_executable(source: GameSource) -> Option<PathBuf> {
                 let key = format!(r"{root}\Battle.net");
                 local_path(&read_string(hive, &key, "InstallLocation")?)
             })
-            .map(|dir| dir.join("Battle.net.exe"))
-            .chain(in_program_files(r"Battle.net\Battle.net.exe"))
+            .chain(in_program_files("Battle.net"))
+            .map(|dir| (dir.join("Battle.net.exe"), dir))
             .collect(),
         GameSource::LocalCustom => Vec::new(),
     };
-    candidates.into_iter().find(|exe| exe.is_file())
+    candidates.into_iter().find_map(|(exe, dir)| program_inside(&dir, &exe))
 }
 
 #[cfg(test)]
@@ -375,5 +545,135 @@ mod tests {
         for raw in ["", ",", ",0", "juego.exe", r"\\servidor\juego.exe", "//servidor/juego.exe", &icon] {
             assert_eq!(exe_from_icon(raw), None, "{raw}");
         }
+    }
+
+    /// En Windows usa una unión, que no pide permisos.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        }
+    }
+
+    #[test]
+    fn mapped_network_drives_are_network_paths() {
+        let remote = |letter: u8| letter.eq_ignore_ascii_case(&b'Z');
+        for (path, network) in [
+            (r"Z:\Steam", true),
+            ("z:/Steam", true),
+            (r"\\?\Z:\Steam", true),
+            (r"C:\Steam", false),
+            (r"\\?\C:\Steam", false),
+            (r"\\?\Volume{0a1b}\Steam", false),
+            (r"Steam\Z:", false),
+            ("", false),
+        ] {
+            let found = is_network_path_with(Path::new(path), remote);
+            assert_eq!(found, network && cfg!(windows), "{path}");
+        }
+        let home = std::env::temp_dir();
+        assert!(!is_network_path(&home), "{home:?}");
+    }
+
+    #[test]
+    fn files_are_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, outside) = (dir.path().join("Data"), dir.path().join("Fuera"));
+        fs::create_dir_all(data.join("Catalog/sub")).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        for file in [data.join("Catalog/a"), data.join("Catalog/sub/a"), outside.join("a"), outside.join("sub/a")] {
+            fs::write(file, b"1234").unwrap();
+        }
+        link_dir(&outside, &data.join("Enlace"));
+        link_dir(&outside, &data.join("Catalog").join("enlace"));
+        let read = |relative: &str, max| read_limited_inside(&data, Path::new(relative), max);
+        for good in ["Catalog/a", "Catalog/sub/a"] {
+            assert_eq!(read(good, 4).as_deref(), Some(&b"1234"[..]), "{good}");
+            assert!(read(good, 3).is_none(), "{good}");
+        }
+        for bad in ["Enlace/a", "Enlace/sub/a", "Catalog/enlace/a", "Catalog/enlace/sub/a", "Enlace"] {
+            assert!(data.join(bad).exists(), "{bad}");
+            assert!(read(bad, 4).is_none(), "{bad}");
+        }
+        for bad in ["", "Catalog", "Catalog/no", "Catalog/../Catalog/a", "../Fuera/a", "Catalog/a/b"] {
+            assert!(read(bad, 4).is_none(), "{bad}");
+        }
+        // La carpeta elegida sí puede ser un enlace: es la que dijo la tienda.
+        let linked = dir.path().join("Datos");
+        link_dir(&data, &linked);
+        assert!(read_limited_inside(&linked, Path::new("Catalog/a"), 4).is_some());
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("a"), data.join("suelto")).unwrap();
+        // En Windows enlazar un archivo puede pedir permisos.
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(outside.join("a"), data.join("suelto"));
+        assert!(open_plain(&data.join("suelto")).is_err());
+        assert!(read_limited(&data.join("suelto"), 4).is_none());
+    }
+
+    #[test]
+    fn links_are_resolved_and_the_ones_that_fail_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let steam = root.join("Steam");
+        fs::create_dir_all(steam.join("bin")).unwrap();
+        let (one, two, lost) = (root.join("uno"), root.join("dos"), root.join("perdido"));
+        link_dir(&steam, &one);
+        link_dir(&one, &two);
+        let gone = root.join("borrada");
+        fs::create_dir(&gone).unwrap();
+        link_dir(&gone, &lost);
+        fs::remove_dir(&gone).unwrap();
+        assert_eq!(resolve_local(&two.join("bin")), Some(steam.join("bin")));
+        assert_eq!(resolve_local(&two.join("bin").join("..")), Some(steam.clone()));
+        assert_eq!(existing_dirs([two, lost.clone(), steam.clone(), one]), [steam]);
+        assert_eq!(resolve_local(&lost), None);
+        assert_eq!(resolve_local(Path::new("relativa")), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
+            std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
+            assert_eq!(resolve_local(&root.join("a")), None);
+        }
+        // Crear un enlace a la red puede pedir permisos. No se llega a mirar el servidor.
+        #[cfg(windows)]
+        {
+            let share = root.join("red");
+            if std::os::windows::fs::symlink_dir(r"\\servidor.invalid\juegos", &share).is_ok() {
+                assert_eq!(resolve_local(&share), None);
+                assert_eq!(resolve_local(&share.join("steam.exe")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_program_must_be_inside_its_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = resolve_local(dir.path()).unwrap();
+        let (client, other) = (root.join("Launcher"), root.join("Launcher 2"));
+        let bin = client.join("Portal").join("Binaries").join("Win64");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let (exe, stranger) = (bin.join("Tienda.exe"), other.join("Tienda.exe"));
+        fs::write(&exe, b"x").unwrap();
+        fs::write(&stranger, b"x").unwrap();
+        assert_eq!(epic_launcher_dir(&exe), Some(client.clone()));
+        assert_eq!(epic_launcher_dir(&stranger), Some(other.clone()));
+        assert_eq!(program_inside(&client, &exe), Some(exe.clone()));
+        assert_eq!(program_inside(&client, &stranger), None);
+        assert_eq!(program_inside(&client, &client.join("../Launcher 2/Tienda.exe")), None);
+        assert_eq!(program_inside(&client, &bin), None);
+        assert_eq!(program_inside(&client, &bin.join("no.exe")), None);
+        link_dir(&other, &client.join("enlace"));
+        assert!(client.join("enlace/Tienda.exe").is_file());
+        assert_eq!(program_inside(&client, &client.join("enlace").join("Tienda.exe")), None);
     }
 }

@@ -20,6 +20,7 @@ use url::{Host, Url};
 use crate::cover_hosts::{PublicResolver, redirect_policy, store_of_host};
 use crate::safe_store::lock_file;
 use crate::scanners::GameSource;
+use crate::store_paths::read_limited;
 
 pub const USER_AGENT: &str = "TesselGG";
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -232,6 +233,8 @@ pub fn cover_cache_key(source: GameSource, id: &str) -> String {
 pub const PERMANENT_COVERS_DIR: &str = "portadas";
 const COVER_EXTENSIONS: [&str; 4] = ["jpg", "png", "webp", "jpeg"];
 const SOURCE_META_FILE: &str = "source.meta";
+/// Lleva una palabra o una dirección.
+const MAX_SOURCE_META_BYTES: u64 = 64 * 1024;
 /// Con punto delante no puede ser la carpeta de ningún juego.
 const LOCKS_DIR: &str = ".bloqueos";
 /// Guardar una portada dura mucho menos; pasado esto, la otra ventana está colgada.
@@ -604,6 +607,7 @@ pub fn replace_permanent_cover_bytes(
 
 /// Importa una portada descubierta localmente por el escáner una sola vez si el juego aún no tiene
 /// portada permanente en `<datos>/portadas/<game_id>/cover.<ext>`.
+/// Un error `Io` significa que la imagen sirve y lo que falló fue guardarla.
 pub fn import_scanner_cover_if_missing(
     data_dir: &Path,
     game_id: &str,
@@ -612,15 +616,15 @@ pub fn import_scanner_cover_if_missing(
     if let Some(existing) = find_permanent_cover(data_dir, game_id) {
         return Ok(existing);
     }
-    let meta = fs::symlink_metadata(source_path).map_err(|e| CoverFetchError::Io(e.to_string()))?;
-    if !meta.file_type().is_file() {
-        return Err(CoverFetchError::InvalidImage);
-    }
-    if meta.len() > MAX_COVER_BYTES as u64 {
-        return Err(CoverFetchError::TooLarge);
-    }
-    let bytes = fs::read(source_path).map_err(|e| CoverFetchError::Io(e.to_string()))?;
-    save_if_missing(data_dir, game_id, &bytes, "scanner")
+    // Una que no se puede leer no sirve más que una dañada.
+    let bytes = read_limited(source_path, MAX_COVER_BYTES as u64).ok_or(CoverFetchError::InvalidImage)?;
+    save_if_missing(data_dir, game_id, &bytes, "scanner").map_err(|error| {
+        // Pudo fallar antes de mirar la imagen, por ejemplo al esperar a otra ventana.
+        match validate_cover_image(&bytes) {
+            Ok(_) => error,
+            Err(invalid) => invalid,
+        }
+    })
 }
 
 /// Si mientras tanto llegó otra portada, se queda esa.
@@ -639,15 +643,55 @@ fn save_if_missing(
     })
 }
 
+/// Imagen y procedencia guardadas en la carpeta sin huella de un identificador anterior.
+fn legacy_cover(data_dir: &Path, old_id: &str) -> Option<(Vec<u8>, String)> {
+    let old = find_cover_in(&legacy_cover_dir(data_dir, old_id))?;
+    let bytes = read_limited(&old, MAX_COVER_BYTES as u64)?;
+    let meta = old.with_file_name(SOURCE_META_FILE);
+    // Sin procedencia conocida se trata como elegida por el usuario: nada la reemplaza. Si la hay
+    // y no se puede leer ahora, no se adopta: el próximo escaneo lo intenta otra vez.
+    let meta = match fs::symlink_metadata(&meta) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        _ => Some(read_limited(&meta, MAX_SOURCE_META_BYTES)?),
+    };
+    let meta = meta.and_then(|raw| String::from_utf8(raw).ok()).unwrap_or_else(|| "user".to_owned());
+    Some((bytes, meta))
+}
+
 /// Copia la portada guardada en la carpeta sin huella de un identificador anterior del mismo
 /// juego, con su procedencia. La anterior se queda donde estaba.
 pub fn adopt_permanent_cover(data_dir: &Path, old_id: &str, game_id: &str) -> Option<PathBuf> {
-    let old = find_cover_in(&legacy_cover_dir(data_dir, old_id))?;
-    let bytes = crate::store_paths::read_limited(&old, MAX_COVER_BYTES as u64)?;
-    // Sin procedencia conocida se trata como elegida por el usuario: nada la reemplaza.
-    let meta = fs::read_to_string(old.with_file_name(SOURCE_META_FILE))
-        .unwrap_or_else(|_| "user".to_owned());
+    let (bytes, meta) = legacy_cover(data_dir, old_id)?;
     save_if_missing(data_dir, game_id, &bytes, &meta).ok()
+}
+
+/// Termina una adopción que se cortó con la imagen ya en su sitio y sin su procedencia. No toca
+/// nada si la imagen no es la de la carpeta anterior.
+pub fn finish_cover_adoption(data_dir: &Path, old_id: &str, game_id: &str) {
+    let dir = permanent_cover_dir(data_dir, game_id);
+    let missing = |name: &str| {
+        fs::symlink_metadata(dir.join(name)).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    if !missing(SOURCE_META_FILE) || dir == legacy_cover_dir(data_dir, old_id) {
+        return;
+    }
+    let Some((bytes, meta)) = legacy_cover(data_dir, old_id) else { return };
+    with_cover_lock(data_dir, game_id, |held| {
+        // Con el bloqueo: antes, otra ventana podía estar guardándola todavía.
+        if held.is_err() || !missing(SOURCE_META_FILE) || reject_link(&dir).is_err() {
+            return;
+        }
+        // Lo que quedó a medias pudo ser otro cambio, como una portada del usuario.
+        let tmp = dir.join(format!("{SOURCE_META_FILE}.tmp"));
+        let pending = read_limited(&tmp, MAX_SOURCE_META_BYTES);
+        if pending.is_some_and(|pending| pending != meta.as_bytes()) {
+            return;
+        }
+        let current = find_cover_in(&dir).and_then(|path| read_limited(&path, MAX_COVER_BYTES as u64));
+        if current.as_ref() == Some(&bytes) && write_exclusive(&tmp, meta.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, dir.join(SOURCE_META_FILE));
+        }
+    });
 }
 
 fn should_refresh_store_cover(data_dir: &Path, game_id: &str, req: &CoverFetchRequest) -> bool {
@@ -1663,5 +1707,83 @@ mod tests {
         assert!(fetcher.peak_in_flight.load(Ordering::SeqCst) <= MAX_CONCURRENT_DOWNLOADS);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_interrupted_adoption_is_finished_by_the_next_scan() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        let (old_id, id) = ("epic-!!!", "id:epic-Quail");
+        let old = legacy_cover_dir(data, old_id);
+        let new = permanent_cover_dir(data, id);
+        let (image, other) = (valid_png_bytes(4, 6), valid_png_bytes(5, 6));
+        let meta = "store:https://cdn1.epicgames.com/a.jpg";
+        let reset = |cover: &[u8], pending: Option<&str>| {
+            let _ = fs::remove_dir_all(&new);
+            fs::create_dir_all(&new).unwrap();
+            fs::write(new.join("cover.png"), cover).unwrap();
+            if let Some(pending) = pending {
+                fs::write(new.join("source.meta.tmp"), pending).unwrap();
+            }
+            finish_cover_adoption(data, old_id, id);
+        };
+        // Sin carpeta anterior no hay nada que terminar.
+        reset(&image, Some(meta));
+        assert_eq!(owner(data, id), None);
+
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("cover.png"), &image).unwrap();
+        fs::write(old.join(SOURCE_META_FILE), meta).unwrap();
+        for pending in [Some(meta), None] {
+            reset(&image, pending);
+            assert_eq!(owner(data, id).as_deref(), Some(meta));
+            assert!(!new.join("source.meta.tmp").exists());
+        }
+        // Otra imagen, o un cambio del usuario a medias: no es esta adopción.
+        reset(&other, None);
+        assert_eq!(owner(data, id), None);
+        reset(&image, Some("user"));
+        assert_eq!(owner(data, id), None);
+        // Con procedencia ya está terminada.
+        fs::write(new.join(SOURCE_META_FILE), "user").unwrap();
+        finish_cover_adoption(data, old_id, id);
+        assert_eq!(owner(data, id).as_deref(), Some("user"));
+        // Cortada antes de tener la imagen, se adopta desde el principio.
+        fs::remove_dir_all(&new).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("cover.png.tmp"), &image[..9]).unwrap();
+        fs::write(new.join("source.meta.tmp"), meta).unwrap();
+        assert!(adopt_permanent_cover(data, old_id, id).is_some());
+        assert_eq!(owner(data, id).as_deref(), Some(meta));
+
+        // Si la procedencia anterior existe pero no se puede leer, no se adopta a ciegas.
+        fs::remove_dir_all(&new).unwrap();
+        fs::remove_file(old.join(SOURCE_META_FILE)).unwrap();
+        fs::create_dir(old.join(SOURCE_META_FILE)).unwrap();
+        assert_eq!(adopt_permanent_cover(data, old_id, id), None);
+        assert_eq!(fs::read(old.join("cover.png")).unwrap(), image);
+    }
+
+    #[test]
+    fn a_scanned_cover_reports_a_saving_error_only_if_the_image_is_good() {
+        let dir = tempfile::tempdir().unwrap();
+        // La carpeta de datos es un archivo: no se puede bloquear ni guardar nada.
+        let data = dir.path().join("datos");
+        fs::write(&data, b"").unwrap();
+        let import = |bytes: Option<&[u8]>| {
+            let source = dir.path().join("cover.png");
+            let _ = fs::remove_file(&source);
+            if let Some(bytes) = bytes {
+                fs::write(&source, bytes).unwrap();
+            }
+            import_scanner_cover_if_missing(&data, "juego", &source).unwrap_err()
+        };
+        let good = valid_png_bytes(40, 60);
+        assert!(matches!(import(Some(&good)), CoverFetchError::Io(_)));
+        for bad in [None, Some(&b""[..]), Some(b"no es una imagen"), Some(&good[..good.len() / 2])] {
+            assert!(matches!(import(bad), CoverFetchError::InvalidImage));
+        }
+        let folder = import_scanner_cover_if_missing(&data, "juego", dir.path()).unwrap_err();
+        assert!(matches!(folder, CoverFetchError::InvalidImage));
     }
 }

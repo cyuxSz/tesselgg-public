@@ -49,6 +49,143 @@ pub fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     }))
 }
 
+/// Marcas que rodean el título de un dibujo, con su franja. Dentro no puede haber otro grupo.
+pub const TITLE_BAND_OPEN: &str = r#"<g id="game-title">"#;
+pub const TITLE_BAND_CLOSE: &str = "</g>";
+
+/// Escrituras que ni la tipografía de la app ni Segoe UI traen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Script {
+    Chinese,
+    Japanese,
+    Korean,
+}
+
+/// La escritura de un texto. Los ideogramas son comunes: sin letras propias del japonés o del
+/// coreano se dibujan como en chino.
+fn script_of(text: &str) -> Option<Script> {
+    let mut found = None;
+    for c in text.chars() {
+        match c {
+            '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}' | '\u{ffa0}'..='\u{ffdc}' => return Some(Script::Korean),
+            '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}' => {
+                found = Some(Script::Japanese);
+            }
+            '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}'
+            | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}' => {
+                found = found.or(Some(Script::Chinese));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Fuentes que suelen venir con cada sistema, de más a menos preferida.
+fn system_fonts(script: Script) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let fonts = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into())).join("Fonts");
+        let files: &[&str] = match script {
+            Script::Chinese => &["msyhbd.ttc", "msyh.ttc", "msjhbd.ttc", "msjh.ttc", "simsun.ttc"],
+            Script::Japanese => &["YuGothB.ttc", "YuGothM.ttc", "meiryob.ttc", "msgothic.ttc", "msyhbd.ttc"],
+            Script::Korean => &["malgunbd.ttf", "malgun.ttf", "gulim.ttc"],
+        };
+        files.iter().map(|file| fonts.join(file)).collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let files: &[&str] = match script {
+            Script::Chinese => &["PingFang.ttc", "Hiragino Sans GB.ttc", "STHeiti Medium.ttc"],
+            Script::Japanese => &["ヒラギノ角ゴシック W6.ttc", "ヒラギノ角ゴシック W3.ttc", "Hiragino Sans GB.ttc"],
+            Script::Korean => &["AppleSDGothicNeo.ttc"],
+        };
+        files.iter().map(|file| Path::new("/System/Library/Fonts").join(file)).collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        // Las de Noto traen las tres escrituras.
+        let shared = [
+            "opentype/noto/NotoSansCJK-Bold.ttc",
+            "opentype/noto/NotoSansCJK-Regular.ttc",
+            "noto-cjk/NotoSansCJK-Bold.ttc",
+            "noto-cjk/NotoSansCJK-Regular.ttc",
+            "google-noto-cjk/NotoSansCJK-Bold.ttc",
+            "google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+            "google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+            "truetype/droid/DroidSansFallbackFull.ttf",
+        ];
+        let own: &[&str] = match script {
+            Script::Chinese => &["truetype/wqy/wqy-zenhei.ttc", "truetype/wqy/wqy-microhei.ttc"],
+            Script::Japanese => &["opentype/ipafont-gothic/ipag.ttf", "truetype/fonts-japanese-gothic.ttf"],
+            Script::Korean => &["truetype/nanum/NanumGothicBold.ttf", "truetype/nanum/NanumGothic.ttf"],
+        };
+        shared.iter().chain(own).map(|file| Path::new("/usr/share/fonts").join(file)).collect()
+    }
+}
+
+/// Las fuentes de siempre y, solo si el texto la necesita, la del sistema para su escritura. Cada
+/// una se carga una vez.
+fn fontdb_for(text: &str) -> Arc<usvg::fontdb::Database> {
+    static WITH_SCRIPT: [OnceLock<Arc<usvg::fontdb::Database>>; 3] = [const { OnceLock::new() }; 3];
+    let Some(script) = script_of(text) else { return shared_fontdb() };
+    Arc::clone(WITH_SCRIPT[script as usize].get_or_init(|| {
+        let mut db = (*shared_fontdb()).clone();
+        let before = db.len();
+        for file in system_fonts(script) {
+            if db.load_font_file(file).is_ok() && db.len() > before {
+                break;
+            }
+        }
+        Arc::new(db)
+    }))
+}
+
+/// Letras de todos los textos de un dibujo, y si la fuente elegida trae cada una.
+pub(crate) fn drawn_letters(group: &usvg::Group, out: &mut Vec<(String, bool)>) {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(group) => drawn_letters(group, out),
+            usvg::Node::Text(text) => {
+                let glyphs = text.layouted().iter().flat_map(|span| &span.positioned_glyphs);
+                // El dibujo 0 de una fuente es el de «no la tengo».
+                out.extend(
+                    glyphs
+                        .filter(|glyph| !glyph.text.trim().is_empty())
+                        .map(|glyph| (glyph.text.clone(), glyph.id.0 != 0)),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Interpreta un dibujo. Si ninguna fuente tiene las letras de su título, le quita la franja, que
+/// quedaría vacía. También dice si se pudo escribir todo.
+pub(crate) fn parse_svg(svg: &str, fontdb: Arc<usvg::fontdb::Database>) -> Option<(usvg::Tree, bool)> {
+    let opts = usvg::Options { fontdb, ..Default::default() };
+    let tree = usvg::Tree::from_str(svg, &opts).ok()?;
+    let band = svg.find(TITLE_BAND_OPEN).and_then(|start| {
+        let end = start + svg[start..].find(TITLE_BAND_CLOSE)? + TITLE_BAND_CLOSE.len();
+        Some(start..end)
+    });
+    let mut letters = Vec::new();
+    drawn_letters(tree.root(), &mut letters);
+    let complete = letters.iter().all(|(_, found)| *found);
+    let Some(band) = band else { return Some((tree, complete)) };
+    // Un «…» suelto no es un título, salvo que solo tenga símbolos.
+    let is_word = |text: &str| text.chars().any(char::is_alphanumeric);
+    let has_words = letters.iter().any(|(text, _)| is_word(text));
+    if letters.iter().any(|(text, found)| *found && (!has_words || is_word(text))) {
+        return Some((tree, complete));
+    }
+    let mut plain = svg.to_owned();
+    plain.replace_range(band, "");
+    Some((usvg::Tree::from_str(&plain, &opts).ok()?, false))
+}
+
 fn empty_fontdb() -> Arc<usvg::fontdb::Database> {
     Arc::clone(EMPTY_FONTDB.get_or_init(|| Arc::new(usvg::fontdb::Database::new())))
 }
@@ -159,16 +296,12 @@ pub fn load_or_rasterize_svg(
     let px_w = ((w as f32) * scale).round().max(1.0) as u32;
     let px_h = ((h as f32) * scale).round().max(1.0) as u32;
 
-    let mut opts = usvg::Options::default();
-    opts.fontdb = if svg.contains("<text") {
-        shared_fontdb()
-    } else {
-        empty_fontdb()
-    };
-
-    let tree = usvg::Tree::from_str(svg, &opts).ok();
+    let fontdb = if svg.contains("<text") { fontdb_for(svg) } else { empty_fontdb() };
+    let parsed = parse_svg(svg, fontdb);
+    // Sin todas las letras no se guarda: la fuente podría instalarse después.
+    let complete = parsed.as_ref().is_none_or(|(_, complete)| *complete);
     let mut pix = tiny_skia::Pixmap::new(px_w, px_h)?;
-    if let Some(tree) = tree {
+    if let Some((tree, _)) = parsed {
         let transform = if (scale - 1.0).abs() < 0.001 {
             tiny_skia::Transform::identity()
         } else {
@@ -188,7 +321,7 @@ pub fn load_or_rasterize_svg(
         }
     }
 
-    if let Some(dir) = raster_dir {
+    if let Some(dir) = raster_dir.filter(|_| complete) {
         save_png_atomic(dir, key, px_w, px_h, &rgba);
     }
 
@@ -242,6 +375,13 @@ pub struct RasterDispatcher {
 }
 
 impl RasterDispatcher {
+    /// Recibe peticiones y nadie las atiende.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        let queue = SharedQueue { high: VecDeque::new(), normal: VecDeque::new(), closed: false };
+        Self { queue: Arc::new((Mutex::new(queue), Condvar::new())) }
+    }
+
     pub fn submit(&self, request: RasterRequest) {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut guard) = lock.lock() {
@@ -397,5 +537,68 @@ mod tests {
             assert_eq!(*ptr, ptrs[0]);
         }
         assert_eq!(FONTDB_INIT_COUNT.load(Ordering::Relaxed), 1);
+    }
+
+    fn titled(title: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" font-family="Chakra Petch, Segoe UI">{TITLE_BAND_OPEN}<path fill="#000" d="M0 0H240V80H0Z"/><text x="8" y="50" font-size="24" font-weight="bold" fill="#fff">{title}</text>{TITLE_BAND_CLOSE}</svg>"##
+        )
+    }
+
+    #[test]
+    fn each_title_picks_the_font_of_its_script() {
+        for (title, script) in [
+            ("Overwatch", None),
+            ("Pokémon… «Ñ» №1", None),
+            ("", None),
+            ("原神", Some(Script::Chinese)),
+            ("Ｆａｔｅ", Some(Script::Chinese)),
+            ("東京ゲーム", Some(Script::Japanese)),
+            ("ｹﾞｰﾑ", Some(Script::Japanese)),
+            ("배틀그라운드", Some(Script::Korean)),
+            ("大韓 서울", Some(Script::Korean)),
+        ] {
+            assert_eq!(script_of(title), script, "{title}");
+        }
+        assert!(Arc::ptr_eq(&fontdb_for("Overwatch"), &shared_fontdb()));
+    }
+
+    #[test]
+    fn titles_in_chinese_japanese_and_korean_have_their_letters() {
+        for (title, script) in [
+            ("原神", Script::Chinese),
+            ("黑神话悟空", Script::Chinese),
+            ("東京ゲーム", Script::Japanese),
+            ("배틀그라운드", Script::Korean),
+        ] {
+            let db = fontdb_for(title);
+            let (tree, complete) = parse_svg(&titled(title), Arc::clone(&db)).unwrap();
+            if !system_fonts(script).iter().any(|file| file.is_file()) {
+                // Este sistema no trae ninguna: no queda una franja vacía.
+                assert!(!tree.has_text_nodes() && !complete, "{title}");
+                continue;
+            }
+            let mut letters = Vec::new();
+            drawn_letters(tree.root(), &mut letters);
+            let drawn: String = letters.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!(drawn, title);
+            assert!(complete && letters.iter().all(|(_, found)| *found), "{title}: {letters:?}");
+            // Se carga una sola vez.
+            assert!(Arc::ptr_eq(&db, &fontdb_for(title)));
+        }
+    }
+
+    #[test]
+    fn a_drawing_with_missing_letters_is_not_kept_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // Un carácter de uso privado: ninguna fuente lo trae.
+        for (title, kept) in [("Juego", true), ("\u{e123}\u{e124}", false)] {
+            let svg = titled(title);
+            let key = raster_cache_key(&svg, 240, 80, 1.0);
+            let image = load_or_rasterize_svg(Some(dir.path()), &key, &svg, 240, 80, 1.0).unwrap().image;
+            assert_eq!(raster_disk_path(dir.path(), &key).is_file(), kept, "{title}");
+            let opaque = image.as_bytes(0).unwrap().chunks_exact(4).any(|pixel| pixel[3] != 0);
+            assert_eq!(opaque, kept, "{title}");
+        }
     }
 }

@@ -18,7 +18,7 @@ use crate::{
         cover_cache::{memory_cache_key, CoverLruCache, MAX_MEMORY_COVERS},
         raster_cache::{
             raster_cache_key, RasterDispatcher, RasterPriority, RasterRequest, RasterResult,
-            RasterSource,
+            RasterSource, TITLE_BAND_CLOSE, TITLE_BAND_OPEN,
         },
         BackendCommand,
     },
@@ -148,9 +148,23 @@ pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) 
     });
 }
 
-/// Hace sitio en memoria para las portadas que se dibujan a la vez: con menos, cada cuadro echaría
-/// las que necesita el siguiente.
-pub(super) fn reserve_covers(drawn: usize) {
+/// Listas largas de portadas que pueden estar a la vez en pantalla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoverList {
+    Library,
+    Vote,
+}
+
+/// Hace sitio en memoria para las portadas que cada lista dibuja a la vez: con menos, cada cuadro
+/// echaría las que necesita el siguiente.
+pub(super) fn reserve_covers(list: CoverList, drawn: usize) {
+    thread_local! {
+        static DRAWN: RefCell<[usize; 2]> = const { RefCell::new([0; 2]) };
+    }
+    let drawn: usize = DRAWN.with_borrow_mut(|lists| {
+        lists[list as usize] = drawn;
+        lists.iter().sum()
+    });
     // El tablero y la carta que vuela también usan alguna.
     let wanted = drawn + 16;
     COVER_RUNTIME.with_borrow_mut(|rt| rt.lru.set_capacity(wanted.max(MAX_MEMORY_COVERS)));
@@ -861,7 +875,7 @@ fn svg_title(title: &str) -> String {
     }
     let top = 284 - 28 * lines.len();
     let mut out = format!(
-        r##"<linearGradient id="title-shade" x2="0" y2="1"><stop stop-color="#0b0f1a" stop-opacity="0"/><stop offset=".45" stop-color="#0b0f1a" stop-opacity=".82"/><stop offset="1" stop-color="#0b0f1a" stop-opacity=".94"/></linearGradient><path fill="url(#title-shade)" d="M0 {}H240V300H0Z"/>"##,
+        r##"{TITLE_BAND_OPEN}<linearGradient id="title-shade" x2="0" y2="1"><stop stop-color="#0b0f1a" stop-opacity="0"/><stop offset=".45" stop-color="#0b0f1a" stop-opacity=".82"/><stop offset="1" stop-color="#0b0f1a" stop-opacity=".94"/></linearGradient><path fill="url(#title-shade)" d="M0 {}H240V300H0Z"/>"##,
         top - 44
     );
     for (i, line) in lines.iter().enumerate() {
@@ -871,6 +885,7 @@ fn svg_title(title: &str) -> String {
             svg_escape(line)
         ));
     }
+    out.push_str(TITLE_BAND_CLOSE);
     out
 }
 
@@ -2183,5 +2198,77 @@ mod tests {
         assert_eq!(at(160, 330), [1, 2, 3, 255]);
         assert!(Arc::ptr_eq(&composed, &print_with_icon("icono-prueba", "k", print.clone())));
         assert!(Arc::ptr_eq(&print, &print_with_icon("otro", "k", print.clone())));
+    }
+
+    #[::core::prelude::v1::test]
+    fn six_hundred_games_without_a_cover_stop_asking_for_drawings() {
+        use crate::views::library::visible_rows;
+        attach_raster_dispatcher(RasterDispatcher::idle());
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let blank = image::RgbaImage::from_pixel(1, 1, image::Rgba([0; 4]));
+        let blank = Arc::new(RenderImage::new([image::Frame::new(blank)]));
+        let asked = std::cell::Cell::new(0);
+        // Un cuadro: pide lo que dibuja y después llega todo lo pedido.
+        let frame = |lists: &[(CoverList, std::ops::Range<usize>, f32)]| {
+            for (list, titles, _) in lists {
+                reserve_covers(*list, titles.len());
+            }
+            for (_, titles, width) in lists {
+                for i in titles.clone() {
+                    let title = format!("Juego {i}");
+                    let (svg, key) = cover_print_svg_and_key(game, Some(&title), *width, 200., 8.);
+                    request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High);
+                }
+            }
+            let pending = RASTER_RUNTIME.with_borrow(|rt| rt.pending.clone());
+            for key in &pending {
+                insert_raster_result(RasterResult {
+                    key: key.clone(),
+                    is_cover: false,
+                    image: Some(blank.clone()),
+                    source: RasterSource::Resvg,
+                });
+            }
+            asked.set(asked.get() + pending.len());
+            pending.len()
+        };
+        // Todas a la vez no caben: así se pedían sin fin.
+        let covers = |rows: std::ops::Range<usize>, columns: usize| rows.start * columns..(rows.end * columns).min(600);
+        // La biblioteca detrás y la votación delante, las dos con 600 juegos.
+        for step in 0..60 {
+            let top = -(step as f32) * 900.;
+            let library = covers(visible_rows(100, 260., top, 1080., 2), 6);
+            let vote = covers(visible_rows(200, 366., top, 1080., 2), 3);
+            assert!(library.len() + vote.len() < 100);
+            let lists = [(CoverList::Library, library, 160.), (CoverList::Vote, vote, 229.)];
+            frame(&lists);
+            for _ in 0..3 {
+                assert_eq!(frame(&lists), 0, "{step}");
+            }
+        }
+        assert!((600..=1200).contains(&asked.get()), "{}", asked.get());
+        reserve_covers(CoverList::Library, 0);
+        reserve_covers(CoverList::Vote, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_title_no_font_can_write_leaves_no_empty_band() {
+        use crate::bridge::raster_cache::{drawn_letters, parse_svg, shared_fontdb};
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let texts = |title: &str| {
+            let (svg, _) = cover_print_svg_and_key(game, Some(title), 160., 200., 8.);
+            // Las fuentes de siempre, que no traen estas letras.
+            let (tree, complete) = parse_svg(&svg, shared_fontdb()).unwrap();
+            let mut letters = Vec::new();
+            drawn_letters(tree.root(), &mut letters);
+            (!letters.is_empty(), complete)
+        };
+        for title in ["上海", "東京 ゲーム", "서울", "上海上海上海上海上海上海上海上海上海上海"] {
+            assert_eq!(texts(title), (false, false), "{title}");
+        }
+        assert_eq!(texts("上海 Juego"), (true, false));
+        for title in ["Juego", "!!!", "Año…"] {
+            assert_eq!(texts(title), (true, true), "{title}");
+        }
     }
 }

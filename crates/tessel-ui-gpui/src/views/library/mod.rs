@@ -1,4 +1,7 @@
 mod cards;
+pub(super) use cards::LongList;
+#[cfg(test)]
+pub(super) use cards::visible_rows;
 use super::sofa::{self, SofaTarget};
 use super::theme::{ease, ease_out, mix};
 use std::cell::RefCell;
@@ -1358,7 +1361,8 @@ impl LibraryView {
         let step = cards::grid_card_height(width) + gap;
         let view = f32::from(viewport.height);
         let rows = entries.len().div_ceil(cols);
-        let drawn = self.rows_to_draw(rows, step, cols, view);
+        let list = self.long_list(rows, step, view);
+        let drawn = list.rows_to_draw(cols);
         // Las filas que no se dibujan dejan su hueco: la lista mide y se desplaza igual.
         let mut grid = div()
             .relative()
@@ -1368,7 +1372,7 @@ impl LibraryView {
             .gap(px(gap))
             .pt(px(drawn.start as f32 * step))
             .pb(px((rows - drawn.end) as f32 * step))
-            .child(self.watch_rows(rows, step, drawn.clone(), view));
+            .child(list.watch(drawn.clone()));
         if entries.is_empty() {
             grid = grid.child(
                 div()
@@ -1631,7 +1635,8 @@ impl LibraryView {
         const ROW: f32 = 35. + 2. * 8. + 1.;
         let last_idx = entries.len().saturating_sub(1);
         let view = f32::from(viewport.height);
-        let drawn = self.rows_to_draw(entries.len(), ROW, 1, view);
+        let long = self.long_list(entries.len(), ROW, view);
+        let drawn = long.rows_to_draw(1);
         let mut list = div()
             .relative()
             .w_full()
@@ -1639,7 +1644,7 @@ impl LibraryView {
             .flex_col()
             .pt(px(drawn.start as f32 * ROW))
             .pb(px((entries.len() - drawn.end) as f32 * ROW))
-            .child(self.watch_rows(entries.len(), ROW, drawn.clone(), view));
+            .child(long.watch(drawn.clone()));
         for (idx, entry) in entries.iter().enumerate().skip(drawn.start).take(drawn.len()) {
             let id = entry.id.clone();
             let id_btn = entry.id.clone();
