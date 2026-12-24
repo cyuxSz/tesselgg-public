@@ -1475,6 +1475,7 @@ impl Render for MainWindow {
             .detach();
         }
 
+        super::artwork::begin_covers();
         let theme = self.stores.theme_atmosphere.read(cx).clone();
         sofa::begin_frame(theme.couch_mode, cx);
         let immediate = theme.reduce_motion || cx.reduce_motion();
