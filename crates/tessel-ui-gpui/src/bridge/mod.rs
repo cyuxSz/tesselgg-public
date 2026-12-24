@@ -1021,6 +1021,15 @@ pub(crate) fn is_inside(dir: &Path, path: &Path) -> bool {
     }
 }
 
+/// Si `exe` sirve para abrir el juego instalado en `dir`, con las mismas reglas que al lanzarlo. El
+/// error dice por qué no.
+pub(crate) fn check_program(dir: &Path, exe: &Path) -> Result<(), String> {
+    if !is_inside(dir, exe) {
+        return Err(format!("Ese programa no está dentro de {}", dir.display()));
+    }
+    validate_executable(exe)
+}
+
 /// Un programa ya comprobado. Mientras existe, Windows no deja cambiar el archivo ni mover las
 /// carpetas que lo contienen; en otros sistemas solo garantiza que `path` no pasa por enlaces.
 struct PinnedExe {

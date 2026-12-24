@@ -7,7 +7,7 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::{path::PathBuf, time::Instant};
+use std::{path::{Path, PathBuf}, time::Instant};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -82,6 +82,16 @@ fn needs_program(game: &GameCardModel) -> Option<PathBuf> {
     let edition = game.editions.first()?;
     (edition.source == GameSource::BattleNet && edition.exe_path.is_none())
         .then(|| edition.install_dir.clone())
+}
+
+/// Apunta el programa elegido solo si se puede abrir: uno no válido haría que «Reintentar» lo
+/// repitiera sin volver a preguntar.
+fn remember_program(game: &mut GameCardModel, install_dir: &Path, exe: PathBuf) -> Result<(), String> {
+    crate::bridge::check_program(install_dir, &exe)?;
+    if let Some(edition) = game.editions.first_mut() {
+        edition.exe_path = Some(exe);
+    }
+    Ok(())
 }
 
 fn install_command(game: &GameCardModel) -> BackendCommand {
@@ -449,21 +459,20 @@ impl SessionDockView {
             let _ = this.update(cx, |this, cx| {
                 let problem = match result {
                     Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                        Some(exe) if crate::bridge::is_inside(&install_dir, &exe) => {
-                            if let Some(edition) = game.editions.first_mut() {
-                                edition.exe_path = Some(exe);
+                        Some(exe) => match remember_program(&mut game, &install_dir, exe) {
+                            Ok(()) => {
+                                // Se recuerda hasta el próximo escaneo.
+                                this.stores.catalog.update(cx, |catalog, _| {
+                                    let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
+                                    if let Some(known) = known {
+                                        known.editions.clone_from(&game.editions);
+                                    }
+                                });
+                                this.launch_game(&game, cx);
+                                return;
                             }
-                            // Se recuerda hasta el próximo escaneo.
-                            this.stores.catalog.update(cx, |catalog, _| {
-                                let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
-                                if let Some(known) = known {
-                                    known.editions.clone_from(&game.editions);
-                                }
-                            });
-                            this.launch_game(&game, cx);
-                            return;
-                        }
-                        Some(_) => format!("Ese programa no está dentro de {}", install_dir.display()),
+                            Err(why) => why,
+                        },
                         None => "No se eligió ningún programa".to_owned(),
                     },
                     Ok(Err(error)) => format!("No se pudo abrir el selector de archivos: {error}"),
@@ -782,6 +791,24 @@ mod tests {
         assert_eq!(needs_program(&game(GameSource::BattleNet, Some("carpeta/a.exe"))), None);
         // Las demás tiendas abren el juego ellas mismas.
         assert_eq!(needs_program(&game(GameSource::EpicGames, None)), None);
+
+        // Uno que no se puede abrir no se recuerda: al reintentar se vuelve a preguntar.
+        let dir = tempfile::tempdir().unwrap();
+        let (install, outside) = (dir.path().join("Juego"), dir.path().join("otro.exe"));
+        std::fs::create_dir_all(install.join("carpeta.exe")).unwrap();
+        let (exe, text) = (install.join("juego.exe"), install.join("LEEME.txt"));
+        for file in [&exe, &text, &outside] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let mut chosen = game(GameSource::BattleNet, None);
+        for bad in [outside, install.join("no.exe"), install.join("carpeta.exe")] {
+            assert!(remember_program(&mut chosen, &install, bad).is_err());
+            assert!(needs_program(&chosen).is_some());
+        }
+        assert_eq!(remember_program(&mut chosen, &install, text).is_err(), cfg!(windows));
+        assert_eq!(needs_program(&chosen).is_some(), cfg!(windows));
+        remember_program(&mut chosen, &install, exe).unwrap();
+        assert_eq!(needs_program(&chosen), None);
     }
 
     #[::core::prelude::v1::test]
