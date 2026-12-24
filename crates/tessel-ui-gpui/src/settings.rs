@@ -235,8 +235,10 @@ fn unique_suffix() -> String {
 
 pub fn save(dir: &Path, theme: &ThemeAtmosphereStore) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    save_mappings(dir, &theme.seat_profiles)?;
-    write_whole(dir, SETTINGS_FILE, &serde_json::to_vec_pretty(theme)?)
+    // Los ajustes ya llevan el mapeo: que falle su copia no impide guardarlos, solo se avisa.
+    let copied = save_mappings(dir, &theme.seat_profiles);
+    write_whole(dir, SETTINGS_FILE, &serde_json::to_vec_pretty(theme)?)?;
+    copied
 }
 
 /// Pone al día la copia del mapeo. No hace nada si ya dice lo mismo, o si nunca hubo mapeo.
@@ -295,6 +297,8 @@ impl SettingsWriter {
                     let result = if saved.as_ref() == Some(&theme) {
                         Ok(())
                     } else {
+                        // Si falla a medias, lo que hay en disco ya no es lo último que se guardó.
+                        saved = None;
                         save(&dir, &theme)
                             .map(|()| saved = Some(theme))
                             .map_err(|error| format!("No se pudieron guardar los ajustes: {error}"))
@@ -407,6 +411,38 @@ mod tests {
         });
         assert_eq!(load(dir.path()).theme, custom());
         assert_eq!(files(dir.path()), [SETTINGS_FILE, MAPPINGS_FILE]);
+    }
+
+    #[test]
+    fn a_failed_copy_of_the_mappings_does_not_lose_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        // Una carpeta con ese nombre no se puede reemplazar por un archivo.
+        fs::create_dir_all(dir.path().join(MAPPINGS_FILE).join("dentro")).unwrap();
+        assert!(custom() != ThemeAtmosphereStore::default() && !custom().fetch_store_covers);
+        assert!(save(dir.path(), &custom()).is_err());
+        assert_eq!(load(dir.path()).theme, custom());
+    }
+
+    #[test]
+    fn going_back_to_what_was_saved_after_a_failure_writes_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _errors) = SettingsWriter::start(dir.path().to_path_buf());
+        let first = custom();
+        writer.flush(first.clone()).unwrap();
+        // Los ajustes no se pueden escribir, pero la copia del mapeo sí.
+        let settings = dir.path().join(SETTINGS_FILE);
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir_all(settings.join("dentro")).unwrap();
+        let second = ThemeAtmosphereStore { seat_profiles: vec![SeatProfile::default()], ..custom() };
+        assert!(writer.flush(second).is_err());
+        fs::remove_dir_all(&settings).unwrap();
+        writer.flush(first.clone()).unwrap();
+        assert_eq!(load(dir.path()).theme, first);
+        let copy = fs::read(dir.path().join(MAPPINGS_FILE)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&copy).unwrap(),
+            serde_json::to_value(&first.seat_profiles).unwrap()
+        );
     }
 
     #[cfg(unix)]

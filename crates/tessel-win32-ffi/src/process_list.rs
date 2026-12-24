@@ -94,6 +94,12 @@ pub fn is_running(_pid: u32) -> Option<bool> {
     None
 }
 
+/// El programa de ese proceso. `None` si no se puede saber.
+#[cfg(windows)]
+pub fn path(pid: u32) -> Option<std::path::PathBuf> {
+    details(pid).1
+}
+
 /// Cuándo se abrió ese proceso. `None` si no se puede saber.
 #[cfg(windows)]
 pub fn started(pid: u32) -> Option<FileTime> {

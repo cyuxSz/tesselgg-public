@@ -115,12 +115,15 @@ fn install_command(game: &GameCardModel) -> BackendCommand {
 
 /// Qué hace el botón principal del tablero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayAction {
+pub(super) enum PlayAction {
     Install,
     Play,
     /// El lanzamiento multijugador todavía no existe.
     Unavailable,
 }
+
+/// Para qué juego y para qué sirve ahora el botón principal del tablero.
+pub(super) type PlaySubject = (String, PlayAction);
 
 fn play_action(installed: bool, multi: bool) -> PlayAction {
     match (installed, multi) {
@@ -366,6 +369,12 @@ impl SessionDockView {
             }
             cx.notify();
         });
+    }
+
+    pub(super) fn play_subject(&self, cx: &App) -> Option<PlaySubject> {
+        let game = self.stores.selected_game(cx)?;
+        let multi = self.stores.session.read(cx).group(game.max_players());
+        Some((game.canonical_id.clone(), play_action(game.installed, multi)))
     }
 
     /// Instala o lanza el juego; también lo usa «Reintentar».

@@ -77,7 +77,7 @@ fn ruta_real(ruta: &Path) -> PathBuf {
     ruta
 }
 
-/// Si hay otra copia escondida con esos datos, le pide que se muestre. Verdadero si lo hará.
+/// Si hay otra copia escondida con esos datos, le pide que se muestre. Verdadero si ya se muestra.
 pub fn mostrar_la_escondida(datos: &Path) -> bool {
     tray::wake(&clave(Some(datos)))
 }
@@ -235,7 +235,17 @@ fn volver(pedida: bool, cx: &mut App) {
             let activar = pedida || background_window::focus_is_free();
             // Una que el usuario ya había minimizado se queda así, salvo que él la pida.
             let activar = activar && (pedida || desminimizar || !background_window::is_minimized(hwnd));
-            background_window::show(hwnd, lugar, activar, desminimizar);
+            let vuelve = background_window::show(hwnd, lugar, activar, desminimizar)
+                || background_window::show_minimized(hwnd);
+            if !vuelve && icono.is_some() {
+                // Sigue escondida: sin el ícono no habría cómo llegar a ella.
+                cx.update(|app| {
+                    let plano = app.default_global::<SegundoPlano>();
+                    plano.control.icono_puesto(true);
+                    (plano.icono, plano.lugar) = (icono, lugar);
+                });
+                return;
+            }
         } else if let Some(ventana) = ventana {
             // Aquí no se puede restaurar sin quitar el foco: solo se avisa.
             let _ = ventana.update(cx, |_, window, _| {
