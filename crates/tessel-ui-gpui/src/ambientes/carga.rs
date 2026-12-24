@@ -15,6 +15,8 @@ use super::{
 const CARPETA: &str = "ambientes";
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_ARCHIVOS: usize = 200;
+/// Contando lo que no es un ambiente. Con más, la carpeta no se usa.
+const MAX_ENTRADAS: usize = 5_000;
 
 /// Dónde van los ambientes del usuario dentro de los datos de la app.
 pub fn carpeta(datos: &Path) -> PathBuf {
@@ -64,8 +66,13 @@ fn leer_archivo(carpeta: &Carpeta, nombre: &OsStr) -> Result<String, String> {
 /// Nombres `.toml` de la carpeta, en orden.
 fn nombres_toml(carpeta: &Carpeta) -> Result<Vec<OsString>, String> {
     let mut nombres = carpeta
-        .nombres()
+        .nombres(MAX_ENTRADAS)
         .map_err(|error| format!("no se pudo leer entera: {error}"))?;
+    if nombres.len() > MAX_ENTRADAS {
+        return Err(format!(
+            "tiene más de {MAX_ENTRADAS} archivos: deja en ella solo los ambientes"
+        ));
+    }
     nombres.retain(|nombre| {
         Path::new(nombre)
             .extension()
@@ -95,6 +102,12 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
             return catalogo;
         }
     };
+    sumar(&mut catalogo, &carpeta, &nombres);
+    catalogo
+}
+
+/// Lee los archivos de la carpeta y los suma al catálogo.
+fn sumar(catalogo: &mut Catalogo, carpeta: &Carpeta, nombres: &[OsString]) {
     if nombres.len() > MAX_ARCHIVOS {
         catalogo.danados.push(Danado {
             archivo: CARPETA.to_owned(),
@@ -106,7 +119,7 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
         });
     }
     for nombre in nombres.iter().take(MAX_ARCHIVOS) {
-        let leido = leer_archivo(&carpeta, nombre)
+        let leido = leer_archivo(carpeta, nombre)
             .and_then(|toml| Ambiente::leer(&toml))
             .and_then(|ambiente| {
                 let id = ambiente.id().as_str();
@@ -119,14 +132,16 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
                 }
             });
         match leido {
-            Ok(ambiente) => catalogo.ambientes.push(ambiente),
+            Ok(mut ambiente) => {
+                ambiente.archivo = nombre.to_string_lossy().into_owned();
+                catalogo.ambientes.push(ambiente);
+            }
             Err(error) => catalogo.danados.push(Danado {
                 archivo: nombre.to_string_lossy().into_owned(),
                 error,
             }),
         }
     }
-    catalogo
 }
 
 /// Crea la carpeta si falta y la abre comprobada: un enlace en su sitio se rechaza.
@@ -145,6 +160,18 @@ pub fn preparar(dir: &Path) -> Result<(), String> {
     asegurar(dir).map(drop)
 }
 
+fn nombre_de_copia(id: &AmbienteId) -> String {
+    format!("{}.toml", id.as_str())
+}
+
+/// Si la copia recién hecha es la que quedó en el catálogo. Otro archivo pudo llegar a la vez con su
+/// mismo id, o la carpeta llenarse.
+pub fn copia_lista(catalogo: &Catalogo, id: &AmbienteId) -> bool {
+    catalogo
+        .buscar(id)
+        .is_some_and(|ambiente| ambiente.archivo == nombre_de_copia(id))
+}
+
 /// Guarda una copia editable con un id y un archivo nuevos. Nunca pisa nada.
 pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<AmbienteId, String> {
     let ambiente = catalogo
@@ -158,6 +185,9 @@ pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<Ambi
             "Ya hay {MAX_ARCHIVOS} ambientes en la carpeta. Quita alguno antes de duplicar."
         ));
     }
+    // Los ids se miran ahora en la carpeta: el catálogo puede ser de antes de que llegara un archivo.
+    let mut actual = Catalogo::de_fabrica();
+    sumar(&mut actual, &carpeta, &ocupados);
     for numero in 1..=MAX_ARCHIVOS + 1 {
         let cola = if numero == 1 {
             "-copia".to_owned()
@@ -167,10 +197,10 @@ pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<Ambi
         let base = id.as_str();
         let base = &base[..base.len().min(MAX_ID - cola.len())];
         let nuevo = AmbienteId::new(&format!("{base}{cola}"))?;
-        if catalogo.dueno(nuevo.as_str()).is_some() {
+        if actual.dueno(nuevo.as_str()).is_some() {
             continue;
         }
-        let nombre = OsString::from(format!("{}.toml", nuevo.as_str()));
+        let nombre = OsString::from(nombre_de_copia(&nuevo));
         let mut archivo = match carpeta.crear(&nombre) {
             Ok(archivo) => archivo,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -183,8 +213,7 @@ pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<Ambi
                 .map_err(|error| error.to_string())
         });
         if let Err(error) = guardado {
-            drop(archivo);
-            let _ = carpeta.borrar(&nombre);
+            let _ = carpeta.descartar(&nombre, archivo);
             return Err(format!("No se pudo duplicar el ambiente: {error}"));
         }
         return Ok(nuevo);

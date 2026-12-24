@@ -172,6 +172,12 @@ pub struct TesoView {
     editor: Editor,
     /// De qué perfil es el Teso que se edita. `None` si salió de los ajustes.
     editando: Option<String>,
+    /// El Teso que se está escribiendo en su perfil y el número de ese pedido.
+    guardando: Option<(u64, Teso)>,
+    /// Ya se guardó: se cierra en el próximo dibujado, que es quien puede mover el foco.
+    guardado: bool,
+    /// Lo que hay en el editor no se pudo guardar: al volver a abrirlo sigue ahí.
+    sin_guardar: bool,
     /// El perfil cuyos datos se miran.
     mirado: Option<String>,
     /// El perfil al que se le escribe un nombre y lo escrito.
@@ -200,6 +206,7 @@ impl TesoView {
         cx.observe(&stores.theme_atmosphere, |_, _, cx| cx.notify())
             .detach();
         cx.observe(&stores.perfiles, |este, _, cx| {
+            este.seguir_guardado(cx);
             este.seguir_perfil(cx);
             cx.notify();
         })
@@ -217,6 +224,9 @@ impl TesoView {
             modo,
             editor: Editor::new(teso),
             editando,
+            guardando: None,
+            guardado: false,
+            sin_guardar: false,
             mirado: None,
             nombre: None,
             foco_nombre: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -261,7 +271,10 @@ impl TesoView {
     }
 
     fn abrir(&mut self, cx: &mut Context<Self>) {
-        self.cargar_editor(cx);
+        // Uno que no se guardó, o que aún se está guardando, sigue como estaba: no hay otra copia.
+        if self.guardando.is_none() && !std::mem::take(&mut self.sin_guardar) {
+            self.cargar_editor(cx);
+        }
         self.modo = Modo::Editor;
         self.aviso = None;
         self.enfocar = true;
@@ -313,6 +326,8 @@ impl TesoView {
 
     fn cerrar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modo = Modo::Cerrado;
+        self.guardado = false;
+        self.sin_guardar = false;
         self.arrastre = None;
         self.nombre = None;
         self.stores.perfiles.update(cx, |perfiles, _| {
@@ -328,11 +343,53 @@ impl TesoView {
     fn guardar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.terminar_gesto();
         let teso = self.editor.actual().clone();
-        match self.stores.guardar_teso(self.editando.as_deref(), teso, cx) {
-            Ok(()) => self.cerrar(window, cx),
+        if self
+            .guardando
+            .as_ref()
+            .is_some_and(|(_, suyo)| *suyo == teso)
+        {
+            return;
+        }
+        match self
+            .stores
+            .guardar_teso(self.editando.as_deref(), teso.clone(), cx)
+        {
+            Ok(None) => self.cerrar(window, cx),
+            Ok(Some(turno)) => {
+                self.guardando = Some((turno, teso));
+                self.aviso = Some(("Guardando…".to_owned(), false));
+                cx.notify();
+            }
             Err(motivo) => {
                 self.aviso = Some((motivo, true));
                 cx.notify();
+            }
+        }
+    }
+
+    /// Cierra el editor cuando su Teso ya está en disco. Si no se pudo guardar, sigue ahí con el
+    /// perfil del que salió, para volver a intentarlo.
+    fn seguir_guardado(&mut self, cx: &App) {
+        let Some((turno, _)) = &self.guardando else {
+            return;
+        };
+        let Some(resultado) = self.stores.perfiles.read(cx).como_quedo(*turno) else {
+            return;
+        };
+        let Some((_, teso)) = self.guardando.take() else {
+            return;
+        };
+        match resultado {
+            Ok(()) => {
+                self.editor.marcar_guardado(teso);
+                self.aviso = None;
+                // Lo que se cambió mientras se guardaba todavía no está guardado, y en «Perfiles» no
+                // hay editor que cerrar.
+                self.guardado = self.modo == Modo::Editor && !self.editor.cambiado();
+            }
+            Err(error) => {
+                self.sin_guardar = true;
+                self.aviso = Some((format!("No se guardó: {error}. Tu Teso sigue aquí."), true));
             }
         }
     }
@@ -533,7 +590,7 @@ impl TesoView {
             .gap(px(4.))
             .w(px(86.))
             .p(px(6.))
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .border_2()
             .border_color(rgb(if elegida { p.accent } else { p.surface_2 }))
             .bg(rgb(p.surface_2))
@@ -665,7 +722,7 @@ impl TesoView {
                         // Sobre crema se ven todos los contornos, también en temas oscuros.
                         let dibujo = div()
                             .p(px(6.))
-                            .rounded(px(14.))
+                            .rounded(px(p.radio(14.)))
                             .bg(rgb(COLORES[7].0))
                             .child(imagen(Dibujo::Adorno(i as u8), 52., None));
                         self.ficha(p, ("teso-adorno", i), false, dibujo, info.nombre)
@@ -716,7 +773,9 @@ impl TesoView {
                     .on_children_prepainted(move |hijos, _, _| medida.set(hijos.first().copied()))
                     .id(id)
                     .px(px(8.))
-                    .py(px(5.))
+                    // La barra mide 18; lo demás es sitio para atinarle.
+                    .py(px(5. + super::sofa::margen(18.)))
+                    .my(px(-super::sofa::margen(18.)))
                     .rounded_full()
                     .cursor_pointer()
                     .tab_index(0)
@@ -826,7 +885,7 @@ impl TesoView {
                 div()
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(p.radio(6.)))
                     .bg(rgb(p.surface_2))
                     .text_size(px(12.))
                     .truncate()
@@ -1098,7 +1157,7 @@ fn caja(p: ThemePalette) -> Div {
     columna()
         .gap(px(8.))
         .p(px(10.))
-        .rounded(px(10.))
+        .rounded(px(p.radio(10.)))
         .border_1()
         .border_color(rgb(p.border))
 }
@@ -1111,9 +1170,9 @@ fn boton(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .h(px(32.))
+        .h(px(super::sofa::zona(32.)))
         .px(px(10.))
-        .rounded(px(6.))
+        .rounded(px(p.radio(6.)))
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.surface))
@@ -1153,6 +1212,10 @@ fn ventana(p: ThemePalette, ancho: f32, alto: f32) -> Stateful<Div> {
 impl Render for TesoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.modo == Modo::Cerrado {
+            return div().absolute().into_any_element();
+        }
+        if std::mem::take(&mut self.guardado) {
+            self.cerrar(window, cx);
             return div().absolute().into_any_element();
         }
         if self.enfocar {

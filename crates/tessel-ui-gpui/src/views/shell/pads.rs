@@ -7,7 +7,7 @@ use super::MainWindow;
 use crate::{
     mandos,
     state::{ControllerStore, DockState, Link, NavSection, SEATS_FULL, notice_text},
-    views::sofa::{self, Place},
+    views::{session_dock::PlaySubject, sofa::{self, Place}},
 };
 
 /// Lo que hace un botón en el modo sofá.
@@ -32,11 +32,13 @@ fn sofa_button(buttons: u16) -> Option<SofaButton> {
 /// Veces que se espera a que el control confirmado pueda recibir la pulsación.
 const PRESS_TRIES: u8 = 4;
 
-/// Lo que se confirmó con el botón: solo vale para ese control, en esa pantalla y en ese turno.
+/// Lo que se confirmó con el botón: solo vale para ese control, en esa pantalla, en ese turno y con
+/// el mismo juego en el tablero.
 #[derive(Clone)]
 struct Confirmed {
     turn: Option<u64>,
     screen: Screen,
+    play: Option<PlaySubject>,
     control: ElementId,
 }
 
@@ -46,6 +48,7 @@ struct Screen {
     section: NavSection,
     dock: DockState,
     teso: u8,
+    split: u8,
     settings: bool,
     filters: bool,
     search: bool,
@@ -64,7 +67,7 @@ enum Step {
     Drop,
 }
 
-/// `same`: siguen siendo el mismo turno y la misma pantalla.
+/// `same`: siguen siendo el mismo turno, la misma pantalla y el mismo juego.
 fn next_step(same: bool, place: Place, tries: u8) -> Step {
     match place {
         _ if !same => Step::Drop,
@@ -94,7 +97,11 @@ impl MainWindow {
     /// Arranca el hilo de lectura y atiende lo que cuenta. Se llama una vez, con la ventana lista.
     pub(super) fn start_pads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_focus_lost(window, |this, window, cx| {
-            this.focus_handle.focus(window, cx);
+            if this.split_editor.read(cx).is_open() {
+                this.split_editor.update(cx, |editor, cx| editor.regain_focus(cx));
+            } else {
+                this.focus_handle.focus(window, cx);
+            }
             this.settle_sofa_focus(window, cx);
         })
         .detach();
@@ -210,15 +217,17 @@ impl MainWindow {
             }
             // Mientras no se confirme quién es, solo sirve para contestar.
             PadEvent::Pressed { slot, buttons } if session.read(cx).unsure[slot] => {
-                let link = session.update(cx, |session, cx| {
+                let (link, question) = session.update(cx, |session, cx| {
                     cx.notify();
-                    session.unsure_pressed(slot, buttons)
+                    (session.unsure_pressed(slot, buttons), session.question_id)
                 });
                 if link.is_none() {
                     // La pregunta se dibuja en el próximo cuadro; antes nadie puede contestarla.
                     cx.on_next_frame(window, move |_, window, cx| {
                         cx.on_next_frame(window, move |this, _, cx| {
-                            this.stores.session.update(cx, |session, _| session.question_shown(slot));
+                            this.stores
+                                .session
+                                .update(cx, |session, _| session.question_shown(question));
                         });
                         window.refresh();
                     });
@@ -264,6 +273,10 @@ impl MainWindow {
         if !self.sofa_on(window, cx) {
             return;
         }
+        // Con un borde tomado, el mando lo mueve a él y no al foco.
+        if self.split_editor.update(cx, |editor, cx| editor.pad_step(direction, cx)) {
+            return;
+        }
         match sofa::step(direction, window, cx) {
             Some(id) => self.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx)),
             // Debajo del abanico está «Todos», igual que con la flecha abajo.
@@ -290,6 +303,7 @@ impl MainWindow {
                 let confirmed = Confirmed {
                     turn: self.stores.controller.read(cx).turn(),
                     screen: self.screen(cx),
+                    play: self.session_dock.read(cx).play_subject(cx),
                     control,
                 };
                 self.press_confirmed(confirmed, PRESS_TRIES, window, cx);
@@ -307,6 +321,7 @@ impl MainWindow {
             section: self.section,
             dock: self.stores.session.read(cx).dock,
             teso: self.teso.read(cx).pantalla(),
+            split: self.split_editor.read(cx).screen(),
             settings: self.settings_open,
             filters: self.filters_open,
             search: self.search_motion.expanded,
@@ -330,7 +345,8 @@ impl MainWindow {
             let this = view.read(cx);
             let same = this.sofa_on(window, cx)
                 && this.stores.controller.read(cx).turn() == confirmed.turn
-                && this.screen(cx) == confirmed.screen;
+                && this.screen(cx) == confirmed.screen
+                && this.session_dock.read(cx).play_subject(cx) == confirmed.play;
             let step = next_step(same, sofa::place(&confirmed.control, window), tries);
             match step {
                 Step::Drop => {
@@ -389,6 +405,7 @@ impl MainWindow {
             || self.search_motion.expanded
             || self.section != NavSection::Bibliotecas
             || self.teso.read(cx).abierto()
+            || self.split_editor.read(cx).is_open()
             || self.modes_modal.read(cx).open
             || self.stores.session.read(cx).dock.is_open()
             || self.library_view.read(cx).collection_open()
@@ -396,7 +413,9 @@ impl MainWindow {
 
     /// Botón derecho del mando: cierra lo de encima y, sin nada encima, vuelve a la pantalla anterior.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.teso.update(cx, |teso, cx| teso.volver(window, cx)) {
+        if self.teso.update(cx, |teso, cx| teso.volver(window, cx))
+            || self.split_editor.update(cx, |editor, cx| editor.back(window, cx))
+        {
             return;
         }
         if self.modes_modal.read(cx).open {

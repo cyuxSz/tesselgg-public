@@ -523,10 +523,9 @@ impl FiltersPopoverView {
             self.criteria.clone(),
             self.saved_collections.len() + 1,
         );
-        let mut next = self.saved_collections.clone();
-        next.push(created.clone());
         // Si no se guarda, el formulario sigue abierto con lo escrito.
-        if !self.store_collections(next, cx) {
+        let new = created.clone();
+        if !self.store_collections(|all| all.push(new), cx) {
             return None;
         }
         self.active_collection_id = Some(created.id.clone());
@@ -537,19 +536,30 @@ impl FiltersPopoverView {
         Some(created)
     }
 
-    /// Escribe la lista y solo entonces la usa. Si falla, lo dice y deja la que había.
-    fn store_collections(&mut self, next: Vec<SmartCollection>, cx: &mut Context<Self>) -> bool {
+    /// Guarda un cambio y solo entonces usa la lista, que trae también lo que guardó otra ventana. Si
+    /// falla, lo dice y deja la que había.
+    fn store_collections(
+        &mut self,
+        change: impl FnOnce(&mut Vec<SmartCollection>),
+        cx: &mut Context<Self>,
+    ) -> bool {
         cx.notify();
-        if let Err(error) = self.stores.collections.save(&next) {
-            self.feedback_notice = None;
-            let notice = format!("No se pudieron guardar las colecciones: {error}");
-            self.stores.session.update(cx, |session, cx| {
-                session.notice = Some(notice);
-                cx.notify();
-            });
-            return false;
+        match self.stores.collections.update(&self.saved_collections, change) {
+            Ok(saved) => self.saved_collections = saved,
+            Err(error) => {
+                self.feedback_notice = None;
+                let notice = format!("No se pudieron guardar las colecciones: {error}");
+                self.stores.session.update(cx, |session, cx| {
+                    session.notice = Some(notice);
+                    cx.notify();
+                });
+                return false;
+            }
         }
-        self.saved_collections = next;
+        let active = self.active_collection_id.as_ref();
+        if active.is_some_and(|id| self.saved_collections.iter().all(|c| c.id != *id)) {
+            self.active_collection_id = None;
+        }
         true
     }
 
@@ -570,13 +580,8 @@ impl FiltersPopoverView {
             return;
         }
         self.confirm_delete_id = None;
-        let mut next = self.saved_collections.clone();
-        next.retain(|c| c.id != id);
-        if !self.store_collections(next, cx) {
+        if !self.store_collections(|all| all.retain(|c| c.id != id), cx) {
             return;
-        }
-        if self.active_collection_id.as_deref() == Some(id) {
-            self.active_collection_id = None;
         }
         self.feedback_notice = Some("Colección automática eliminada".to_owned());
         cx.notify();
@@ -622,7 +627,7 @@ impl FiltersPopoverView {
         div()
             .id(id)
             .sofa()
-            .h(px(32.0))
+            .h(px(sofa::zona(32.0)))
             .px(px(11.0))
             .flex()
             .items_center()
@@ -936,7 +941,7 @@ impl FiltersPopoverView {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
                             .child(div().truncate().child(self.criteria.device.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.device = this.criteria.device.next();
                                 this.active_collection_id = None;
@@ -974,7 +979,7 @@ impl FiltersPopoverView {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
                             .child(div().truncate().child(self.criteria.compat.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.compat = this.criteria.compat.next();
                                 this.active_collection_id = None;
@@ -1053,7 +1058,7 @@ impl FiltersPopoverView {
                             div()
                                 .id("smart-save-cancel")
                                 .sofa()
-                                .h(px(30.0))
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(10.0))
                                 .flex()
                                 .items_center()
@@ -1075,7 +1080,7 @@ impl FiltersPopoverView {
                             div()
                                 .id("smart-save-confirm")
                                 .sofa()
-                                .h(px(30.0))
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
@@ -1107,7 +1112,7 @@ impl FiltersPopoverView {
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .py(px(6.0))
+                    .py(px(2.0))
                     .rounded(px(p.radio(shape::CHIP)))
                     .bg(if active {
                         color_alpha(AUTO_COLLECTION_ACCENT, 42)
@@ -1126,6 +1131,7 @@ impl FiltersPopoverView {
                             .sofa()
                             .flex_1()
                             .min_w(px(0.0))
+                            .h(px(sofa::zona(32.0)))
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -1169,12 +1175,13 @@ impl FiltersPopoverView {
                         div()
                             .id(("delete-smart-col", idx))
                             .sofa()
-                            .h(px(24.0))
+                            .h(px(sofa::zona(32.0)))
+                            .min_w(px(sofa::zona(32.0)))
                             .px(px(if confirming { 7.0 } else { 5.0 }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.0))
+                            .rounded(px(p.radio(5.0)))
                             .bg(if confirming {
                                 color_alpha(p.danger, 48)
                             } else {
@@ -1193,7 +1200,7 @@ impl FiltersPopoverView {
                             .hover(move |s| s.text_color(rgb(p.danger)))
                             .when(confirming, |e| e.child("Confirmar"))
                             .when(!confirming, |e| {
-                                e.child(line_icon(TRASH_ICON, p.ink_muted, 13))
+                                e.child(line_icon(TRASH_ICON, p.ink_muted, 14))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_saved_collection(&del_id, cx);
@@ -1222,7 +1229,7 @@ impl FiltersPopoverView {
                 .flex_col()
                 .gap(px(5.0))
                 .p(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(p.radio(7.0)))
                 .bg(color_alpha(p.accent, 26))
                 .border_1()
                 .border_color(color_alpha(p.accent, 110))
@@ -1371,7 +1378,7 @@ impl FiltersPopoverView {
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .hover(move |s| s.border_color(rgb(p.ink_muted)))
-                                    .child(line_icon(BOOKMARK_ICON, p.ok, 13))
+                                    .child(line_icon(BOOKMARK_ICON, p.ok, 14))
                                     .child("Guardar como colección")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_save_form(window, cx);

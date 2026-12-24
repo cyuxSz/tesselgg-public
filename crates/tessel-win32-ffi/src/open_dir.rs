@@ -17,7 +17,7 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_CREATE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
             FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
             NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
         },
@@ -31,7 +31,7 @@ use windows::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
             FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
             FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileFullDirectoryInfo,
-            FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+            FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
             SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
@@ -39,8 +39,9 @@ use windows::{
     core::PWSTR,
 };
 
-/// Nombres de la carpeta, sin `.` ni `..`. `dir` debe estar abierta para lectura.
-pub fn names(dir: &File) -> io::Result<Vec<OsString>> {
+/// Nombres de la carpeta, sin `.` ni `..`. `dir` debe estar abierta para lectura. Deja de leer poco
+/// después de pasar de `enough`.
+pub fn names(dir: &File, enough: usize) -> io::Result<Vec<OsString>> {
     // Windows exige que la lista empiece alineada a 8 bytes.
     #[repr(align(8))]
     struct Buffer([u8; 16 * 1024]);
@@ -68,6 +69,9 @@ pub fn names(dir: &File) -> io::Result<Vec<OsString>> {
         }
         class = FileFullDirectoryInfo;
         read_entries(&buffer.0, &mut names)?;
+        if names.len() > enough {
+            return Ok(names);
+        }
     }
 }
 
@@ -112,22 +116,22 @@ pub fn open(dir: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
-/// Crea `name` para escribirlo. Falla con `AlreadyExists` si ya hay algo con ese nombre.
+/// Crea `name` para escribirlo y poder descartarlo. Falla con `AlreadyExists` si ya hay algo con ese
+/// nombre.
 pub fn create(dir: &File, name: &OsStr) -> io::Result<File> {
     // Sin exigir que sea un archivo: si no, una carpeta con ese nombre daría «acceso denegado».
     open_at(
         dir,
         name,
-        FILE_GENERIC_WRITE,
+        FILE_GENERIC_WRITE | DELETE,
         FILE_CREATE,
         FILE_OPEN_REPARSE_POINT,
     )
 }
 
-/// Borra el archivo `name`. Si es un enlace borra el enlace, no su destino.
-pub fn remove(dir: &File, name: &OsStr) -> io::Result<()> {
-    let options = FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE;
-    let file = open_at(dir, name, DELETE | SYNCHRONIZE, FILE_OPEN, options)?;
+/// Borra al cerrarse un archivo hecho con [`create`]. Es ese archivo y no su nombre: si otro programa
+/// puso el suyo en su lugar, ni lo toca.
+pub fn discard(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: el descriptor sigue abierto e `info` es la estructura que pide esta clase.
     unsafe {
@@ -218,7 +222,7 @@ mod tests {
     fn lists_everything_even_when_it_needs_several_reads() {
         let (temp, dir) = scratch("open-dir-list");
         let path = temp.path();
-        assert!(names(&dir).unwrap().is_empty());
+        assert!(names(&dir, 150).unwrap().is_empty());
         let mut expected = BTreeSet::new();
         for i in 0..150 {
             let name = OsString::from(format!("{i}-ñ山-{}", "x".repeat(i)));
@@ -227,10 +231,13 @@ mod tests {
         }
         // Leerla otra vez empieza desde el principio.
         for _ in 0..2 {
-            let listed = names(&dir).unwrap();
+            let listed = names(&dir, 150).unwrap();
             assert_eq!(listed.len(), 150);
             assert_eq!(listed.into_iter().collect::<BTreeSet<_>>(), expected);
         }
+        // Con un tope no se recorre entera.
+        let some = names(&dir, 3).unwrap().len();
+        assert!((4..150).contains(&some), "{some}");
     }
 
     #[test]
@@ -251,7 +258,6 @@ mod tests {
             for result in [
                 open(&dir, name).map(drop),
                 create(&dir, name).map(drop),
-                remove(&dir, name),
             ] {
                 assert_eq!(
                     result.unwrap_err().kind(),
@@ -278,12 +284,9 @@ mod tests {
             open(&dir, missing).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        assert_eq!(
-            remove(&dir, missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert!(remove(&dir, "sub".as_ref()).is_err() && path.join("sub").is_dir());
-        remove(&dir, "a".as_ref()).unwrap();
-        assert!(!path.join("a").exists());
+        let mine = create(&dir, "b".as_ref()).unwrap();
+        discard(&mine).unwrap();
+        drop(mine);
+        assert!(!path.join("b").exists() && path.join("a").exists());
     }
 }
