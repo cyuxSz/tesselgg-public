@@ -200,7 +200,7 @@ mod native {
         #[test]
         fn a_minimized_window_keeps_its_state() {
             unsafe {
-                let window = window();
+                let (window, other) = (window(), window());
                 let id = window.0 as isize;
                 for maximized in [false, true] {
                     let _ = ShowWindow(window, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
@@ -210,16 +210,23 @@ mod native {
                     hide(id);
                     assert!(show(id, None, false, false) && is_minimized(id));
                     // La minimizamos nosotros: vuelve, salvo si para eso hay que quitarle el foco a otro.
+                    // Sin nadie delante Windows sí la activa, así que tiene que haber alguien.
+                    let _ = ShowWindow(other, SW_SHOW);
+                    let _ = SetForegroundWindow(other);
                     let front = GetForegroundWindow();
+                    assert!(front == other || std::env::var_os("CI").is_none(), "{front:?}");
                     assert!(show(id, None, false, true));
                     assert_eq!(is_minimized(id), maximized);
-                    assert!(GetForegroundWindow() != window || front == window);
+                    if front == other {
+                        assert_eq!(GetForegroundWindow(), other, "maximizada: {maximized}");
+                    }
                     // Sin ícono, una escondida pasa a estar minimizada y nunca se pierde.
                     hide(id);
                     assert!(show_minimized(id) && is_minimized(id));
                     assert!(show(id, None, true, false) && !is_minimized(id));
                     assert_eq!(IsZoomed(window).as_bool(), maximized);
                 }
+                DestroyWindow(other).unwrap();
                 DestroyWindow(window).unwrap();
             }
         }
