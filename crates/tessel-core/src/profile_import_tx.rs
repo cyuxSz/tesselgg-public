@@ -209,6 +209,17 @@ pub(super) fn has_state(root: &Path) -> Result<bool> {
     Ok(ordinary(&root.join(LOCK), false)? || ordinary(&root.join(ACTIVE), true)?)
 }
 
+/// Tests that launch a process hold it exclusively until that process has started: until then the
+/// new process also has a copy of every open file, and any lock on them stays taken.
+#[cfg(test)]
+pub(crate) static LAUNCHING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn lock_now(file: &File) -> Result<(), fs::TryLockError> {
+    #[cfg(test)]
+    let _quiet = LAUNCHING.read();
+    file.try_lock()
+}
+
 /// Exclude a running import without recovering or creating anything in `root`.
 pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
     let path = root.join(LOCK);
@@ -216,7 +227,7 @@ pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
         return Ok(None);
     }
     let guard = File::options().read(true).write(true).open(path)?;
-    guard.try_lock().context("Hay una importación activa")?;
+    lock_now(&guard).context("Hay una importación activa")?;
     Ok(Some(guard))
 }
 
@@ -243,8 +254,7 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
             Err(e) => return Err(e.into()),
         }
     };
-    guard
-        .try_lock()
+    lock_now(&guard)
         .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
     recover(root)?;
     reclaim_abandoned_builds(root);
@@ -1429,9 +1439,7 @@ mod tests {
             seed_with_history(&f.0)?;
             fs::write(f.0.join("synthetic-test"), b"test")?;
             let before = live_image(&f.0)?;
-            let run = worker(&f.0, cut)?
-                .env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1")
-                .output()?;
+            let run = run_to_end(worker(&f.0, cut)?.env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1"))?;
             assert_eq!(run.status.code(), Some(77), "{run:?}");
             let active = f.0.join(ACTIVE);
             let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
@@ -1489,9 +1497,7 @@ mod tests {
         seed_with_history(&f.0)?;
         fs::write(f.0.join("synthetic-test"), b"test")?;
         let before = live_image(&f.0)?;
-        let run = worker(&f.0, 0)?
-            .env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1")
-            .output()?;
+        let run = run_to_end(worker(&f.0, 0)?.env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1"))?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(!f.0.join(ACTIVE).exists());
         assert_eq!(builds(&f.0)?.len(), 1);
@@ -1539,7 +1545,7 @@ mod tests {
         seed(&f.0, true)?;
         fs::write(f.0.join("synthetic-test"), b"test")?;
         // Stop right after the commit point, as if retiring the journal had failed.
-        let run = worker(&f.0, 5)?.output()?;
+        let run = run_to_end(&mut worker(&f.0, 5)?)?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(f.0.join(ACTIVE).is_dir());
         let mut later = ProfileStore::load(&f.0)?;
@@ -1664,6 +1670,16 @@ mod tests {
         }
     }
 
+    fn launch(command: &mut Command) -> Result<std::process::Child> {
+        let _alone = LAUNCHING.write();
+        Ok(command.spawn()?)
+    }
+
+    fn run_to_end(command: &mut Command) -> Result<std::process::Output> {
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Ok(launch(command)?.wait_with_output()?)
+    }
+
     fn worker(root: &Path, cut: usize) -> Result<Command> {
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -1728,7 +1744,7 @@ mod tests {
                 let f = Fixture::new()?;
                 seed(&f.0, existing)?;
                 fs::write(f.0.join("synthetic-test"), b"test")?;
-                let status = worker(&f.0, cut)?.output()?;
+                let status = run_to_end(&mut worker(&f.0, cut)?)?;
                 assert_eq!(status.status.code(), Some(77), "{status:?}");
                 assert!(f.0.join(ACTIVE).is_dir(), "cut {cut}");
                 let committed = cut == count;
@@ -1755,10 +1771,11 @@ mod tests {
         fs::write(f.0.join("synthetic-test"), b"test")?;
 
         let ready = f.0.join("ready-to-stop");
-        let mut child = worker(&f.0, 1)?
-            .env("TESSEL_FIXTURE_PAUSE_ON_CUT", "1")
-            .stdout(Stdio::null())
-            .spawn()?;
+        let mut child = launch(
+            worker(&f.0, 1)?
+                .env("TESSEL_FIXTURE_PAUSE_ON_CUT", "1")
+                .stdout(Stdio::null()),
+        )?;
         let reached = (|| -> Result<bool> {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {

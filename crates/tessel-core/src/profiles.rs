@@ -15,6 +15,8 @@ use zip::ZipArchive;
 #[path = "profile_import_tx.rs"]
 mod import_tx;
 pub(crate) use import_tx::LOCK as IMPORT_LOCK;
+#[cfg(test)]
+pub(crate) use import_tx::LAUNCHING;
 
 const INDEX_FILE: &str = "profiles.toml";
 /// Clave del índice con el identificador del perfil del usuario.

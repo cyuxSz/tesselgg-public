@@ -170,25 +170,32 @@ impl CoverFetcher for ReqwestCoverFetcher {
                 }
             }
 
-            let mut buf = Vec::new();
-            loop {
-                if !self.live.load(Ordering::Relaxed) {
-                    return FetchResponse::TransientError("covers turned off".to_owned());
-                }
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if buf.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
-                            return FetchResponse::TooLarge;
-                        }
-                        buf.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(err) => return FetchResponse::TransientError(err.to_string()),
-                }
-            }
-
-            FetchResponse::Ok(buf)
+            read_chunks(&self.live, async || response.chunk().await).await
         })
+    }
+}
+
+/// Junta los fragmentos de una portada. Antes de pedir cada uno mira si todavía se permite.
+async fn read_chunks<C: AsRef<[u8]>, E: std::fmt::Display>(
+    live: &AtomicBool,
+    mut next: impl AsyncFnMut() -> Result<Option<C>, E>,
+) -> FetchResponse {
+    let mut buf = Vec::new();
+    loop {
+        if !live.load(Ordering::Relaxed) {
+            return FetchResponse::TransientError("covers turned off".to_owned());
+        }
+        match next().await {
+            Ok(Some(chunk)) => {
+                let chunk = chunk.as_ref();
+                if buf.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                    return FetchResponse::TooLarge;
+                }
+                buf.extend_from_slice(chunk);
+            }
+            Ok(None) => return FetchResponse::Ok(buf),
+            Err(err) => return FetchResponse::TransientError(err.to_string()),
+        }
     }
 }
 
@@ -945,6 +952,29 @@ mod tests {
         assert!(find_permanent_cover(dir.path(), "g").is_none());
     }
 
+    #[test]
+    fn turning_covers_off_stops_a_download_between_two_chunks() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // Tres fragmentos; en `off` se apagan las portadas justo después de entregar ese.
+        let download = |off: Option<usize>| {
+            let (live, mut sent) = (AtomicBool::new(true), 0);
+            let result = runtime.block_on(read_chunks(&live, async || {
+                sent += 1;
+                if off == Some(sent) {
+                    live.store(false, Ordering::Relaxed);
+                }
+                Ok::<_, String>((sent <= 3).then_some([7_u8; 2]))
+            }));
+            (result, sent)
+        };
+        assert_eq!(download(None), (FetchResponse::Ok(vec![7; 6]), 4));
+        for off in [1, 2] {
+            let (result, sent) = download(Some(off));
+            assert!(matches!(result, FetchResponse::TransientError(_)), "{result:?}");
+            assert_eq!(sent, off, "se pidió otro fragmento");
+        }
+    }
+
     struct FakeFetcher {
         responses: Mutex<HashMap<String, Vec<FetchResponse>>>,
         calls: Mutex<Vec<String>>,
@@ -1170,7 +1200,12 @@ mod tests {
         for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
             child.env(name, &address);
         }
-        let output = child.output().unwrap();
+        child.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let child = {
+            let _alone = crate::profiles::LAUNCHING.write();
+            child.spawn().unwrap()
+        };
+        let output = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && text.contains("1 passed"), "{text}");
         let connection = proxy.accept();
