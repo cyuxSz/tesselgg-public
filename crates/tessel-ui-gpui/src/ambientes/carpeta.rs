@@ -47,8 +47,9 @@ impl Carpeta {
         Ok(Some(Self(abierta)))
     }
 
-    pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
-        self.0.nombres()
+    /// Deja de leer poco después de pasar de `tope`: la carpeta puede tener cualquier cosa.
+    pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
+        self.0.nombres(tope)
     }
 
     /// Abre un archivo normal para leerlo. Nunca sigue un enlace ni espera a una tubería.
@@ -75,8 +76,9 @@ impl Carpeta {
         self.0.crear(nombre)
     }
 
-    pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-        self.0.borrar(nombre)
+    /// Quita un `archivo` recién creado. Si otro programa puso el suyo con ese nombre, lo respeta.
+    pub(super) fn descartar(&self, nombre: &OsStr, archivo: File) -> io::Result<()> {
+        self.0.descartar(nombre, archivo)
     }
 }
 
@@ -84,7 +86,7 @@ impl Carpeta {
 mod sistema {
     use super::*;
     use rustix::{
-        fs::{AtFlags, CWD, Dir, Mode, OFlags, openat, unlinkat},
+        fs::{AtFlags, CWD, Dir, Mode, OFlags, fstat, openat, statat, unlinkat},
         io::Errno,
     };
     use std::os::unix::ffi::OsStrExt;
@@ -102,13 +104,16 @@ mod sistema {
             self.0.metadata()
         }
 
-        pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
+        pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
             let mut nombres = Vec::new();
             for entrada in Dir::read_from(&self.0)? {
                 let entrada = entrada?;
                 let nombre = entrada.file_name().to_bytes();
                 if nombre != b"." && nombre != b".." {
                     nombres.push(OsStr::from_bytes(nombre).to_owned());
+                }
+                if nombres.len() > tope {
+                    break;
                 }
             }
             Ok(nombres)
@@ -128,8 +133,15 @@ mod sistema {
             Ok(openat(&self.0, nombre, modo, Mode::from_raw_mode(0o666))?.into())
         }
 
-        pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-            Ok(unlinkat(&self.0, nombre, AtFlags::empty())?)
+        pub(super) fn descartar(&self, nombre: &OsStr, archivo: File) -> io::Result<()> {
+            let (suyo, actual) = (
+                fstat(&archivo)?,
+                statat(&self.0, nombre, AtFlags::SYMLINK_NOFOLLOW)?,
+            );
+            if (suyo.st_dev, suyo.st_ino) == (actual.st_dev, actual.st_ino) {
+                unlinkat(&self.0, nombre, AtFlags::empty())?;
+            }
+            Ok(())
         }
     }
 
@@ -171,8 +183,8 @@ mod sistema {
             self.0.metadata()
         }
 
-        pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
-            open_dir::names(&self.0)
+        pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
+            open_dir::names(&self.0, tope)
         }
 
         pub(super) fn leer(&self, nombre: &OsStr) -> io::Result<File> {
@@ -183,8 +195,8 @@ mod sistema {
             open_dir::create(&self.0, nombre)
         }
 
-        pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-            open_dir::remove(&self.0, nombre)
+        pub(super) fn descartar(&self, _: &OsStr, archivo: File) -> io::Result<()> {
+            open_dir::discard(&archivo)
         }
     }
 

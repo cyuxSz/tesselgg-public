@@ -11,9 +11,10 @@ use crate::{
     teso::Teso,
     views::{
         artwork::{cover_for_model, line_icon},
-        color_alpha,
+        color_alpha, optica::{self, cifras},
         modes_modal::PLAYER_COLORS,
-        sofa::SofaTarget,
+        sofa::{self, SofaTarget},
+        split_editor,
         teso::asiento,
         theme::{ThemePalette, shape},
         u7_data::art_for,
@@ -94,6 +95,11 @@ fn launch_text(message: &str, failed: bool) -> String {
     }
 }
 
+/// Los datos se separan entre uno y otro, no dentro: «hace 2 / sem.» deja una palabra sola.
+fn sin_viudas(datos: &str) -> String {
+    datos.replace(' ', "\u{a0}").replace("\u{a0}·\u{a0}", "\u{a0}· ")
+}
+
 fn cover_status(scene: &Scene) -> Option<Div> {
     let error = scene.cover_error()?;
     Some(status_row(scene.p, true).child(launch_text(error, true)))
@@ -108,7 +114,7 @@ fn status_row(p: ThemePalette, failed: bool) -> Div {
         .when(failed, |el| {
             el.px(px(10.))
                 .py(px(8.))
-                .rounded(px(6.))
+                .rounded(px(p.radio(6.)))
                 .border_1()
                 .border_color(color_alpha(p.danger, 118))
                 .bg(color_alpha(p.danger, 32))
@@ -149,7 +155,7 @@ fn note(p: ThemePalette, text: String) -> Div {
     div()
         .px(px(10.))
         .py(px(7.))
-        .rounded(px(6.))
+        .rounded(px(p.radio(6.)))
         .bg(rgb(p.surface_2))
         .border_1()
         .border_color(rgb(p.border))
@@ -257,7 +263,7 @@ impl SessionDockView {
                 .w(px(w))
                 .h(px(h))
                 .p(px(4.))
-                .rounded(px(10.))
+                .rounded(px(p.radio(10.)))
                 .border_2()
                 .border_dashed()
                 .border_color(rgb(p.warn))
@@ -274,7 +280,7 @@ impl SessionDockView {
             .flex_shrink_0()
             .w(px(w))
             .h(px(h))
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .overflow_hidden()
             .shadow_md()
             .child(cover_for_model(
@@ -282,7 +288,7 @@ impl SessionDockView {
                 art_for(&game.canonical_id),
                 w,
                 h,
-                10.0,
+                p.radio(10.),
                 scene.static_mode,
                 !game.installed && w >= 110.,
                 Some(hover_group),
@@ -311,7 +317,7 @@ impl SessionDockView {
         base_control(p, "dock-play")
             .sofa_focus(&self.play_focus)
             .flex_shrink_0()
-            .h(px(40.))
+            .h(px(sofa::zona(40.)))
             .px(px(12.))
             .bg(rgb(0xd92c54))
             .border_2()
@@ -361,7 +367,7 @@ impl SessionDockView {
         };
         control(p, "dock-multi")
             .flex_shrink_0()
-            .h(px(40.))
+            .h(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
             .tooltip(dock_tooltip(tip, p))
             .when(multi, |e| {
@@ -370,7 +376,7 @@ impl SessionDockView {
             .child(line_icon(
                 PEOPLE,
                 if multi { p.accent_text } else { p.ink },
-                21,
+                22,
             ))
             .when(!icon_only, |el| {
                 el.child(if multi { "Con amigos" } else { "Sumar amigos" })
@@ -433,7 +439,7 @@ impl SessionDockView {
         };
         let raise = control(p, "dock-raise")
             .flex_shrink_0()
-            .size(px(40.))
+            .size(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
             .tooltip(dock_tooltip("Todas las opciones", p))
             .child(line_icon(
@@ -446,7 +452,7 @@ impl SessionDockView {
         let close = |size: f32, cx: &mut Context<Self>| {
             control(p, "dock-small-close")
                 .flex_shrink_0()
-                .size(px(size))
+                .size(px(sofa::zona(size)))
                 .bg(rgb(p.surface))
                 .tooltip(dock_tooltip("Cerrar tablero", p))
                 .child(line_icon(CLOSE, p.ink_muted, (size * 0.42) as u32))
@@ -504,10 +510,14 @@ impl SessionDockView {
             DockStyle::Bandeja => {
                 let narrow = panel.w < 760.;
                 let size = if many && narrow { 22. } else { 32. };
+                // En el modo sofá los botones son más altos: en la esquina se encimaría con el de al lado.
+                let in_corner = sofa::zona(0.) <= 32.;
                 column()
                     .size_full()
                     .child(grip.h(px(16.)))
-                    .child(close(24., cx).absolute().top(px(3.)).right(px(8.)))
+                    .when(in_corner, |el| {
+                        el.child(close(24., cx).absolute().top_0().right(px(14.)))
+                    })
                     .child(
                         row()
                             .flex_1()
@@ -523,7 +533,8 @@ impl SessionDockView {
                                 self.play_button(&scene, narrow, cx)
                                     .w(px(if narrow { 44. } else { 130. })),
                             )
-                            .child(raise),
+                            .child(raise)
+                            .when(!in_corner, |el| el.child(close(24., cx))),
                     )
                     .into_any_element()
             }
@@ -573,7 +584,14 @@ impl SessionDockView {
                     .size_full()
                     .items_center()
                     .child(grip)
-                    .child(close(26., cx).absolute().top(px(6.)).right(px(6.)))
+                    .child(
+                        // A 4 del filo del panel, contando el borde: con su misma curva por dentro.
+                        close(26., cx)
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .rounded(px(optica::radio_interior(p.radio(shape::PANEL), 4.))),
+                    )
                     .child(self.cover(&scene, (cover_h / 1.25).floor()))
                     .child(
                         heading(1)
@@ -757,7 +775,7 @@ impl SessionDockView {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(rgb(p.ink_muted))
-                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en ella."),
+                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en\u{a0}ella."),
             )
             .child(
                 row()
@@ -767,7 +785,7 @@ impl SessionDockView {
                     .child(self.friends_button(scene, false, cx).px(px(14.)))
                     .child(
                         control(p, "dock-lower")
-                            .h(px(40.))
+                            .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
                             .child(line_icon(
@@ -782,7 +800,7 @@ impl SessionDockView {
                     )
                     .child(
                         control(p, "dock-close")
-                            .h(px(40.))
+                            .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
                             .child(line_icon(CLOSE, p.ink_muted, 14))
@@ -869,7 +887,7 @@ impl SessionDockView {
                 if game.multiplayer.is_none() {
                     text.push_str(" · Multijugador sin verificar");
                 }
-                text
+                sin_viudas(&text)
             },
         );
         let real_game = scene
@@ -879,13 +897,13 @@ impl SessionDockView {
             .map(|game| game.canonical_id.clone());
         let edit_cover = control(p, "dock-edit-art")
             .flex_shrink_0()
-            .size(px(30.))
+            .size(px(sofa::zona(30.)))
             .bg(rgb(p.surface_2))
             .tooltip(dock_tooltip("Cambiar carátula", p))
             .child(line_icon(
                 r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 5 6"/>"#,
                 p.ink,
-                17,
+                18,
             ))
             .when_some(real_game, |el, id| {
                 el.on_click(cx.listener(move |this, _, _, cx| this.pick_cover(id.clone(), cx)))
@@ -916,7 +934,7 @@ impl SessionDockView {
                     .child(details),
             )
             .child(self.play_button(scene, false, cx))
-            .child(self.friends_button(scene, false, cx).h(px(34.)));
+            .child(self.friends_button(scene, false, cx).h(px(sofa::zona(34.))));
         let top = if page {
             column()
                 .items_center()
@@ -933,7 +951,7 @@ impl SessionDockView {
         let step = |id: &'static str, icon: &'static str, label: &'static str, to: DockState| {
             control(p, id)
                 .flex_1()
-                .h(px(32.))
+                .h(px(sofa::zona(32.)))
                 .bg(rgb(p.surface))
                 .child(line_icon(icon, p.ink_muted, 14))
                 .child(label)
@@ -976,7 +994,7 @@ impl SessionDockView {
                 .px(px(10.))
                 .py(px(5.))
                 .gap(px(6.))
-                .rounded(px(6.))
+                .rounded(px(p.radio(6.)))
                 .overflow_hidden()
                 .border_1()
                 .border_color(color_alpha(color, 118))
@@ -1041,7 +1059,7 @@ impl SessionDockView {
         let count_button =
             |id: &'static str, label: &'static str, delta: i8, enabled: bool| {
                 control(p, id)
-                    .size(px(28.))
+                    .size(px(sofa::zona(28.)))
                     .bg(rgb(p.surface))
                     .child(label)
                     .when(!enabled, |el| el.opacity(0.4).cursor_not_allowed())
@@ -1086,11 +1104,7 @@ impl SessionDockView {
                     row()
                         .gap(px(10.))
                         .child(fewer)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .child(scene.players.to_string()),
-                        )
+                        .child(cifras(&scene.players.to_string(), 14.).font_weight(FontWeight::BOLD))
                         .child(more),
                 )
             });
@@ -1192,7 +1206,7 @@ impl SessionDockView {
                     None => name,
                 };
                 control(p, SharedString::from(format!("seat-{seat}-profile-{i}")))
-                    .h(px(28.))
+                    .h(px(sofa::zona(28.)))
                     .max_w_full()
                     .px(px(8.))
                     .bg(rgb(p.surface))
@@ -1233,7 +1247,7 @@ impl SessionDockView {
         let unlink = control(p, ("seat-device", seat))
             .w_full()
             .min_w(px(0.))
-            .h(px(if compact { 24. } else { 28. }))
+            .h(px(sofa::zona(28.)))
             .px(px(3.))
             .gap(px(4.))
             .bg(rgb(p.surface))
@@ -1264,7 +1278,7 @@ impl SessionDockView {
             .flex()
             .min_w(px(0.))
             .items_center()
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .border_1()
             .border_color(color_alpha(color, 150))
             .when(waiting, |el| el.border_dashed())
@@ -1305,7 +1319,7 @@ impl SessionDockView {
                 .gap(px(3.))
                 .px(px(if compact { 3. } else { 8. }))
                 .py(px(6.))
-                .rounded(px(10.))
+                .rounded(px(p.radio(10.)))
                 .border_dashed()
                 .bg(rgb(p.surface_2))
                 .text_color(rgb(p.ink_muted))
@@ -1378,7 +1392,7 @@ impl SessionDockView {
             return column()
                 .gap(px(6.))
                 .p(px(14.))
-                .rounded(px(10.))
+                .rounded(px(p.radio(10.)))
                 .border_1()
                 .border_dashed()
                 .border_color(rgb(p.border))
@@ -1393,7 +1407,7 @@ impl SessionDockView {
         }
         let is_host = scene.session.is_host;
         let role = row()
-            .rounded(px(6.))
+            .rounded(px(p.radio(6.)))
             .overflow_hidden()
             .border_1()
             .border_color(rgb(p.border))
@@ -1415,7 +1429,7 @@ impl SessionDockView {
                     .sofa_focus(&self.menu_focus)
                     .justify_between()
                     .px(px(10.))
-                    .h(px(36.))
+                    .h(px(sofa::zona(36.)))
                     .bg(rgb(p.surface_2))
                     .child(
                         div()
@@ -1452,6 +1466,26 @@ impl SessionDockView {
                 );
             }
         }
+        let split = self.launch_mode == LaunchMode::SplitScreen;
+        if split {
+            let ready = scene.game.is_some();
+            launch_type = launch_type.child(
+                action(p, "arrange-screens", split_editor::ICON, split_editor::TITLE, false)
+                    .sofa_focus(&self.split_focus)
+                    .h(px(sofa::zona(36.)))
+                    .when(!ready, |el| {
+                        el.opacity(0.45)
+                            .cursor_not_allowed()
+                            .tooltip(dock_tooltip("Elige un juego primero", p))
+                    })
+                    .when(ready, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| this.arrange_screens(window, cx)))
+                    }),
+            );
+        }
+        if split || self.menu {
+            launch_type = launch_type.child(note(p, split_editor::HONEST.to_owned()));
+        }
         column()
             .gap(px(11.))
             .child(
@@ -1478,7 +1512,7 @@ impl SessionDockView {
                 row()
                     .justify_between()
                     .child(field(p, label))
-                    .child(div().text_size(px(12.)).child(format!("{value} {unit}"))),
+                    .child(cifras(&format!("{value} {unit}"), 12.).text_size(px(12.))),
             )
             .child(track(p, id, value, min, max, 2, move |v, cx| {
                 entity.update(cx, |this, cx| {
@@ -1508,7 +1542,7 @@ impl SessionDockView {
                     row()
                         .col_span(span as u16)
                         .justify_center()
-                        .rounded(px(5.))
+                        .rounded(px(optica::radio_interior(p.radio(8.), 5.)))
                         .bg(color_alpha(PLAYER_COLORS[i], 90))
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(12.))
@@ -1527,7 +1561,7 @@ impl SessionDockView {
                             .gap(px(3.))
                             .h(px(92.))
                             .p(px(5.))
-                            .rounded(px(8.))
+                            .rounded(px(p.radio(8.)))
                             .bg(rgb(0x0d0a1a))
                             .children(screens),
                     ),
@@ -1629,6 +1663,22 @@ impl SessionDockView {
                     })
                 },
             )))
-            .child(format!("{}%", audio.volume_pct))
+            // Con sitio para «100%», para que la barra no cambie de largo.
+            .child(row().w(px(44.)).justify_end().child(cifras(&format!("{}%", audio.volume_pct), 14.)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_line_only_breaks_between_two_facts() {
+        let text = sin_viudas("Local · Sin instalar · 175 h · hace 2 sem.");
+        let parts: Vec<_> = text.split(' ').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3], "hace\u{a0}2\u{a0}sem.");
+        assert_eq!(text.replace('\u{a0}', " "), "Local · Sin instalar · 175 h · hace 2 sem.");
+        assert_eq!(sin_viudas(""), "");
     }
 }

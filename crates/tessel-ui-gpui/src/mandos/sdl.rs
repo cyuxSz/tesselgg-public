@@ -115,7 +115,7 @@ pub(super) struct SdlSource {
     slots: Slots<Pad>,
     /// Abiertos que esperan a que se libere su hueco.
     waiting: Vec<(Pad, Identity)>,
-    /// Conectados que no caben.
+    /// Conectados que no caben, y de los que ya se avisó.
     ignored: HashSet<u32>,
     failed: HashMap<u32, Instant>,
     notices: VecDeque<PadNotice>,
@@ -230,12 +230,15 @@ impl SdlSource {
         match self.slots.seat(pad, who.clone()) {
             Seated::Yes => {}
             Seated::Unsure => self.notices.push_back(PadNotice::Twins),
-            Seated::Wait(pad) => self.waiting.push((pad, who)),
+            Seated::Wait(pad) => return self.waiting.push((pad, who)),
             Seated::Full => {
-                self.ignored.insert(id);
-                self.notices.push_back(PadNotice::TooMany);
+                if self.ignored.insert(id) {
+                    self.notices.push_back(PadNotice::TooMany);
+                }
+                return;
             }
         }
+        self.ignored.remove(&id);
     }
 }
 
@@ -256,11 +259,13 @@ impl PadSource for SdlSource {
         self.failed.retain(|id, _| here.contains(id));
         let mut known: HashSet<u32> = self.waiting.iter().map(|(pad, _)| pad.id).collect();
         known.extend(self.slots.list.iter().filter_map(|slot| Some(slot.pad.as_ref()?.id)));
+        // Al que no cupo se le vuelve a dar sitio en cuanto queda un hueco.
+        let full = self.slots.list.iter().all(|slot| slot.pad.is_some());
         let mut opened = false;
         for id in ids {
             let raw = id.raw();
             let failed = self.failed.get(&raw).is_some_and(|at| at.elapsed() < OPEN_RETRY);
-            if known.contains(&raw) || self.ignored.contains(&raw) || failed {
+            if known.contains(&raw) || (full && self.ignored.contains(&raw)) || failed {
                 continue;
             }
             match self.open(id) {
@@ -605,6 +610,29 @@ mod tests {
         assert_eq!(seen(&back), [(3, PhysicalGamepadModel::PlayStation4DualShock4)]);
         assert!(back.contains(&PadEvent::Notice(PadNotice::Twins)));
         assert!(back.contains(&PadEvent::Stranger { slot: 3 }));
+    }
+
+    #[test]
+    fn who_did_not_fit_enters_when_a_slot_is_free() {
+        let mut bench = Bench::new();
+        let mut pads: Vec<_> = (0..MAX_PADS)
+            .map(|i| Some(bench.plug(&format!("mando {i}"), "ps4")))
+            .collect();
+        bench.settle();
+        let _others = [
+            bench.plug("noveno", "xboxone"),
+            bench.plug("décimo", "xboxone"),
+        ];
+        let too_many = PadEvent::Notice(PadNotice::TooMany);
+        assert_eq!(bench.settle(), [too_many, too_many]);
+        pads[3] = None;
+        let events = [bench.settle(), bench.settle()].concat();
+        assert_eq!(seen(&events), [(3, PhysicalGamepadModel::XboxOneOrSeries)]);
+        // Del que sigue sin caber ya se había avisado.
+        assert!(!events.contains(&too_many), "{events:?}");
+        pads[5] = None;
+        let events = [bench.settle(), bench.settle()].concat();
+        assert_eq!(seen(&events), [(5, PhysicalGamepadModel::XboxOneOrSeries)]);
     }
 
     /// Lleva los avisos a la sesión como lo hace la ventana.

@@ -23,6 +23,8 @@ const SAVES: &str = "saves";
 const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
 const RETIRED: &str = ".tessel-import-retired-";
+/// A retired import already emptied, of which only the records may be left.
+const DELETED: &str = ".tessel-import-deleted-";
 const CONFLICT: &str = "conflict-";
 const EXPECTED: &str = "expected-index";
 /// Lists, inside a retired import, the saves the user still has to be told about.
@@ -214,7 +216,7 @@ pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
         return Ok(None);
     }
     let guard = File::options().read(true).write(true).open(path)?;
-    guard.try_lock().context("Hay una importación activa")?;
+    crate::safe_store::try_lock(&guard).context("Hay una importación activa")?;
     Ok(Some(guard))
 }
 
@@ -241,8 +243,7 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
             Err(e) => return Err(e.into()),
         }
     };
-    guard
-        .try_lock()
+    crate::safe_store::try_lock(&guard)
         .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
     recover(root)?;
     reclaim_abandoned_builds(root);
@@ -403,16 +404,48 @@ fn owns_retired(path: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete one of `kept_copies`. The records go last: if a save cannot be deleted, what is left
-/// is still recognized and can be retried.
+/// Delete one of `kept_copies`. The records go last: if anything else cannot be deleted, what is
+/// left is still recognized and can be retried. They do not go one by one, because without one of
+/// them the others would never be recognized: the directory changes its name first.
 pub(super) fn delete_copy(copy: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(copy)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
+        } else if ![OWNER, PLAN, EXPECTED]
+            .map(Some)
+            .contains(&entry.file_name().to_str())
+        {
+            fs::remove_file(entry.path())?;
         }
     }
-    fs::remove_dir_all(copy)
+    let root = copy.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let emptied = new_sibling(root, "deleted");
+    fs::rename(copy, &emptied)?;
+    // Whatever stays is swept by the next cleanup.
+    let _ = fs::remove_dir_all(emptied);
+    Ok(())
+}
+
+/// Delete the records that an earlier `delete_copy` could not.
+pub(super) fn sweep_deleted(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| generated(name, DELETED))
+            && ordinary(&path, true).unwrap_or(false)
+            && holds_only(&path, |name| {
+                [OWNER, PLAN, EXPECTED].contains(&name).then_some(false)
+            })
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    Ok(())
 }
 
 /// Stop reporting the saves of one retired import. The saves themselves are not touched.
@@ -1102,9 +1135,14 @@ mod tests {
         seed(&f.0, true)?;
         let out = f.0.join("out.zip");
         let export = || crate::profiles::export_tesselprofile(&f.0, &version(true), &out);
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
         let guard = lock_and_recover(&f.0)?;
         let mut stage = prepare(&f.0)?;
         assert!(export().is_err() && !out.exists());
+        let new = f.0.join("new.zip");
+        assert!(crate::profiles::export_tesselprofile_new(&f.0, &version(true), &new).is_err());
+        assert!(!new.exists() && snapshot().is_err());
+        assert!(crate::profiles::list_rollbacks(&f.0, "local")?.is_empty());
         assert!(ProfileStore::load(&f.0)?.save(&f.0).is_err());
 
         // Stopped with the new saves published and the previous baseline still in place.
@@ -1119,6 +1157,40 @@ mod tests {
         let mut sent = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut sent)?;
         assert_eq!(sent, b"viejo");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_after_an_interrupted_import_holds_the_recovered_saves() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        let guard = lock_and_recover(&f.0)?;
+        let mut stage = prepare(&f.0)?;
+        let active = stage.install_journal()?;
+        let live = stage.live.join(SAVES);
+        fs::rename(&live, active.join(SAVES))?;
+        fs::rename(active.join("next").join(SAVES), &live)?;
+        drop((stage, guard));
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
+        let path = after_child_exits(snapshot)?.context("no snapshot")?;
+        assert!(!active.exists());
+        let mut zip = zip::ZipArchive::new(File::open(path)?)?;
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut kept)?;
+        assert_eq!(kept, b"viejo");
+        Ok(())
+    }
+
+    /// The first import ever could start while a package is being written.
+    #[test]
+    fn exporting_takes_the_lock_even_if_there_was_never_an_import() -> Result<()> {
+        let f = Fixture::new()?;
+        fs::create_dir_all(f.0.join("local").join(SAVES))?;
+        fs::write(f.0.join("local/saves/slot"), b"viejo")?;
+        assert!(!has_state(&f.0)?);
+        let out = f.0.join("out.zip");
+        assert_eq!(crate::profiles::export_tesselprofile(&f.0, &version(true), &out)?, 1);
+        assert!(f.0.join(LOCK).is_file());
         Ok(())
     }
 
@@ -1232,6 +1304,52 @@ mod tests {
     }
 
     #[test]
+    fn records_that_could_not_be_deleted_are_swept_later() -> Result<()> {
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        let root = f.0.canonicalize()?;
+        let left = root.join(format!("{DELETED}{}", "0a".repeat(16)));
+        fs::create_dir(&left)?;
+        fs::write(left.join(PLAN), b"")?;
+        // The same name with something else inside is not ours.
+        let foreign = root.join(format!("{DELETED}{}", "0b".repeat(16)));
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("tesis.docx"), b"no tocar")?;
+        let shown = [copy.clone()];
+        assert_eq!(
+            after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?,
+            1
+        );
+        assert!(!copy.exists() && !left.exists() && foreign.join("tesis.docx").is_file());
+        Ok(())
+    }
+
+    /// Windows does not delete a file that someone has open without allowing it.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_with_a_file_in_use_is_still_offered() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        for name in [BASELINE, PLAN] {
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(copy.join(name))?;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(copy.join(name))?;
+            assert!(delete_copy(&copy).is_err(), "{name}");
+            assert_eq!(ProfileStore::kept_copies(&f.0)?, [copy.clone()], "{name}");
+            drop(held);
+        }
+        delete_copy(&copy)?;
+        assert!(!copy.exists());
+        Ok(())
+    }
+
+    #[test]
     fn an_import_without_previous_saves_leaves_nothing_behind() -> Result<()> {
         let f = Fixture::new()?;
         seed(&f.0, false)?;
@@ -1310,9 +1428,7 @@ mod tests {
             seed_with_history(&f.0)?;
             fs::write(f.0.join("synthetic-test"), b"test")?;
             let before = live_image(&f.0)?;
-            let run = worker(&f.0, cut)?
-                .env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1")
-                .output()?;
+            let run = worker(&f.0, cut)?.env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1").output()?;
             assert_eq!(run.status.code(), Some(77), "{run:?}");
             let active = f.0.join(ACTIVE);
             let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
@@ -1370,9 +1486,7 @@ mod tests {
         seed_with_history(&f.0)?;
         fs::write(f.0.join("synthetic-test"), b"test")?;
         let before = live_image(&f.0)?;
-        let run = worker(&f.0, 0)?
-            .env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1")
-            .output()?;
+        let run = worker(&f.0, 0)?.env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1").output()?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(!f.0.join(ACTIVE).exists());
         assert_eq!(builds(&f.0)?.len(), 1);

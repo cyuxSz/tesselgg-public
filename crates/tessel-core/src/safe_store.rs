@@ -18,6 +18,28 @@ pub struct Loaded<T> {
     pub warning: Option<String>,
 }
 
+/// Toma el candado sin esperar.
+#[cfg(not(test))]
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    file.try_lock()
+}
+
+/// Otras pruebas abren procesos. Hasta que cada uno arranca de verdad, que puede ser un momento
+/// después de que vuelva `spawn`, tiene una copia de los archivos abiertos y sus candados siguen
+/// tomados: aquí se espera un poco.
+#[cfg(test)]
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(500) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Bloqueo entre ventanas del programa. Dura lo que dure el archivo devuelto, también si el
 /// programa se corta. Espera como mucho `wait` y no escribe nada en `path`.
 pub fn lock_file(path: &Path, wait: Duration) -> io::Result<File> {
@@ -149,7 +171,7 @@ mod tests {
         let held = lock_file(&path, Duration::ZERO)?;
         assert_eq!(lock_file(&path, Duration::ZERO).unwrap_err().kind(), ErrorKind::TimedOut);
         drop(held);
-        lock_file(&path, Duration::ZERO)?;
+        lock_file(&path, Duration::from_millis(500))?;
         // Un archivo donde va la carpeta: no hay bloqueo, y se dice.
         assert!(lock_file(&path.join("b.lock"), Duration::ZERO).is_err());
         Ok(())

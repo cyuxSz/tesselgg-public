@@ -113,6 +113,21 @@ pub(super) fn in_use() -> bool {
     with(|r| r.in_use)
 }
 
+/// Lado mínimo de lo que se pulsa: con el ratón y, desde lejos, en el modo sofá.
+const ZONA: f32 = 32.;
+const ZONA_SOFA: f32 = 44.;
+
+/// El alto (o ancho) de un control que en el dibujo mide `lado`.
+pub(super) fn zona(lado: f32) -> f32 {
+    lado.max(if with(|r| r.on) { ZONA_SOFA } else { ZONA })
+}
+
+/// Lo que hay que agrandar por cada lado la zona de algo que mide `lado`, sin mover lo demás: se
+/// pone de relleno y se quita de margen.
+pub(super) fn margen(lado: f32) -> f32 {
+    (zona(lado) - lado) / 2.
+}
+
 /// La pantalla cambió: lo apuntado no vale hasta que se dibuje.
 pub(super) fn changed() {
     with(|r| r.moved = true);
@@ -328,6 +343,20 @@ fn nearest_towards(from: Rect, all: &[Rect], direction: Direction) -> Option<usi
         }
     }
     best.map(|(_, i)| i)
+}
+
+/// Lo mismo para las flechas del teclado dentro de una capa, donde no hay barra lateral.
+pub(super) fn towards(
+    from: &Bounds<Pixels>,
+    all: &[Bounds<Pixels>],
+    direction: Direction,
+) -> Option<usize> {
+    let inside = |bounds: &Bounds<Pixels>| {
+        let r = rect(bounds);
+        (r.0 + RAIL, r.1, r.2 + RAIL, r.3)
+    };
+    let all: Vec<_> = all.iter().map(inside).collect();
+    nearest_towards(inside(from), &all, direction)
 }
 
 fn nearest(to: Rect, all: &[Rect]) -> Option<usize> {
@@ -557,6 +586,17 @@ mod tests {
         assert_eq!(nearest_towards(all[0], &all, Down), Some(1));
         assert_eq!(nearest_towards(all[1], &all, Up), Some(0));
         assert_eq!(nearest_towards(all[1], &all, Right), Some(2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn everything_that_is_pressed_has_enough_room() {
+        for (on, least) in [(false, 32.), (true, 44.), (false, 32.)] {
+            with(|r| r.on = on);
+            for side in [0., 16., 24., 30., 32., 40., 44., 48.] {
+                assert_eq!(zona(side), f32::max(side, least));
+                assert_eq!(side + 2. * margen(side), zona(side));
+            }
+        }
     }
 
     #[::core::prelude::v1::test]
