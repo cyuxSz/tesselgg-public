@@ -216,7 +216,7 @@ pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
         return Ok(None);
     }
     let guard = File::options().read(true).write(true).open(path)?;
-    guard.try_lock().context("Hay una importación activa")?;
+    crate::safe_store::try_lock(&guard).context("Hay una importación activa")?;
     Ok(Some(guard))
 }
 
@@ -243,8 +243,7 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
             Err(e) => return Err(e.into()),
         }
     };
-    guard
-        .try_lock()
+    crate::safe_store::try_lock(&guard)
         .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
     recover(root)?;
     reclaim_abandoned_builds(root);
@@ -1429,9 +1428,7 @@ mod tests {
             seed_with_history(&f.0)?;
             fs::write(f.0.join("synthetic-test"), b"test")?;
             let before = live_image(&f.0)?;
-            let run = worker(&f.0, cut)?
-                .env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1")
-                .output()?;
+            let run = worker(&f.0, cut)?.env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1").output()?;
             assert_eq!(run.status.code(), Some(77), "{run:?}");
             let active = f.0.join(ACTIVE);
             let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
@@ -1489,9 +1486,7 @@ mod tests {
         seed_with_history(&f.0)?;
         fs::write(f.0.join("synthetic-test"), b"test")?;
         let before = live_image(&f.0)?;
-        let run = worker(&f.0, 0)?
-            .env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1")
-            .output()?;
+        let run = worker(&f.0, 0)?.env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1").output()?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(!f.0.join(ACTIVE).exists());
         assert_eq!(builds(&f.0)?.len(), 1);

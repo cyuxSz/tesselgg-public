@@ -28,11 +28,30 @@ pub struct Collections {
 }
 
 impl Collections {
-    pub fn save(&self, collections: &[SmartCollection]) -> Result<(), String> {
+    /// Aplica un cambio a la lista que hay ahora en el disco, que otra ventana pudo cambiar, y
+    /// devuelve cómo quedó. `known` es la que tiene quien llama: solo cuenta si no hay ninguna.
+    pub fn update(
+        &self,
+        known: &[SmartCollection],
+        change: impl FnOnce(&mut Vec<SmartCollection>),
+    ) -> Result<Vec<SmartCollection>, String> {
         let file = self.target.as_ref().map_err(Clone::clone)?;
         let _turn =
             lock_file(&file.with_file_name(LOCK), LOCK_WAIT).map_err(|error| error.to_string())?;
-        write(file, collections)
+        let mut collections = match read(file) {
+            Found::Some(saved) => saved,
+            Found::Missing => known.to_vec(),
+            Found::Damaged => {
+                return Err("las guardadas están dañadas. Vuelve a abrir la app para apartarlas"
+                    .to_owned());
+            }
+            Found::Unreadable(error) => {
+                return Err(format!("las guardadas no se pueden leer: {error}"));
+            }
+        };
+        change(&mut collections);
+        write(file, &collections)?;
+        Ok(collections)
     }
 }
 
@@ -184,6 +203,33 @@ mod tests {
             .enumerate()
             .map(|(i, name)| SmartCollection::new_auto((*name).to_owned(), FilterCriteria::default(), i))
             .collect()
+    }
+
+    impl Collections {
+        fn save(&self, collections: &[SmartCollection]) -> Result<(), String> {
+            self.update(&[], |all| *all = collections.to_vec()).map(drop)
+        }
+    }
+
+    #[test]
+    fn two_windows_keep_what_each_other_saved() {
+        let (_dir, data, _) = places();
+        let (one, two) = (open(Some(&data), None), open(Some(&data), None));
+        let names = |all: &[SmartCollection]| all.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let [a, b, c] = some(&["A", "B", "C"]).try_into().unwrap();
+        let known = one.update(&[], |all| all.push(a.clone())).unwrap();
+        // La segunda abrió antes de que existiera «A».
+        assert_eq!(names(&two.update(&[], |all| all.push(b.clone())).unwrap()), ["A", "B"]);
+        // La primera no conoce «B» y borra la suya.
+        assert_eq!(names(&one.update(&known, |all| all.retain(|x| x.id != a.id)).unwrap()), ["B"]);
+        assert_eq!(names(&open(Some(&data), None).saved), ["B"]);
+        // Si el archivo desaparece, vale la lista de quien guarda.
+        fs::remove_file(data.join(FILE)).unwrap();
+        assert_eq!(names(&one.update(&[b], |all| all.push(c)).unwrap()), ["B", "C"]);
+        // Si otro lo dañó, no se pisa.
+        fs::write(data.join(FILE), b"roto").unwrap();
+        assert!(two.update(&known, |_| {}).is_err());
+        assert_eq!(fs::read(data.join(FILE)).unwrap(), b"roto");
     }
 
     /// Carpeta de datos y archivo de la versión anterior, los dos por crear.

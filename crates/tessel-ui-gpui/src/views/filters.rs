@@ -523,10 +523,9 @@ impl FiltersPopoverView {
             self.criteria.clone(),
             self.saved_collections.len() + 1,
         );
-        let mut next = self.saved_collections.clone();
-        next.push(created.clone());
         // Si no se guarda, el formulario sigue abierto con lo escrito.
-        if !self.store_collections(next, cx) {
+        let new = created.clone();
+        if !self.store_collections(|all| all.push(new), cx) {
             return None;
         }
         self.active_collection_id = Some(created.id.clone());
@@ -537,19 +536,30 @@ impl FiltersPopoverView {
         Some(created)
     }
 
-    /// Escribe la lista y solo entonces la usa. Si falla, lo dice y deja la que había.
-    fn store_collections(&mut self, next: Vec<SmartCollection>, cx: &mut Context<Self>) -> bool {
+    /// Guarda un cambio y solo entonces usa la lista, que trae también lo que guardó otra ventana. Si
+    /// falla, lo dice y deja la que había.
+    fn store_collections(
+        &mut self,
+        change: impl FnOnce(&mut Vec<SmartCollection>),
+        cx: &mut Context<Self>,
+    ) -> bool {
         cx.notify();
-        if let Err(error) = self.stores.collections.save(&next) {
-            self.feedback_notice = None;
-            let notice = format!("No se pudieron guardar las colecciones: {error}");
-            self.stores.session.update(cx, |session, cx| {
-                session.notice = Some(notice);
-                cx.notify();
-            });
-            return false;
+        match self.stores.collections.update(&self.saved_collections, change) {
+            Ok(saved) => self.saved_collections = saved,
+            Err(error) => {
+                self.feedback_notice = None;
+                let notice = format!("No se pudieron guardar las colecciones: {error}");
+                self.stores.session.update(cx, |session, cx| {
+                    session.notice = Some(notice);
+                    cx.notify();
+                });
+                return false;
+            }
         }
-        self.saved_collections = next;
+        let active = self.active_collection_id.as_ref();
+        if active.is_some_and(|id| self.saved_collections.iter().all(|c| c.id != *id)) {
+            self.active_collection_id = None;
+        }
         true
     }
 
@@ -570,13 +580,8 @@ impl FiltersPopoverView {
             return;
         }
         self.confirm_delete_id = None;
-        let mut next = self.saved_collections.clone();
-        next.retain(|c| c.id != id);
-        if !self.store_collections(next, cx) {
+        if !self.store_collections(|all| all.retain(|c| c.id != id), cx) {
             return;
-        }
-        if self.active_collection_id.as_deref() == Some(id) {
-            self.active_collection_id = None;
         }
         self.feedback_notice = Some("Colección automática eliminada".to_owned());
         cx.notify();

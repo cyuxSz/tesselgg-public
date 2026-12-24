@@ -110,7 +110,8 @@ const AJENOS: [&str; 14] = [
 #[derive(Clone, Copy, Debug)]
 struct Miembro {
     creado: Option<FileTime>,
-    /// La primera vez que ya no estaba.
+    /// Lo más tarde que pudo terminar: cuando se vio que ya no estaba o cuando nació el que heredó su
+    /// número.
     fin: Option<FileTime>,
 }
 
@@ -133,6 +134,12 @@ impl Familia {
         }
     }
 
+    /// Apunta el programa que se acaba de abrir: así cuenta lo que abra aunque se cierre antes de la
+    /// primera mirada.
+    pub fn registrar(&mut self, pid: u32, creado: Option<FileTime>) {
+        self.miembros.insert(pid, Miembro { creado, fin: None });
+    }
+
     pub fn tiene_carpeta(&self) -> bool {
         self.carpeta.is_some()
     }
@@ -148,9 +155,11 @@ impl Familia {
             return if propio.is_some() { Vista::Corre } else { Vista::NoSeSabe };
         };
         for (pid, miembro) in &mut self.miembros {
-            let sigue = procesos.get(pid).is_some_and(|p| p.started == miembro.creado);
+            let actual = procesos.get(pid);
+            let sigue = actual.is_some_and(|p| p.started == miembro.creado);
             if !sigue && propio != Some(*pid) {
-                miembro.fin.get_or_insert(ahora);
+                let tope = actual.and_then(|otro| otro.started).map_or(ahora, |nace| nace.min(ahora));
+                miembro.fin = Some(miembro.fin.map_or(tope, |fin| fin.min(tope)));
             }
         }
         // El orden de la lista no dice nada: se repite hasta que no aparece ninguno más.
@@ -351,6 +360,29 @@ mod tests {
         // Entre una mirada y otra abrió el juego y se cerró.
         assert_eq!(f.mirar(None, Some(&lista(&[proceso(12, 10, 210, "/x/j.exe")])), 300), Corre);
         assert_eq!(f.mirar(None, Some(&lista(&[])), 400), NoCorre);
+    }
+
+    #[test]
+    fn a_launcher_gone_before_the_first_look_still_counts() {
+        let juego = proceso(12, 10, 110, "/x/j.exe");
+        let mut f = familia(&[]);
+        f.registrar(10, Some(100));
+        assert_eq!(f.mirar(None, Some(&lista(&[juego.clone()])), 200), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[])), 300), NoCorre);
+        // Sin apuntarlo no se sabría de quién es.
+        assert_eq!(familia(&[]).mirar(None, Some(&lista(&[juego])), 200), NoCorre);
+    }
+
+    #[test]
+    fn children_of_whoever_inherits_the_number_are_not_the_game() {
+        let mut f = familia(&[]);
+        assert_eq!(f.mirar(Some(10), Some(&lista(&[proceso(10, 1, 100, "/x/l.exe")])), 200), Corre);
+        // Todo pasa entre dos miradas: el lanzador abre el juego, se cierra y otro hereda su número.
+        let juego = proceso(12, 10, 210, "/x/j.exe");
+        let otro = proceso(10, 1, 220, "/otra/ajeno.exe");
+        let hijo = proceso(13, 10, 230, "/otra/hijo.exe");
+        assert_eq!(f.mirar(None, Some(&lista(&[juego, otro.clone(), hijo.clone()])), 300), Corre);
+        assert_eq!(f.mirar(None, Some(&lista(&[otro, hijo])), 400), NoCorre);
     }
 
     #[test]

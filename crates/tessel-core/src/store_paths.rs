@@ -116,12 +116,17 @@ pub(crate) fn read_limited_inside(root: &Path, relative: &Path, max: u64) -> Opt
 
 /// Ruta absoluta de este equipo; una de red podría tardar o enviar credenciales.
 pub(crate) fn local_path(raw: &str) -> Option<PathBuf> {
+    path_on_a_drive(raw).filter(|path| !is_network_path(path))
+}
+
+/// Ruta absoluta con su disco. Puede ser una unidad de red ya conectada, pero no `\\servidor`.
+fn path_on_a_drive(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches('"').trim();
     let path = if cfg!(windows) { PathBuf::from(raw.replace('/', "\\")) } else { PathBuf::from(raw) };
-    let local = path.is_absolute()
+    let on_a_drive = path.is_absolute()
         && !path.to_string_lossy().starts_with(r"\\")
-        && !is_network_path(&path);
-    local.then_some(path)
+        && !is_network_path_with(&path, |_| false);
+    on_a_drive.then_some(path)
 }
 
 /// Si la ruta no es de un disco de este equipo, por cómo está escrita o porque su letra es una
@@ -243,6 +248,26 @@ fn existing_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> 
     found
 }
 
+/// Como `existing_dirs`, pero conserva las que están en la red: hay quien tiene ahí su biblioteca de
+/// Steam. Esas se quedan con la ruta que se conoce, sin seguir sus enlaces una a una.
+fn existing_steam_dirs(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    destination: impl Fn(&Path) -> Destination,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in candidates {
+        let dir = match destination(&dir) {
+            Destination::Local(real) => real,
+            Destination::Network => dir,
+            Destination::Unknown => continue,
+        };
+        if dir.is_dir() && !found.contains(&dir) {
+            found.push(dir);
+        }
+    }
+    found
+}
+
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute())
 }
@@ -287,14 +312,14 @@ pub fn steam_roots() -> Vec<PathBuf> {
         (Hive::LocalMachine, r"SOFTWARE\Valve\Steam", "InstallPath"),
     ]
     .into_iter()
-    .filter_map(|(hive, key, value)| local_path(&read_string(hive, key, value)?))
+    .filter_map(|(hive, key, value)| path_on_a_drive(&read_string(hive, key, value)?))
     .chain(program_files().into_iter().map(|dir| dir.join("Steam")))
     .collect();
     #[cfg(not(windows))]
     let candidates = env_dir("HOME").map_or_else(Vec::new, |home| {
         unix_steam_dirs(&home, env_dir("XDG_DATA_HOME"), cfg!(target_os = "macos"))
     });
-    existing_dirs(candidates)
+    existing_steam_dirs(candidates, destination)
 }
 
 /// Carpetas `Data` del lanzador de Epic que existen.
@@ -541,6 +566,26 @@ mod tests {
         }
         let mac = unix_steam_dirs(home, None, true);
         assert_eq!(mac, [home.join("Library/Application Support/Steam")]);
+    }
+
+    #[test]
+    fn steam_libraries_on_a_network_drive_are_kept() {
+        let mapped = if cfg!(windows) { "Z:/Steam" } else { "/red/Steam" };
+        assert!(path_on_a_drive(mapped).is_some());
+        for bad in ["", "Steam", r"\\servidor\Steam", "//?/UNC/servidor/Steam"] {
+            assert!(cfg!(not(windows)) && bad.starts_with("//") || path_on_a_drive(bad).is_none(), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, gone) = (dir.path().join("red"), dir.path().join("apagada"));
+        fs::create_dir(&shared).unwrap();
+        let found = existing_steam_dirs(
+            [shared.clone(), gone, dir.path().to_path_buf(), shared.clone()],
+            |path| if path == dir.path() { Destination::Unknown } else { Destination::Network },
+        );
+        assert_eq!(found, [shared.clone()]);
+        // Las de este equipo siguen saliendo con su ruta verdadera, una sola vez.
+        let found = existing_steam_dirs([shared.join("."), shared.clone()], destination);
+        assert_eq!(found, existing_dirs([shared]));
     }
 
     #[test]
