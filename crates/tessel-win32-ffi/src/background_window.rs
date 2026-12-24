@@ -63,6 +63,8 @@ mod native {
 
     /// Muestra la ventana donde estaba. Con `activate` la pone delante aunque estuviera minimizada;
     /// sin él no toca el foco. Una que el usuario minimizó sigue minimizada, salvo con `unminimize`.
+    /// Windows no sabe maximizar sin dar el foco: sin `activate`, una que estaba maximizada se queda en
+    /// la barra de tareas y vuelve maximizada cuando el usuario la abra.
     pub fn show(window: isize, place: Option<Place>, activate: bool, unminimize: bool) -> bool {
         let Some(window) = handle(window) else { return false };
         // SAFETY: la ventana existe y es de este programa; las estructuras son locales.
@@ -70,20 +72,11 @@ mod native {
             let minimized = IsIconic(window).as_bool();
             let command = match (minimized, activate) {
                 (true, true) => SW_RESTORE,
-                (true, false) if unminimize => SW_SHOWNOACTIVATE,
+                (true, false) if unminimize && !restores_maximized(window) => SW_SHOWNOACTIVATE,
                 (false, true) => SW_SHOW,
                 (_, false) => SW_SHOWNA,
             };
-            let maximized = minimized && restores_maximized(window);
             let _ = ShowWindow(window, command);
-            if maximized && command == SW_SHOWNOACTIVATE && !IsZoomed(window).as_bool() {
-                // Windows no ofrece maximizar sin dar el foco: se devuelve a quien lo tenía.
-                let front = GetForegroundWindow();
-                let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
-                if !front.is_invalid() && front != window {
-                    let _ = SetForegroundWindow(front);
-                }
-            }
             if !IsIconic(window).as_bool() {
                 put_back(window, place);
             }
@@ -216,9 +209,11 @@ mod native {
                     // La minimizó el usuario: sigue minimizada, pero vuelve a la barra de tareas.
                     hide(id);
                     assert!(show(id, None, false, false) && is_minimized(id));
-                    // La minimizamos nosotros: vuelve como estaba.
-                    assert!(show(id, None, false, true) && !is_minimized(id));
-                    assert_eq!(IsZoomed(window).as_bool(), maximized);
+                    // La minimizamos nosotros: vuelve, salvo si para eso hay que quitarle el foco a otro.
+                    let front = GetForegroundWindow();
+                    assert!(show(id, None, false, true));
+                    assert_eq!(is_minimized(id), maximized);
+                    assert!(GetForegroundWindow() != window || front == window);
                     // Sin ícono, una escondida pasa a estar minimizada y nunca se pierde.
                     hide(id);
                     assert!(show_minimized(id) && is_minimized(id));

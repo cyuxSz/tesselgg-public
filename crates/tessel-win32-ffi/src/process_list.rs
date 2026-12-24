@@ -23,7 +23,22 @@ pub fn now() -> FileTime {
     UNIX_EPOCH + (since.as_nanos() / 100) as u64
 }
 
-/// Lista de procesos que recuerda los ya vistos: al renovarla solo se consultan los nuevos.
+/// Devuelve a Windows la memoria física que este programa no está usando. Lo que haga falta después
+/// vuelve solo.
+#[cfg(windows)]
+pub fn release_memory() -> bool {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: el identificador del propio proceso no se cierra; con esos dos valores solo se recorta.
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }.is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn release_memory() -> bool {
+    false
+}
+
+/// Lista de procesos que recuerda los ya vistos: al renovarla, de esos solo se comprueba que sigan
+/// siendo los mismos.
 #[derive(Debug, Default)]
 pub struct ProcessTable {
     known: HashMap<u32, ProcessInfo>,
@@ -35,7 +50,12 @@ impl ProcessTable {
         let mut before = std::mem::take(&mut self.known);
         for (pid, parent, name) in snapshot()? {
             let info = match before.remove(&pid) {
-                Some(info) if info.parent == parent && info.name == name => info,
+                // Otro igual pudo heredar el número: solo la hora en que se abrió lo distingue.
+                Some(info)
+                    if info.parent == parent && info.name == name && info.started == started(pid) =>
+                {
+                    info
+                }
                 _ => {
                     let (started, path) = details(pid);
                     ProcessInfo { pid, parent, name, started, path }
@@ -71,6 +91,25 @@ pub fn is_running(pid: u32) -> Option<bool> {
 
 #[cfg(not(windows))]
 pub fn is_running(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Cuándo se abrió ese proceso. `None` si no se puede saber.
+#[cfg(windows)]
+pub fn started(pid: u32) -> Option<FileTime> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: el identificador que devuelve se cierra aquí mismo, después de leerlo.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let started = times(process).map(|(started, _)| started);
+        let _ = CloseHandle(process);
+        started
+    }
+}
+
+#[cfg(not(windows))]
+pub fn started(_pid: u32) -> Option<FileTime> {
     None
 }
 
@@ -156,6 +195,13 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    fn unused_memory_can_be_given_back() {
+        let data = vec![7_u8; 1 << 20];
+        assert!(release_memory());
+        assert!(data.iter().all(|&byte| byte == 7));
+    }
+
+    #[test]
     fn a_child_is_seen_with_its_parent_and_path_until_it_ends() {
         let me = std::process::id();
         let mut table = ProcessTable::default();
@@ -169,6 +215,10 @@ mod tests {
         let seen = table.refresh().unwrap()[&pid].clone();
         assert_eq!((seen.parent, seen.name.to_lowercase().as_str()), (me, "cmd.exe"));
         assert!(seen.started.unwrap() >= own.started.unwrap());
+        assert_eq!(started(pid), seen.started);
+        // Lo recordado de otro con el mismo número, padre y nombre no se aprovecha.
+        table.known.insert(pid, ProcessInfo { started: Some(1), path: None, ..seen.clone() });
+        assert_eq!(table.refresh().unwrap()[&pid], seen);
         assert_eq!(is_running(pid), Some(true));
         drop(child.stdin.take());
         child.wait().unwrap();

@@ -11,12 +11,16 @@ pub(crate) mod partida;
 pub mod pausa;
 pub(crate) mod vigia;
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window, WindowVisibility};
 use sha2::{Digest, Sha256};
 use tessel_win32_ffi::{
     background_window::{self, Place},
+    process_list,
     tray::{self, Tray, TrayEvent, TrayTexts},
 };
 
@@ -26,6 +30,9 @@ pub(crate) use partida::Estado;
 
 const TEXTOS: TrayTexts =
     TrayTexts { tip: "TesselGG", open: "Abrir TesselGG", quit: "Salir" };
+
+/// Cuánto se espera, ya escondida la ventana, para devolver la memoria que quedó libre.
+const RECORTAR_TRAS: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct SegundoPlano {
@@ -49,10 +56,25 @@ fn clave(datos: Option<&Path>) -> String {
         // Una sesión temporal no comparte datos con nadie.
         return format!("sesion-{}", std::process::id());
     };
-    let real = datos.canonicalize().unwrap_or_else(|_| datos.to_path_buf());
+    let real = ruta_real(datos);
     let texto = real.to_string_lossy();
     let texto = if cfg!(windows) { texto.to_lowercase() } else { texto.into_owned() };
     Sha256::digest(texto.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// La ruta sin enlaces. De una carpeta que todavía no existe se resuelve la parte que sí, para que dé
+/// lo mismo antes y después de crearla.
+fn ruta_real(ruta: &Path) -> PathBuf {
+    let ruta = std::path::absolute(ruta).unwrap_or_else(|_| ruta.to_path_buf());
+    for base in ruta.ancestors() {
+        if let Ok(real) = base.canonicalize() {
+            return match ruta.strip_prefix(base) {
+                Ok(falta) if !falta.as_os_str().is_empty() => real.join(falta),
+                _ => real,
+            };
+        }
+    }
+    ruta
 }
 
 /// Si hay otra copia escondida con esos datos, le pide que se muestre. Verdadero si lo hará.
@@ -115,7 +137,7 @@ fn poner_icono(turno: u64, cx: &mut App) {
             let plano = app.default_global::<SegundoPlano>();
             plano.control.espera_icono(turno).then_some(plano.hwnd)
         });
-        // El juego terminó o se lanzó otro mientras tanto.
+        // El juego terminó, se lanzó otro o alguien pidió ver la ventana mientras tanto.
         let Some(hwnd) = sigue else {
             soltar_icono(icono, cx);
             return;
@@ -178,13 +200,13 @@ fn del_icono(evento: TrayEvent, cx: &mut App) {
 
 /// La trae delante porque el usuario lo pidió.
 fn mostrar(cx: &mut App) {
-    cx.default_global::<SegundoPlano>().control.a_la_vista();
+    cx.default_global::<SegundoPlano>().control.pedir_vista();
     volver(true, cx);
 }
 
-/// Si no se veía, la trae delante: tiene algo que decir antes de cerrarse.
+/// Tiene algo que decir antes de cerrarse: si no se veía, la trae delante, y si iba a esconderse, no.
 pub fn mostrar_si_oculta(cx: &mut App) {
-    if cx.default_global::<SegundoPlano>().control.a_la_vista() {
+    if cx.default_global::<SegundoPlano>().control.pedir_vista() {
         volver(true, cx);
     }
 }
@@ -253,6 +275,16 @@ fn dormir(cx: &mut App) {
     }
     // El dibujo que había ya no tiene imágenes: el primero al volver tiene que ser nuevo.
     cx.refresh_windows();
+    // Las imágenes se sueltan al dibujar y los hilos terminan la que tenían: después se devuelve.
+    let espera = cx.background_executor().timer(RECORTAR_TRAS);
+    cx.background_executor()
+        .spawn(async move {
+            espera.await;
+            if pausa::activa() {
+                process_list::release_memory();
+            }
+        })
+        .detach();
 }
 
 fn despertar(cx: &mut App) {
@@ -273,6 +305,12 @@ mod tests {
         assert_eq!(clave(Some(&una)), clave(Some(&dir.path().join("otra/../una"))));
         assert_ne!(clave(Some(&una)), clave(Some(&otra)));
         assert_ne!(clave(None), clave(Some(&una)));
+        // La primera vez la carpeta todavía no existe: al crearla sigue siendo la misma.
+        let nueva = dir.path().join("Por crear/datos");
+        let antes = clave(Some(&nueva));
+        assert_ne!(antes, clave(Some(dir.path())));
+        std::fs::create_dir_all(&nueva).unwrap();
+        assert_eq!(clave(Some(&nueva)), antes);
         // Nadie escondido con esos datos: se abre una copia normal.
         assert!(!mostrar_la_escondida(&una));
     }
