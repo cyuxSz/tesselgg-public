@@ -174,7 +174,7 @@ fn migrate_with(
         .create(true)
         .truncate(false)
         .open(parent.join(LOCK))?;
-    lock.try_lock().context("Otra ventana está copiando los perfiles")?;
+    crate::safe_store::try_lock(&lock).context("Otra ventana está copiando los perfiles")?;
 
     if new.join(MARKER).is_file() {
         return Ok(LegacyMigration::AlreadyDone);

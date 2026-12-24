@@ -20,14 +20,13 @@ use crate::views::controller_lab::{BackToBoard, ControllerLabView};
 use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
-use crate::views::overlays::{
-    SettingsPopoverLayer,
-};
+use crate::views::overlays::{SettingsPopoverLayer, notice_place};
 use crate::views::sections::{bezier, Section, SectionsView};
 use crate::views::session_dock::{
-    cover_spot, dock_space, drop_panel, topbar_seats, SessionDockView,
+    cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
 use crate::views::sofa::{self, SofaTarget};
+use crate::views::split_editor::{self, SplitEditorView};
 use crate::views::teso::{asiento, TesoView};
 use crate::views::theme::ThemePalette;
 use crate::StartupView;
@@ -165,6 +164,7 @@ pub struct MainWindow {
     settings_popover: SettingsPopoverLayer,
     controller_lab: Entity<ControllerLabView>,
     teso: Entity<TesoView>,
+    split_editor: Entity<SplitEditorView>,
     section: NavSection,
     palette: ThemePalette,
     sofa: Transition,
@@ -206,7 +206,10 @@ impl MainWindow {
             stores.session.update(cx, |session, _| {
                 session.dock = DockState::Completo;
             });
-        } else if matches!(startup, StartupView::DockLleno | StartupView::DockPerfiles) {
+        } else if matches!(
+            startup,
+            StartupView::DockLleno | StartupView::DockPerfiles | StartupView::SofaTablero
+        ) {
             stores.catalog.update(cx, |catalog, _| {
                 catalog.selected_game_id = demo.then(|| "minecraft-local".into());
             });
@@ -234,7 +237,18 @@ impl MainWindow {
                 session.set_player_count(players);
             });
         }
-        if startup == StartupView::Sofa {
+        if let StartupView::Dividida(i) = startup {
+            let (_, players) = split_editor::SAMPLES[usize::from(i)];
+            stores.catalog.update(cx, |catalog, _| {
+                catalog.selected_game_id = Some("minecraft-local".into());
+            });
+            stores.session.update(cx, |session, _| {
+                session.dock = DockState::Completo;
+                session.multi_mode = true;
+                session.set_player_count(players);
+            });
+        }
+        if matches!(startup, StartupView::Sofa | StartupView::SofaTablero) {
             stores.theme_atmosphere.update(cx, |theme, _| {
                 theme.couch_mode = true;
             });
@@ -301,7 +315,12 @@ impl MainWindow {
         });
         let session_dock =
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
+        let split_editor = cx.new(|cx| SplitEditorView::new(stores.clone(), startup, cx));
         session_dock.update(cx, |dock, _| {
+            dock.set_split_editor(split_editor.clone());
+            if matches!(startup, StartupView::Dividida(_)) {
+                dock.launch_mode = LaunchMode::SplitScreen;
+            }
             dock.audio_expanded = startup == StartupView::Audio;
             dock.show_profiles = startup == StartupView::DockPerfiles;
         });
@@ -325,6 +344,16 @@ impl MainWindow {
         .detach();
         let settings_popover = SettingsPopoverLayer::default();
         settings_popover.show_atmospheres(startup == StartupView::AjustesAmbientes);
+        if startup == StartupView::AjustesAviso {
+            settings_popover.show_atmospheres(true);
+            stores.session.update(cx, |session, _| {
+                session.notice =
+                    Some("Se creó «RetroTv-copia.toml» en la carpeta de ambientes.".to_owned());
+            });
+        }
+        if startup == StartupView::AjustesLocales {
+            settings_popover.aviso_local.abrir();
+        }
 
         let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
 
@@ -470,6 +499,7 @@ impl MainWindow {
             settings_popover,
             controller_lab,
             teso,
+            split_editor,
             palette,
             sofa: Transition::default(),
             intensity: Transition::default(),
@@ -481,7 +511,10 @@ impl MainWindow {
             filters_open: startup == StartupView::Filtros,
             settings_open: matches!(
                 startup,
-                StartupView::Ajustes | StartupView::AjustesAmbientes
+                StartupView::Ajustes
+                    | StartupView::AjustesAmbientes
+                    | StartupView::AjustesLocales
+                    | StartupView::AjustesAviso
             ),
             first_frame_scheduled: false,
             window_revealed: Arc::new(AtomicBool::new(false)),
@@ -1371,7 +1404,7 @@ impl MainWindow {
     /// Escape cierra lo que esté encima y, si no hay nada, baja un nivel el tablero.
     fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.settings_open {
-            if !self.settings_popover.close_atmospheres() {
+            if !self.settings_popover.aviso_local.cerrar() && !self.settings_popover.close_atmospheres() {
                 self.settings_open = false;
             }
         } else if self.filters_open {
@@ -1442,6 +1475,7 @@ impl Render for MainWindow {
             .detach();
         }
 
+        super::artwork::begin_covers();
         let theme = self.stores.theme_atmosphere.read(cx).clone();
         sofa::begin_frame(theme.couch_mode, cx);
         let immediate = theme.reduce_motion || cx.reduce_motion();
@@ -1515,6 +1549,14 @@ impl Render for MainWindow {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                // El foco puede estar en un aviso, encima del editor: lo de abajo sigue sin enterarse.
+                if this.split_editor.read(cx).is_open() {
+                    if ks.key == "escape" {
+                        this.split_editor.update(cx, |editor, cx| editor.back(window, cx));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if opens_search(ks) {
                     // Con Modos abierto el teclado es suyo.
                     if !this.modes_modal.read(cx).open {
@@ -1613,14 +1655,37 @@ impl Render for MainWindow {
                         .child(format!("✓  {title} en el tablero")),
                 )
             })
+            .child(self.filters_popover.clone())
+            .child(self.settings_popover.layer(
+                self.settings_open,
+                &self.stores,
+                &self.command_tx,
+                window,
+                cx,
+                close_settings,
+            ))
+            .child(self.modes_modal.clone())
+            .child(self.teso.clone())
+            .child(self.split_editor.clone())
+            // Encima de los paneles: dice qué pasó con lo que se acaba de pulsar en ellos.
             .when_some(notice, |el, notice| {
                 let session = self.stores.session.clone();
+                let warn = self.palette.warn;
+                let place = self.settings_open.then(|| {
+                    let width = f32::from(window.viewport_size().width);
+                    notice_place(width, self.settings_popover.picking())
+                });
                 el.child(
                     div()
                         .absolute()
-                        .left(px(84.))
-                        .bottom(px(18. + covered))
-                        .max_w(px(460.))
+                        .map(|el| match place {
+                            // Debajo de los botones de la ventana.
+                            Some((left, width, true)) => el.left(px(left)).top(px(44.)).max_w(px(width)),
+                            Some((left, width, false)) => {
+                                el.left(px(left)).bottom(px(18. + covered)).max_w(px(width))
+                            }
+                            None => el.left(px(84.)).bottom(px(18. + covered)).max_w(px(460.)),
+                        })
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -1638,6 +1703,11 @@ impl Render for MainWindow {
                             div()
                                 .id("app-notice-close")
                                 .sofa()
+                                .flex_shrink_0()
+                                .py(px(sofa::margen(20.)))
+                                .my(px(-sofa::margen(20.)))
+                                .tab_index(0)
+                                .focus_visible(move |s| s.text_color(rgb(warn)))
                                 .cursor_pointer()
                                 .font_weight(FontWeight::BOLD)
                                 .child(if asking { "Ahora no" } else { "Entendido" })
@@ -1652,17 +1722,6 @@ impl Render for MainWindow {
                         ),
                 )
             })
-            .child(self.filters_popover.clone())
-            .child(self.settings_popover.layer(
-                self.settings_open,
-                &self.stores,
-                &self.command_tx,
-                window,
-                cx,
-                close_settings,
-            ))
-            .child(self.modes_modal.clone())
-            .child(self.teso.clone())
             // Al final: se puede cerrar la ventana aunque haya un panel abierto.
             .child(self.render_window_controls(window))
             .child(sofa::ring(self.palette.warn))

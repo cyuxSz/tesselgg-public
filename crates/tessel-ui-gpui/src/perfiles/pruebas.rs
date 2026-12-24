@@ -273,6 +273,99 @@ fn lo_que_no_se_pudo_guardar_se_deshace_y_se_dice() {
 }
 
 #[test]
+fn sin_poder_releer_lo_que_no_se_guardo_no_se_da_por_guardado() {
+    let mut mesa = Mesa::nueva();
+    let (yo, nuevo) = (mesa.id(0), LISTOS[3].1.clone());
+    let bueno = indice(&mesa.dir());
+    fs::write(mesa.dir().join(INDICE), b"profiles = [").unwrap();
+    assert!(mesa.store.confirmado() && mesa.store.pendiente().is_none());
+    assert!(mesa.store.cambiar(Cambio::Teso(yo.clone(), nuevo.clone())));
+    let turno = mesa.store.pendiente().unwrap();
+    assert_eq!(mesa.store.como_quedo(turno), None);
+    assert!(mesa.esperar().is_some());
+    assert!(mesa.store.como_quedo(turno).unwrap().is_err() && !mesa.store.confirmado());
+    // Arreglado el archivo, guardar lo mismo lo escribe de verdad.
+    fs::write(mesa.dir().join(INDICE), bueno).unwrap();
+    assert!(mesa.store.cambiar(Cambio::Teso(yo, nuevo.clone())));
+    let otra_vez = mesa.store.pendiente().unwrap();
+    assert_eq!(mesa.esperar(), None);
+    assert_eq!(mesa.store.como_quedo(otra_vez), Some(Ok(())));
+    // El primer fallo no se olvida: puede que su pantalla todavía no lo haya mirado.
+    assert!(mesa.store.como_quedo(turno).unwrap().is_err() && mesa.store.confirmado());
+    assert_eq!(teso_de(&mesa.en_disco()[0]), Some(nuevo));
+}
+
+#[test]
+fn si_no_se_guarda_quien_es_el_mio_cada_uno_vuelve_a_su_asiento() {
+    let mut mesa = Mesa::nueva();
+    let (yo, otro) = (mesa.id(0), mesa.id(1));
+    let tercero = mesa.store.crear().unwrap();
+    mesa.esperar();
+    assert!(mesa.store.sentar(3, Some(&otro)));
+    let bueno = indice(&mesa.dir());
+    let romper = |mesa: &Mesa| fs::write(mesa.dir().join(INDICE), b"profiles = [").unwrap();
+    let como_antes = |mesa: &Mesa| {
+        assert_eq!(mesa.store.activo().unwrap().id, yo);
+        assert_eq!(
+            (mesa.store.asiento_de(&yo), mesa.store.asiento_de(&otro)),
+            (Some(0), Some(3))
+        );
+    };
+    romper(&mesa);
+    mesa.store.elegir(&otro);
+    assert_eq!(mesa.store.asiento_de(&otro), Some(0));
+    mesa.esperar();
+    como_antes(&mesa);
+    // Dos seguidas que fallan vuelven a lo de antes de la primera.
+    mesa.store.elegir(&otro);
+    mesa.store.elegir(&tercero);
+    mesa.esperar();
+    assert_eq!(mesa.store.asiento_de(&tercero), Some(0));
+    mesa.esperar();
+    como_antes(&mesa);
+    assert_eq!(mesa.store.asiento_de(&tercero), None);
+    // Si mientras tanto se dejó P1 sin perfil, así se queda.
+    mesa.store.elegir(&otro);
+    assert!(mesa.store.sentar(0, None));
+    mesa.esperar();
+    assert!(mesa.store.en_asiento(0).is_none() && mesa.store.activo().unwrap().id == yo);
+    fs::write(mesa.dir().join(INDICE), bueno).unwrap();
+    mesa.store.elegir(&otro);
+    assert_eq!(mesa.esperar(), None);
+    assert_eq!(mesa.store.asiento_de(&otro), Some(0));
+}
+
+#[test]
+fn un_aviso_de_apertura_no_se_pierde_si_despues_falla_algo() {
+    let mut store = PerfilesStore::sin_carpeta();
+    let resultado = Resultado::NoAbre {
+        error: "disco lleno".to_owned(),
+        avisos: vec!["Se apartó el índice en «aparte.toml».".to_owned()],
+    };
+    let aviso = store
+        .recibir(Respuesta {
+            turno: 0,
+            foto: None,
+            resultado,
+        })
+        .unwrap();
+    assert!(aviso.contains("aparte.toml") && aviso.contains("disco lleno"));
+}
+
+#[test]
+fn lo_importado_se_ve_aunque_no_se_pueda_releer_la_lista() {
+    let mut mesa = Mesa::nueva();
+    let nuevo = PlayerProfile::new("Dana", 7);
+    let resultado = Resultado::Importado(Box::new(nuevo.clone()));
+    mesa.store.recibir(Respuesta {
+        turno: 1,
+        foto: None,
+        resultado,
+    });
+    assert_eq!(mesa.store.perfil(&nuevo.id), Some(&nuevo));
+}
+
+#[test]
 fn un_perfil_no_ocupa_dos_asientos() {
     let mut mesa = Mesa::nueva();
     let (yo, otro) = (mesa.id(0), mesa.id(1));
