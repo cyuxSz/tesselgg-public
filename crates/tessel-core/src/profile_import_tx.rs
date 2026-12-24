@@ -23,6 +23,8 @@ const SAVES: &str = "saves";
 const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
 const RETIRED: &str = ".tessel-import-retired-";
+/// A retired import already emptied, of which only the records may be left.
+const DELETED: &str = ".tessel-import-deleted-";
 const CONFLICT: &str = "conflict-";
 const EXPECTED: &str = "expected-index";
 /// Lists, inside a retired import, the saves the user still has to be told about.
@@ -403,16 +405,48 @@ fn owns_retired(path: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete one of `kept_copies`. The records go last: if a save cannot be deleted, what is left
-/// is still recognized and can be retried.
+/// Delete one of `kept_copies`. The records go last: if anything else cannot be deleted, what is
+/// left is still recognized and can be retried. They do not go one by one, because without one of
+/// them the others would never be recognized: the directory changes its name first.
 pub(super) fn delete_copy(copy: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(copy)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
+        } else if ![OWNER, PLAN, EXPECTED]
+            .map(Some)
+            .contains(&entry.file_name().to_str())
+        {
+            fs::remove_file(entry.path())?;
         }
     }
-    fs::remove_dir_all(copy)
+    let root = copy.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let emptied = new_sibling(root, "deleted");
+    fs::rename(copy, &emptied)?;
+    // Whatever stays is swept by the next cleanup.
+    let _ = fs::remove_dir_all(emptied);
+    Ok(())
+}
+
+/// Delete the records that an earlier `delete_copy` could not.
+pub(super) fn sweep_deleted(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| generated(name, DELETED))
+            && ordinary(&path, true).unwrap_or(false)
+            && holds_only(&path, |name| {
+                [OWNER, PLAN, EXPECTED].contains(&name).then_some(false)
+            })
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    Ok(())
 }
 
 /// Stop reporting the saves of one retired import. The saves themselves are not touched.
@@ -1266,6 +1300,52 @@ mod tests {
         assert_eq!(ProfileStore::kept_copies(&f.0)?, [copy.clone()]);
         let shown = [copy.clone()];
         assert_eq!(after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?, 1);
+        assert!(!copy.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn records_that_could_not_be_deleted_are_swept_later() -> Result<()> {
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        let root = f.0.canonicalize()?;
+        let left = root.join(format!("{DELETED}{}", "0a".repeat(16)));
+        fs::create_dir(&left)?;
+        fs::write(left.join(PLAN), b"")?;
+        // The same name with something else inside is not ours.
+        let foreign = root.join(format!("{DELETED}{}", "0b".repeat(16)));
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("tesis.docx"), b"no tocar")?;
+        let shown = [copy.clone()];
+        assert_eq!(
+            after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?,
+            1
+        );
+        assert!(!copy.exists() && !left.exists() && foreign.join("tesis.docx").is_file());
+        Ok(())
+    }
+
+    /// Windows does not delete a file that someone has open without allowing it.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_with_a_file_in_use_is_still_offered() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        for name in [BASELINE, PLAN] {
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(copy.join(name))?;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(copy.join(name))?;
+            assert!(delete_copy(&copy).is_err(), "{name}");
+            assert_eq!(ProfileStore::kept_copies(&f.0)?, [copy.clone()], "{name}");
+            drop(held);
+        }
+        delete_copy(&copy)?;
         assert!(!copy.exists());
         Ok(())
     }

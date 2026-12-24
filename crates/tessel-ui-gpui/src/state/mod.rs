@@ -314,6 +314,8 @@ pub struct SeatSlot {
     pub label: String,
     /// `None`: asiento libre.
     pub device: Option<SeatDevice>,
+    /// Alguien dijo que el mando que volvió era otro: el suyo todavía puede llegar.
+    pub reserved: bool,
 }
 
 impl SeatSlot {
@@ -322,6 +324,7 @@ impl SeatSlot {
             slot,
             label: format!("P{slot}"),
             device: None,
+            reserved: false,
         }
     }
 }
@@ -388,6 +391,8 @@ pub struct SessionStore {
     pub asking: Option<usize>,
     /// Esa pregunta ya se vio en pantalla.
     pub asked: bool,
+    /// Cambia con cada pregunta.
+    pub question_id: u64,
     /// El último mando sentado que se usó: las indicaciones llevan sus símbolos.
     pub last_pad: Option<usize>,
     /// En un mando de Nintendo, enseñar las letras que trae impresas y no las de uno de Xbox.
@@ -412,6 +417,7 @@ impl Default for SessionStore {
             unsure: Default::default(),
             asking: None,
             asked: false,
+            question_id: 0,
             last_pad: None,
             swap_abxy: true,
             lan_enabled: false,
@@ -833,8 +839,14 @@ impl AppStores {
     }
 
     /// Guarda el Teso en el perfil `id` o, sin él, en el del usuario. Si no hay perfiles porque la
-    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado.
-    pub fn guardar_teso(&self, id: Option<&str>, teso: Teso, cx: &mut App) -> Result<(), String> {
+    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado. Un número es
+    /// el pedido que todavía se está escribiendo: ver `PerfilesStore::como_quedo`.
+    pub fn guardar_teso(
+        &self,
+        id: Option<&str>,
+        teso: Teso,
+        cx: &mut App,
+    ) -> Result<Option<u64>, String> {
         let store = self.perfiles.read(cx);
         if let Some(motivo) = store.impedimento() {
             return Err(motivo.to_owned());
@@ -846,15 +858,17 @@ impl AppStores {
                     cx.notify();
                 }
             });
-            return Ok(());
+            return Ok(None);
         };
-        if store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso) {
-            return Ok(());
+        if store.confirmado()
+            && store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso)
+        {
+            return Ok(None);
         }
         self.perfiles.update(cx, |store, cx| {
             cx.notify();
             if store.cambiar(Cambio::Teso(id, teso)) {
-                return Ok(());
+                return Ok(store.pendiente());
             }
             Err(store.mensaje.as_ref().map_or_else(|| "No se guardó".to_owned(), |(texto, _)| texto.clone()))
         })

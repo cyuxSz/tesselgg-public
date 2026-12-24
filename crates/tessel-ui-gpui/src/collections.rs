@@ -5,14 +5,19 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tessel_core::safe_store::write_atomic_with;
+use tessel_core::safe_store::{lock_file, write_atomic_with};
 
 use crate::views::filters::SmartCollection;
 
 const FILE: &str = "smart_collections.json";
+/// Lo tiene quien esté leyendo por primera vez, copiando, apartando o guardando: otra ventana de la
+/// app no puede hacerlo a la vez.
+const LOCK: &str = "smart_collections.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const DAMAGED: &str = "smart_collections.danado-";
 
 pub struct Collections {
     /// Las que había al abrir la app.
@@ -25,9 +30,28 @@ pub struct Collections {
 impl Collections {
     pub fn save(&self, collections: &[SmartCollection]) -> Result<(), String> {
         let file = self.target.as_ref().map_err(Clone::clone)?;
-        let json = serde_json::to_vec_pretty(collections).map_err(|error| error.to_string())?;
-        write_atomic_with(file, |out| Ok(out.write_all(&json)?)).map_err(|error| format!("{error:#}"))
+        let _turn =
+            lock_file(&file.with_file_name(LOCK), LOCK_WAIT).map_err(|error| error.to_string())?;
+        write(file, collections)
     }
+}
+
+/// Quien llama ya tiene el turno.
+fn write(file: &Path, collections: &[SmartCollection]) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(collections).map_err(|error| error.to_string())?;
+    write_atomic_with(file, |out| Ok(out.write_all(&json)?)).map_err(|error| format!("{error:#}"))
+}
+
+/// Unas colecciones dañadas que se apartaron sin que después se guardara ninguna lista.
+fn set_aside_before(data_dir: &Path) -> Option<String> {
+    let names = fs::read_dir(data_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name());
+    names
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| name.starts_with(DAMAGED))
+        .max()
 }
 
 /// Donde las guardaban las versiones anteriores.
@@ -63,27 +87,45 @@ pub fn open(data_dir: Option<&Path>, previous: Option<&Path>) -> Collections {
     };
     let file = data_dir.join(FILE);
     let ready = |saved, notice| Collections { saved, notice, target: Ok(file.clone()) };
-    match read(&file) {
-        Found::Some(saved) => ready(saved, None),
-        Found::Missing => match previous.filter(|previous| **previous != *file) {
-            Some(previous) => adopt(previous, ready),
-            None => ready(Vec::new(), None),
+    let turn = lock_file(&data_dir.join(LOCK), LOCK_WAIT);
+    match (read(&file), &turn) {
+        (Found::Some(saved), _) => ready(saved, None),
+        // Sin el turno, otra ventana puede estar guardando justo ahora.
+        (Found::Missing | Found::Damaged, Err(error)) => {
+            blocked(format!("no se pueden abrir: {error}"))
+        }
+        (Found::Missing, Ok(_)) => match set_aside_before(data_dir) {
+            // Aquí ya hubo colecciones: no se traen otras.
+            Some(aside) => {
+                let notice =
+                    format!("Las colecciones estaban dañadas y siguen apartadas en «{aside}».");
+                ready(Vec::new(), Some(with_empty_list(&file, notice)))
+            }
+            None => match previous.filter(|previous| **previous != *file) {
+                Some(previous) => adopt(previous, &file, ready),
+                None => ready(Vec::new(), None),
+            },
         },
-        Found::Damaged => {
+        (Found::Damaged, Ok(_)) => {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let aside = format!("smart_collections.danado-{stamp}.json");
+            let aside = format!("{DAMAGED}{stamp}.json");
             match fs::rename(&file, data_dir.join(&aside)) {
                 Ok(()) => {
-                    // Un archivo vacío deja claro que aquí ya hubo colecciones: no se traen otras.
-                    let empty = ready(Vec::new(), None);
-                    let _ = empty.save(&[]);
                     let notice = format!("Las colecciones estaban dañadas. Se apartaron en «{aside}».");
-                    ready(Vec::new(), Some(notice))
+                    ready(Vec::new(), Some(with_empty_list(&file, notice)))
                 }
                 Err(error) => blocked(format!("están dañadas y no se pudieron apartar: {error}")),
             }
         }
-        Found::Unreadable(error) => blocked(format!("no se pueden leer: {error}")),
+        (Found::Unreadable(error), _) => blocked(format!("no se pueden leer: {error}")),
+    }
+}
+
+/// Un archivo vacío deja claro que aquí ya hubo colecciones. Si no se puede escribir, se dice.
+fn with_empty_list(file: &Path, notice: String) -> String {
+    match write(file, &[]) {
+        Ok(()) => notice,
+        Err(error) => format!("{notice} Tampoco se pudo empezar una lista nueva: {error}"),
     }
 }
 
@@ -98,6 +140,7 @@ fn blocked(why: String) -> Collections {
 
 fn adopt(
     previous: &Path,
+    file: &Path,
     ready: impl Fn(Vec<SmartCollection>, Option<String>) -> Collections,
 ) -> Collections {
     let place = previous.display();
@@ -106,7 +149,7 @@ fn adopt(
         Found::Some(saved) if saved.is_empty() => ready(saved, None),
         Found::Some(saved) => {
             let copied = ready(saved, None);
-            let notice = match copied.save(&copied.saved) {
+            let notice = match write(file, &copied.saved) {
                 Ok(()) => format!(
                     "Se copiaron a esta carpeta de datos {} colecciones que estaban en «{place}». \
                      Las originales siguen ahí.",
@@ -151,7 +194,7 @@ mod tests {
         (dir, data, previous)
     }
 
-    fn write(file: &Path, collections: &[SmartCollection]) -> Vec<u8> {
+    fn put(file: &Path, collections: &[SmartCollection]) -> Vec<u8> {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, serde_json::to_vec(collections).unwrap()).unwrap();
         fs::read(file).unwrap()
@@ -173,7 +216,7 @@ mod tests {
     fn earlier_collections_are_copied_once_and_announced() {
         let (_dir, data, previous) = places();
         let old = some(&["Vieja"]);
-        let raw = write(&previous, &old);
+        let raw = put(&previous, &old);
         let first = open(Some(&data), Some(&previous));
         assert_eq!(first.saved, old);
         assert!(first.notice.unwrap().contains(&previous.display().to_string()));
@@ -191,8 +234,8 @@ mod tests {
     fn collections_in_both_places_are_never_mixed() {
         let (_dir, data, previous) = places();
         let mine = some(&["Mía"]);
-        write(&data.join(FILE), &mine);
-        let raw = write(&previous, &some(&["Otra"]));
+        put(&data.join(FILE), &mine);
+        let raw = put(&previous, &some(&["Otra"]));
         assert_eq!(open(Some(&data), Some(&previous)).saved, mine);
         assert_eq!(fs::read(&previous).unwrap(), raw);
         // Sin modo portátil son el mismo archivo.
@@ -205,7 +248,7 @@ mod tests {
     fn damaged_collections_are_set_aside_not_overwritten() {
         for bad in [&b""[..], b"[{\"id\":", b"{}", b"\xff"] {
             let (_dir, data, previous) = places();
-            write(&previous, &some(&["Otra"]));
+            put(&previous, &some(&["Otra"]));
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join(FILE), bad).unwrap();
             let opened = open(Some(&data), Some(&previous));
@@ -226,6 +269,45 @@ mod tests {
         let opened = open(Some(&data), Some(&previous));
         assert!(opened.saved.is_empty() && opened.notice.is_some());
         assert_eq!(fs::read(&previous).unwrap(), b"roto");
+    }
+
+    #[test]
+    fn another_window_in_the_middle_is_never_overwritten() {
+        let (_dir, data, previous) = places();
+        put(&previous, &some(&["Vieja"]));
+        // Otra ventana está abriendo o guardando: ni se copia ni se aparta nada.
+        let turn = lock_file(&data.join(LOCK), Duration::ZERO).unwrap();
+        let waiting = open(Some(&data), Some(&previous));
+        assert!(waiting.saved.is_empty() && waiting.notice.is_some());
+        assert!(waiting.save(&some(&["A"])).is_err() && !data.join(FILE).exists());
+        drop(turn);
+        // Ya se guardó la suya: es la que se abre.
+        let mine = some(&["Mía"]);
+        put(&data.join(FILE), &mine);
+        let opened = open(Some(&data), Some(&previous));
+        assert_eq!(opened.saved, mine);
+        let _turn = lock_file(&data.join(LOCK), Duration::ZERO).unwrap();
+        assert!(opened.save(&some(&["Tarde"])).is_err());
+        assert_eq!(open(Some(&data), Some(&previous)).saved, mine);
+    }
+
+    #[test]
+    fn damaged_collections_are_remembered_even_without_a_new_list() {
+        let (_dir, data, previous) = places();
+        put(&previous, &some(&["Otra"]));
+        // Se apartaron, pero no se llegó a guardar la lista vacía.
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(format!("{DAMAGED}7.json")), b"roto").unwrap();
+        let opened = open(Some(&data), Some(&previous));
+        assert!(opened.saved.is_empty() && opened.notice.unwrap().contains("danado-7"));
+        let again = open(Some(&data), Some(&previous));
+        assert!(again.saved.is_empty() && again.notice.is_none());
+        // Si no se puede escribir, se dice.
+        let notice = with_empty_list(
+            &data.join(format!("{DAMAGED}7.json")).join(FILE),
+            String::new(),
+        );
+        assert!(notice.contains("Tampoco se pudo"));
     }
 
     #[test]

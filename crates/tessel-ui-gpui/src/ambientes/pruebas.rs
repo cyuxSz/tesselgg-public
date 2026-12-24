@@ -1,7 +1,8 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use super::{
-    carga::{cargar, carpeta, duplicar, preparar},
+    carga::{cargar, carpeta, copia_lista, duplicar, preparar},
+    carpeta::Carpeta,
     contraste::{TEXTO, Tintas, contraste, luminancia},
     *,
 };
@@ -207,6 +208,53 @@ fn a_copy_never_takes_an_id_that_arrived_after_loading() {
     // Solo el ilegible: nadie perdió su id.
     assert_eq!(ahora.danados.len(), 1);
     assert_eq!(ahora.danados[0].archivo, "roto.toml");
+}
+
+#[test]
+fn a_copy_is_used_only_if_its_own_file_was_the_one_accepted() {
+    let raiz = tempfile::tempdir().unwrap();
+    let dir = &carpeta(raiz.path());
+    let nuevo = duplicar(dir, &cargar(None), &AmbienteId::RETRO_TV).unwrap();
+    assert!(copia_lista(&cargar(Some(dir)), &nuevo));
+    // Otro archivo con el mismo id llega antes de recargar, y va primero en la carpeta.
+    fs::write(dir.join("A.toml"), con_id(nuevo.as_str())).unwrap();
+    let ahora = cargar(Some(dir));
+    assert!(ahora.buscar(&nuevo).is_some() && !copia_lista(&ahora, &nuevo));
+    assert_eq!(ahora.danados[0].archivo, "RetroTv-copia.toml");
+    assert!(!copia_lista(&cargar(None), &nuevo));
+}
+
+#[test]
+fn a_failed_copy_removes_only_the_file_it_created() {
+    let raiz = tempfile::tempdir().unwrap();
+    let abierta = Carpeta::abrir(raiz.path()).unwrap().unwrap();
+    let nombre = "copia.toml".as_ref();
+    let mia = abierta.crear(nombre).unwrap();
+    abierta.descartar(nombre, mia).unwrap();
+    assert!(!raiz.path().join(nombre).exists());
+    // A media copia, otro programa la quita y pone la suya.
+    let mia = abierta.crear(nombre).unwrap();
+    fs::rename(raiz.path().join(nombre), raiz.path().join("aparte")).unwrap();
+    fs::write(raiz.path().join(nombre), "ajeno").unwrap();
+    let _ = abierta.descartar(nombre, mia);
+    assert_eq!(
+        fs::read_to_string(raiz.path().join(nombre)).unwrap(),
+        "ajeno"
+    );
+}
+
+#[test]
+fn a_folder_full_of_other_things_is_not_read_whole() {
+    let raiz = tempfile::tempdir().unwrap();
+    for i in 0..5_001 {
+        fs::write(raiz.path().join(format!("{i}.txt")), "").unwrap();
+    }
+    let abierta = Carpeta::abrir(raiz.path()).unwrap().unwrap();
+    assert!(abierta.nombres(10).unwrap().len() < 5_001);
+    let catalogo = cargar(Some(raiz.path()));
+    assert_eq!(catalogo.ambientes.len(), 14);
+    assert!(catalogo.danados[0].error.contains("más de 5000 archivos"));
+    assert!(duplicar(raiz.path(), &catalogo, &AmbienteId::RETRO_TV).is_err());
 }
 
 #[test]
@@ -505,11 +553,13 @@ fn swapping_an_open_folder_does_not_redirect_it() {
     }
     let archivo = abierta.leer("a.toml".as_ref()).unwrap();
     assert_eq!(std::io::read_to_string(archivo).unwrap(), "dentro");
-    drop(abierta.crear("b.toml".as_ref()).unwrap());
+    let nuevo = abierta.crear("b.toml".as_ref()).unwrap();
     assert!(!fuera.join("b.toml").exists());
-    assert_eq!(abierta.nombres().unwrap().len(), 2);
-    abierta.borrar("a.toml".as_ref()).unwrap();
-    assert_eq!(fs::read(fuera.join("a.toml")).unwrap(), b"fuera");
+    assert_eq!(abierta.nombres(9).unwrap().len(), 2);
+    fs::write(fuera.join("b.toml"), "fuera").unwrap();
+    abierta.descartar("b.toml".as_ref(), nuevo).unwrap();
+    assert_eq!(abierta.nombres(9).unwrap(), ["a.toml"]);
+    assert_eq!(fs::read(fuera.join("b.toml")).unwrap(), b"fuera");
 }
 
 /// Lo mismo si lo que cambia es una carpeta de más arriba: abrir la de ambientes no la sujeta.
@@ -536,16 +586,17 @@ fn swapping_a_linked_parent_does_not_redirect_an_open_folder() {
     unir(&mala, &datos);
     assert!(carpeta(&datos).join("solo-fuera.toml").exists());
 
-    assert_eq!(abierta.nombres().unwrap(), ["a.toml"]);
+    assert_eq!(abierta.nombres(9).unwrap(), ["a.toml"]);
     let archivo = abierta.leer("a.toml".as_ref()).unwrap();
     assert_eq!(std::io::read_to_string(archivo).unwrap(), "dentro");
     assert!(abierta.leer("solo-fuera.toml".as_ref()).is_err());
-    drop(abierta.crear("b.toml".as_ref()).unwrap());
+    let nuevo = abierta.crear("b.toml".as_ref()).unwrap();
     assert!(carpeta(&buena).join("b.toml").exists());
     assert!(!carpeta(&mala).join("b.toml").exists());
-    abierta.borrar("a.toml".as_ref()).unwrap();
-    assert!(!carpeta(&buena).join("a.toml").exists());
-    assert_eq!(fs::read(carpeta(&mala).join("a.toml")).unwrap(), b"fuera");
+    fs::write(carpeta(&mala).join("b.toml"), "fuera").unwrap();
+    abierta.descartar("b.toml".as_ref(), nuevo).unwrap();
+    assert!(!carpeta(&buena).join("b.toml").exists());
+    assert_eq!(fs::read(carpeta(&mala).join("b.toml")).unwrap(), b"fuera");
 }
 
 /// Abrir una tubería sin nadie al otro lado dejaría la app esperando.

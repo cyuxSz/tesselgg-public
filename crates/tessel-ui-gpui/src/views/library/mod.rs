@@ -2648,6 +2648,10 @@ impl Render for LibraryView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
                     this.release_fan(ev.position, cx);
+                    // La carta apretada pudo quedar fuera de las filas dibujadas y no enterarse.
+                    if this.pressed.take().is_some() {
+                        cx.notify();
+                    }
                     if let Some(z) = &mut this.zip {
                         z.release = Some(Instant::now());
                         cx.notify();

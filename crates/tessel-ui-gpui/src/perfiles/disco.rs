@@ -171,14 +171,18 @@ pub enum Pedido {
 pub enum Resultado {
     /// Avisos de la apertura.
     Abierto(Vec<String>),
-    NoAbre(String),
+    /// Con los avisos de lo que sí se hizo, como apartar un índice dañado: no se repiten.
+    NoAbre {
+        error: String,
+        avisos: Vec<String>,
+    },
     /// Con lo que haya que decir.
     Hecho(Option<String>),
     Fallo(String),
     /// Partidas y respaldos de un perfil.
     Cuenta { id: String, cuenta: Result<(usize, usize), String> },
-    /// Nombre del perfil importado.
-    Importado(String),
+    /// El perfil como quedó guardado.
+    Importado(Box<PlayerProfile>),
     Conflicto {
         paquete: PathBuf,
         conflicto: Box<ProfileConflict>,
@@ -212,21 +216,32 @@ impl Carpetas {
         })
     }
 
-    fn abrir(&self) -> Result<Vec<String>> {
+    /// Deja en `avisos` lo que haya que decir, también si después falla.
+    fn abrir(&self, avisos: &mut Vec<String>) -> Result<Foto> {
         let abiertos = open_profiles(&self.perfiles, self.anterior.as_deref())?;
+        avisos.extend(abiertos.notices.iter().map(|aviso| ruta_simple(aviso)));
         if let Some(ajustes) = &self.adopcion {
             ProfileStore::edit(&self.perfiles, |indice| adoptar(indice, ajustes))
                 .context("No se pudieron pasar tu Teso y tu mapeo al perfil")?;
         }
-        Ok(abiertos.notices.iter().map(|aviso| ruta_simple(aviso)).collect())
+        self.foto()
     }
 
     pub fn atender(&self, pedido: Pedido) -> (Option<Foto>, Resultado) {
         let resultado = match pedido {
-            Pedido::Abrir => match self.abrir().and_then(|avisos| Ok((self.foto()?, avisos))) {
-                Ok((foto, avisos)) => return (Some(foto), Resultado::Abierto(avisos)),
-                Err(error) => return (None, Resultado::NoAbre(texto(&error))),
-            },
+            Pedido::Abrir => {
+                let mut avisos = Vec::new();
+                return match self.abrir(&mut avisos) {
+                    Ok(foto) => (Some(foto), Resultado::Abierto(avisos)),
+                    Err(error) => (
+                        None,
+                        Resultado::NoAbre {
+                            error: texto(&error),
+                            avisos,
+                        },
+                    ),
+                };
+            }
             pedido => self.hacer(pedido).unwrap_or_else(|error| Resultado::Fallo(texto(&error))),
         };
         (self.foto().ok(), resultado)
@@ -272,7 +287,7 @@ impl Carpetas {
                     None => import_tesselprofile_safe(dir, &paquete, &mut store, None),
                 };
                 match importado {
-                    Ok(perfil) => Resultado::Importado(perfil.nickname),
+                    Ok(perfil) => Resultado::Importado(Box::new(perfil)),
                     Err(error) => match error.downcast::<ProfileConflict>() {
                         Ok(conflicto) => Resultado::Conflicto {
                             paquete,

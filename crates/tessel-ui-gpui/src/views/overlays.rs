@@ -984,9 +984,17 @@ fn atmosphere_actions(stores: &AppStores, p: ThemePalette) -> Div {
             let copied = atmosphere_folder().and_then(|dir| carga::duplicar(dir, &catalog, &source));
             match copied {
                 Ok(id) => {
-                    let file = format!("Se creó «{}.toml» en la carpeta de ambientes.", id.as_str());
-                    duplicate.theme_atmosphere.update(cx, |theme, _| theme.atmosphere = id);
+                    let mut file =
+                        format!("Se creó «{}.toml» en la carpeta de ambientes.", id.as_str());
                     reload_atmospheres(&duplicate, cx);
+                    if carga::copia_lista(&ambientes::catalogo(), &id) {
+                        duplicate.theme_atmosphere.update(cx, |theme, cx| {
+                            theme.atmosphere = id;
+                            cx.notify();
+                        });
+                    } else {
+                        file.push_str(" No se pudo usar: mira abajo qué archivo tiene el problema.");
+                    }
                     say(&duplicate, file, cx);
                 }
                 Err(error) => say(&duplicate, error, cx),

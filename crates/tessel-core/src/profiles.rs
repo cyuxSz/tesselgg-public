@@ -278,6 +278,7 @@ impl ProfileStore {
             import_tx::delete_copy(copy).with_context(|| format!("No se pudo borrar {}", copy.display()))?;
             cleaned += 1;
         }
+        import_tx::sweep_deleted(&root)?;
         Ok(cleaned)
     }
 

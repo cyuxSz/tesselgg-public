@@ -319,9 +319,18 @@ pub fn epic_data_dirs() -> Vec<PathBuf> {
     existing_dirs(candidates)
 }
 
-/// Carpetas de los juegos que el lanzador de Epic da por instalados. Salen de su propio registro y
-/// no del manifiesto de cada juego: sirven para comprobar lo que diga ese manifiesto.
-pub fn epic_installed_dirs() -> Vec<PathBuf> {
+/// Un juego que el lanzador de Epic da por instalado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpicInstall {
+    /// Su `AppName`; vacío si el registro no lo dice.
+    pub app: String,
+    pub dir: PathBuf,
+}
+
+/// Los juegos que el lanzador de Epic da por instalados. Salen de su propio registro y no del
+/// manifiesto de cada juego: sirven para comprobar lo que diga ese manifiesto. `None` si no hay
+/// registro o no se entiende, que no es lo mismo que no tener ninguno.
+pub fn epic_installs() -> Option<Vec<EpicInstall>> {
     let base = if cfg!(windows) {
         Some(env_dir("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")))
     } else if cfg!(target_os = "macos") {
@@ -329,21 +338,36 @@ pub fn epic_installed_dirs() -> Vec<PathBuf> {
     } else {
         None
     };
-    base.map_or_else(Vec::new, |base| {
-        epic_dirs_in(&base.join("Epic").join("UnrealEngineLauncher").join("LauncherInstalled.dat"))
-    })
+    epic_installs_in(
+        &base?
+            .join("Epic")
+            .join("UnrealEngineLauncher")
+            .join("LauncherInstalled.dat"),
+    )
 }
 
 /// La carpeta del registro tampoco puede ser un enlace.
-fn epic_dirs_in(record: &Path) -> Vec<PathBuf> {
-    let raw = record.parent().and_then(|dir| {
-        let root = dir.parent()?;
-        read_limited_inside(root, record.strip_prefix(root).ok()?, MAX_EPIC_RECORD_BYTES)
-    });
-    let Some(raw) = raw else { return Vec::new() };
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
-    let games = raw["InstallationList"].as_array().map_or(&[][..], Vec::as_slice);
-    games.iter().filter_map(|game| local_path(game["InstallLocation"].as_str()?)).collect()
+fn epic_installs_in(record: &Path) -> Option<Vec<EpicInstall>> {
+    let root = record.parent()?.parent()?;
+    let raw = read_limited_inside(root, record.strip_prefix(root).ok()?, MAX_EPIC_RECORD_BYTES)?;
+    let raw = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    let install = |game: &serde_json::Value| {
+        Some(EpicInstall {
+            app: game["AppName"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            dir: local_path(game["InstallLocation"].as_str()?)?,
+        })
+    };
+    Some(
+        raw["InstallationList"]
+            .as_array()?
+            .iter()
+            .filter_map(install)
+            .collect(),
+    )
 }
 
 /// Programas que Windows ofrece desinstalar; vacío en otros sistemas.
@@ -467,10 +491,10 @@ mod tests {
     }
 
     #[test]
-    fn epic_folders_come_from_the_launcher_record() {
+    fn epic_installs_come_from_the_launcher_record() {
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("LauncherInstalled.dat");
-        assert!(epic_dirs_in(&record).is_empty());
+        assert_eq!(epic_installs_in(&record), None);
         let (one, two) = (dir.path().join("Uno"), dir.path().join("Dos ñ"));
         let game = |location: serde_json::Value| {
             serde_json::json!({"InstallLocation": location, "AppName": "Quail"})
@@ -483,14 +507,24 @@ mod tests {
             game("relativa".into()),
             game(r"\\servidor\juegos".into()),
             "suelto",
-            game(two.to_str().into()),
+            {"InstallLocation": two.to_str()},
         ]});
         fs::write(&record, mixed.to_string()).unwrap();
-        assert_eq!(epic_dirs_in(&record), [one, two]);
-        for useless in ["", "roto", "[]", "{}", r#"{"InstallationList":{}}"#, r#"{"InstallationList":[]}"#] {
+        let install = |app: &str, dir| EpicInstall {
+            app: app.to_owned(),
+            dir,
+        };
+        assert_eq!(
+            epic_installs_in(&record),
+            Some(vec![install("Quail", one), install("", two)])
+        );
+        for useless in ["", "roto", "[]", "{}", r#"{"InstallationList":{}}"#] {
             fs::write(&record, useless).unwrap();
-            assert!(epic_dirs_in(&record).is_empty(), "{useless}");
+            assert_eq!(epic_installs_in(&record), None, "{useless}");
         }
+        // Una lista vacía sí dice algo: Epic no tiene ningún juego instalado.
+        fs::write(&record, r#"{"InstallationList":[]}"#).unwrap();
+        assert_eq!(epic_installs_in(&record), Some(Vec::new()));
     }
 
     #[test]

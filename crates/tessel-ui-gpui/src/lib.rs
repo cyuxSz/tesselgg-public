@@ -810,12 +810,12 @@ fn warn_before_closing(
     window.on_window_should_close(cx, move |_, cx| {
         let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
         let flushed = settings.and(perfiles.read(cx).terminar());
-        let shown = session.read(cx).notice.as_deref();
+        let shown = session.read(cx).visible_notice();
         let Some(notice) = settings::closing_notice(flushed, shown) else {
             return true;
         };
         session.update(cx, |session, cx| {
-            session.notice = Some(notice);
+            session.notice_first(notice);
             cx.notify();
         });
         // «Salir» desde el ícono: el aviso no se vería con la ventana escondida.

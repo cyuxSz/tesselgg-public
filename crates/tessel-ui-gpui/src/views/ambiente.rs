@@ -10,7 +10,7 @@ use crate::ambientes::{
     Adorno, Fondo, Movimiento, Textura, Trazo,
     contraste::Tintas,
     dibujo::{Capa, LOSETA, MARGEN, Subida, tiene_capa_movil},
-    imagenes::{Clave, pedir},
+    imagenes::{Clave, pedir, vigente},
 };
 
 /// Cuánto se aparta la capa que se mueve; menos que lo que sobresale.
@@ -52,10 +52,16 @@ fn capa(p: ThemePalette, cual: Capa) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, _, window, _| {
             let (w, h) = (bounds.size.width.into(), bounds.size.height.into());
-            if let Some((clave, imagen)) = pedir(Clave::new(p, cual, w, h, window.scale_factor())) {
+            let pedida = Clave::new(p, cual, w, h, window.scale_factor());
+            if let Some((clave, imagen)) = pedir(pedida) {
+                // Si la ventana creció y aún está la imagen de antes, se agranda para no dejar hueco.
+                let factor = clave.cubrir(&pedida);
                 let entera = Bounds::new(
                     bounds.origin,
-                    size(px(clave.ancho as f32), px(clave.alto as f32)),
+                    size(
+                        px(clave.ancho as f32 * factor),
+                        px(clave.alto as f32 * factor),
+                    ),
                 );
                 let _ = window.paint_image(entera, entera, nada(), imagen, 0, false);
             }
@@ -244,10 +250,21 @@ fn sitio_de_barras(escena: Option<&Subida>, x: f32, y: f32, w: f32) -> ([f32; 5]
 
 /// Las franjas de la escena que se ve en esta ventana, si las tiene.
 fn franjas(p: &ThemePalette, window: &Window) -> Option<Subida> {
+    if p.estilo.fondo != Fondo::Barras {
+        return None;
+    }
     let v = window.viewport_size();
-    // La escena se dibuja un poco más grande que la ventana.
-    let escena = Clave::new(*p, Capa::Fija, v.width.into(), v.height.into(), window.scale_factor());
-    (p.estilo.fondo == Fondo::Barras).then(|| Subida::new(escena.ancho as f32, escena.alto as f32))
+    // La escena se dibuja un poco más grande que la ventana, y al cambiar de tamaño se sigue viendo
+    // la anterior hasta que llega la nueva.
+    let pedida = Clave::new(
+        *p,
+        Capa::Fija,
+        v.width.into(),
+        v.height.into(),
+        window.scale_factor(),
+    );
+    let escena = vigente(pedida);
+    Some(Subida::new(escena.ancho as f32, escena.alto as f32).agrandada(escena.cubrir(&pedida)))
 }
 
 /// Remate de 5 puntos de alto a lo largo de un filo.
