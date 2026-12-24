@@ -96,6 +96,15 @@ impl Control {
         matches!(self.ventana, Ventana::ConIcono | Ventana::Minimizada)
     }
 
+    /// Alguien pidió verla. Si todavía se estaba poniendo el ícono, ya no se esconde. Verdadero si no
+    /// se veía.
+    pub fn pedir_vista(&mut self) -> bool {
+        if self.ventana == Ventana::PoniendoIcono {
+            self.ventana = Ventana::Visible;
+        }
+        self.a_la_vista()
+    }
+
     /// La ventana volvió a verse. Verdadero si antes no se veía.
     pub fn a_la_vista(&mut self) -> bool {
         let oculta = self.oculta();
@@ -155,6 +164,25 @@ mod tests {
             assert_eq!(control.aviso(fallido, estado, OnLaunch::Hide), Orden::Nada);
         }
         assert!(!control.a_la_vista());
+    }
+
+    #[test]
+    fn asking_for_the_window_cancels_a_hide_in_progress() {
+        let mut control = Control::default();
+        let turno = control.lanzar();
+        control.aviso(turno, Jugando, OnLaunch::Hide);
+        // Que la ventana avise de que se ve no es pedirla: el ícono sigue en camino.
+        assert!(!control.a_la_vista() && control.espera_icono(turno));
+        assert!(!control.pedir_vista() && !control.espera_icono(turno));
+        // Y no se vuelve a esconder por el mismo juego.
+        assert_eq!(control.aviso(turno, Jugando, OnLaunch::Hide), Orden::Nada);
+        assert_eq!(control.aviso(turno, Terminado, OnLaunch::Hide), Orden::Nada);
+        // Ya escondida o minimizada, vuelve como siempre.
+        assert!(escondido().0.pedir_vista());
+        let mut control = Control::default();
+        let turno = control.lanzar();
+        control.aviso(turno, Jugando, OnLaunch::Minimize);
+        assert!(control.pedir_vista() && !control.oculta());
     }
 
     #[test]

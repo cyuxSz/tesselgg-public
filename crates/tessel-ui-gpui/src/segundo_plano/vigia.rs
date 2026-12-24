@@ -50,6 +50,10 @@ impl Seguimiento {
     }
 
     pub fn con_hijo(mut self, hijo: Option<Child>) -> Self {
+        if let Some(hijo) = &hijo {
+            // Mientras se sujeta, su número no puede ser de otro, aunque ya se haya cerrado.
+            self.familia.registrar(hijo.id(), process_list::started(hijo.id()));
+        }
         self.hijo = hijo;
         self
     }
@@ -183,6 +187,24 @@ mod tests {
         assert_ne!(steam.mirar(false), Vista::Corre);
     }
 
+    /// El lanzador se cierra antes de la primera mirada y lo que abrió vive en otra carpeta.
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_that_closes_at_once_still_leads_to_its_game() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let seguimiento = Seguimiento::preparar(Some(dir.path()), None, true);
+        let mut hijo = Command::new("cmd")
+            .args(["/C", "start", "/B", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        hijo.wait().unwrap();
+        let mut seguimiento = seguimiento.con_hijo(Some(hijo));
+        assert_eq!(seguimiento.mirar(true), Vista::Corre);
+        assert!(seguimiento.hijo.is_none());
+    }
+
     /// Un programa propio que abre otro y se cierra: el segundo sigue siendo el juego.
     #[cfg(windows)]
     #[test]
@@ -197,11 +219,11 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = hijo.id();
         seguimiento = seguimiento.con_hijo(Some(hijo));
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
         let limite = Instant::now() + Duration::from_secs(60);
-        while process_list::is_running(pid) != Some(false) {
+        // Windows apunta la hora del final un poco antes de darlo por terminado.
+        while !matches!(seguimiento.hijo.as_mut().unwrap().try_wait(), Ok(Some(_))) {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(20));
         }

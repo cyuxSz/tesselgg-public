@@ -12,7 +12,7 @@ use crate::{
         color_alpha,
         modes_modal::PLAYER_COLORS,
         session_dock::{ICON_KEYBOARD, ICON_PAD},
-        sofa::SofaTarget,
+        sofa::{self, SofaTarget},
         teso::asiento,
         theme::{ThemePalette, shape},
     },
@@ -38,9 +38,9 @@ impl ControllerLabView {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(30.))
+            .h(px(sofa::zona(30.)))
             .px(px(10.))
-            .rounded(px(shape::CHIP))
+            .rounded(px(p.radio(shape::CHIP)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.surface))
@@ -148,7 +148,7 @@ impl ControllerLabView {
             .items_center()
             .gap(px(8.))
             .p(px(16.))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .border_2()
             .cursor_pointer()
             .hover(move |s| s.border_color(rgb(hover)))

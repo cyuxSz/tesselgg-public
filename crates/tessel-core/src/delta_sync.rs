@@ -65,7 +65,10 @@ pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveMan
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
 pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
+/// Falla mientras hay una importación en curso: copiaría partidas a medio cambiar.
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
+    let root = pdir.parent().context("El perfil no tiene carpeta superior")?.canonicalize()?;
+    let _guard = crate::profiles::lock_and_recover(&root)?;
     create_rollback_snapshot_in(pdir, pdir, false)
 }
 
@@ -114,8 +117,9 @@ fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
 /// profile.toml y manifest.toml también cuentan para el tope de entradas del importador.
 const BUNDLE_METADATA_ENTRIES: usize = 2;
 
-/// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla.
-pub fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
+/// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla. Quien llama
+/// mantiene el bloqueo de importación.
+pub(crate) fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
     let files = list_saves(&pdir.join("saves"))?;
     ZipExtractPolicy::PROFILE_STRICT.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), BUNDLE_METADATA_ENTRIES)?;
     publish(out, replace, |file| {

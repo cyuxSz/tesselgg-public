@@ -314,6 +314,8 @@ pub struct SeatSlot {
     pub label: String,
     /// `None`: asiento libre.
     pub device: Option<SeatDevice>,
+    /// Alguien dijo que el mando que volvió era otro: el suyo todavía puede llegar.
+    pub reserved: bool,
 }
 
 impl SeatSlot {
@@ -322,6 +324,7 @@ impl SeatSlot {
             slot,
             label: format!("P{slot}"),
             device: None,
+            reserved: false,
         }
     }
 }
@@ -384,10 +387,14 @@ pub struct SessionStore {
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
     pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// Los asientos que cada mando ya dijo que no son el suyo, un bit por asiento.
+    pub refused: [u32; tessel_input::gamepad::MAX_PADS],
     /// El mando sin confirmar al que se le está preguntando.
     pub asking: Option<usize>,
     /// Esa pregunta ya se vio en pantalla.
     pub asked: bool,
+    /// Cambia con cada pregunta.
+    pub question_id: u64,
     /// El último mando sentado que se usó: las indicaciones llevan sus símbolos.
     pub last_pad: Option<usize>,
     /// En un mando de Nintendo, enseñar las letras que trae impresas y no las de uno de Xbox.
@@ -410,8 +417,10 @@ impl Default for SessionStore {
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
             unsure: Default::default(),
+            refused: Default::default(),
             asking: None,
             asked: false,
+            question_id: 0,
             last_pad: None,
             swap_abxy: true,
             lan_enabled: false,
@@ -641,6 +650,10 @@ fn retro_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Erro
         .unwrap_or(RETRO_DEFAULT))
 }
 
+fn local_folders<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+    Ok(crate::locales::leer(&serde_json::Value::deserialize(json)?).0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeAtmosphereStore {
@@ -668,6 +681,11 @@ pub struct ThemeAtmosphereStore {
     #[serde(alias = "static_mode")]
     pub reduce_motion: bool,
     pub fetch_store_covers: bool,
+    /// Ya se leyó el aviso de los juegos locales: ver `locales::RESPONSABILIDAD`.
+    pub local_notice_accepted: bool,
+    /// Carpetas de juegos locales. Lo dañado se descarta y lo demás se conserva.
+    #[serde(deserialize_with = "local_folders")]
+    pub local_folders: Vec<String>,
     /// La mascota de quien juega sin perfil; se guarda como su código para compartir. Con un perfil
     /// elegido manda la del perfil: ver `AppStores::mi_teso`.
     #[serde(deserialize_with = "known_or_default")]
@@ -693,6 +711,8 @@ impl Default for ThemeAtmosphereStore {
             animated_background: false,
             reduce_motion: false,
             fetch_store_covers: true,
+            local_notice_accepted: false,
+            local_folders: Vec::new(),
             teso: Teso::default(),
             seat_profiles: Vec::new(),
         }
@@ -800,7 +820,7 @@ impl AppStores {
     /// Contesta por el usuario si el mando que volvió es el de su asiento.
     pub fn settle_pad(&self, pad: usize, same: bool, cx: &mut App) {
         self.session.update(cx, |session, cx| {
-            if session.settle_pad(pad, same) == Link::Full {
+            if session.settle_pad(pad, same) == Some(Link::Full) {
                 session.notice = Some(SEATS_FULL.to_owned());
             }
             cx.notify();
@@ -822,8 +842,14 @@ impl AppStores {
     }
 
     /// Guarda el Teso en el perfil `id` o, sin él, en el del usuario. Si no hay perfiles porque la
-    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado.
-    pub fn guardar_teso(&self, id: Option<&str>, teso: Teso, cx: &mut App) -> Result<(), String> {
+    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado. Un número es
+    /// el pedido que todavía se está escribiendo: ver `PerfilesStore::como_quedo`.
+    pub fn guardar_teso(
+        &self,
+        id: Option<&str>,
+        teso: Teso,
+        cx: &mut App,
+    ) -> Result<Option<u64>, String> {
         let store = self.perfiles.read(cx);
         if let Some(motivo) = store.impedimento() {
             return Err(motivo.to_owned());
@@ -835,15 +861,17 @@ impl AppStores {
                     cx.notify();
                 }
             });
-            return Ok(());
+            return Ok(None);
         };
-        if store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso) {
-            return Ok(());
+        if store.confirmado()
+            && store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso)
+        {
+            return Ok(None);
         }
         self.perfiles.update(cx, |store, cx| {
             cx.notify();
             if store.cambiar(Cambio::Teso(id, teso)) {
-                return Ok(());
+                return Ok(store.pendiente());
             }
             Err(store.mensaje.as_ref().map_or_else(|| "No se guardó".to_owned(), |(texto, _)| texto.clone()))
         })
