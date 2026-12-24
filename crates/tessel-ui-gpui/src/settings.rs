@@ -67,7 +67,7 @@ fn restore_mappings(dir: &Path, loaded: &mut Loaded) {
     };
     loaded.theme.seat_profiles = profiles;
     if lost {
-        let (notice, writable) = keep_damaged_copy(dir, &path, DAMAGED_MAPPINGS_PREFIX);
+        let (notice, writable) = keep_damaged_copy(dir, &path, DAMAGED_MAPPINGS_PREFIX, MAPPINGS);
         loaded.writable = writable;
         if let Some(notice) = notice {
             add_notice(loaded, notice);
@@ -112,10 +112,9 @@ fn load_settings(dir: &Path) -> Loaded {
         .and_then(|_| serde_json::from_slice::<ThemeAtmosphereStore>(&bytes));
     if let Ok(mut theme) = parsed {
         theme.intensity_pct = theme.intensity_pct.min(100);
-        let (notice, writable) = if profiles_were_damaged(&bytes) {
-            keep_damaged_copy(dir, &path, DAMAGED_PREFIX)
-        } else {
-            (None, true)
+        let (notice, writable) = match damaged_part(&bytes) {
+            Some(part) => keep_damaged_copy(dir, &path, DAMAGED_PREFIX, part),
+            None => (None, true),
         };
         return Loaded {
             theme,
@@ -156,14 +155,28 @@ fn damaged_name(prefix: &str) -> String {
     format!("{prefix}{stamp}.json")
 }
 
-/// Si al leer el mapeo de los mandos hubo que descartar algo.
-fn profiles_were_damaged(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .is_ok_and(|json| json.get("seat_profiles").is_some_and(|saved| read_profiles(saved).1))
+const MAPPINGS: &str = "del mapeo de los mandos";
+
+/// De qué parte de los ajustes hubo que descartar algo al leerlos.
+fn damaged_part(bytes: &[u8]) -> Option<&'static str> {
+    let json = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let mappings = json.get("seat_profiles").is_some_and(|saved| read_profiles(saved).1);
+    let folders = json.get("local_folders").is_some_and(|saved| crate::locales::leer(saved).1);
+    match (mappings, folders) {
+        (true, true) => Some("del mapeo de los mandos y de la lista de juegos locales"),
+        (true, false) => Some(MAPPINGS),
+        (false, true) => Some("de la lista de juegos locales"),
+        (false, false) => None,
+    }
 }
 
 /// Guarda el original antes de que el próximo cambio lo pise. Sin copia, no se escribe encima.
-fn keep_damaged_copy(dir: &Path, path: &Path, prefix: &str) -> (Option<String>, bool) {
+fn keep_damaged_copy(
+    dir: &Path,
+    path: &Path,
+    prefix: &str,
+    part: &str,
+) -> (Option<String>, bool) {
     let aside = damaged_name(prefix);
     let copied = fs::File::open(path).and_then(|mut from| {
         let mut to = create_private(&dir.join(&aside))?;
@@ -173,13 +186,15 @@ fn keep_damaged_copy(dir: &Path, path: &Path, prefix: &str) -> (Option<String>, 
     match copied {
         Ok(_) => (
             Some(format!(
-                "Una parte del mapeo de los mandos estaba dañada y no se usó.                  El archivo original quedó en «{aside}»."
+                "Una parte {part} estaba dañada y no se usó. El archivo original quedó en \
+                 «{aside}»."
             )),
             true,
         ),
         Err(error) => (
             Some(format!(
-                "Una parte del mapeo de los mandos está dañada y no se pudo copiar el archivo:                  {error}. Los ajustes no se guardarán en esta sesión."
+                "Una parte {part} está dañada y no se pudo copiar el archivo: {error}. Los \
+                 ajustes no se guardarán en esta sesión."
             )),
             false,
         ),
@@ -342,6 +357,8 @@ mod tests {
             animated_background: true,
             reduce_motion: true,
             fetch_store_covers: false,
+            local_notice_accepted: true,
+            local_folders: vec![std::env::temp_dir().to_str().unwrap().to_owned()],
             // Un animal que no se ofrece: lo guardado no se pierde.
             teso: ANIMALES[3].clone(),
             seat_profiles: vec![
@@ -543,6 +560,8 @@ mod tests {
                 atmosphere: AmbienteId::ESTANDAR,
                 retro_lines_pct: 15,
                 animated_background: false,
+                local_notice_accepted: false,
+                local_folders: Vec::new(),
                 teso: Teso::default(),
                 seat_profiles: Vec::new(),
                 ..custom()

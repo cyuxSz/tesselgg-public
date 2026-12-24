@@ -387,39 +387,6 @@ pub fn skeleton_bar_rel(
     }
 }
 
-/// Círculo gris para avatares en listas mientras cargan datos (p. ej. Amigos).
-pub fn skeleton_circle(
-    id: impl Into<SharedString>,
-    diameter: f32,
-    color: Rgba,
-    static_mode: bool,
-) -> AnyElement {
-    skeleton_block(id, diameter, diameter, diameter * 0.5, color, static_mode)
-}
-
-/// Barras skeleton de título y metadatos bajo una portada en carga.
-pub fn skeleton_card_meta(id_prefix: &str, color: Rgba, static_mode: bool) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(skeleton_bar_rel(
-            format!("skel-title-{id_prefix}"),
-            0.72,
-            11.0,
-            color,
-            static_mode,
-        ))
-        .child(skeleton_bar_rel(
-            format!("skel-meta-{id_prefix}"),
-            0.48,
-            9.0,
-            color,
-            static_mode,
-        ))
-}
-
 /// Indica si la portada de un juego está en curso de descarga o decodificación (debe pintar skeleton).
 pub fn is_cover_loading(game_id: &str, explicit_path: Option<&Path>) -> bool {
     COVER_RUNTIME.with_borrow(|rt| {
@@ -517,9 +484,10 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
                 return symbol.image.clone();
             }
         }
+        let mark = mark();
+        let (dx, dy) = super::optica::corrimiento(mark, 2.);
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{SYMBOL_SIZE}" height="{SYMBOL_SIZE}" viewBox="2 2 20 20"><g stroke="#F5F3FB" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">{}</g></svg>"##,
-            mark()
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{SYMBOL_SIZE}" height="{SYMBOL_SIZE}" viewBox="2 2 20 20"><g transform="translate({dx:.2} {dy:.2})" stroke="#F5F3FB" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">{mark}</g></svg>"##
         );
         let key = raster_cache_key(&svg, SYMBOL_SIZE, SYMBOL_SIZE, 2.0);
         let image = request_or_get_raster(
@@ -614,313 +582,6 @@ fn cover_vignette(w: u32, h: u32, rx: f32) -> Div {
 </defs>
 <rect width="{w}" height="{h}" rx="{rx:.1}" fill="url(#cloud-vig)"/>"##
         ),
-    )
-}
-
-#[allow(dead_code)]
-fn layer(color: u32, width: f32, height: f32) -> Div {
-    div().w(px(width)).h(px(height)).bg(rgb(color))
-}
-
-#[allow(dead_code)]
-fn geometric_cover(motif: &str, width: f32, height: f32) -> Div {
-    let base = match motif {
-        "horizon" => 0x18293A,
-        "peaks" => 0x9FC2B5,
-        "sigil" => 0x152B27,
-        "arena" => 0x172742,
-        "blocks" => 0x7DB9B4,
-        "crystal" => 0x251F1B,
-        "grid" => 0x17152D,
-        "rings" => 0x2F817E,
-        "blades" => 0x261518,
-        "orbit" => 0x162230,
-        _ => 0x1E222B,
-    };
-
-    let art = div()
-        .relative()
-        .w(px(width))
-        .h(px(height))
-        .overflow_hidden()
-        .bg(rgb(base));
-
-    let art = match motif {
-        "horizon" => art
-            .child(
-                layer(0xF4C95D, width * 0.40, height * 0.28)
-                    .rounded_full()
-                    .absolute()
-                    .top(px(height * 0.12))
-                    .left(px(width * 0.30)),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.95, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.48))
-                    .left(px(width * 0.03)),
-            )
-            .child(
-                layer(0x26384A, width * 1.2, height * 0.42)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(-width * 0.1)),
-            )
-            .child(
-                layer(0x254C50, width * 0.48, height * 0.12)
-                    .absolute()
-                    .bottom(px(height * 0.14))
-                    .left(px(width * 0.30)),
-            ),
-        "peaks" => art
-            .child(
-                layer(0xF5E2A8, width * 0.34, height * 0.26)
-                    .absolute()
-                    .top(px(height * 0.12))
-                    .left(px(width * 0.40)),
-            )
-            .child(
-                layer(0x325B59, width * 0.92, height * 0.30)
-                    .absolute()
-                    .top(px(height * 0.33))
-                    .left(px(width * 0.04)),
-            )
-            .child(
-                layer(0x142536, width * 0.98, height * 0.42)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.01)),
-            )
-            .child(
-                layer(0xB73B25, width * 0.18, height * 0.25)
-                    .absolute()
-                    .bottom(px(height * 0.25))
-                    .left(px(width * 0.41)),
-            )
-            .child(
-                layer(0x162C39, width * 0.34, height * 0.07)
-                    .absolute()
-                    .bottom(px(height * 0.14))
-                    .left(px(width * 0.31))
-                    .rounded_full(),
-            ),
-        "sigil" => art
-            .child(
-                layer(0xE3D5A4, width * 0.50, height * 0.50)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.25))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xCDAE73, width * 0.08, height * 0.35)
-                    .absolute()
-                    .top(px(height * 0.58))
-                    .left(px(width * 0.46)),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.18, height * 0.18)
-                    .absolute()
-                    .top(px(height * 0.34))
-                    .left(px(width * 0.41))
-                    .rounded_full(),
-            ),
-        "arena" => art
-            .child(
-                layer(0xF0932B, width * 0.46, height * 0.32)
-                    .absolute()
-                    .top(px(height * 0.14))
-                    .left(px(width * 0.27))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x2E86DE, width * 0.72, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.34))
-                    .left(px(width * 0.14)),
-            )
-            .child(
-                layer(0x17203A, width * 0.92, height * 0.36)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.04)),
-            )
-            .child(
-                layer(0x111923, width * 0.10, height * 0.22)
-                    .absolute()
-                    .top(px(height * 0.48))
-                    .left(px(width * 0.45))
-                    .rounded_full(),
-            ),
-        "blocks" => art
-            .child(
-                layer(0xCBE8E0, width * 0.20, height * 0.18)
-                    .absolute()
-                    .top(px(height * 0.15))
-                    .left(px(width * 0.66)),
-            )
-            .child(
-                layer(0x4D8D58, width * 0.28, height * 0.30)
-                    .absolute()
-                    .bottom(px(height * 0.16))
-                    .left(px(width * 0.12)),
-            )
-            .child(
-                layer(0x765237, width * 0.18, height * 0.30)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.17)),
-            )
-            .child(
-                layer(0xA6CC43, width * 0.26, height * 0.10)
-                    .absolute()
-                    .bottom(px(height * 0.30))
-                    .left(px(width * 0.13)),
-            ),
-        "crystal" => art
-            .child(
-                layer(0xE08A2B, width * 0.76, height * 0.30)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.12)),
-            )
-            .child(
-                layer(0x5CA4A9, width * 0.16, height * 0.48)
-                    .absolute()
-                    .bottom(px(height * 0.22))
-                    .left(px(width * 0.18)),
-            )
-            .child(
-                layer(0x8BE8E8, width * 0.15, height * 0.34)
-                    .absolute()
-                    .bottom(px(height * 0.19))
-                    .left(px(width * 0.55)),
-            ),
-        "grid" => art
-            .child(
-                layer(0xE5C636, width * 0.12, height * 0.12)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.43))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x2FA8CC, width * 0.90, height * 0.02)
-                    .absolute()
-                    .bottom(px(height * 0.26))
-                    .left(px(width * 0.05)),
-            )
-            .child(
-                layer(0x2FA8CC, width * 0.02, height * 0.38)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.50)),
-            ),
-        "rings" => art
-            .child(
-                layer(0xF6E3B0, width * 0.70, width * 0.70)
-                    .absolute()
-                    .top(px(height * 0.15))
-                    .left(px(width * 0.15))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.52, width * 0.52)
-                    .absolute()
-                    .top(px(height * 0.24))
-                    .left(px(width * 0.24))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x3EB489, width * 0.13, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.39))
-                    .left(px(width * 0.44))
-                    .rounded_full(),
-            ),
-        "blades" => art
-            .child(
-                layer(0xC93B3B, width * 0.28, height * 0.42)
-                    .absolute()
-                    .top(px(height * 0.24))
-                    .left(px(width * 0.36))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xC2955B, width * 0.06, height * 0.58)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.25)),
-            )
-            .child(
-                layer(0xC2955B, width * 0.06, height * 0.58)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.69)),
-            ),
-        "orbit" => art
-            .child(
-                layer(0x3FA7D6, width * 0.54, width * 0.54)
-                    .absolute()
-                    .top(px(height * 0.20))
-                    .left(px(width * 0.23))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xA7C6DA, width * 0.78, height * 0.05)
-                    .absolute()
-                    .top(px(height * 0.45))
-                    .left(px(width * 0.11))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x162230, width * 0.20, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.37))
-                    .left(px(width * 0.41))
-                    .rounded_full(),
-            ),
-        _ => art
-            .child(
-                layer(0xD85A2A, width * 0.62, height * 0.12)
-                    .absolute()
-                    .bottom(px(height * 0.20))
-                    .left(px(width * 0.19)),
-            )
-            .child(
-                layer(0x62B6CB, width * 0.18, height * 0.20)
-                    .absolute()
-                    .bottom(px(height * 0.26))
-                    .left(px(width * 0.41)),
-            ),
-    };
-
-    art.child(div().absolute().inset_0().bg(rgba(0x00000022)))
-}
-
-pub fn render_game_cover(
-    canonical_id: &str,
-    title: &str,
-    cover_path: Option<&PathBuf>,
-    width: f32,
-    height: f32,
-) -> Div {
-    let reference = super::u7_data::art_for(canonical_id);
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    cover_for_spec(
-        CoverSpec {
-            game_id: canonical_id,
-            reference,
-            title: Some(title),
-            thumbnail_path: cover_path.map(PathBuf::as_path),
-            installed: reference.installed,
-            radius: 8.0,
-            static_mode,
-            show_cloud_chip: !reference.installed,
-            hover_group: None,
-        },
-        width,
-        height,
     )
 }
 
@@ -1254,35 +915,6 @@ pub fn cover_print_body(game: &super::u7_data::Game) -> String {
 
 /// Único resolutor visual de portadas para el catálogo U7.
 /// Todas las superficies que representan el mismo juego deben pasar por aquí.
-pub fn cover_for(game: &super::u7_data::Game, width: f32, height: f32) -> Div {
-    cover_for_with_radius(game, width, height, 8.0)
-}
-
-/// Variante de `cover_for` con radio de recorte explícito para eliminar costuras en esquinas.
-pub fn cover_for_with_radius(
-    game: &super::u7_data::Game,
-    width: f32,
-    height: f32,
-    radius: f32,
-) -> Div {
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    cover_for_spec(
-        CoverSpec {
-            game_id: game.id,
-            reference: game,
-            title: None,
-            thumbnail_path: None,
-            installed: game.installed,
-            radius,
-            static_mode,
-            show_cloud_chip: !game.installed,
-            hover_group: None,
-        },
-        width,
-        height,
-    )
-}
-
 /// Resolutor único de portada para `GameCardModel` (miniatura real en caché LRU o print SVG).
 pub fn cover_for_model(
     game: &GameCardModel,
@@ -1313,6 +945,13 @@ pub fn cover_for_model(
         width,
         height,
     )
+}
+
+/// Un filo gris a media opacidad: separa la portada del fondo aunque las dos sean blancas o negras.
+const COVER_EDGE: u32 = 0x7F7F7F70;
+
+fn cover_edge(radius: f32) -> Div {
+    div().absolute().inset_0().rounded(px(radius)).border_1().border_color(rgba(COVER_EDGE))
 }
 
 /// Punto de entrada único que resuelve:
@@ -1414,6 +1053,9 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
     if let Some(group_name) = own_group {
         frame = frame.group(group_name);
     }
+    if is_real {
+        frame = frame.child(cover_edge(rx));
+    }
 
     if !spec.installed {
         let mut cloud_filter = div()
@@ -1457,7 +1099,9 @@ const COVER_FIT: ObjectFit = ObjectFit::Cover;
 /// GPUI only rotates monochrome SVG sprites. Keep a small cache of rotated
 /// cover textures so both the decoded thumbnails and prints use the same pivot.
 fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage>> {
-    use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
+    use resvg::tiny_skia::{
+        FilterQuality, Paint, Pixmap, PixmapPaint, PixmapRef, Stroke, Transform,
+    };
     let size = source.size(0);
     let (w, h) = (size.width.0 as u32, size.height.0 as u32);
     let src = PixmapRef::from_bytes(source.as_bytes(0)?, w, h)?;
@@ -1484,8 +1128,9 @@ fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage
     path.quad_to(20., 20., 36., 20.);
     path.close();
     let mut mask = resvg::tiny_skia::Mask::new(360, 440)?;
+    let path = path.finish()?;
     mask.fill_path(
-        &path.finish()?,
+        &path,
         resvg::tiny_skia::FillRule::Winding,
         true,
         Transform::from_rotate_at(angle, 180., 220.),
@@ -1499,6 +1144,17 @@ fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage
             ..Default::default()
         },
         transform,
+        Some(&mask),
+    );
+    let mut edge = Paint::default();
+    let [r, g, b, alpha] = COVER_EDGE.to_be_bytes();
+    edge.set_color_rgba8(r, g, b, alpha);
+    // El trazo va a caballo del borde: la máscara deja la mitad de dentro, 1 px en pantalla.
+    pixmap.stroke_path(
+        &path,
+        &edge,
+        &Stroke { width: 4., ..Default::default() },
+        Transform::from_rotate_at(angle, 180., 220.),
         Some(&mask),
     );
     let frame = image::Frame::new(image::RgbaImage::from_raw(360, 440, pixmap.take())?);
@@ -1663,7 +1319,8 @@ pub(crate) fn card_media(
         .relative()
         .size_full()
         .opacity(1. - 0.25 * muted)
-        .child(layer(false));
+        .child(layer(false))
+        .children(tilted.is_none().then(|| cover_edge(spec.radius)));
     if muted > 0. {
         media = media.child(layer(true).opacity(0.60 * muted));
     }
@@ -1738,117 +1395,6 @@ pub fn torn_pack_header_art(accent: u32, surface: u32, _bg: u32) -> Div {
                 .justify_between()
                 .children((0..80).map(|_| div().h(px(1.)).w(px(5.)).bg(rgba(0xffffff55)))),
         )
-}
-
-/// Variante de `cover_for` que conserva la composición de carta del abanico de Recientes.
-pub fn fan_card_for_game(
-    index: usize,
-    game: &super::u7_data::Game,
-    real_game: Option<&GameCardModel>,
-    static_mode: bool,
-    meta: &str,
-    p: &super::theme::ThemePalette,
-) -> Div {
-    let game_id = real_game
-        .map(|g| g.canonical_id.as_str())
-        .unwrap_or(game.id);
-    let title = real_game
-        .map(|g| g.title.clone())
-        .unwrap_or_else(|| game.title.to_owned());
-    let store = real_game
-        .map(|g| g.source.label().to_owned())
-        .unwrap_or_else(|| game.store_label.to_owned());
-    let installed = real_game.map(|g| g.installed).unwrap_or(game.installed);
-    let cover_path =
-        real_game.and_then(|g| g.thumbnail_path.as_deref().or(g.preferred_cover.as_deref()));
-
-    let hover_group = SharedString::from(format!("recent-card-hover-{index}-{game_id}"));
-    let loading = is_cover_loading(game_id, cover_path);
-    let skel_color = skeleton_color_for_palette(p);
-    let art = cover_for_spec(
-        CoverSpec {
-            game_id,
-            reference: game,
-            title: real_game.filter(|g| g.sample().is_none()).map(|g| g.title.as_str()),
-            thumbnail_path: cover_path,
-            installed,
-            radius: 8.0,
-            static_mode,
-            show_cloud_chip: !installed,
-            hover_group: Some(hover_group.clone()),
-        },
-        148.,
-        185.,
-    );
-
-    let mut media = div()
-        .absolute()
-        .top(px(7.))
-        .left(px(7.))
-        .w(px(148.))
-        .h(px(185.))
-        .child(art);
-    if !loading {
-        media = media.child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .left(px(8.))
-                .child(super::store_logo::store_badge(&store)),
-        );
-    }
-
-    let footer = if loading {
-        div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(9.))
-            .child(skeleton_card_meta(
-                &format!("recent-{index}-{game_id}"),
-                skel_color,
-                static_mode,
-            ))
-    } else {
-        div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(7.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(rgb(p.ink))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(rgb(p.ink_muted))
-                    .text_size(px(11.))
-                    .child(meta.to_owned()),
-            )
-    };
-
-    div()
-        .group(hover_group)
-        .relative()
-        .w(px(162.))
-        .h(px(243.))
-        .overflow_hidden()
-        .rounded(px(11.))
-        .bg(rgb(p.surface))
-        .border_1()
-        .border_color(rgb(p.border))
-        .child(media)
-        .child(footer)
 }
 
 fn should_fade_key(key: &str, is_real_cover: bool, static_mode: bool) -> bool {
@@ -2052,13 +1598,16 @@ pub fn app_logo(size: u32) -> Div {
         ),
     )
 }
+/// Un icono de trazo, centrado por su masa: ver `optica::corrimiento`.
 pub fn line_icon(mark: &str, color: u32, size: u32) -> Div {
+    let (dx, dy) = super::optica::corrimiento(mark, 0.);
     vector(
         size,
         size,
         format!(
-            r##"<g transform="scale({})" stroke="#{color:06x}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">{mark}</g>"##,
-            size as f32 / 24.
+            r#"<g transform="scale({}) translate({dx:.2} {dy:.2})">{}</g>"#,
+            size as f32 / super::optica::REJILLA,
+            super::optica::trazo(mark, color)
         ),
     )
 }
@@ -2079,65 +1628,8 @@ pub fn render_nav_icon(section: NavSection, color: u32) -> Div {
             "M6 6h12q3 0 4 11q0 5-5-1H7q-5 6-5 1Q3 6 6 6M6 11h4M8 9v4M15 12h.2M18 10h.2"
         }
     };
-    line_icon(&format!(r#"<path d="{path}"/>"#), color, 21)
+    line_icon(&format!(r#"<path d="{path}"/>"#), color, 22)
 }
-pub fn fan_card(
-    index: usize,
-    motif: &str,
-    title: &str,
-    store: &str,
-    meta: &str,
-    p: &super::theme::ThemePalette,
-) -> Div {
-    let print = match motif {
-        "peaks" => include_str!("prints/peaks.svg"),
-        "sigil" => include_str!("prints/sigil.svg"),
-        "arena" => include_str!("prints/arena.svg"),
-        "blocks" => include_str!("prints/blocks.svg"),
-        _ => include_str!("prints/horizon.svg"),
-    };
-    let escape = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let print = print
-        .split_once('>')
-        .unwrap()
-        .1
-        .trim_end()
-        .trim_end_matches("</svg>");
-    let title = if title.chars().count() > 20 {
-        format!("{}…", title.chars().take(17).collect::<String>())
-    } else {
-        title.to_owned()
-    };
-    let font_size = if title.chars().count() > 16 { 11 } else { 13 };
-    let title = escape(&title);
-    let store = escape(store);
-    let angle = (index as f32 - 2.) * 1.5;
-    let chip = store.chars().count() * 7 + 14;
-    vector(
-        162,
-        243,
-        format!(
-            r##"
- <g transform="scale(.92) rotate({angle} 88 132)">
- <rect x="8" y="8" width="160" height="248" rx="11" fill="#{:06x}" stroke="#{:06x}"/>
- <clipPath id="art"><rect x="14" y="14" width="148" height="185" rx="7"/></clipPath>
- <g clip-path="url(#art)" transform="translate(0 0)"><g transform="translate(14 14) scale(.616667)">{print}</g></g>
- <rect x="20" y="20" width="{chip}" height="22" rx="11" fill="#10151e" opacity=".87"/>
- <text x="27" y="35" font-weight="bold" font-size="12" fill="white">{store}</text>
- <clipPath id="caption"><rect x="16" y="200" width="143" height="52"/></clipPath>
- <g clip-path="url(#caption)">
- <text x="17" y="220" font-size="{font_size}" font-weight="bold" fill="#{:06x}">{title}</text>
- <text x="17" y="239" font-size="11" fill="#{:06x}">{meta}</text>
- </g></g>"##,
-            p.surface, p.border, p.ink, p.ink_muted
-        ),
-    )
-}
-
 /// Brillo de un sobre, con las esquinas de abajo redondeadas: GPUI no recorta las imágenes a la curva del contenedor.
 pub fn foil(accent: u32, width: f32, height: f32, radius: f32) -> Div {
     let (w, h) = (width.max(1.).round(), height.max(1.).round());

@@ -727,7 +727,7 @@ impl ControllerLabView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .rounded(px(5.))
+            .rounded(px(p.radio(5.)))
             .bg(rgb(if selected { p.accent } else { p.surface_2 }))
             .font_weight(FontWeight::BOLD)
             .text_size(px(11.))
@@ -746,7 +746,7 @@ impl ControllerLabView {
             .gap(px(8.))
             .px(px(6.))
             .when(selected, |e| e.bg(color_alpha(p.accent, 60)))
-            .rounded(px(5.));
+            .rounded(px(p.radio(5.)));
         if right {
             row.child(chip).child(text)
         } else {
@@ -769,7 +769,7 @@ impl ControllerLabView {
             .id(SharedString::from(format!("layout-key-{button}")))
             .sofa()
             .h(px(27.))
-            .rounded(px(5.))
+            .rounded(px(p.radio(5.)))
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(hover)))
             .child(self.key_cap(label, action, self.selected() == button || self.pressed(button), right, p))
@@ -1299,7 +1299,7 @@ impl ControllerLabView {
                 div()
                     .id(SharedString::from(format!("remap-action-{action}")))
                     .sofa()
-                    .h(px(30.))
+                    .h(px(super::sofa::zona(30.)))
                     .px(px(9.))
                     .flex()
                     .items_center()

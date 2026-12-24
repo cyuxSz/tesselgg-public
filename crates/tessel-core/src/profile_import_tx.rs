@@ -1102,9 +1102,14 @@ mod tests {
         seed(&f.0, true)?;
         let out = f.0.join("out.zip");
         let export = || crate::profiles::export_tesselprofile(&f.0, &version(true), &out);
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
         let guard = lock_and_recover(&f.0)?;
         let mut stage = prepare(&f.0)?;
         assert!(export().is_err() && !out.exists());
+        let new = f.0.join("new.zip");
+        assert!(crate::profiles::export_tesselprofile_new(&f.0, &version(true), &new).is_err());
+        assert!(!new.exists() && snapshot().is_err());
+        assert!(crate::profiles::list_rollbacks(&f.0, "local")?.is_empty());
         assert!(ProfileStore::load(&f.0)?.save(&f.0).is_err());
 
         // Stopped with the new saves published and the previous baseline still in place.
@@ -1119,6 +1124,40 @@ mod tests {
         let mut sent = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut sent)?;
         assert_eq!(sent, b"viejo");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_after_an_interrupted_import_holds_the_recovered_saves() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        let guard = lock_and_recover(&f.0)?;
+        let mut stage = prepare(&f.0)?;
+        let active = stage.install_journal()?;
+        let live = stage.live.join(SAVES);
+        fs::rename(&live, active.join(SAVES))?;
+        fs::rename(active.join("next").join(SAVES), &live)?;
+        drop((stage, guard));
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
+        let path = after_child_exits(snapshot)?.context("no snapshot")?;
+        assert!(!active.exists());
+        let mut zip = zip::ZipArchive::new(File::open(path)?)?;
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut kept)?;
+        assert_eq!(kept, b"viejo");
+        Ok(())
+    }
+
+    /// The first import ever could start while a package is being written.
+    #[test]
+    fn exporting_takes_the_lock_even_if_there_was_never_an_import() -> Result<()> {
+        let f = Fixture::new()?;
+        fs::create_dir_all(f.0.join("local").join(SAVES))?;
+        fs::write(f.0.join("local/saves/slot"), b"viejo")?;
+        assert!(!has_state(&f.0)?);
+        let out = f.0.join("out.zip");
+        assert_eq!(crate::profiles::export_tesselprofile(&f.0, &version(true), &out)?, 1);
+        assert!(f.0.join(LOCK).is_file());
         Ok(())
     }
 

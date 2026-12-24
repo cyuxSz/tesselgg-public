@@ -30,6 +30,8 @@ pub use motion::{
 };
 pub(super) use layout::cover_spot;
 pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD};
+#[cfg(test)]
+pub(super) use widgets::PLAY as ICON_PLAY;
 use widgets::table_shape;
 
 /// Decide si las utilidades (Perfiles, Repetir última) van una por fila para no recortar textos.

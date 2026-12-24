@@ -95,6 +95,12 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
             return catalogo;
         }
     };
+    sumar(&mut catalogo, &carpeta, &nombres);
+    catalogo
+}
+
+/// Lee los archivos de la carpeta y los suma al catálogo.
+fn sumar(catalogo: &mut Catalogo, carpeta: &Carpeta, nombres: &[OsString]) {
     if nombres.len() > MAX_ARCHIVOS {
         catalogo.danados.push(Danado {
             archivo: CARPETA.to_owned(),
@@ -106,7 +112,7 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
         });
     }
     for nombre in nombres.iter().take(MAX_ARCHIVOS) {
-        let leido = leer_archivo(&carpeta, nombre)
+        let leido = leer_archivo(carpeta, nombre)
             .and_then(|toml| Ambiente::leer(&toml))
             .and_then(|ambiente| {
                 let id = ambiente.id().as_str();
@@ -126,7 +132,6 @@ pub fn cargar(dir: Option<&Path>) -> Catalogo {
             }),
         }
     }
-    catalogo
 }
 
 /// Crea la carpeta si falta y la abre comprobada: un enlace en su sitio se rechaza.
@@ -158,6 +163,9 @@ pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<Ambi
             "Ya hay {MAX_ARCHIVOS} ambientes en la carpeta. Quita alguno antes de duplicar."
         ));
     }
+    // Los ids se miran ahora en la carpeta: el catálogo puede ser de antes de que llegara un archivo.
+    let mut actual = Catalogo::de_fabrica();
+    sumar(&mut actual, &carpeta, &ocupados);
     for numero in 1..=MAX_ARCHIVOS + 1 {
         let cola = if numero == 1 {
             "-copia".to_owned()
@@ -167,7 +175,7 @@ pub fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<Ambi
         let base = id.as_str();
         let base = &base[..base.len().min(MAX_ID - cola.len())];
         let nuevo = AmbienteId::new(&format!("{base}{cola}"))?;
-        if catalogo.dueno(nuevo.as_str()).is_some() {
+        if actual.dueno(nuevo.as_str()).is_some() {
             continue;
         }
         let nombre = OsString::from(format!("{}.toml", nuevo.as_str()));
