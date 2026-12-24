@@ -388,6 +388,11 @@ pub enum FiltersEvent {
     Changed,
 }
 
+/// Con el foco en un botón del formulario, y no en el nombre, la tecla que pulsa es suya.
+fn button_takes(key: &str, name_focused: bool) -> bool {
+    !name_focused && matches!(key, "enter" | "space")
+}
+
 pub struct FiltersPopoverView {
     stores: AppStores,
     command_tx: Sender<BackendCommand>,
@@ -1436,12 +1441,15 @@ impl FiltersPopoverView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.saving_collection {
                     return;
                 }
                 let ks = &event.keystroke;
-                if ks.key == "escape" {
+                if button_takes(&ks.key, this.focus_handle.is_focused(window)) {
+                    // «Cancelar», «Guardar AUTO» o el que sea hace lo suyo al soltar la tecla.
+                    cx.stop_propagation();
+                } else if ks.key == "escape" {
                     this.saving_collection = false;
                     cx.notify();
                     cx.stop_propagation();
@@ -1475,9 +1483,10 @@ impl FiltersPopoverView {
             .shadow(p.drop_shadow(shape::DROP))
             .opacity(progress)
             .overflow_hidden()
-            .when(open, |el| el.child(sofa::only_from_here()))
+            .child(sofa::panel_start(open))
             .child(super::ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(body)
+            .child(sofa::panel_end())
             .into_any_element()
     }
 }
@@ -1491,6 +1500,17 @@ impl Render for FiltersPopoverView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn enter_obeys_the_focused_button_and_saves_only_from_the_name() {
+        for key in ["enter", "space"] {
+            assert!(button_takes(key, false) && !button_takes(key, true), "{key}");
+        }
+        // Escribir y salir funcionan con el foco en cualquier parte del formulario.
+        for key in ["escape", "backspace", "a"] {
+            assert!(!button_takes(key, false), "{key}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn filter_criteria_counts_active_filters_like_prototype() {

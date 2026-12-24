@@ -1202,9 +1202,10 @@ impl SettingsPopoverLayer {
         div()
             .absolute()
             .inset_0()
-            .when(open, |el| el.child(sofa::only_from_here()))
+            .child(sofa::panel_start(open))
             .child(panel)
             .children(picker)
+            .child(sofa::panel_end())
             .into_any_element()
     }
 
@@ -1320,7 +1321,8 @@ impl SettingsPopoverLayer {
             .overflow_hidden()
             .occlude()
             .text_color(rgb(p.ink))
-            .when(self.atmospheres.get(), |el| el.child(sofa::only_from_here()))
+            // Si se cierra Ajustes, también se va el selector.
+            .child(sofa::panel_start(self.visible && self.atmospheres.get()))
             .child(ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(
                 div()
@@ -1372,6 +1374,7 @@ impl SettingsPopoverLayer {
                     .children(atmosphere_problems(&catalog, &theme.atmosphere, p))
                     .child(atmosphere_actions(stores, p)),
             )
+            .child(sofa::panel_end())
     }
 
     /// Abre o cierra el selector de ambientes.

@@ -800,12 +800,12 @@ mod tests {
                     let _ = seat.send(source.is_some());
                     source
                 },
-                move |event| {
+                move |_, event| {
                     let _ = tx.send(event);
                 },
             )
             .unwrap();
-            reader.set_active(true);
+            reader.set_turn(Some(1));
             assert_eq!(seated.recv_timeout(Duration::from_secs(20)), Ok(true));
             drop(reader);
             assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));

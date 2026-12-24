@@ -6,8 +6,8 @@ use tessel_input::gamepad::{Direction, EAST, PadEvent, PadNotice, PadReader, SOU
 use super::MainWindow;
 use crate::{
     mandos,
-    state::{ControllerStore, Link, NavSection, SEATS_FULL, notice_text},
-    views::sofa,
+    state::{ControllerStore, DockState, Link, NavSection, SEATS_FULL, notice_text},
+    views::sofa::{self, Place},
 };
 
 /// Lo que hace un botón en el modo sofá.
@@ -29,6 +29,67 @@ fn sofa_button(buttons: u16) -> Option<SofaButton> {
     }
 }
 
+/// Veces que se espera a que el control confirmado pueda recibir la pulsación.
+const PRESS_TRIES: u8 = 4;
+
+/// Lo que se confirmó con el botón: solo vale para ese control, en esa pantalla y en ese turno.
+#[derive(Clone)]
+struct Confirmed {
+    turn: Option<u64>,
+    screen: Screen,
+    control: ElementId,
+}
+
+/// Dónde está el usuario. «Volver» siempre cambia algo de esto, salvo que no haya adónde.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Screen {
+    section: NavSection,
+    dock: DockState,
+    teso: u8,
+    settings: bool,
+    filters: bool,
+    search: bool,
+    modes: bool,
+    collection: bool,
+}
+
+/// Qué hacer con una confirmación cuando le llega el momento.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Press,
+    /// Falta dibujar el foco.
+    Wait,
+    /// Otro mando movió el foco: vuelve al control confirmado.
+    Return,
+    Drop,
+}
+
+/// `same`: siguen siendo el mismo turno y la misma pantalla.
+fn next_step(same: bool, place: Place, tries: u8) -> Step {
+    match place {
+        _ if !same => Step::Drop,
+        Place::Gone => Step::Drop,
+        Place::Ready => Step::Press,
+        _ if tries == 0 => Step::Drop,
+        Place::NotDrawn => Step::Wait,
+        Place::Elsewhere => Step::Return,
+    }
+}
+
+/// Corre cuando lo que cambió ya se dibujó: el primer aviso llega antes de dibujar y el segundo,
+/// después.
+fn after_draw(
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+    then: impl FnOnce(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static,
+) {
+    window.refresh();
+    cx.on_next_frame(window, move |_, window, cx| {
+        window.refresh();
+        cx.on_next_frame(window, then);
+    });
+}
+
 impl MainWindow {
     /// Arranca el hilo de lectura y atiende lo que cuenta. Se llama una vez, con la ventana lista.
     pub(super) fn start_pads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -46,8 +107,8 @@ impl MainWindow {
         .detach();
 
         let (tx, rx) = flume::unbounded();
-        let reader = PadReader::start_with(mandos::source, move |event| {
-            let _ = tx.send(event);
+        let reader = PadReader::start_with(mandos::source, move |turn, event| {
+            let _ = tx.send((turn, event));
         });
         match reader {
             Ok(reader) => self.controller(cx, |controller| controller.attach(reader)),
@@ -61,8 +122,8 @@ impl MainWindow {
             while let Ok(first) = rx.recv_async().await {
                 let events: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
                 let handled = this.update_in(cx, |this, window, cx| {
-                    for event in events {
-                        this.on_pad_event(event, window, cx);
+                    for (turn, event) in events {
+                        this.on_pad_event(turn, event, window, cx);
                     }
                 });
                 if handled.is_err() {
@@ -92,10 +153,16 @@ impl MainWindow {
         });
     }
 
-    fn on_pad_event(&mut self, event: PadEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_pad_event(
+        &mut self,
+        turn: u64,
+        event: PadEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let fresh = self.stores.controller.update(cx, |controller, cx| {
             cx.notify();
-            controller.apply(&event)
+            controller.hear(turn, &event)
         });
         if !fresh {
             return;
@@ -211,19 +278,22 @@ impl MainWindow {
         if !self.sofa_on(window, cx) {
             return;
         }
-        let turn = self.stores.controller.read(cx).turn();
         match sofa_button(buttons) {
-            // Los controles escuchan a esta misma vista: se pulsan cuando ya no está ocupada.
-            // Se movió y se pulsó casi a la vez: primero se dibuja el foco nuevo.
-            Some(SofaButton::Choose) if sofa::just_moved() => {
-                cx.on_next_frame(window, move |_, window, cx| {
-                    cx.on_next_frame(window, move |this, window, cx| {
-                        this.press_focused(turn, window, cx);
+            Some(SofaButton::Choose) => {
+                // Se decide aquí: lo que otro mando mueva después no cambia qué se pulsa.
+                let Some(control) = sofa::chosen(window) else {
+                    after_draw(window, cx, |_, window, cx| {
+                        sofa::ensure(window, cx);
                     });
-                    window.refresh();
-                });
+                    return;
+                };
+                let confirmed = Confirmed {
+                    turn: self.stores.controller.read(cx).turn(),
+                    screen: self.screen(cx),
+                    control,
+                };
+                self.press_confirmed(confirmed, PRESS_TRIES, window, cx);
             }
-            Some(SofaButton::Choose) => self.press_focused(turn, window, cx),
             Some(SofaButton::Back) => {
                 self.go_back(window, cx);
                 self.settle_sofa_focus(window, cx);
@@ -232,29 +302,68 @@ impl MainWindow {
         }
     }
 
-    /// Pulsa lo elegido si, llegado el momento, los mandos siguen siendo de esta ventana desde que
-    /// se pulsó el botón.
-    fn press_focused(&self, turn: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+    fn screen(&self, cx: &App) -> Screen {
+        Screen {
+            section: self.section,
+            dock: self.stores.session.read(cx).dock,
+            teso: self.teso.read(cx).pantalla(),
+            settings: self.settings_open,
+            filters: self.filters_open,
+            search: self.search_motion.expanded,
+            modes: self.modes_modal.read(cx).open,
+            collection: self.library_view.read(cx).collection_open(),
+        }
+    }
+
+    /// Pulsa el control confirmado si, llegado el momento, los mandos siguen siendo de esta ventana
+    /// y la pantalla es la misma. Los controles escuchan a esta misma vista: se pulsan cuando ya no
+    /// está ocupada.
+    fn press_confirmed(
+        &self,
+        confirmed: Confirmed,
+        tries: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity();
         window.defer(cx, move |window, cx| {
             let this = view.read(cx);
-            if !this.sofa_on(window, cx) || this.stores.controller.read(cx).turn() != turn {
-                return;
-            }
-            if !sofa::press(window, cx) {
-                sofa::ensure(window, cx);
-                return;
-            }
-            view.update(cx, |this, cx| {
-                let chosen = this
-                    .library_view
-                    .update(cx, |view, _| std::mem::take(&mut view.chosen_by_key));
-                if chosen {
-                    this.session_dock
-                        .update(cx, |dock, cx| dock.focus_play(window, cx));
+            let same = this.sofa_on(window, cx)
+                && this.stores.controller.read(cx).turn() == confirmed.turn
+                && this.screen(cx) == confirmed.screen;
+            let step = next_step(same, sofa::place(&confirmed.control, window), tries);
+            match step {
+                Step::Drop => {
+                    if same {
+                        view.update(cx, |this, cx| this.settle_sofa_focus(window, cx));
+                    }
                 }
-                this.settle_sofa_focus(window, cx);
-            });
+                Step::Wait | Step::Return => {
+                    if step == Step::Return {
+                        sofa::return_to(&confirmed.control, window, cx);
+                    }
+                    view.update(cx, |_, cx| {
+                        after_draw(window, cx, move |this, window, cx| {
+                            this.press_confirmed(confirmed, tries - 1, window, cx);
+                        });
+                    });
+                }
+                Step::Press => {
+                    if !sofa::press(window, cx) {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        let chosen = this
+                            .library_view
+                            .update(cx, |view, _| std::mem::take(&mut view.chosen_by_key));
+                        if chosen {
+                            this.session_dock
+                                .update(cx, |dock, cx| dock.focus_play(window, cx));
+                        }
+                        this.settle_sofa_focus(window, cx);
+                    });
+                }
+            }
         });
     }
 
@@ -263,17 +372,13 @@ impl MainWindow {
         if !self.stores.theme_atmosphere.read(cx).couch_mode {
             return;
         }
-        window.refresh();
-        // El primer aviso llega antes de dibujar el cambio; el segundo, después.
-        cx.on_next_frame(window, |_, window, cx| {
-            window.refresh();
-            cx.on_next_frame(window, |this, window, cx| {
-                if sofa::in_use()
-                    && let Some(id) = sofa::ensure(window, cx)
-                {
-                    this.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx));
-                }
-            });
+        sofa::changed();
+        after_draw(window, cx, |this, window, cx| {
+            if sofa::in_use()
+                && let Some(id) = sofa::ensure(window, cx)
+            {
+                this.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx));
+            }
         });
     }
 
@@ -297,11 +402,11 @@ impl MainWindow {
         if self.modes_modal.read(cx).open {
             self.modes_modal.update(cx, |modal, cx| modal.close(cx));
         } else if self.settings_open || self.filters_open {
-            self.step_back(cx);
+            self.step_back(window, cx);
         } else if self.search_motion.expanded {
             self.leave_search(cx);
-        } else if self.step_back(cx) {
-            // Bajó el tablero.
+        } else if self.step_back(window, cx) {
+            // Cerró el menú del tablero o lo bajó.
         } else if self.section == NavSection::Mandos
             && self.controller_lab.update(cx, |lab, cx| lab.close_seat(cx))
         {
@@ -318,6 +423,23 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_confirmation_only_presses_the_control_it_was_for() {
+        assert_eq!(next_step(true, Place::Ready, PRESS_TRIES), Step::Press);
+        assert_eq!(next_step(true, Place::NotDrawn, PRESS_TRIES), Step::Wait);
+        // Otro mando movió el foco: no se pulsa el otro control.
+        assert_eq!(next_step(true, Place::Elsewhere, PRESS_TRIES), Step::Return);
+        // Desapareció, o B cerró Teso en medio: aunque algo tenga el foco, no se pulsa.
+        assert_eq!(next_step(true, Place::Gone, PRESS_TRIES), Step::Drop);
+        for place in [Place::Ready, Place::NotDrawn, Place::Elsewhere, Place::Gone] {
+            assert_eq!(next_step(false, place, PRESS_TRIES), Step::Drop);
+        }
+        // Dos mandos peleando por el foco no lo intentan para siempre.
+        assert_eq!(next_step(true, Place::Elsewhere, 0), Step::Drop);
+        assert_eq!(next_step(true, Place::NotDrawn, 0), Step::Drop);
+        assert_eq!(next_step(true, Place::Ready, 0), Step::Press);
+    }
 
     #[::core::prelude::v1::test]
     fn the_buttons_do_what_the_hints_say() {

@@ -23,6 +23,9 @@ pub const RUMBLE_TIME: Duration = Duration::from_millis(300);
 const RUMBLE_STRENGTH: u16 = 38_000;
 const STOP_RETRY: Duration = Duration::from_millis(100);
 const STOP_ATTEMPTS: usize = 3;
+/// Al cerrar se insiste en detener la vibración, pero sin retrasar el cierre más que esto.
+const CLOSE_LIMIT: Duration = Duration::from_millis(500);
+const CLOSE_RETRY: Duration = Duration::from_millis(20);
 
 /// Espera antes de repetir una dirección mantenida, y entre repeticiones.
 pub const REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -97,19 +100,23 @@ struct NavRepeat {
     held: Option<(Direction, Instant)>,
     /// Hay que soltar antes de que vuelva a contar.
     blocked: bool,
+    /// La palanca pasó de `STICK_ON` y no ha bajado de `STICK_OFF`. No depende de la cruceta.
+    stick: bool,
 }
 
 impl NavRepeat {
     /// Una dirección que ya venía puesta no cuenta hasta soltarla.
     fn starting_at(pad: &NormalizedPadState) -> Self {
-        Self {
-            held: None,
-            blocked: Self::default().direction(pad).is_some(),
-        }
+        let mut nav = Self::default();
+        nav.blocked = nav.direction(pad).is_some();
+        nav
     }
 
-    fn direction(&self, pad: &NormalizedPadState) -> Option<Direction> {
+    fn direction(&mut self, pad: &NormalizedPadState) -> Option<Direction> {
         use Direction::*;
+        let (x, y) = (i32::from(pad.thumb_lx), i32::from(pad.thumb_ly));
+        let limit = if self.stick { STICK_OFF } else { STICK_ON };
+        self.stick = x.abs().max(y.abs()) >= limit;
         for (on, direction) in [
             (pad.dpad_up, Up),
             (pad.dpad_down, Down),
@@ -120,9 +127,7 @@ impl NavRepeat {
                 return Some(direction);
             }
         }
-        let (x, y) = (i32::from(pad.thumb_lx), i32::from(pad.thumb_ly));
-        let limit = if self.held.is_some() || self.blocked { STICK_OFF } else { STICK_ON };
-        if x.abs().max(y.abs()) < limit {
+        if !self.stick {
             None
         } else if x.abs() > y.abs() {
             Some(if x > 0 { Right } else { Left })
@@ -275,6 +280,8 @@ struct Slot {
     nav: NavRepeat,
     /// Hasta cuándo vibra. Sigue puesto mientras no se logre detener, aunque el mando se vaya.
     rumble_until: Option<Instant>,
+    /// Se detuvo al entrar en pausa y falta contarlo.
+    stopped: bool,
 }
 
 impl Slot {
@@ -303,7 +310,8 @@ impl<S: PadSource> PadPoller<S> {
         }
     }
 
-    /// Sin permiso para leer no se toca ningún hueco y se detiene toda vibración.
+    /// Sin permiso para leer no se toca ningún hueco y se detiene toda vibración. Lo que se detuvo
+    /// se cuenta en el próximo `tick`.
     pub fn set_active(&mut self, active: bool) {
         if active && !self.active {
             for slot in &mut self.slots {
@@ -314,8 +322,8 @@ impl<S: PadSource> PadPoller<S> {
         if !active {
             // Los ausentes esperan su turno en `tick`.
             for (i, slot) in self.slots.iter_mut().enumerate() {
-                if slot.state.is_some() {
-                    slot.stop_rumble(i, &mut self.source, STOP_ATTEMPTS);
+                if slot.state.is_some() && slot.rumble_until.is_some() {
+                    slot.stopped = slot.stop_rumble(i, &mut self.source, STOP_ATTEMPTS);
                 }
             }
         }
@@ -345,16 +353,18 @@ impl<S: PadSource> PadPoller<S> {
     }
 
     /// En pausa solo se detiene lo que quedó vibrando. Dice cuándo reintentar, si hace falta.
-    fn stop_pending(&mut self, now: Instant) -> Option<Duration> {
+    fn stop_pending(&mut self, now: Instant, emit: &mut dyn FnMut(PadEvent)) -> Option<Duration> {
         let mut wait: Option<Duration> = None;
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            let retry = if slot.state.is_some() {
+            let retry = if slot.rumble_until.is_none() {
+                continue;
+            } else if slot.state.is_some() {
                 if slot.stop_rumble(i, &mut self.source, STOP_ATTEMPTS) {
+                    emit(PadEvent::Rumble { slot: i, status: RumbleStatus::Stopped });
                     continue;
                 }
                 STOP_RETRY
-            } else if slot.rumble_until.is_none() {
-                continue;
+            // De un ausente ya se dijo que no está conectado.
             } else if let Some(next) = slot.next_look.filter(|next| *next > now) {
                 next - now
             } else if slot.stop_rumble(i, &mut self.source, 1) {
@@ -370,8 +380,13 @@ impl<S: PadSource> PadPoller<S> {
 
     /// Lee lo que toca y dice cuánto esperar. `None`: hasta la próxima orden.
     pub fn tick(&mut self, now: Instant, emit: &mut dyn FnMut(PadEvent)) -> Option<Duration> {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if std::mem::take(&mut slot.stopped) {
+                emit(PadEvent::Rumble { slot: i, status: RumbleStatus::Stopped });
+            }
+        }
         if !self.active {
-            return self.stop_pending(now);
+            return self.stop_pending(now, emit);
         }
         self.source.refresh();
         while let Some(notice) = self.source.take_notice() {
@@ -461,17 +476,27 @@ impl<S: PadSource> PadPoller<S> {
     }
 }
 
-/// También corre si el hilo falla: nunca queda un mando vibrando.
+/// También corre si el hilo falla. Insiste un momento con el mando que no obedece o que se fue
+/// vibrando: después ya nadie podría detenerlo.
 impl<S: PadSource> Drop for PadPoller<S> {
     fn drop(&mut self) {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            slot.stop_rumble(i, &mut self.source, STOP_ATTEMPTS);
+        let limit = Instant::now() + CLOSE_LIMIT;
+        loop {
+            let mut done = true;
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                done &= slot.stop_rumble(i, &mut self.source, 1);
+            }
+            if done || Instant::now() >= limit {
+                return;
+            }
+            thread::sleep(CLOSE_RETRY);
         }
     }
 }
 
 enum PadCommand {
-    Active(bool),
+    /// El turno en que se lee, o `None` en pausa.
+    Turn(Option<u64>),
     Rumble(usize),
 }
 
@@ -483,10 +508,11 @@ pub struct PadReader {
 }
 
 impl PadReader {
-    /// Empieza en pausa. `emit` se llama desde el hilo propio.
+    /// Empieza en pausa. `emit` se llama desde el hilo propio, con el turno en que se leyó cada
+    /// cosa: lo que siga en camino al empezar otro turno se distingue de lo nuevo.
     pub fn start(
         source: impl PadSource + Send + 'static,
-        emit: impl FnMut(PadEvent) + Send + 'static,
+        emit: impl FnMut(u64, PadEvent) + Send + 'static,
     ) -> io::Result<Self> {
         Self::start_with(move || Some(source), emit)
     }
@@ -495,14 +521,14 @@ impl PadReader {
     /// avisa y el hilo acaba.
     pub fn start_with<S: PadSource>(
         make: impl FnOnce() -> Option<S> + Send + 'static,
-        mut emit: impl FnMut(PadEvent) + Send + 'static,
+        mut emit: impl FnMut(u64, PadEvent) + Send + 'static,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("tessel-mandos".to_owned())
             .spawn(move || match make() {
                 Some(source) => run(PadPoller::new(source), &rx, emit),
-                None => emit(PadEvent::Notice(PadNotice::Unavailable)),
+                None => emit(0, PadEvent::Notice(PadNotice::Unavailable)),
             })?;
         Ok(Self {
             tx: Some(tx),
@@ -514,8 +540,9 @@ impl PadReader {
         self.tx.as_ref().is_some_and(|tx| tx.send(command).is_ok())
     }
 
-    pub fn set_active(&self, active: bool) {
-        self.send(PadCommand::Active(active));
+    /// Lee desde ahora en este turno, o se detiene con `None`.
+    pub fn set_turn(&self, turn: Option<u64>) {
+        self.send(PadCommand::Turn(turn));
     }
 
     /// Pide una vibración corta. Falso si el hilo ya no existe.
@@ -536,10 +563,11 @@ impl Drop for PadReader {
 fn run<S: PadSource>(
     mut poller: PadPoller<S>,
     rx: &Receiver<PadCommand>,
-    mut emit: impl FnMut(PadEvent),
+    mut emit: impl FnMut(u64, PadEvent),
 ) {
+    let mut turn = 0;
     loop {
-        let command = match poller.tick(Instant::now(), &mut emit) {
+        let command = match poller.tick(Instant::now(), &mut |event| emit(turn, event)) {
             Some(wait) => match rx.recv_timeout(wait) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -551,8 +579,13 @@ fn run<S: PadSource>(
             },
         };
         match command {
-            PadCommand::Active(active) => poller.set_active(active),
-            PadCommand::Rumble(slot) => poller.rumble(slot, Instant::now(), &mut emit),
+            PadCommand::Turn(next) => {
+                poller.set_active(next.is_some());
+                turn = next.unwrap_or(turn);
+            }
+            PadCommand::Rumble(slot) => {
+                poller.rumble(slot, Instant::now(), &mut |event| emit(turn, event));
+            }
         }
     }
 }
@@ -823,6 +856,33 @@ mod tests {
     }
 
     #[test]
+    fn releasing_the_cross_does_not_wake_a_half_tilted_stick() {
+        let half = |buttons| NormalizedPadState::from_xinput(buttons, (0, 0), (0, 15_000), (0, 0));
+        let mut bench = Bench::new();
+        bench.fake.set(0, Some(half(0)));
+        bench.at(0);
+        bench.fake.set(0, Some(half(DPAD_RIGHT)));
+        assert_eq!(bench.moves(10..20), [(10, Direction::Right)]);
+        bench.fake.set(0, Some(half(0)));
+        assert!(bench.moves(20..1000).is_empty());
+        // Igual si la cruceta ya venía pulsada al volver de una pausa.
+        bench.fake.set(0, Some(half(DPAD_RIGHT)));
+        bench.poller.set_active(false);
+        bench.poller.set_active(true);
+        bench.at(1000);
+        bench.fake.set(0, Some(half(0)));
+        assert!(bench.moves(1010..2000).is_empty());
+
+        // La que sí pasó del límite sigue contando al soltar la cruceta, aunque haya bajado.
+        bench.fake.set(0, Some(stick(0, 19_000)));
+        assert_eq!(bench.moves(2000..2010), [(2000, Direction::Up)]);
+        bench.fake.set(0, Some(half(DPAD_RIGHT)));
+        assert_eq!(bench.moves(2010..2020), [(2010, Direction::Right)]);
+        bench.fake.set(0, Some(half(0)));
+        assert_eq!(bench.moves(2020..2030), [(2020, Direction::Up)]);
+    }
+
+    #[test]
     fn sticks_rest_inside_the_dead_zone_and_never_pass_the_edge() {
         assert_eq!(stick_position(3_000, -4_000), (0., 0.));
         assert_eq!(stick_position(32_767, 0), (1., 0.));
@@ -878,6 +938,44 @@ mod tests {
         assert!(bench.fake.motors()[0] > 0);
         drop(bench.poller);
         assert_eq!(bench.fake.motors(), [0; MAX_PADS]);
+    }
+
+    #[test]
+    fn a_stop_during_a_pause_is_told_once() {
+        // Obedece al pausar, o hasta después de varios intentos.
+        for refused in [0, STOP_ATTEMPTS + 1] {
+            let mut bench = Bench::new();
+            bench.fake.set(1, Some(pad(0)));
+            bench.at(0);
+            bench.rumble(1, 10);
+            bench.fake.refuse(refused);
+            bench.poller.set_active(false);
+            assert_eq!(
+                bench.at(20),
+                [PadEvent::Rumble { slot: 1, status: RumbleStatus::Stopped }],
+                "{refused}"
+            );
+            assert_eq!(bench.fake.motors(), [0; MAX_PADS]);
+            assert!(bench.at(30).is_empty());
+        }
+        // Una pausa sin vibración no dice nada, y una muy corta no se lo calla.
+        let mut bench = Bench::new();
+        bench.fake.set(1, Some(pad(0)));
+        bench.at(0);
+        bench.poller.set_active(false);
+        assert!(bench.at(10).is_empty());
+        bench.poller.set_active(true);
+        bench.at(20);
+        bench.rumble(1, 30);
+        bench.poller.set_active(false);
+        bench.poller.set_active(true);
+        assert!(matches!(
+            bench.at(40)[..],
+            [
+                PadEvent::Rumble { slot: 1, status: RumbleStatus::Stopped },
+                PadEvent::Seen { slot: 1, .. }
+            ]
+        ));
     }
 
     #[test]
@@ -958,6 +1056,21 @@ mod tests {
         bench.fake.set(0, Some(pad(0)));
         drop(bench.poller);
         assert_eq!(bench.fake.motors(), [0; MAX_PADS]);
+    }
+
+    #[test]
+    fn closing_insists_but_not_forever() {
+        for (refused, stops) in [(STOP_ATTEMPTS * 3, true), (usize::MAX, false)] {
+            let mut bench = Bench::new();
+            bench.fake.set(0, Some(pad(0)));
+            bench.at(0);
+            bench.rumble(0, 10);
+            bench.fake.refuse(refused);
+            let start = Instant::now();
+            drop(bench.poller);
+            assert!(start.elapsed() < CLOSE_LIMIT * 6, "{:?}", start.elapsed());
+            assert_eq!(bench.fake.motors()[0] == 0, stops);
+        }
     }
 
     #[test]
@@ -1112,7 +1225,7 @@ mod tests {
     #[test]
     fn without_a_source_the_thread_says_so_and_ends() {
         let (tx, rx) = mpsc::channel();
-        let reader = PadReader::start_with(|| None::<Fake>, move |event| {
+        let reader = PadReader::start_with(|| None::<Fake>, move |_, event| {
             let _ = tx.send(event);
         })
         .unwrap();
@@ -1127,11 +1240,11 @@ mod tests {
         let fake = Fake::default();
         fake.set(0, Some(pad(0)));
         let (tx, rx) = mpsc::channel();
-        let reader = PadReader::start(fake.clone(), move |event| {
+        let reader = PadReader::start(fake.clone(), move |_, event| {
             let _ = tx.send(event);
         })
         .unwrap();
-        reader.set_active(true);
+        reader.set_turn(Some(1));
         let next = || rx.recv_timeout(Duration::from_secs(5));
         assert!(matches!(next(), Ok(PadEvent::Seen { slot: 0, .. })));
         assert!(reader.rumble(0));
@@ -1144,17 +1257,37 @@ mod tests {
     }
 
     #[test]
+    fn everything_says_the_turn_it_was_read_in() {
+        let fake = Fake::default();
+        fake.set(0, Some(pad(0)));
+        let (tx, rx) = mpsc::channel();
+        let reader = PadReader::start(fake.clone(), move |turn, event| {
+            let _ = tx.send((turn, event));
+        })
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5));
+        reader.set_turn(Some(4));
+        assert!(matches!(next(), Ok((4, PadEvent::Seen { .. }))));
+        fake.set(0, Some(pad(SOUTH)));
+        assert!(matches!(next(), Ok((4, PadEvent::State { .. }))));
+        assert!(matches!(next(), Ok((4, PadEvent::Pressed { .. }))));
+        reader.set_turn(None);
+        reader.set_turn(Some(5));
+        assert!(matches!(next(), Ok((5, PadEvent::Seen { .. }))));
+    }
+
+    #[test]
     fn the_thread_reads_only_when_asked_and_ends_on_drop() {
         let fake = Fake::default();
         fake.set(0, Some(pad(0)));
         let (tx, rx) = mpsc::channel();
-        let reader = PadReader::start(fake.clone(), move |event| {
+        let reader = PadReader::start(fake.clone(), move |_, event| {
             let _ = tx.send(event);
         })
         .unwrap();
         assert!(rx.recv_timeout(ms(60)).is_err());
         assert_eq!(fake.reads(), [0; MAX_PADS]);
-        reader.set_active(true);
+        reader.set_turn(Some(1));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(PadEvent::Seen { .. })));
         reader.rumble(0);
         drop(reader);

@@ -302,6 +302,11 @@ impl TesoView {
         true
     }
 
+    /// Distinto en cada una de sus pantallas.
+    pub(super) fn pantalla(&self) -> u8 {
+        self.modo as u8
+    }
+
     pub(super) fn abierto(&self) -> bool {
         self.modo != Modo::Cerrado
     }

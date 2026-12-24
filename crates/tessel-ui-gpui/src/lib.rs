@@ -559,12 +559,14 @@ pub fn run_app() {
                             });
                         }
                         bridge::BackendEvent::LaunchResult {
+                            turno,
                             game_id,
                             ok,
                             message,
                         } => {
-                            if !ok {
-                                controller.update(app, |controller, _| controller.back_from_game());
+                            if let Some(turno) = turno.filter(|_| !ok) {
+                                controller
+                                    .update(app, |controller, _| controller.launch_failed(turno));
                             }
                             let selected = catalog.read(app).selected_game_id.clone();
                             session.update(app, |session, cx| {

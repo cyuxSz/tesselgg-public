@@ -155,6 +155,11 @@ pub enum LaunchMode {
     CoopStream,
 }
 
+/// Cómo quedan el menú de tipo de lanzamiento y el tablero al volver: se cierra solo lo de encima.
+fn back_from(menu: bool, dock: DockState) -> (bool, DockState) {
+    (false, if menu { dock } else { dock.lower() })
+}
+
 fn area_of(viewport: Size<Pixels>) -> (f32, f32) {
     layout::content_area(viewport.width.into(), viewport.height.into())
 }
@@ -305,6 +310,18 @@ impl SessionDockView {
         cx.notify();
     }
 
+    /// «Volver» y Escape: cierra el menú abierto o, sin él, baja un nivel el tablero.
+    pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (menu, state) = back_from(self.menu, self.stores.session.read(cx).dock);
+        if self.menu && !menu {
+            // La opción que tenía el foco desaparece con el menú.
+            self.menu_focus.focus(window, cx);
+        }
+        self.menu = menu;
+        self.set_state(state, cx);
+        cx.notify();
+    }
+
     fn set_state(&mut self, state: DockState, cx: &mut Context<Self>) {
         self.stores.session.update(cx, |session, cx| {
             session.dock = state;
@@ -380,7 +397,7 @@ impl SessionDockView {
             // Desde aquí los mandos son del juego.
             self.stores
                 .controller
-                .update(cx, |controller, _| controller.game_launched());
+                .update(cx, |controller, _| controller.game_launched(turno));
             let s = self.stores.session.read(cx);
             self.previous = Some((
                 self.ram_gb,
@@ -559,6 +576,8 @@ impl Render for SessionDockView {
         let multi = self.stores.session.read(cx).group(max);
         let opened_full = state == DockState::Completo && self.last_view.0 != state;
         self.keep_focus((state, style), window, cx);
+        // Solo existe en grupo: si no se ve, «Volver» no lo cierra.
+        self.menu &= multi;
         self.grip_shows_focus =
             self.grip_focus.is_focused(window) && window.last_input_was_keyboard();
 
@@ -688,6 +707,14 @@ impl Render for SessionDockView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn going_back_closes_the_menu_before_lowering_the_board() {
+        use DockState::*;
+        assert_eq!(back_from(true, Completo), (false, Completo));
+        assert_eq!(back_from(false, Completo), (false, Pequeno));
+        assert_eq!(back_from(false, Pequeno), (false, Cerrado));
+    }
 
     #[::core::prelude::v1::test]
     fn the_store_sent_is_the_one_of_the_edition_that_opens() {

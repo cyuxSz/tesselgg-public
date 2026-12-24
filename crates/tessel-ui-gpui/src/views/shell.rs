@@ -1369,7 +1369,7 @@ impl MainWindow {
     }
 
     /// Escape cierra lo que esté encima y, si no hay nada, baja un nivel el tablero.
-    fn step_back(&mut self, cx: &mut Context<Self>) -> bool {
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.settings_open {
             if !self.settings_popover.close_atmospheres() {
                 self.settings_open = false;
@@ -1379,10 +1379,7 @@ impl MainWindow {
             self.filters_popover
                 .update(cx, |fp, cx| fp.set_open(false, cx));
         } else if !self.modes_modal.read(cx).open && self.stores.session.read(cx).dock.is_open() {
-            self.stores.session.update(cx, |session, cx| {
-                session.dock = session.dock.lower();
-                cx.notify();
-            });
+            self.session_dock.update(cx, |dock, cx| dock.step_back(window, cx));
         } else {
             return false;
         }
@@ -1531,7 +1528,7 @@ impl Render for MainWindow {
                     return;
                 }
                 if !this.search_motion.expanded {
-                    if ks.key == "escape" && this.step_back(cx) {
+                    if ks.key == "escape" && this.step_back(window, cx) {
                         cx.stop_propagation();
                     }
                     return;
