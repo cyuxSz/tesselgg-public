@@ -413,7 +413,7 @@ fn the_saved_layout_returns_with_its_monitors() {
     assert_eq!(store.layout_for("uno", 3, &one()).unwrap().layout, rows);
     // Solo se recuerdan los últimos, y solo de ese juego.
     store.save("dos", &rows).unwrap();
-    for i in 0..4 {
+    for i in 0..16 {
         let other = [monitor("A", 0, 0, 800 + i, 600)];
         store.save("uno", &shaped(&other, 3, Template::Rows)).unwrap();
     }
@@ -482,6 +482,30 @@ fn a_damaged_file_is_set_aside_and_never_stops_the_app() {
         assert_eq!(aside(dir.path()).len(), 2);
         assert_eq!(SplitLayouts::open(Some(dir.path())).0.layout_for("uno", 2, &one()).unwrap().layout, rows);
     }
+}
+
+#[test]
+fn a_file_from_a_newer_version_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("split_layouts.toml");
+    let rows = shaped(&one(), 2, Template::Rows);
+    SplitLayouts::open(Some(dir.path())).0.save("uno", &rows).unwrap();
+    let ours = fs::read_to_string(&file).unwrap();
+    assert!(ours.contains("format = 1"));
+    // Uno que aún se entendería y otro que ya no.
+    for newer in [ours.replace("format = 1", "format = 2"), "format = 2\nentries = 3\n".to_owned()] {
+        fs::write(&file, &newer).unwrap();
+        let (mut store, warning) = SplitLayouts::open(Some(dir.path()));
+        assert!(warning.unwrap().contains("más nueva"));
+        assert!(store.save("uno", &rows).is_err());
+        assert!(aside(dir.path()).is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+    }
+    // Sin número es de antes de tenerlo: se lee igual.
+    fs::write(&file, ours.replace("format = 1", "")).unwrap();
+    let (store, warning) = SplitLayouts::open(Some(dir.path()));
+    assert_eq!(warning, None);
+    assert_eq!(store.layout_for("uno", 2, &one()).unwrap().origin, Origin::Saved);
 }
 
 #[test]

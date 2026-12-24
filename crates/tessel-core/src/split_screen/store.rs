@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{Layout, Monitor};
@@ -15,10 +15,15 @@ const FILE: &str = "split_layouts.toml";
 const LOCK: &str = "split_layouts.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// Cuántos juegos de monitores se recuerdan para cada juego y número de jugadores.
-const MAX_SETUPS: usize = 4;
+const MAX_SETUPS: usize = 16;
+/// Sube cada vez que el archivo guarda algo que esta versión no conoce, aunque sea un campo más: al
+/// guardar se perdería.
+const FORMAT: i64 = 1;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Saved {
+    #[serde(default)]
+    format: i64,
     #[serde(default)]
     entries: Vec<Entry>,
 }
@@ -102,6 +107,7 @@ impl SplitLayouts {
             kept += usize::from(own);
             !own || kept <= MAX_SETUPS
         });
+        saved.format = FORMAT;
         save_toml(file, &saved)?;
         self.saved = saved;
         Ok(warning)
@@ -115,8 +121,12 @@ impl Entry {
 }
 
 /// Lee con el turno tomado, que dura lo que el archivo devuelto: apartar uno dañado o guardar encima
-/// no se cruza con otra ventana.
+/// no se cruza con otra ventana. El de una versión más nueva es un error: no está dañado, así que ni se
+/// aparta ni se pisa.
 fn read(file: &Path) -> Result<(Loaded<Saved>, std::fs::File)> {
     let turn = lock_file(&file.with_file_name(LOCK), LOCK_WAIT)?;
+    let raw = std::fs::read_to_string(file).unwrap_or_default();
+    let format = raw.parse::<toml::Table>().ok().and_then(|table| table.get("format")?.as_integer());
+    ensure!(format.is_none_or(|format| format <= FORMAT), "los guardó una versión más nueva de TesselGG");
     Ok((load_toml(file)?, turn))
 }
