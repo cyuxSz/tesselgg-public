@@ -1,0 +1,36 @@
+name: Pruebas en la nube
+on:
+  push:
+    branches: ['nube/**']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+jobs:
+  pruebas:
+    if: contains(github.event.head_commit.message, '[pruebas]')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: pruebas-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: pruebas-${{ hashFiles('Cargo.lock') }}-
+      - shell: bash
+        run: |
+          find crates -name '*.rs' -exec touch {} +
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee pruebas.log | grep -E '^test result|FAILED|panicked|^error|^warning: unused|Finished' || true
+          awk '/^test result/{p+=$4;f+=$6} END{print "TOTAL correctas",p,"fallos",f}' pruebas.log
+          grep -qE '^error|FAILED' pruebas.log && { grep -E '^error|FAILED|panicked' -A12 pruebas.log | head -200; exit 1; } || true
+          grep -q 'Finished' pruebas.log
