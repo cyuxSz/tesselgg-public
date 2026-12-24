@@ -11,9 +11,12 @@ use std::{
 
 use flume::{Receiver, Sender};
 
-use crate::state::{ThemeAtmosphereStore, read_profiles};
+use crate::state::{SeatProfile, ThemeAtmosphereStore, read_profiles};
 
 pub const SETTINGS_FILE: &str = "ajustes.json";
+/// Copia del mapeo de los asientos sin perfil. Una versión de antes del mapeo no conoce ese campo y
+/// lo borra al guardar los ajustes; este archivo no lo toca.
+const MAPPINGS_FILE: &str = "mapeos.json";
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const COVERS_OFF: &str = "Las portadas de internet quedan apagadas por si las habías apagado; \
      puedes encenderlas en Ajustes.";
@@ -30,6 +33,56 @@ pub struct Loaded {
 }
 
 pub fn load(dir: &Path) -> Loaded {
+    let mut loaded = load_settings(dir);
+    let path = dir.join(SETTINGS_FILE);
+    // Si los ajustes traen su mapeo, mandan ellos: la copia puede ser más vieja.
+    if loaded.writable && !has_mappings(&path) {
+        restore_mappings(dir, &mut loaded);
+    }
+    loaded
+}
+
+/// Si los ajustes dicen algo del mapeo, aunque sea que no hay ninguno.
+fn has_mappings(settings: &Path) -> bool {
+    fs::read(settings).is_ok_and(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .is_ok_and(|json| json.get("seat_profiles").is_some())
+    })
+}
+
+/// Recupera el mapeo de su copia. Si está dañada, la aparta antes de que se escriba encima.
+fn restore_mappings(dir: &Path, loaded: &mut Loaded) {
+    let path = dir.join(MAPPINGS_FILE);
+    let (profiles, lost) = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_or_else(|_| (Vec::new(), true), |json| read_profiles(&json)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            loaded.writable = false;
+            return add_notice(loaded, format!(
+                "No se pudo leer el mapeo de los mandos: {error}. Los ajustes no se guardarán en \
+                 esta sesión."
+            ));
+        }
+    };
+    loaded.theme.seat_profiles = profiles;
+    if lost {
+        let (notice, writable) = keep_damaged_copy(dir, &path, DAMAGED_MAPPINGS_PREFIX);
+        loaded.writable = writable;
+        if let Some(notice) = notice {
+            add_notice(loaded, notice);
+        }
+    }
+}
+
+fn add_notice(loaded: &mut Loaded, notice: String) {
+    loaded.notice = Some(match loaded.notice.take() {
+        Some(shown) => format!("{shown}\n{notice}"),
+        None => notice,
+    });
+}
+
+fn load_settings(dir: &Path) -> Loaded {
     let path = dir.join(SETTINGS_FILE);
     let defaults = |notice, writable| Loaded {
         theme: ThemeAtmosphereStore::default(),
@@ -60,7 +113,7 @@ pub fn load(dir: &Path) -> Loaded {
     if let Ok(mut theme) = parsed {
         theme.intensity_pct = theme.intensity_pct.min(100);
         let (notice, writable) = if profiles_were_damaged(&bytes) {
-            keep_damaged_copy(dir, &path)
+            keep_damaged_copy(dir, &path, DAMAGED_PREFIX)
         } else {
             (None, true)
         };
@@ -71,8 +124,8 @@ pub fn load(dir: &Path) -> Loaded {
         };
     }
 
-    let aside = damaged_name();
-    match fs::rename(&path, dir.join(&aside)) {
+    let aside = damaged_name(DAMAGED_PREFIX);
+    match fs::rename(&path, dir.join(&aside)).map(|()| make_private(&dir.join(&aside))) {
         Ok(()) => unknown(
             format!(
                 "Los ajustes estaban dañados. Se apartaron en «{aside}» y se usan los de fábrica."
@@ -87,6 +140,7 @@ pub fn load(dir: &Path) -> Loaded {
 }
 
 const DAMAGED_PREFIX: &str = "ajustes.danado-";
+const DAMAGED_MAPPINGS_PREFIX: &str = "mapeos.danado-";
 
 fn has_damaged_copy(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|entries| {
@@ -94,12 +148,12 @@ fn has_damaged_copy(dir: &Path) -> bool {
     })
 }
 
-fn damaged_name() -> String {
+fn damaged_name(prefix: &str) -> String {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{DAMAGED_PREFIX}{stamp}.json")
+    format!("{prefix}{stamp}.json")
 }
 
 /// Si al leer el mapeo de los mandos hubo que descartar algo.
@@ -109,14 +163,10 @@ fn profiles_were_damaged(bytes: &[u8]) -> bool {
 }
 
 /// Guarda el original antes de que el próximo cambio lo pise. Sin copia, no se escribe encima.
-fn keep_damaged_copy(dir: &Path, path: &Path) -> (Option<String>, bool) {
-    let aside = damaged_name();
-    // `create_new` no pisa otro archivo ni sigue un enlace que ya estuviera ahí.
+fn keep_damaged_copy(dir: &Path, path: &Path, prefix: &str) -> (Option<String>, bool) {
+    let aside = damaged_name(prefix);
     let copied = fs::File::open(path).and_then(|mut from| {
-        let mut to = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(&aside))?;
+        let mut to = create_private(&dir.join(&aside))?;
         io::copy(&mut from, &mut to)?;
         to.sync_all()
     });
@@ -136,6 +186,27 @@ fn keep_damaged_copy(dir: &Path, path: &Path) -> (Option<String>, bool) {
     }
 }
 
+/// Crea un archivo que solo lee y escribe este usuario. En Windows eso ya lo da la carpeta de datos,
+/// de la que hereda sus permisos. `create_new` no pisa otro archivo ni sigue un enlace.
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Igual para uno que ya existía, quizá de una versión que no lo protegía.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    if let Err(error) =
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    {
+        eprintln!("No se pudo proteger {}: {error}", path.display());
+    }
+}
+
 /// Distinto en cada llamada, también entre procesos.
 fn unique_suffix() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -147,21 +218,37 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}-{next}", std::process::id())
 }
 
-/// Escribe en un archivo temporal y lo renombra: nunca queda un archivo a medias.
 pub fn save(dir: &Path, theme: &ThemeAtmosphereStore) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!("{SETTINGS_FILE}.{}.tmp", unique_suffix()));
-    // `create_new` no sigue enlaces ni pisa un temporal ajeno.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
+    save_mappings(dir, &theme.seat_profiles)?;
+    write_whole(dir, SETTINGS_FILE, &serde_json::to_vec_pretty(theme)?)
+}
+
+/// Pone al día la copia del mapeo. No hace nada si ya dice lo mismo, o si nunca hubo mapeo.
+fn save_mappings(dir: &Path, profiles: &[SeatProfile]) -> io::Result<()> {
+    let saved = match fs::read(dir.join(MAPPINGS_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && profiles.is_empty() => {
+            return Ok(());
+        }
+        Err(_) => None,
+    };
+    let current = serde_json::to_value(profiles)?;
+    if saved.as_ref() == Some(&current) {
+        return Ok(());
+    }
+    write_whole(dir, MAPPINGS_FILE, &serde_json::to_vec_pretty(&current)?)
+}
+
+/// Escribe en un archivo temporal y lo renombra: nunca queda un archivo a medias.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let temp = dir.join(format!("{name}.{}.tmp", unique_suffix()));
+    let mut file = create_private(&temp)?;
     let result = (|| {
-        file.write_all(&serde_json::to_vec_pretty(theme)?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, dir.join(SETTINGS_FILE))
+        fs::rename(&temp, dir.join(name))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -287,7 +374,7 @@ mod tests {
         save(&dir, &ThemeAtmosphereStore::default()).unwrap();
         save(&dir, &custom()).unwrap();
         assert_eq!(load(&dir).theme, custom());
-        assert_eq!(files(&dir), [SETTINGS_FILE]);
+        assert_eq!(files(&dir), [SETTINGS_FILE, MAPPINGS_FILE]);
     }
 
     #[test]
@@ -302,7 +389,7 @@ mod tests {
             }
         });
         assert_eq!(load(dir.path()).theme, custom());
-        assert_eq!(files(dir.path()), [SETTINGS_FILE]);
+        assert_eq!(files(dir.path()), [SETTINGS_FILE, MAPPINGS_FILE]);
     }
 
     #[cfg(unix)]
@@ -311,8 +398,109 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         save(dir.path(), &custom()).unwrap();
-        let mode = fs::metadata(dir.path().join(SETTINGS_FILE)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let all_private = |expected: usize| {
+            let names = files(dir.path());
+            assert_eq!(names.len(), expected, "{names:?}");
+            for name in names {
+                let mode = fs::metadata(dir.path().join(&name)).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+        };
+        all_private(2);
+        // También lo que se aparta: un mapeo dañado y unos ajustes que una versión vieja dejó
+        // abiertos a todos.
+        let path = dir.path().join(SETTINGS_FILE);
+        let mut json = serde_json::to_value(custom()).unwrap();
+        json["seat_profiles"][0] = "roto".into();
+        fs::write(&path, json.to_string()).unwrap();
+        assert!(load(dir.path()).notice.is_some());
+        all_private(3);
+        fs::write(&path, "{").unwrap();
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(load(dir.path()).notice.is_some());
+        all_private(3);
+    }
+
+    /// Lo que deja una versión de antes del mapeo al abrir y cerrar: los mismos ajustes, sin él.
+    fn rewrite_like_an_older_version(dir: &Path) {
+        let path = dir.join(SETTINGS_FILE);
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("seat_profiles").unwrap();
+        fs::write(path, json.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_older_version_does_not_erase_the_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &custom()).unwrap();
+        // Dos veces: recuperar no gasta la copia.
+        for _ in 0..2 {
+            rewrite_like_an_older_version(dir.path());
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable);
+            assert_eq!(loaded.theme, custom());
+            save(dir.path(), &loaded.theme).unwrap();
+        }
+        // Quitar el mapeo a propósito también se recuerda.
+        let cleared = ThemeAtmosphereStore { seat_profiles: Vec::new(), ..custom() };
+        save(dir.path(), &cleared).unwrap();
+        rewrite_like_an_older_version(dir.path());
+        assert_eq!(load(dir.path()).theme, cleared);
+    }
+
+    #[test]
+    fn the_copy_of_the_mappings_is_used_only_when_it_is_needed() {
+        let good = r#"[{"pad":{"X":"Confirmar"}}]"#;
+        let own = r#"{"seat_profiles":[{"pad":{"Y":"Saltar"}}]}"#;
+        // (caso, ajustes, copia, botón que queda cambiado, se avisa y se aparta la copia)
+        let cases = [
+            ("normal", Some("{}"), Some(good), Some("X"), false),
+            ("sin copia", Some("{}"), None, None, false),
+            ("copia vacía", Some("{}"), Some("[]"), None, false),
+            ("sin ajustes", None, Some(good), Some("X"), false),
+            ("los ajustes traen el suyo", Some(own), Some(good), Some("Y"), false),
+            ("vacío a propósito", Some(r#"{"seat_profiles":[]}"#), Some(good), None, false),
+            ("copia dañada que no hace falta", Some(own), Some("{"), Some("Y"), false),
+            ("copia cortada", Some("{}"), Some(&good[..good.len() - 1]), None, true),
+            ("copia de cero bytes", Some("{}"), Some(""), None, true),
+            ("no es una lista", Some("{}"), Some(r#"{"X":"Confirmar"}"#), None, true),
+            ("dañada en parte", Some("{}"), Some(r#"[{"pad":{"X":"Confirmar","Y":7}}]"#), Some("X"), true),
+        ];
+        for (name, settings, copy, button, damaged) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for (file, text) in [(SETTINGS_FILE, settings), (MAPPINGS_FILE, copy)] {
+                if let Some(text) = text {
+                    fs::write(dir.path().join(file), text).unwrap();
+                }
+            }
+            let loaded = load(dir.path());
+            assert!(loaded.writable, "{name}");
+            let pad = loaded.theme.seat_profile(0).pad;
+            assert_eq!(pad.keys().map(String::as_str).collect::<Vec<_>>(), Vec::from_iter(button), "{name}");
+            assert_eq!(loaded.notice.is_some(), damaged, "{name}");
+            let aside: Vec<_> = files(dir.path())
+                .into_iter()
+                .filter(|file| file.starts_with(DAMAGED_MAPPINGS_PREFIX))
+                .collect();
+            assert_eq!(aside.len(), usize::from(damaged), "{name}");
+            // Lo dañado se conserva entero aunque después se guarde encima.
+            save(dir.path(), &loaded.theme).unwrap();
+            if let [aside] = &aside[..] {
+                assert!(loaded.notice.unwrap().contains(aside), "{name}");
+                assert_eq!(fs::read_to_string(dir.path().join(aside)).unwrap(), copy.unwrap());
+            }
+            assert_eq!(load(dir.path()).theme, loaded.theme, "{name}");
+        }
+        // Unos ajustes dañados no se llevan el mapeo.
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &custom()).unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), "{").unwrap();
+        assert_eq!(load(dir.path()).theme.seat_profiles, custom().seat_profiles);
+        // Si la copia no se puede leer, no se escribe encima.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(MAPPINGS_FILE)).unwrap();
+        let loaded = load(dir.path());
+        assert!(!loaded.writable && loaded.notice.is_some());
     }
 
     #[test]
@@ -516,7 +704,8 @@ mod tests {
         // Ya guardado limpio, no vuelve a avisar.
         save(dir.path(), &loaded.theme).unwrap();
         assert!(load(dir.path()).notice.is_none());
-        assert_eq!(files(dir.path()).len(), 2);
+        // Los ajustes, su copia dañada y la copia del mapeo.
+        assert_eq!(files(dir.path()).len(), 3);
     }
 
     #[test]

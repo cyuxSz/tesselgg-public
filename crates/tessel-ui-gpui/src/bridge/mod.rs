@@ -121,6 +121,8 @@ pub enum BackendEvent {
         devices: Vec<String>,
     },
     LaunchResult {
+        /// El lanzamiento que responde; `None` si era una instalación.
+        turno: Option<u64>,
         game_id: String,
         ok: bool,
         message: String,
@@ -339,6 +341,7 @@ fn run_launch_command(
     vigente: &Arc<AtomicU64>,
 ) -> Option<BackendCommand> {
     let mut partida = None;
+    let mut lanzamiento = None;
     let (game_id, (ok, message)) = match command {
         BackendCommand::LaunchGame {
             turno,
@@ -352,6 +355,7 @@ fn run_launch_command(
         } => {
             // Desde aquí el juego anterior ya no mueve la ventana.
             vigente.store(turno, Ordering::SeqCst);
+            lanzamiento = Some(turno);
             let exe = exe_path.as_deref().filter(|exe| {
                 opens_directly(
                     &source,
@@ -397,6 +401,7 @@ fn run_launch_command(
         other => return Some(other),
     };
     let _ = evt_tx.send(BackendEvent::LaunchResult {
+        turno: lanzamiento,
         game_id,
         ok,
         message,
@@ -1214,7 +1219,11 @@ mod tests {
                 store_id: String::new(),
             };
             assert!(run_launch_command(launch, &tx, &vigente).is_none());
-            assert!(matches!(rx.try_recv(), Ok(BackendEvent::LaunchResult { ok: false, .. })));
+            // Dice cuál falló: el mismo juego se puede lanzar dos veces.
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(BackendEvent::LaunchResult { ok: false, turno: Some(who), .. }) if who == turno
+            ));
             // Quien miraba el anterior ve que ya no es el suyo.
             assert_eq!(vigente.load(Ordering::SeqCst), turno);
         }
@@ -1228,7 +1237,10 @@ mod tests {
         };
         run_launch_command(install, &tx, &vigente);
         assert_eq!(vigente.load(Ordering::SeqCst), 3);
-        assert!(matches!(rx.try_recv(), Ok(BackendEvent::LaunchResult { ok: false, .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendEvent::LaunchResult { ok: false, turno: None, .. })
+        ));
         // Nadie sigue a un juego que no abrió: no queda ningún hilo con el canal.
         drop(tx);
         assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(flume::RecvTimeoutError::Disconnected)));

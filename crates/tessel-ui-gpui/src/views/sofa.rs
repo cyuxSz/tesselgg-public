@@ -23,6 +23,8 @@ pub(super) struct Target {
     /// La parte de la ventana donde se ve.
     mask: Bounds<Pixels>,
     scroll: Option<(ScrollHandle, Pixels)>,
+    /// Lo que lo desplaza hacia los lados.
+    side: Option<ScrollHandle>,
 }
 
 #[derive(Default)]
@@ -34,12 +36,52 @@ struct Registry {
     focus: HashMap<ElementId, FocusHandle>,
     targets: Vec<Target>,
     scroll: Option<(ScrollHandle, Pixels)>,
-    /// El foco cambió y todavía no se dibuja: aún no puede recibir teclas.
+    side: Option<ScrollHandle>,
+    /// El foco o la pantalla cambió y todavía no se dibuja: aún no puede recibir teclas.
     moved: bool,
     /// Lo que se dibuja ahora ya se está yendo.
     leaving: bool,
     /// Dónde estaba el último control elegido, por si desaparece.
     last: Option<Bounds<Pixels>>,
+    /// Cuántas capas hay, una encima de otra, contando la ventana.
+    layers: usize,
+    /// En qué capa se eligió lo último.
+    last_layer: usize,
+    /// Lo último que se pulsó en cada capa: de ahí salió el panel que tenga encima.
+    pressed: Vec<(usize, ElementId)>,
+}
+
+impl Registry {
+    /// Desde aquí se dibuja otra capa: lo de abajo no recibe el foco.
+    fn layer(&mut self) {
+        self.targets.clear();
+        self.scroll = None;
+        self.side = None;
+        self.leaving = false;
+        self.moved = false;
+        self.layers += 1;
+    }
+
+    /// Un panel que se cierra ya no es una capa, aunque se siga dibujando.
+    fn panel(&mut self, open: bool) {
+        if open {
+            self.layer();
+        } else {
+            self.leaving = true;
+        }
+    }
+
+    fn press(&mut self, id: ElementId) {
+        self.last_layer = self.layers;
+        self.pressed.retain(|(layer, _)| *layer < self.layers);
+        self.pressed.push((self.layers, id));
+    }
+
+    /// Si se cerró la capa donde estaba el foco, el control desde el que se abrió.
+    fn way_back(&self) -> Option<&ElementId> {
+        let (_, id) = self.pressed.iter().find(|(layer, _)| *layer == self.layers)?;
+        (self.last_layer > self.layers).then_some(id)
+    }
 }
 
 thread_local! {
@@ -55,6 +97,7 @@ pub(super) fn begin_frame(on: bool, cx: &App) {
     with(|r| {
         r.on = on;
         r.in_use &= on;
+        r.layers = 0;
         if on {
             while r.spare.len() < SPARE_FOCUS {
                 r.spare.push(cx.focus_handle().tab_index(0).tab_stop(true));
@@ -70,14 +113,17 @@ pub(super) fn in_use() -> bool {
     with(|r| r.in_use)
 }
 
-/// Si hay que esperar al próximo dibujado para pulsar.
-pub(super) fn just_moved() -> bool {
-    with(|r| r.moved)
+/// La pantalla cambió: lo apuntado no vale hasta que se dibuje.
+pub(super) fn changed() {
+    with(|r| r.moved = true);
 }
 
 /// El usuario tomó el ratón.
 pub(super) fn rest() {
-    with(|r| r.in_use = false);
+    with(|r| {
+        r.in_use = false;
+        r.pressed.clear();
+    });
 }
 
 fn marker(f: impl FnOnce(&mut Registry) + 'static) -> impl IntoElement {
@@ -88,17 +134,27 @@ fn marker(f: impl FnOnce(&mut Registry) + 'static) -> impl IntoElement {
 
 /// Primer hijo de la ventana y de cada panel que tapa lo demás: olvida lo apuntado antes.
 pub(super) fn only_from_here() -> impl IntoElement {
-    marker(|r| {
-        r.targets.clear();
-        r.scroll = None;
-        r.leaving = false;
-        r.moved = false;
-    })
+    marker(Registry::layer)
+}
+
+/// Lo mismo, al principio de un panel que se cierra con una animación: mientras se va, lo suyo no
+/// recibe el foco. Va siempre con [`panel_end`].
+pub(super) fn panel_start(open: bool) -> impl IntoElement {
+    marker(move |r| r.panel(open))
+}
+
+pub(super) fn panel_end() -> impl IntoElement {
+    leaving(false)
 }
 
 /// Los controles que siguen se desplazan con `scroll`; `covered` es lo que tapa el tablero abajo.
 pub(super) fn scroll_area(scroll: Option<(ScrollHandle, Pixels)>) -> impl IntoElement {
     marker(move |r| r.scroll = scroll)
+}
+
+/// Entre dos de estos, los controles también se desplazan hacia los lados.
+pub(super) fn side_area(side: Option<ScrollHandle>) -> impl IntoElement {
+    marker(move |r| r.side = side)
 }
 
 /// Entre dos de estos, lo que se dibuja mientras se cierra no recibe el foco.
@@ -151,7 +207,7 @@ fn mark(id: ElementId, focus: FocusHandle) -> impl IntoElement {
         move |bounds, window, _| {
             let mask = window.content_mask().bounds;
             with(|r| {
-                let scroll = r.scroll.clone();
+                let (scroll, side) = (r.scroll.clone(), r.side.clone());
                 if r.leaving {
                     return;
                 }
@@ -162,6 +218,7 @@ fn mark(id: ElementId, focus: FocusHandle) -> impl IntoElement {
                     bounds,
                     mask,
                     scroll,
+                    side,
                 });
             });
         },
@@ -288,6 +345,7 @@ fn choose(target: Target, window: &mut Window, cx: &mut App) -> ElementId {
         r.in_use = true;
         r.moved = true;
         r.last = Some(target.bounds);
+        r.last_layer = r.layers;
     });
     target.focus.focus(window, cx);
     reveal(&target, window, cx);
@@ -307,13 +365,24 @@ fn reveal_offset(item: (f32, f32), view: (f32, f32)) -> f32 {
     }
 }
 
+/// Dónde queda un desplazamiento, sin pasarse de su contenido.
+fn scrolled(offset: Pixels, max: Pixels, item: (f32, f32), view: (f32, f32)) -> Pixels {
+    (offset + px(reveal_offset(item, view))).clamp(-max, px(0.))
+}
+
 fn reveal(target: &Target, window: &mut Window, cx: &mut App) {
     let item = rect(&target.bounds);
+    if let Some(side) = &target.side {
+        let view = rect(&side.bounds());
+        let offset = side.offset();
+        let x = scrolled(offset.x, side.max_offset().x, (item.0, item.2), (view.0, view.2));
+        side.set_offset(point(x, offset.y));
+    }
     if let Some((scroll, covered)) = &target.scroll {
         let view = rect(&scroll.bounds());
-        let dy = reveal_offset((item.1, item.3), (view.1, view.3 - f32::from(*covered)));
+        let view = (view.1, view.3 - f32::from(*covered));
         let offset = scroll.offset();
-        let y = (offset.y + px(dy)).clamp(-scroll.max_offset().y, px(0.));
+        let y = scrolled(offset.y, scroll.max_offset().y, (item.1, item.3), view);
         scroll.set_offset(point(offset.x, y));
         return;
     }
@@ -348,13 +417,17 @@ pub(super) fn step(direction: Direction, window: &mut Window, cx: &mut App) -> O
     Some(choose(targets[next].clone(), window, cx))
 }
 
-/// Si nada tiene el foco, lo pone cerca de donde estaba o en el primer control del contenido.
+/// Si nada tiene el foco, lo devuelve al control que abrió el panel recién cerrado, lo pone cerca de
+/// donde estaba o en el primer control del contenido.
 /// Devuelve el elegido, o `None` si no hacía falta o no hay ninguno.
 pub(super) fn ensure(window: &mut Window, cx: &mut App) -> Option<ElementId> {
     if focused(window).is_some() {
         return None;
     }
-    let (targets, last) = with(|r| (r.targets.clone(), r.last));
+    let (targets, last, back) = with(|r| (r.targets.clone(), r.last, r.way_back().cloned()));
+    if let Some(target) = back.and_then(|id| targets.iter().find(|t| t.id == id)) {
+        return Some(choose(target.clone(), window, cx));
+    }
     let rects: Vec<_> = targets.iter().map(|t| rect(&t.bounds)).collect();
     let i = match last {
         Some(last) => nearest(rect(&last), &rects)?,
@@ -366,6 +439,38 @@ pub(super) fn ensure(window: &mut Window, cx: &mut App) -> Option<ElementId> {
     Some(choose(targets[i].clone(), window, cx))
 }
 
+/// El control elegido ahora mismo.
+pub(super) fn chosen(window: &Window) -> Option<ElementId> {
+    focused(window).map(|target| target.id)
+}
+
+/// Cómo está el control que alguien confirmó.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    Ready,
+    /// Es el elegido, pero falta dibujar lo último que cambió.
+    NotDrawn,
+    /// Sigue ahí, pero el foco pasó a otro.
+    Elsewhere,
+    Gone,
+}
+
+pub(super) fn place(id: &ElementId, window: &Window) -> Place {
+    with(|r| match r.targets.iter().find(|target| target.id == *id) {
+        None => Place::Gone,
+        Some(target) if !target.focus.is_focused(window) => Place::Elsewhere,
+        Some(_) if r.moved => Place::NotDrawn,
+        Some(_) => Place::Ready,
+    })
+}
+
+/// Devuelve el foco a un control que sigue a la vista.
+pub(super) fn return_to(id: &ElementId, window: &mut Window, cx: &mut App) {
+    if let Some(target) = with(|r| r.targets.iter().find(|target| target.id == *id).cloned()) {
+        choose(target, window, cx);
+    }
+}
+
 /// Pulsa el control elegido como lo haría Intro. Falso si no había ninguno.
 pub(super) fn press(window: &mut Window, cx: &mut App) -> bool {
     let Some(target) = focused(window) else {
@@ -374,6 +479,7 @@ pub(super) fn press(window: &mut Window, cx: &mut App) -> bool {
     with(|r| {
         r.in_use = true;
         r.last = Some(target.bounds);
+        r.press(target.id);
     });
     let Ok(keystroke) = Keystroke::parse("enter") else {
         return false;
@@ -467,5 +573,48 @@ mod tests {
         assert_eq!(reveal_offset((550., 650.), (0., 600.)), -74.);
         // Más alto que la vista: se enseña desde arriba.
         assert_eq!(reveal_offset((100., 900.), (0., 600.)), -76.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_control_hidden_to_the_side_is_brought_into_view() {
+        // La tabla mide 760 y se ven 500: «Al tablero» queda fuera por la derecha.
+        let (view, max) = ((100., 600.), px(260.));
+        assert_eq!(scrolled(px(0.), max, (740., 846.), view), px(-260.));
+        // De vuelta a la izquierda, sin pasarse.
+        assert_eq!(scrolled(px(-260.), max, (-160., 40.), view), px(0.));
+        // Lo que ya se ve no se mueve.
+        assert_eq!(scrolled(px(-50.), max, (200., 300.), view), px(-50.));
+        assert_eq!(scrolled(px(0.), px(0.), (200., 300.), view), px(0.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_closing_panel_takes_no_focus_and_gives_it_back_to_its_button() {
+        let mut r = Registry::default();
+        let id = |name: &'static str| ElementId::from(name);
+        let draw = |r: &mut Registry, panels: &[bool]| {
+            r.layers = 0;
+            r.layer();
+            for &open in panels {
+                r.panel(open);
+                assert_eq!(r.leaving, !open);
+                r.leaving = false;
+            }
+        };
+        draw(&mut r, &[]);
+        r.press(id("ajustes"));
+        assert_eq!(r.way_back(), None);
+        // Un panel abierto desde otro panel.
+        draw(&mut r, &[true]);
+        r.press(id("ambientes"));
+        draw(&mut r, &[true, true]);
+        r.press(id("retro"));
+        assert_eq!(r.way_back(), None);
+        draw(&mut r, &[true, false]);
+        assert_eq!(r.way_back(), Some(&id("ambientes")));
+        r.last_layer = r.layers;
+        draw(&mut r, &[false]);
+        assert_eq!(r.way_back(), Some(&id("ajustes")));
+        r.last_layer = r.layers;
+        assert_eq!(r.way_back(), None);
     }
 }

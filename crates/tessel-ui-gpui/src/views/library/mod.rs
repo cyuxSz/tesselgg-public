@@ -334,6 +334,8 @@ pub struct LibraryView {
     compact: bool,
     narrow: bool,
     fan_scroll: ScrollHandle,
+    /// La tabla de una colección, hacia los lados.
+    details_scroll: ScrollHandle,
     fan_center: std::cell::Cell<Option<(usize, i32)>>,
     tarjeta_action_note: Option<&'static str>,
 }
@@ -363,6 +365,7 @@ impl LibraryView {
             compact: false,
             narrow: false,
             fan_scroll: ScrollHandle::new(),
+            details_scroll: ScrollHandle::new(),
             fan_center: Default::default(),
             tarjeta_action_note: None,
         }
@@ -1786,8 +1789,11 @@ impl LibraryView {
                 div()
                     .id("scroll-details")
                     .overflow_x_scroll()
+                    .track_scroll(&self.details_scroll)
                     .w_full()
-                    .child(table.min_w(px(760.))),
+                    .child(sofa::side_area(Some(self.details_scroll.clone())))
+                    .child(table.min_w(px(760.)))
+                    .child(sofa::side_area(None)),
             )
     }
 

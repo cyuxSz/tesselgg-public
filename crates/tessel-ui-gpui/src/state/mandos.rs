@@ -431,15 +431,15 @@ pub struct ControllerStore {
     pub live: [Option<NormalizedPadState>; MAX_PADS],
     pub rumble: [Option<RumbleStatus>; MAX_PADS],
     window_active: bool,
-    /// Se lanzó un juego: los mandos son suyos hasta que se vuelva a esta ventana.
-    playing: bool,
+    /// El lanzamiento en curso: los mandos son del juego hasta que se vuelva a esta ventana.
+    playing: Option<u64>,
     /// Cambia cada vez que se deja de leer.
     turn: u64,
 }
 
 impl ControllerStore {
     pub fn reading(&self) -> bool {
-        self.window_active && !self.playing
+        self.window_active && self.playing.is_none()
     }
 
     /// El turno de lectura en curso. Lo que se deja para después solo vale si sigue siendo el
@@ -458,7 +458,7 @@ impl ControllerStore {
             }
         }
         if let Some(reader) = &self.reader {
-            reader.set_active(reading);
+            reader.set_turn(self.turn());
         }
     }
 
@@ -475,27 +475,46 @@ impl ControllerStore {
 
     pub fn set_window_active(&mut self, active: bool) {
         if active && !self.window_active {
-            self.playing = false;
+            self.playing = None;
         }
         self.window_active = active;
         self.sync();
     }
 
-    pub fn game_launched(&mut self) {
-        self.playing = true;
+    pub fn game_launched(&mut self, launch: u64) {
+        self.playing = Some(launch);
         self.sync();
     }
 
-    /// El juego no arrancó, o el usuario volvió a usar esta ventana.
+    /// Ese lanzamiento falló. Si ya hay otro en curso, los mandos siguen siendo del otro.
+    pub fn launch_failed(&mut self, launch: u64) {
+        if self.playing == Some(launch) {
+            self.back_from_game();
+        }
+    }
+
+    /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {
-        if self.playing {
-            self.playing = false;
+        if self.playing.take().is_some() {
             self.sync();
         }
     }
 
+    /// Atiende lo que contó el hilo. Falso si lo que se movió o se pulsó es de un turno que ya
+    /// acabó: pudo quedarse en camino durante una pausa.
+    pub fn hear(&mut self, turn: u64, event: &PadEvent) -> bool {
+        let input = matches!(
+            event,
+            PadEvent::Seen { .. }
+                | PadEvent::State { .. }
+                | PadEvent::Pressed { .. }
+                | PadEvent::Moved { .. }
+        );
+        (!input || self.turn() == Some(turn)) && self.apply(event)
+    }
+
     /// Guarda lo leído. Falso si llegó tarde, cuando ya no se debía leer.
-    pub fn apply(&mut self, event: &PadEvent) -> bool {
+    fn apply(&mut self, event: &PadEvent) -> bool {
         match *event {
             PadEvent::Gone { slot } => self.live[slot] = None,
             // Pasaron de verdad, aunque ya no se lea.
@@ -1094,7 +1113,7 @@ mod tests {
         };
         let model = PhysicalGamepadModel::Xbox360;
         assert!(store.apply(&PadEvent::Seen { slot: 0, model, state: held }));
-        store.game_launched();
+        store.game_launched(1);
         assert!(!store.reading() && store.live[0] == Some(Default::default()));
         // Lo que ya venía en camino no cuenta, pero una desconexión sí.
         assert!(!store.apply(&PadEvent::Pressed { slot: 0, buttons: SOUTH }));
@@ -1106,7 +1125,7 @@ mod tests {
         assert!(!store.reading());
         store.set_window_active(true);
         assert!(store.reading());
-        store.game_launched();
+        store.game_launched(2);
         store.back_from_game();
         assert!(store.reading());
     }
@@ -1129,10 +1148,54 @@ mod tests {
         let pressed_again = store.turn();
         assert!(pressed_again.is_some() && pressed_again != pressed);
         // Con un juego lanzado, y tampoco si no arrancó.
-        store.game_launched();
+        store.game_launched(1);
         assert_eq!(store.turn(), None);
         store.back_from_game();
         assert!(store.turn().is_some() && store.turn() != pressed_again);
+    }
+
+    #[test]
+    fn an_older_launch_that_fails_does_not_take_the_pads_back() {
+        let mut store = ControllerStore::default();
+        store.set_window_active(true);
+        store.game_launched(1);
+        store.game_launched(2);
+        store.launch_failed(1);
+        assert!(!store.reading());
+        store.launch_failed(2);
+        assert!(store.reading());
+        // Lo que falla cuando ya no hay nada en curso no cambia el turno.
+        let turn = store.turn();
+        store.launch_failed(2);
+        assert_eq!(store.turn(), turn);
+    }
+
+    #[test]
+    fn what_was_on_its_way_before_a_pause_does_not_count_after_it() {
+        let mut store = ControllerStore::default();
+        store.set_window_active(true);
+        let before = store.turn().unwrap();
+        let model = PhysicalGamepadModel::Xbox360;
+        let seen = PadEvent::Seen { slot: 0, model, state: Default::default() };
+        let held = NormalizedPadState { south: true, ..Default::default() };
+        let input = [
+            seen,
+            PadEvent::State { slot: 0, state: held },
+            PadEvent::Pressed { slot: 0, buttons: SOUTH },
+            PadEvent::Moved { slot: 0, direction: tessel_input::gamepad::Direction::Up },
+        ];
+        assert!(input.iter().all(|event| store.hear(before, event)));
+        // Pierde el foco y vuelve antes de atender lo que venía en camino.
+        store.set_window_active(false);
+        store.set_window_active(true);
+        assert!(input.iter().all(|event| !store.hear(before, event)));
+        assert_eq!(store.live[0], Some(Default::default()));
+        let now = store.turn().unwrap();
+        assert!(input.iter().all(|event| store.hear(now, event)));
+        // Lo que pasó de verdad cuenta siempre.
+        let stopped = PadEvent::Rumble { slot: 0, status: RumbleStatus::Stopped };
+        assert!(store.hear(before, &stopped) && store.rumble[0] == Some(RumbleStatus::Stopped));
+        assert!(store.hear(before, &PadEvent::Gone { slot: 0 }) && store.live[0].is_none());
     }
 
     #[test]
@@ -1150,7 +1213,7 @@ mod tests {
             assert!(store.rumble_text(device).contains(why), "{why}");
             assert!(store.rumble_blocked(device).is_some());
         }
-        store.attach(PadReader::start(Fake::default(), |_| {}).unwrap());
+        store.attach(PadReader::start(Fake::default(), |_, _| {}).unwrap());
         assert_eq!(store.rumble_blocked(real), None);
         store.apply(&PadEvent::Rumble { slot: 0, status: RumbleStatus::Failed });
         assert!(store.rumble_text(real).contains("no aceptó"));
