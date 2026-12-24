@@ -8,598 +8,14 @@ use std::{
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::ambientes::{self, Ambiente, AmbienteId, carga};
+use crate::ambientes::{self, AmbienteId, carga};
 use crate::bridge::BackendCommand;
 use crate::state::{AppStores, CardWidth, CollectionStyle, DockStyle, OnLaunch, RETRO_LEVELS};
 use crate::views::sofa::{self, SofaTarget};
 use crate::views::{
-    ambiente, artwork,
+    ambiente, artwork, locales, optica,
     theme::{ThemePalette, shape},
 };
-
-#[derive(Clone, Copy)]
-struct OverlayPalette {
-    surface: u32,
-    border: u32,
-    text: u32,
-    muted: u32,
-    accent: u32,
-}
-
-fn overlay_palette(dark_mode: bool) -> OverlayPalette {
-    if dark_mode {
-        OverlayPalette {
-            surface: 0x171A20,
-            border: 0x343A46,
-            text: 0xF4F6FA,
-            muted: 0x9AA3B2,
-            accent: 0x78A9FF,
-        }
-    } else {
-        OverlayPalette {
-            surface: 0xF7F8FA,
-            border: 0xD7DCE5,
-            text: 0x20242C,
-            muted: 0x667085,
-            accent: 0x3B68C5,
-        }
-    }
-}
-
-pub struct AudioPopoverView {
-    pub stores: AppStores,
-    pub open: bool,
-    pub volume_pct: u8,
-    pub selected_output: Option<String>,
-    pub on_backend_command: Option<Rc<dyn Fn(BackendCommand)>>,
-}
-
-impl AudioPopoverView {
-    pub fn new(stores: AppStores) -> Self {
-        Self {
-            stores,
-            open: true,
-            volume_pct: 70,
-            selected_output: None,
-            on_backend_command: None,
-        }
-    }
-
-    pub fn with_backend_dispatcher(
-        mut self,
-        dispatcher: impl Fn(BackendCommand) + 'static,
-    ) -> Self {
-        self.on_backend_command = Some(Rc::new(dispatcher));
-        self
-    }
-
-    fn segmented_option(
-        &self,
-        label: &'static str,
-        selected: bool,
-        id: &'static str,
-        game_only: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let audio_privacy = self.stores.audio_privacy.clone();
-        let background = if selected { 0x345B96 } else { 0x252A33 };
-
-        div()
-            .id(SharedString::from(id))
-            .flex_1()
-            .p_2()
-            .rounded_md()
-            .bg(rgb(background))
-            .text_color(rgb(0xF4F6FA))
-            .child(label)
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                audio_privacy.update(cx, |state, _| {
-                    state.game_only_no_discord_echo = game_only;
-                });
-                cx.notify();
-            }))
-    }
-
-    fn privacy_switch(&self, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let audio_privacy = self.stores.audio_privacy.clone();
-
-        div()
-            .id("audio-privacy-curtain")
-            .w(px(42.0))
-            .h(px(24.0))
-            .rounded_full()
-            .bg(rgb(if enabled { 0x4B82D1 } else { 0x4A515D }))
-            .child(
-                div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .m_1()
-                    .rounded_full()
-                    .bg(rgb(0xFFFFFF)),
-            )
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                audio_privacy.update(cx, |state, _| {
-                    state.privacy_curtain_alt_tab = !state.privacy_curtain_alt_tab;
-                });
-                cx.notify();
-            }))
-    }
-
-    fn volume_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let volume = self.volume_pct;
-
-        div()
-            .id("audio-volume-bar")
-            .w(px(190.0))
-            .h(px(8.0))
-            .rounded_full()
-            .bg(rgb(0x343A46))
-            .child(
-                div()
-                    .w(relative(volume as f32 / 100.0))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(rgb(0x78A9FF)),
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.volume_pct = ((this.volume_pct / 10 + 1) % 11) * 10;
-                cx.notify();
-            }))
-    }
-}
-
-impl Render for AudioPopoverView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
-            return div();
-        }
-
-        let (game_only, privacy_curtain, outputs) = {
-            let audio = self.stores.audio_privacy.read(cx);
-
-            (
-                audio.game_only_no_discord_echo,
-                audio.privacy_curtain_alt_tab,
-                audio.available_outputs.clone(),
-            )
-        };
-
-        let palette = overlay_palette(self.stores.theme_atmosphere.read(cx).dark_mode);
-        let selected_output = self.selected_output.clone();
-        let refresh_dispatcher = self.on_backend_command.clone();
-
-        let output_rows: Vec<Stateful<Div>> = outputs
-            .into_iter()
-            .enumerate()
-            .map(|(index, output)| {
-                let is_selected = selected_output.as_deref() == Some(output.as_str());
-                let output_for_click = output.clone();
-
-                div()
-                    .id(SharedString::from(format!("audio-output-{index}")))
-                    .w_full()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(if is_selected {
-                        palette.accent
-                    } else {
-                        palette.surface
-                    }))
-                    .text_color(rgb(palette.text))
-                    .child(output)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.selected_output = Some(output_for_click.clone());
-                        cx.notify();
-                    }))
-            })
-            .collect();
-
-        let refresh_button = div()
-            .id("refresh-audio-outputs")
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(palette.border))
-            .text_color(rgb(palette.text))
-            .child("Refrescar salidas")
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                if let Some(dispatcher) = refresh_dispatcher.as_ref() {
-                    dispatcher(BackendCommand::RefreshAudioDevices);
-                }
-                cx.notify();
-            }));
-
-        div()
-            .w(px(320.0))
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface))
-            .shadow_lg()
-            .text_color(rgb(palette.text))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().child("Audio y privacidad"))
-                    .child(
-                        div()
-                            .id("close-audio-popover")
-                            .p_1()
-                            .text_color(rgb(palette.muted))
-                            .child("×")
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.segmented_option(
-                        "Solo juego (Discord sin eco)",
-                        game_only,
-                        "audio-game-only",
-                        true,
-                        cx,
-                    ))
-                    .child(self.segmented_option(
-                        "Toda la PC",
-                        !game_only,
-                        "audio-whole-pc",
-                        false,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child("Cortina de privacidad en Alt+Tab")
-                            .child(
-                                div().text_color(rgb(palette.muted)).child(
-                                    "Oculta tu escritorio a invitados si cambias de ventana",
-                                ),
-                            ),
-                    )
-                    .child(self.privacy_switch(privacy_curtain, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(format!("Volumen {}%", self.volume_pct))
-                    .child(self.volume_bar(cx)),
-            )
-            .child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child("Salidas de audio Windows"),
-            )
-            .children(output_rows)
-            .child(refresh_button)
-    }
-}
-
-pub struct SettingsPopoverView {
-    pub stores: AppStores,
-    pub open: bool,
-}
-
-impl SettingsPopoverView {
-    pub fn new(stores: AppStores) -> Self {
-        Self { stores, open: true }
-    }
-
-    fn toggle_button(
-        &self,
-        label: &'static str,
-        enabled: bool,
-        id: &'static str,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut crate::state::ThemeAtmosphereStore) + 'static,
-    ) -> Stateful<Div> {
-        let theme_store = self.stores.theme_atmosphere.clone();
-
-        div()
-            .id(SharedString::from(id))
-            .w_full()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0x343A46))
-            .bg(rgb(if enabled { 0x345B96 } else { 0x252A33 }))
-            .text_color(rgb(0xF4F6FA))
-            .child(label)
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                theme_store.update(cx, |state, _| action(state));
-                cx.notify();
-            }))
-    }
-
-    fn segmented_theme_option(
-        &self,
-        label: &'static str,
-        selected: bool,
-        id: &'static str,
-        action: impl Fn(&mut crate::state::ThemeAtmosphereStore) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme_store = self.stores.theme_atmosphere.clone();
-
-        div()
-            .id(SharedString::from(id))
-            .flex_1()
-            .p_2()
-            .rounded_md()
-            .bg(rgb(if selected { 0x345B96 } else { 0x252A33 }))
-            .text_color(rgb(0xF4F6FA))
-            .child(label)
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                theme_store.update(cx, |state, _| action(state));
-                cx.notify();
-            }))
-    }
-
-    fn atmosphere_tile(
-        &self,
-        info: &Ambiente,
-        selected: bool,
-        dark_mode: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme_store = self.stores.theme_atmosphere.clone();
-        let id = info.id().clone();
-        let colors = info.paleta(dark_mode);
-        let (first, second) = (colors.accent, colors.ok);
-
-        div()
-            .id(SharedString::from(format!("atmosphere-{}", id.as_str())))
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if selected { 0x78A9FF } else { 0x343A46 }))
-            .bg(rgb(if selected { 0x252F42 } else { 0x20242C }))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(div().w(px(18.0)).h(px(8.0)).bg(rgb(first)))
-                    .child(div().w(px(18.0)).h(px(8.0)).bg(rgb(second))),
-            )
-            .child(info.nombre().to_owned())
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                theme_store.update(cx, |state, _| {
-                    state.atmosphere = id.clone();
-                });
-                cx.notify();
-            }))
-    }
-
-    fn intensity_bar(&self, intensity: u8, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme_store = self.stores.theme_atmosphere.clone();
-
-        div()
-            .id("atmosphere-intensity")
-            .w_full()
-            .h(px(10.0))
-            .rounded_full()
-            .bg(rgb(0x343A46))
-            .child(
-                div()
-                    .w(relative(intensity as f32 / 100.0))
-                    .h(px(10.0))
-                    .rounded_full()
-                    .bg(rgb(0x78A9FF)),
-            )
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                theme_store.update(cx, |state, _| {
-                    state.intensity_pct = match state.intensity_pct {
-                        0 => 20,
-                        20 => 40,
-                        40 => 50,
-                        50 => 60,
-                        60 => 80,
-                        80 => 100,
-                        _ => 0,
-                    };
-                });
-                cx.notify();
-            }))
-    }
-
-    fn static_switch(&self, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme_store = self.stores.theme_atmosphere.clone();
-
-        div()
-            .id("static-atmosphere-mode")
-            .w(px(42.0))
-            .h(px(24.0))
-            .rounded_full()
-            .bg(rgb(if enabled { 0x4B82D1 } else { 0x4A515D }))
-            .child(
-                div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .m_1()
-                    .rounded_full()
-                    .bg(rgb(0xFFFFFF)),
-            )
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                theme_store.update(cx, |state, _| {
-                    state.reduce_motion = !state.reduce_motion;
-                });
-                cx.notify();
-            }))
-    }
-}
-
-impl Render for SettingsPopoverView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
-            return div().id("settings-popover");
-        }
-
-        let theme = self.stores.theme_atmosphere.read(cx).clone();
-        let palette = overlay_palette(theme.dark_mode);
-        let current_preset = theme.atmosphere.clone();
-        let intensity = theme.intensity_pct;
-        let static_mode = theme.reduce_motion;
-
-        let atmosphere_tiles: Vec<Stateful<Div>> = ambientes::catalogo()
-            .ambientes
-            .iter()
-            .map(|info| {
-                let selected = *info.id() == current_preset;
-                self.atmosphere_tile(info, selected, theme.dark_mode, cx)
-            })
-            .collect();
-
-        div()
-            .id("settings-popover")
-            .w(px(320.0))
-            .max_h(px(680.0))
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface))
-            .shadow_lg()
-            .text_color(rgb(palette.text))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().child("Ajustes"))
-                    .child(
-                        div()
-                            .id("close-settings-popover")
-                            .p_1()
-                            .text_color(rgb(palette.muted))
-                            .child("×")
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child("PERSONALIZACIÓN"),
-            )
-            .child(
-                self.toggle_button("Modo sofá", theme.couch_mode, "couch-mode", cx, |state| {
-                    state.couch_mode = !state.couch_mode
-                }),
-            )
-            .child(div().child("Tema"))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.segmented_theme_option(
-                        "Oscuro",
-                        theme.dark_mode,
-                        "theme-dark",
-                        |state| state.dark_mode = true,
-                        cx,
-                    ))
-                    .child(self.segmented_theme_option(
-                        "Claro",
-                        !theme.dark_mode,
-                        "theme-light",
-                        |state| state.dark_mode = false,
-                        cx,
-                    )),
-            )
-            .child(div().child("Estilo de vista"))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.segmented_theme_option(
-                        "Mazos",
-                        theme.deck_view,
-                        "view-decks",
-                        |state| state.deck_view = true,
-                        cx,
-                    ))
-                    .child(self.segmented_theme_option(
-                        "Clásica",
-                        !theme.deck_view,
-                        "view-classic",
-                        |state| state.deck_view = false,
-                        cx,
-                    )),
-            )
-            .child(div().child("Estilo de colección"))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.segmented_theme_option(
-                        "Original",
-                        theme.collection_style == CollectionStyle::Original,
-                        "collection-style-original",
-                        |state| state.collection_style = CollectionStyle::Original,
-                        cx,
-                    ))
-                    .child(self.segmented_theme_option(
-                        "Tarjeta",
-                        theme.collection_style == CollectionStyle::Tarjeta,
-                        "collection-style-tarjeta",
-                        |state| state.collection_style = CollectionStyle::Tarjeta,
-                        cx,
-                    )),
-            )
-            .child(div().child("Ambiente visual"))
-            .child(div().grid().grid_cols(2).gap_2().children(atmosphere_tiles))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Intensidad")
-                    .child(format!("{intensity}%")),
-            )
-            .child(self.intensity_bar(intensity, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Reducir movimiento")
-                    .child(self.static_switch(static_mode, cx)),
-            )
-            .child(self.toggle_button(
-                "Portadas desde la tienda (internet)",
-                theme.fetch_store_covers,
-                "fetch-store-covers",
-                cx,
-                |state| state.fetch_store_covers = !state.fetch_store_covers,
-            ))
-    }
-}
 
 /// Popover flotante de Ajustes anclado al engranaje del NavRail (fiel al prototipo U7),
 /// con selector "Estilo de colección: Original | Tarjeta" junto a Mazos / Clásica.
@@ -613,6 +29,8 @@ pub struct SettingsPopoverLayer {
     picker: super::theme::Transition,
     switches: std::collections::HashMap<&'static str, [super::theme::Transition; 2]>,
     tiles: std::collections::HashMap<AmbienteId, super::theme::Transition>,
+    /// El aviso de los juegos locales.
+    pub(super) aviso_local: locales::Aviso,
 }
 
 impl SettingsPopoverLayer {
@@ -648,6 +66,7 @@ impl SettingsPopoverLayer {
         }
         if !open && self.changed.is_none() {
             self.atmospheres.set(false);
+            self.aviso_local.cerrar();
             self.picker = Default::default();
             return div().absolute().into_any_element();
         }
@@ -678,7 +97,7 @@ impl SettingsPopoverLayer {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(38.0))
+                .h(px(sofa::zona(38.0)))
                 .gap(px(6.0))
                 .rounded(px(p.radio(shape::CONTROL)))
                 .border_2()
@@ -688,6 +107,8 @@ impl SettingsPopoverLayer {
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(p.ink))
+                .tab_index(0)
+                .focus_visible(move |s| s.border_color(rgb(p.warn)))
                 .hover(move |s| s.border_color(rgb(p.ink_muted)))
         };
         let retro = theme.atmosphere == AmbienteId::RETRO_TV;
@@ -703,8 +124,12 @@ impl SettingsPopoverLayer {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .h(px(32.0))
-                .rounded(px(p.radio(7.0)))
+                .h(px(sofa::zona(32.0)))
+                .rounded(px(optica::radio_interior(p.radio(shape::CONTROL), 3. + shape::LINE)))
+                .border_2()
+                .border_color(rgba(0))
+                .tab_index(0)
+                .focus_visible(move |s| s.border_color(rgb(p.warn)))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::BOLD)
@@ -752,9 +177,7 @@ impl SettingsPopoverLayer {
             let target = enabled as u8 as f32;
             let bg = tracks[0].sample(target, 150., super::theme::ease, instant, window);
             let knob = tracks[1].sample(target, 160., super::theme::ease_out, instant, window);
-            div()
-                .id(id)
-                .sofa()
+            let pill = div()
                 .relative()
                 .w(px(44.0))
                 .h(px(24.0))
@@ -762,7 +185,6 @@ impl SettingsPopoverLayer {
                 .border_1()
                 .border_color(rgb(super::theme::mix(p.border, p.accent, bg)))
                 .bg(rgb(super::theme::mix(p.surface_2, p.accent, bg)))
-                .cursor_pointer()
                 .child(
                     div()
                         .absolute()
@@ -771,7 +193,22 @@ impl SettingsPopoverLayer {
                         .size(px(18.0))
                         .rounded_full()
                         .bg(rgb(super::theme::mix(p.ink_muted, 0xffffff, bg))),
-                )
+                );
+            let extra = sofa::margen(24.0);
+            div()
+                .id(id)
+                .sofa()
+                .py(px(extra - 2.0))
+                .px(px(2.0))
+                .my(px(-extra))
+                .mx(px(-4.0))
+                .rounded(px(p.radio(shape::CONTROL)))
+                .border_2()
+                .border_color(rgba(0))
+                .tab_index(0)
+                .focus_visible(move |s| s.border_color(rgb(p.warn)))
+                .cursor_pointer()
+                .child(pill)
         };
 
         let intensity_ratio = theme.intensity_pct.min(100) as f32 / 100.0;
@@ -792,24 +229,41 @@ impl SettingsPopoverLayer {
             }
         });
         let press_intensity = apply_intensity.clone();
+        let key_store = store.clone();
         let intensity_slider = div()
             .on_children_prepainted(move |children, _, _| {
                 intensity_bounds.set(children.first().copied())
             })
             .id("atmosphere-intensity")
-            .h(px(18.0))
+            .h(px(sofa::zona(18.0)))
+            .my(px(-sofa::margen(18.0)))
             .w_full()
             .px(px(7.5))
             .flex()
             .items_center()
             .cursor_pointer()
+            .rounded_full()
+            .tab_index(0)
+            .focus_visible(move |s| s.bg(super::color_alpha(p.accent, 90)))
+            .on_key_down(move |ev, _, cx| {
+                let step = match ev.keystroke.key.as_str() {
+                    "left" | "down" => -5,
+                    "right" | "up" => 5,
+                    _ => return,
+                };
+                key_store.update(cx, |t, cx| {
+                    t.set_intensity(t.intensity_pct.saturating_add_signed(step));
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(6.0))
                     .rounded_full()
-                    .bg(rgb(p.surface_2))
+                    .bg(rgb(p.border))
                     .child(
                         div()
                             .h_full()
@@ -876,7 +330,7 @@ impl SettingsPopoverLayer {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(atmosphere_thumb(p, 64.0, 42.0))
+            .child(atmosphere_thumb(p, 64.0, 42.0, p.radio(10.0)))
             .child(
                 div()
                     .flex_1()
@@ -921,11 +375,11 @@ impl SettingsPopoverLayer {
                     )
                     .child(
                         control("close-settings-popover")
-                            .size(px(36.0))
+                            .size(px(sofa::zona(36.0)))
                             .child(artwork::line_icon(
                                 r#"<path d="M5 5l14 14M5 19L19 5"/>"#,
                                 p.ink_muted,
-                                15,
+                                16,
                             ))
                             .on_click(close),
                     ),
@@ -963,7 +417,10 @@ impl SettingsPopoverLayer {
                             .child(if retro {
                                 retro_name.to_owned()
                             } else {
-                                format!("{}%", theme.intensity_pct)
+                                String::new()
+                            })
+                            .when(!retro, |el| {
+                                el.child(optica::cifras(&format!("{}%", theme.intensity_pct), 12.5))
                             }),
                     )
                     .child(if retro {
@@ -1102,6 +559,10 @@ impl SettingsPopoverLayer {
                     },
                 ),
             ))
+            .child(section("Juegos locales").child(
+                self.aviso_local.seccion(p, stores, command_tx, cx),
+            ))
+            .child(section("Acerca de").child(locales::acerca_de(p)))
             // LAN, audio y privacidad aún no actúan: solo en la demostración.
             .when(demo, |el| el.child(
                 div()
@@ -1110,6 +571,7 @@ impl SettingsPopoverLayer {
                     .border_t_1()
                     .border_color(rgb(p.border))
                     .pt(px(10.0))
+                    .pb(px(6.0))
                     .cursor_pointer()
                     .child(field("Ajustes avanzados"))
                     .on_click(cx.listener(move |_, _, _, cx| {
@@ -1177,6 +639,7 @@ impl SettingsPopoverLayer {
         let picker = (picker_in > 0.001).then(|| {
             self.atmosphere_picker(&theme, stores, p, picker_in * opacity, instant, window, cx)
         });
+        let local_notice = self.aviso_local.dibujar(p, stores, command_tx, window, cx);
         let panel = div()
             .absolute()
             .left(px(SETTINGS_LEFT))
@@ -1205,6 +668,7 @@ impl SettingsPopoverLayer {
             .child(sofa::panel_start(open))
             .child(panel)
             .children(picker)
+            .children(local_notice)
             .child(sofa::panel_end())
             .into_any_element()
     }
@@ -1267,6 +731,8 @@ impl SettingsPopoverLayer {
                             0.22 * level,
                         )))
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.border_color(rgb(p.warn)))
                         .when(!selected, |el| {
                             el.hover(move |s| s.border_color(rgb(p.ink_muted)))
                         })
@@ -1274,6 +740,7 @@ impl SettingsPopoverLayer {
                             info.paleta(theme.dark_mode),
                             tile_w - 14.0,
                             62.0,
+                            optica::radio_interior(p.radio(shape::CARD), 5.0 + shape::LINE),
                         ))
                         .child(
                             div()
@@ -1350,7 +817,7 @@ impl SettingsPopoverLayer {
                                     .sofa()
                                     .role(Role::Button)
                                     .aria_label("Cerrar el selector")
-                                    .size(px(36.0))
+                                    .size(px(sofa::zona(36.0)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1358,11 +825,13 @@ impl SettingsPopoverLayer {
                                     .border_2()
                                     .border_color(rgb(p.border))
                                     .cursor_pointer()
+                                    .tab_index(0)
+                                    .focus_visible(move |s| s.border_color(rgb(p.warn)))
                                     .hover(move |s| s.border_color(rgb(p.ink_muted)))
                                     .child(artwork::line_icon(
                                         r#"<path d="M5 5l14 14M5 19L19 5"/>"#,
                                         p.ink_muted,
-                                        15,
+                                        16,
                                     ))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         open.set(false);
@@ -1380,6 +849,10 @@ impl SettingsPopoverLayer {
     /// Abre o cierra el selector de ambientes.
     pub fn show_atmospheres(&self, open: bool) {
         self.atmospheres.set(open);
+    }
+
+    pub fn picking(&self) -> bool {
+        self.atmospheres.get()
     }
 
     /// Cierra el selector y dice si estaba abierto.
@@ -1400,6 +873,29 @@ fn picker_place(view_width: f32) -> (f32, f32) {
     } else {
         let width = (view_width - SETTINGS_LEFT - 14.0).clamp(1.0, 420.0);
         (SETTINGS_LEFT, width)
+    }
+}
+
+const NOTICE_WIDTH: f32 = 460.0;
+/// Con menos ancho que este, un aviso no se lee bien al lado de los paneles.
+const NOTICE_MIN: f32 = 240.0;
+
+/// Dónde se lee un aviso con Ajustes abierto: su izquierda, su ancho máximo y si va arriba. Al lado
+/// de los paneles si cabe; si no, encima de su título, para no tapar los botones que se usan.
+pub(super) fn notice_place(view_width: f32, picking: bool) -> (f32, f32, bool) {
+    let panels = if picking {
+        let (left, width) = picker_place(view_width);
+        (left + width).max(SETTINGS_LEFT + SETTINGS_WIDTH)
+    } else {
+        SETTINGS_LEFT + SETTINGS_WIDTH
+    };
+    let left = panels + 14.0;
+    let room = view_width - left - 14.0;
+    if room >= NOTICE_MIN {
+        (left, room.min(NOTICE_WIDTH), false)
+    } else {
+        let width = (view_width - SETTINGS_LEFT - 28.0).clamp(1.0, NOTICE_WIDTH);
+        (view_width - width - 14.0, width, true)
     }
 }
 
@@ -1452,13 +948,15 @@ fn atmosphere_actions(stores: &AppStores, p: ThemePalette) -> Div {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(36.0))
+            .h(px(sofa::zona(36.0)))
             .px(px(12.0))
             .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.surface))
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |s| s.border_color(rgb(p.warn)))
             .text_size(px(12.5))
             .font_weight(FontWeight::BOLD)
             .hover(move |s| s.border_color(rgb(p.ink_muted)))
@@ -1500,7 +998,7 @@ fn atmosphere_folder() -> Result<&'static std::path::Path, String> {
     carga::mi_carpeta().ok_or_else(|| "Esta sesión no tiene carpeta de datos.".to_owned())
 }
 
-fn say(stores: &AppStores, notice: String, cx: &mut App) {
+pub(super) fn say(stores: &AppStores, notice: String, cx: &mut App) {
     stores.session.update(cx, |session, cx| {
         session.notice = Some(notice);
         cx.notify();
@@ -1518,7 +1016,8 @@ fn reload_atmospheres(stores: &AppStores, cx: &mut App) {
 }
 
 /// Miniatura de un ambiente: una ventana de juguete con sus colores sobre su escena.
-fn atmosphere_thumb(p: ThemePalette, w: f32, h: f32) -> Div {
+/// `radius` es el de su sitio, no el del ambiente que enseña.
+fn atmosphere_thumb(p: ThemePalette, w: f32, h: f32, radius: f32) -> Div {
     let unit = h / 6.0;
     let card = |color: u32| {
         div()
@@ -1534,7 +1033,7 @@ fn atmosphere_thumb(p: ThemePalette, w: f32, h: f32) -> Div {
         .flex()
         .w(px(w))
         .h(px(h))
-        .rounded(px(10.0))
+        .rounded(px(radius))
         .overflow_hidden()
         .border_2()
         .border_color(rgb(p.border))
@@ -1549,7 +1048,7 @@ fn atmosphere_thumb(p: ThemePalette, w: f32, h: f32) -> Div {
                 .items_center()
                 .gap(px(unit * 0.4))
                 .pt(px(unit * 0.6))
-                .rounded_l(px(8.0))
+                .rounded_l(px(optica::radio_interior(radius, shape::LINE)))
                 .bg(rgb(p.surface))
                 .child(div().size(px(unit * 0.8)).rounded(px(2.0)).bg(rgb(p.accent)))
                 .child(div().size(px(unit * 0.8)).rounded(px(2.0)).bg(rgb(p.border))),
@@ -1591,6 +1090,21 @@ mod tests {
             assert!(left >= SETTINGS_LEFT && left + w <= width, "{width}: {left} {w}");
             assert!(w >= 300., "{width}: {w}");
         }
+        // El aviso cabe entero a cualquier ancho, y al lado de los paneles si hay sitio.
+        for width in (640..=2560).step_by(20).map(|width| width as f32) {
+            for picking in [false, true] {
+                let (left, w, on_top) = notice_place(width, picking);
+                assert!(left >= SETTINGS_LEFT && left + w <= width, "{width} {picking}: {left} {w}");
+                assert!(w >= NOTICE_MIN, "{width} {picking}: {w}");
+                let settings_end = SETTINGS_LEFT + SETTINGS_WIDTH;
+                assert!(on_top || left > settings_end, "{width} {picking}");
+                if picking && !on_top {
+                    let (picker, picker_w) = picker_place(width);
+                    assert!(left > picker + picker_w, "{width}");
+                }
+            }
+        }
+        assert!(notice_place(640., true).2 && !notice_place(1280., true).2);
         // Con sitio no tapa Ajustes.
         assert!(picker_place(1280.).0 > SETTINGS_LEFT + SETTINGS_WIDTH);
         let layer = SettingsPopoverLayer::default();

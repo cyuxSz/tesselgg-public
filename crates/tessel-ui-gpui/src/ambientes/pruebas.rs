@@ -172,6 +172,44 @@ fn inks_never_lower_the_contrast_in_any_mixture() {
 }
 
 #[test]
+fn without_a_safe_base_there_are_no_inks() {
+    let mut p = Catalogo::de_fabrica().ambientes[0].paleta(false);
+    (p.bg, p.surface, p.surface_2, p.mat_bg) = (0xF90000, 0xF90000, 0xF90000, 0xF90000);
+    (p.ink, p.ink_muted, p.accent_text) = (0, 0, 0);
+    (p.ok, p.warn, p.danger) = (0, 0, 0);
+    (p.border, p.accent) = (0x00FF00, 0x00FF00);
+    // El texto se lee sobre el fondo, pero a mitad de camino hacia el verde ya no.
+    assert!(contraste(0, p.bg) >= TEXTO);
+    assert!((1..100).any(|t| contraste(0, mix(p.bg, 0x00FF00, t as f32 / 100.)) < TEXTO));
+    let tintas = Tintas::new(p.bg, &p);
+    for color in [0x00FF00, 0xFFFFFF, 0x000000, 0x0000FF] {
+        for t in [0., 0.3, 1.] {
+            assert_eq!(tintas.tinta(color, t), p.bg);
+        }
+    }
+}
+
+#[test]
+fn a_copy_never_takes_an_id_that_arrived_after_loading() {
+    let raiz = tempfile::tempdir().unwrap();
+    let dir = &carpeta(raiz.path());
+    preparar(dir).unwrap();
+    let viejo = cargar(Some(dir));
+    // Llegan después: uno con el id de la primera copia y otro nombre de archivo, uno ilegible y
+    // uno con el nombre de archivo de la segunda.
+    fs::write(dir.join("otro.toml"), con_id("RetroTv-copia")).unwrap();
+    fs::write(dir.join("roto.toml"), "id = ").unwrap();
+    fs::write(dir.join("RetroTv-copia-2.toml"), con_id("distinto")).unwrap();
+    let nuevo = duplicar(dir, &viejo, &AmbienteId::RETRO_TV).unwrap();
+    assert_eq!(nuevo.as_str(), "RetroTv-copia-3");
+    let ahora = cargar(Some(dir));
+    assert_eq!(ahora.ambientes.len(), 17);
+    // Solo el ilegible: nadie perdió su id.
+    assert_eq!(ahora.danados.len(), 1);
+    assert_eq!(ahora.danados[0].archivo, "roto.toml");
+}
+
+#[test]
 fn low_contrast_only_warns() {
     let (toml, _) = cambiar("ink_muted", "ink_muted = \"#808080\"");
     let ambiente = Ambiente::leer(&toml).unwrap();

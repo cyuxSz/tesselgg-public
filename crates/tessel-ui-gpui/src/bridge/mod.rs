@@ -64,6 +64,8 @@ impl CloudCoverTarget {
 
 pub enum BackendCommand {
     ScanLibraries,
+    /// Las carpetas de juegos locales que incluirá el próximo escaneo.
+    SetLocalFolders(Vec<PathBuf>),
     /// Lee los logos de las tiendas instaladas, en su propio hilo.
     LoadStoreLogos,
     RefreshAudioDevices,
@@ -167,6 +169,22 @@ pub fn request_scan(
     });
 }
 
+/// Cambia las carpetas de juegos locales y vuelve a escanear. Si ya había un escaneo empezó sin este
+/// cambio, así que se pide otro detrás.
+pub fn change_local_folders(
+    folders: Vec<PathBuf>,
+    catalog: &Entity<CatalogStore>,
+    command_tx: &Sender<BackendCommand>,
+    cx: &mut App,
+) {
+    let _ = command_tx.try_send(BackendCommand::SetLocalFolders(folders));
+    if catalog.read(cx).is_scanning {
+        let _ = command_tx.try_send(BackendCommand::ScanLibraries);
+    } else {
+        request_scan(catalog, command_tx, cx);
+    }
+}
+
 /// Carpetas de datos y de portadas. Sin ellas, el puente no lee ni escribe portadas en disco.
 type CoverDirs = Option<(PathBuf, PathBuf)>;
 
@@ -180,12 +198,21 @@ pub struct BackendBridge {
 
 impl BackendBridge {
     pub fn start(dirs: CoverDirs) -> Self {
-        Self::start_with_scanner(dirs, || scan_all_sources(&[]))
+        Self::start_scanning(dirs, scan_all_sources)
     }
 
+    #[cfg(test)]
     fn start_with_scanner(
         dirs: CoverDirs,
         scan: impl Fn() -> Vec<DiscoveredGame> + Send + 'static,
+    ) -> Self {
+        Self::start_scanning(dirs, move |_| scan())
+    }
+
+    /// `scan` recibe las carpetas de juegos locales.
+    fn start_scanning(
+        dirs: CoverDirs,
+        scan: impl Fn(&[PathBuf]) -> Vec<DiscoveredGame> + Send + 'static,
     ) -> Self {
         let (cmd_tx, all_rx) = flume::unbounded();
         let (work_tx, cmd_rx) = flume::unbounded();
@@ -221,18 +248,20 @@ impl BackendBridge {
             .spawn(move || {
                 let mut last_cloud_targets: Vec<CloudCoverTarget> = Vec::new();
                 let mut covers_on = false;
+                let mut local_folders: Vec<PathBuf> = Vec::new();
 
                 while let Ok(command) = cmd_rx.recv() {
                     match command {
                         BackendCommand::ScanLibraries => {
                             let targets = scan_libraries(
-                                scan(),
+                                scan(&local_folders),
                                 dirs.as_ref(),
                                 &evt_tx,
                                 &fetch_enabled,
                             );
                             last_cloud_targets = targets;
                         }
+                        BackendCommand::SetLocalFolders(folders) => local_folders = folders,
                         BackendCommand::LoadStoreLogos => {
                             let cache_dir = dirs.as_ref().map(|(_, cache_dir)| cache_dir.clone());
                             let evt_tx = evt_tx.clone();
@@ -1328,6 +1357,38 @@ mod tests {
         }
         assert!(!seen.load(Ordering::SeqCst));
         drop(release);
+    }
+
+    #[test]
+    fn a_scan_uses_the_local_folders_of_that_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        for game in ["Uno/uno.exe", "Dos_y_medio/dos.exe"] {
+            let exe = dir.path().join(game);
+            fs::create_dir(exe.parent().unwrap()).unwrap();
+            fs::write(exe, b"exe").unwrap();
+        }
+        let bridge = BackendBridge::start_scanning(None, |folders| {
+            folders.iter().flat_map(|folder| tessel_core::scanners::scan_custom_folder(folder)).collect()
+        });
+        let mut scan = |folders: Option<Vec<PathBuf>>| {
+            if let Some(folders) = folders {
+                bridge.cmd_tx.send(BackendCommand::SetLocalFolders(folders)).unwrap();
+            }
+            bridge.cmd_tx.send(BackendCommand::ScanLibraries).unwrap();
+            match bridge.evt_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                BackendEvent::ScanCompleted { games, .. } => {
+                    games.into_iter().map(|game| game.title).collect::<Vec<_>>()
+                }
+                _ => panic!("falta el resultado del escaneo"),
+            }
+        };
+        assert!(scan(None).is_empty());
+        let added = vec![dir.path().to_path_buf(), dir.path().join("no-esta")];
+        assert_eq!(scan(Some(added)), ["Dos y medio", "Uno"]);
+        // Sigue en los siguientes, hasta que se quita. En el disco no cambia nada.
+        assert_eq!(scan(None).len(), 2);
+        assert!(scan(Some(Vec::new())).is_empty());
+        assert!(dir.path().join("Uno/uno.exe").is_file());
     }
 
     #[test]

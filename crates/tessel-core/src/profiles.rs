@@ -379,6 +379,7 @@ pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)
 }
 
 pub(crate) use import_tx::create_private_dir;
+pub(crate) fn lock_and_recover(root: &Path) -> Result<File> { import_tx::lock_and_recover(root) }
 pub(crate) fn lock_without_recovery(root: &Path) -> Result<Option<File>> { import_tx::lock_existing(root) }
 
 /// Exporta siempre todas las partidas, de modo que el paquete sirva en una PC sin datos previos.
@@ -394,8 +395,9 @@ pub fn export_tesselprofile_new(profiles_dir: &Path, profile: &PlayerProfile, ou
 
 fn export_with(profiles_dir: &Path, profile: &PlayerProfile, out: &Path, replace: bool) -> Result<usize> {
     validate_profile_metadata(profile)?;
-    // No exportar a mitad de una importación, ni el estado que dejó una interrumpida.
-    let _guard = if import_tx::has_state(profiles_dir)? {
+    // No exportar a mitad de una importación, ni el estado que dejó una interrumpida. Se bloquea
+    // aunque nunca haya habido una: la primera podría empezar mientras se escribe el paquete.
+    let _guard = if profiles_dir.try_exists()? {
         Some(import_tx::lock_and_recover(&profiles_dir.canonicalize()?)?)
     } else { None };
     // Un enlace en lugar de la carpeta del perfil metería en el paquete partidas de otro sitio. Sin

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::teso::Teso;
 
-use super::sofa::SofaTarget;
+use super::sofa::{self, SofaTarget};
 use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
 use super::{
     color_alpha,
@@ -479,6 +479,7 @@ impl SectionsView {
     }
 
     fn pill(&self, label: &'static str, color: u32) -> Div {
+        let p = self.palette;
         div()
             .flex()
             .flex_shrink_0()
@@ -486,7 +487,7 @@ impl SectionsView {
             .justify_center()
             .px(px(8.0))
             .py(px(3.0))
-            .rounded(px(7.0))
+            .rounded(px(p.radio(7.0)))
             .bg(if color == self.palette.ink_muted {
                 rgb(self.palette.surface_2)
             } else {
@@ -589,7 +590,7 @@ impl SectionsView {
                     .items_center()
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded(px(7.0))
+                    .rounded(px(p.radio(7.0)))
                     .bg(rgb(p.surface_2))
                     .border_1()
                     .border_color(color_alpha(p.border, 180))
@@ -706,23 +707,29 @@ impl SectionsView {
                 .map(|game| game.title)
                 .unwrap_or(entry.game_id);
 
-            let switch = toggle(p, enabled, self.switches[index])
+            let switch = div()
                 .id(("u7-mod-switch", index))
                 .sofa()
+                .flex_shrink_0()
+                .py(px(sofa::margen(24.)))
+                .cursor_pointer()
+                .child(toggle(p, enabled, self.switches[index]))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_mod(index, cx)));
 
             // Two rounded surfaces keep the accent within the curved left edge.
             div()
                 .rounded(px(p.radio(shape::CARD)))
                 .overflow_hidden()
-                .when(enabled, |row| row.bg(rgb(p.accent)).pl(px(5.)))
+                .when(enabled, |row| row.bg(rgb(p.accent)).pl(px(FRANJA)))
                 .child(
                     self.panel()
                         .flex()
                         .items_center()
                         .justify_between()
                         .w_full()
-                        .px(px(16.))
+                        // La franja no empuja el texto: al activar un mod no se mueve nada.
+                        .pl(px(if enabled { 16. - FRANJA } else { 16. }))
+                        .pr(px(16.))
                         .py(px(12.))
                         .gap(px(16.))
                         .child(
@@ -1241,6 +1248,9 @@ pub(super) fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     }
     curve((low + high) * 0.5, y1, y2)
 }
+
+/// Ancho de la franja de un mod activo.
+const FRANJA: f32 = 5.;
 
 pub(super) fn toggle(p: Palette, on: bool, start: Option<Instant>) -> Div {
     let ms = start.map_or(160., |t| t.elapsed().as_secs_f32() * 1000.);

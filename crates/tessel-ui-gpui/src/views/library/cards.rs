@@ -341,7 +341,7 @@ impl LibraryView {
                 title: entry.game.sample().is_none().then_some(&entry.title),
                 thumbnail_path: cover_path.as_deref(),
                 installed: entry.installed,
-                radius: (radius - 4.).max(0.),
+                radius: optica::radio_interior(radius, pad),
                 static_mode,
                 show_cloud_chip: false,
                 hover_group: None,

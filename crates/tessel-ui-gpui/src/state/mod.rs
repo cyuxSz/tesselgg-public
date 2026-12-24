@@ -641,6 +641,10 @@ fn retro_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Erro
         .unwrap_or(RETRO_DEFAULT))
 }
 
+fn local_folders<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+    Ok(crate::locales::leer(&serde_json::Value::deserialize(json)?).0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeAtmosphereStore {
@@ -668,6 +672,11 @@ pub struct ThemeAtmosphereStore {
     #[serde(alias = "static_mode")]
     pub reduce_motion: bool,
     pub fetch_store_covers: bool,
+    /// Ya se leyó el aviso de los juegos locales: ver `locales::RESPONSABILIDAD`.
+    pub local_notice_accepted: bool,
+    /// Carpetas de juegos locales. Lo dañado se descarta y lo demás se conserva.
+    #[serde(deserialize_with = "local_folders")]
+    pub local_folders: Vec<String>,
     /// La mascota de quien juega sin perfil; se guarda como su código para compartir. Con un perfil
     /// elegido manda la del perfil: ver `AppStores::mi_teso`.
     #[serde(deserialize_with = "known_or_default")]
@@ -693,6 +702,8 @@ impl Default for ThemeAtmosphereStore {
             animated_background: false,
             reduce_motion: false,
             fetch_store_covers: true,
+            local_notice_accepted: false,
+            local_folders: Vec::new(),
             teso: Teso::default(),
             seat_profiles: Vec::new(),
         }
