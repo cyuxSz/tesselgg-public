@@ -38,6 +38,11 @@ struct CoverMemoryRuntime {
     pending_decodes: HashSet<String>,
     failed_decodes: HashSet<String>,
     loading_games: HashSet<String>,
+    /// Las que pidió el dibujo en curso, y cuántas pidió el anterior.
+    asked: HashSet<String>,
+    asked_before: usize,
+    /// Las que dibujan a la vez las listas largas.
+    listed: usize,
     live_thumbnails: HashMap<String, PathBuf>,
     decode_tx: Option<Sender<BackendCommand>>,
     static_mode_hint: bool,
@@ -52,6 +57,9 @@ impl Default for CoverMemoryRuntime {
             pending_decodes: HashSet::new(),
             failed_decodes: HashSet::new(),
             loading_games: HashSet::new(),
+            asked: HashSet::new(),
+            asked_before: 0,
+            listed: 0,
             live_thumbnails: HashMap::new(),
             decode_tx: None,
             static_mode_hint: true,
@@ -60,7 +68,20 @@ impl Default for CoverMemoryRuntime {
     }
 }
 
+impl CoverMemoryRuntime {
+    /// Caben todas las que se ven a la vez, y unas pocas más para el tablero y la carta que vuela.
+    fn room(&self) -> usize {
+        let drawn = self.listed.max(self.asked.len()).max(self.asked_before);
+        (drawn + 16).max(MAX_MEMORY_COVERS)
+    }
+}
+
+/// Lo que pesan como mucho los dibujos guardados que ya no se ven.
+const MAX_VECTOR_BYTES: usize = 16 * 1024 * 1024;
+
 struct RasterMemoryRuntime {
+    /// Los que se han enseñado desde el último dibujo de la biblioteca.
+    asked: HashSet<String>,
     vector_lru: CoverLruCache<Arc<RenderImage>>,
     pending: HashSet<String>,
     failed: HashSet<String>,
@@ -71,6 +92,7 @@ struct RasterMemoryRuntime {
 impl Default for RasterMemoryRuntime {
     fn default() -> Self {
         Self {
+            asked: HashSet::new(),
             vector_lru: CoverLruCache::new(MAX_VECTOR_CACHE_ENTRIES),
             pending: HashSet::new(),
             failed: HashSet::new(),
@@ -87,7 +109,7 @@ thread_local! {
     static ICON_PRINTS: RefCell<CoverLruCache<Arc<RenderImage>>> =
         RefCell::new(CoverLruCache::new(MAX_MEMORY_COVERS));
     /// Cartas ya inclinadas, por imagen y ángulo.
-    static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(80));
+    static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(40));
 }
 
 /// Conecta el pool de hilos en segundo plano para rasterizar SVGs / leer caché PNG en disco.
@@ -111,6 +133,26 @@ pub(crate) fn release_images() -> Vec<Arc<RenderImage>> {
     let mut seen = HashSet::new();
     out.retain(|image| seen.insert(Arc::as_ptr(image)));
     out
+}
+
+/// Cuántas imágenes guarda cada caché y cuánto pesan, para `TESSEL_PERF`.
+pub(crate) fn memory_report() -> String {
+    fn weigh<'a>(name: &str, images: impl Iterator<Item = &'a Arc<RenderImage>>) -> String {
+        let mut seen = HashSet::new();
+        let bytes: usize = images
+            .filter(|image| seen.insert(Arc::as_ptr(image)))
+            .map(|image| image.as_bytes(0).map_or(0, <[u8]>::len))
+            .sum();
+        format!("{name}={}/{:.1}MB", seen.len(), bytes as f64 / 1_048_576.)
+    }
+    [
+        COVER_RUNTIME.with_borrow(|rt| weigh("portadas", rt.lru.values())),
+        RASTER_RUNTIME.with_borrow(|rt| weigh("dibujos", rt.vector_lru.values())),
+        TILTS.with_borrow(|cache| weigh("inclinadas", cache.values())),
+        ICON_PRINTS.with_borrow(|cache| weigh("con_icono", cache.values())),
+        GAME_ICONS.with_borrow(|icons| weigh("iconos", icons.values())),
+    ]
+    .join(" ")
 }
 
 /// Inserta un raster completado fuera del hilo de UI en la caché LRU correspondiente.
@@ -152,6 +194,10 @@ pub fn register_game_thumbnail(game_id: &str, path: PathBuf) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         let key = memory_cache_key(game_id, &path);
         rt.failed_decodes.remove(&key);
+        // La anterior ya no se enseña.
+        if let Some((game, _)) = key.split_once("::") {
+            rt.lru.forget_others(&format!("{game}::"), &key);
+        }
         rt.live_thumbnails.insert(game_id.to_owned(), path);
     });
 }
@@ -196,13 +242,37 @@ pub(super) fn reserve_covers(list: CoverList, drawn: usize) {
         lists[list as usize] = drawn;
         lists.iter().sum()
     });
-    // El tablero y la carta que vuela también usan alguna.
-    let wanted = drawn + 16;
-    COVER_RUNTIME.with_borrow_mut(|rt| rt.lru.set_capacity(wanted.max(MAX_MEMORY_COVERS)));
-    ICON_PRINTS.with_borrow_mut(|prints| prints.set_capacity(wanted.max(MAX_MEMORY_COVERS)));
+    let wanted = COVER_RUNTIME.with_borrow_mut(|rt| {
+        rt.listed = drawn;
+        let room = rt.room();
+        rt.lru.set_capacity(room);
+        room
+    });
+    ICON_PRINTS.with_borrow_mut(|prints| prints.set_capacity(wanted));
     // Las ilustraciones comparten sitio con otros dibujos de la interfaz.
     let vectors = (wanted + MAX_VECTOR_CACHE_ENTRIES / 2).max(MAX_VECTOR_CACHE_ENTRIES);
     RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.set_capacity(vectors));
+}
+
+/// Empieza un dibujo de la biblioteca: suelta las portadas que ya nadie enseña.
+pub(super) fn begin_covers() {
+    let room = COVER_RUNTIME.with_borrow_mut(|rt| {
+        rt.asked_before = rt.asked.len();
+        rt.asked.clear();
+        let room = rt.room();
+        rt.lru.set_capacity(room);
+        rt.lru.trim();
+        room
+    });
+    ICON_PRINTS.with_borrow_mut(|prints| {
+        prints.set_capacity(room);
+        prints.trim();
+    });
+    RASTER_RUNTIME.with_borrow_mut(|rt| {
+        let shown = std::mem::take(&mut rt.asked);
+        let weigh = |image: &Arc<RenderImage>| image.as_bytes(0).map_or(0, <[u8]>::len);
+        rt.vector_lru.trim_weight(MAX_VECTOR_BYTES, weigh, |key| shown.contains(key));
+    });
 }
 
 /// Marca si un juego está descargando su portada desde la nube (para skeleton mientras carga).
@@ -386,6 +456,11 @@ fn resolve_cached_cover(
         };
 
         let key = memory_cache_key(game_id, &path);
+        if rt.asked.insert(key.clone()) {
+            // Antes de que llegue: si no cupiera, echaría a otra que también se ve.
+            let room = rt.room();
+            rt.lru.set_capacity(room.max(rt.lru.capacity()));
+        }
         if let Some(hit) = rt.lru.get(&key) {
             return (Some(hit), false);
         }
@@ -1861,6 +1936,9 @@ fn request_or_get_raster(
     priority: RasterPriority,
 ) -> Option<Arc<RenderImage>> {
     RASTER_RUNTIME.with_borrow_mut(|rt| {
+        if !rt.asked.contains(key) {
+            rt.asked.insert(key.to_owned());
+        }
         if let Some(bitmap) = rt.vector_lru.get(key) {
             return Some(bitmap);
         }

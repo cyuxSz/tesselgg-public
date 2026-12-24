@@ -73,8 +73,18 @@ pub fn fondo(p: ThemePalette, intensidad_pct: u8, quieto: bool) -> Div {
     // Sube pronto: a media intensidad la escena ya se reconoce.
     let falta = 1. - f32::from(intensidad_pct.min(100)) / 100.;
     let opacidad = 1. - falta * falta;
-    let raiz = raiz.opacity(opacidad).child(capa(p, Capa::Fija));
-    let raiz = if tiene_capa_movil(p.estilo.fondo) {
+    let movimiento = p.estilo.movimiento;
+    let quieto = quieto || movimiento == Movimiento::Quieto;
+    let raiz = raiz.opacity(opacidad);
+    let raiz = if p.estilo.fondo == Fondo::Liso {
+        // No hay nada que dibujar: una imagen vacía pesaría lo que la ventana entera.
+        raiz
+    } else if !tiene_capa_movil(p.estilo.fondo) {
+        raiz.child(capa(p, Capa::Fija))
+    } else if quieto {
+        raiz.child(capa(p, Capa::Junta))
+    } else {
+        let raiz = raiz.child(capa(p, Capa::Fija));
         let movil = move |x: f32, y: f32| {
             div()
                 .absolute()
@@ -83,25 +93,18 @@ pub fn fondo(p: ThemePalette, intensidad_pct: u8, quieto: bool) -> Div {
                 .top(px(y - MARGEN))
                 .bottom(px(-y - MARGEN))
         };
-        let movimiento = p.estilo.movimiento;
-        if quieto || movimiento == Movimiento::Quieto {
-            raiz.child(movil(0., 0.).child(capa(p, Capa::Movil)))
-        } else {
-            raiz.child(movil(0., 0.).child(capa(p, Capa::Movil)).with_animation(
-                "ambiente-movil",
-                Animation::new(Duration::from_secs(p.estilo.movimiento_s.into())).repeat(),
-                move |capa, t| {
-                    let (x, y, opacidad) = desplazamiento(movimiento, t);
-                    capa.left(px(x - MARGEN))
-                        .right(px(-x - MARGEN))
-                        .top(px(y - MARGEN))
-                        .bottom(px(-y - MARGEN))
-                        .opacity(opacidad)
-                },
-            ))
-        }
-    } else {
-        raiz
+        raiz.child(movil(0., 0.).child(capa(p, Capa::Movil)).with_animation(
+            "ambiente-movil",
+            Animation::new(Duration::from_secs(p.estilo.movimiento_s.into())).repeat(),
+            move |capa, t| {
+                let (x, y, opacidad) = desplazamiento(movimiento, t);
+                capa.left(px(x - MARGEN))
+                    .right(px(-x - MARGEN))
+                    .top(px(y - MARGEN))
+                    .bottom(px(-y - MARGEN))
+                    .opacity(opacidad)
+            },
+        ))
     };
     raiz.child(
         canvas(
