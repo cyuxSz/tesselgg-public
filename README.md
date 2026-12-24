@@ -20,7 +20,7 @@ Lanzador nativo en Rust (`eframe` / `egui`) para sesiones de juego cooperativo l
 
 - **LAN apagada por defecto:** el descubrimiento en red local exige consentimiento explícito por sesión y puede revocarse al instante sin heredarse entre sesiones.
 - **Importación transaccional de perfiles:** las importaciones `.tesselprofile`/`.zip` validan límites y rutas antes de extraer, crean respaldo previo y ejecutan recuperación automática al iniciar si una importación previa se interrumpió.
-- **Datos del usuario:** los perfiles se guardan en `%APPDATA%\TesselGG\profiles` en Windows y en `$XDG_DATA_HOME/TesselGG/profiles` en Unix (si esa variable no es una ruta absoluta, en `~/.local/share/TesselGG/profiles`), o en `TesselGG_Data` junto al ejecutable en modo portable (archivo `tesselgg.portable` u opción `--portable`). En Unix, los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez si solo tu cuenta pudo modificarlos. En Windows no se copian: la aplicación avisa de dónde están. El original siempre se conserva.
+- **Datos del usuario:** los perfiles se guardan en `%APPDATA%\TesselGG\profiles` en Windows. En Linux y macOS cada programa usa su carpeta: la aplicación `tesselgg-gpui`, `$XDG_DATA_HOME/tesselgg/profiles` en Linux (en minúsculas; sin esa variable, `~/.local/share/tesselgg/profiles`) y `~/Library/Application Support/TesselGG/profiles` en macOS, donde no mira `XDG_DATA_HOME`; la herramienta `tesselgg`, `$XDG_DATA_HOME/TesselGG/profiles` (si esa variable no es una ruta absoluta, `~/.local/share/TesselGG/profiles`). En modo portable van en `TesselGG_Data`, junto al ejecutable: basta con el archivo `tesselgg.portable`; la opción `--portable` sola únicamente vale para `tesselgg`. En Unix, los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez si solo tu cuenta pudo modificarlos. En Windows no se copian: la aplicación avisa de dónde están. El original siempre se conserva.
 - **Volver a una versión anterior:** si una importación se interrumpió, abre primero TesselGG con la versión nueva y espera a que termine la recuperación. Solo después usa una versión anterior con esa carpeta: las anteriores no conocen la importación a medias y podrían mezclar o tapar partidas.
 - **Lectura explícita de manifiestos Steam:** el selector `.acf` opera únicamente sobre el archivo elegido por el usuario en una unidad local, en modo solo lectura, sin escanear bibliotecas completas ni ejecutar juegos.
 - **Sin intervención no autorizada:** el lanzador respeta sistemas anti-cheat detectados y no incluye mecanismos de inyección ni modificación de procesos ajenos.
@@ -35,7 +35,10 @@ SDL3 lee los mandos en `tesselgg-gpui` y va dentro del ejecutable, sin DLL. Medi
 # Ejecutar pruebas unitarias y de integración del lanzador
 cargo test -p tessel-core -p tessel-net -p tessel-win32-ffi -p tessel-ui -p tessel-cli
 
-# Compilar el binario de escritorio
+# Compilar la aplicación de escritorio (tesselgg-gpui, con soporte de mandos)
+cargo build -p tessel-ui-gpui
+
+# Compilar la herramienta de línea de comandos (tesselgg)
 cargo build -p tessel-cli
 ```
 

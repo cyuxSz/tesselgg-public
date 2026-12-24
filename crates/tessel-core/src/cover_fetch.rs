@@ -105,6 +105,7 @@ pub trait CoverFetcher: Send + Sync {
 pub struct ReqwestCoverFetcher {
     runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
+    live: Arc<AtomicBool>,
 }
 
 impl ReqwestCoverFetcher {
@@ -113,7 +114,7 @@ impl ReqwestCoverFetcher {
     }
 
     /// `live` es el ajuste vivo del usuario, el mismo de `CoverFetchConfig`: si se apaga a mitad
-    /// de una petición, no se sigue ninguna redirección.
+    /// de una petición, no se sigue ninguna redirección ni se lee el resto.
     pub fn with_live(live: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(MAX_CONCURRENT_DOWNLOADS)
@@ -124,7 +125,7 @@ impl ReqwestCoverFetcher {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .https_only(true)
-            .redirect(redirect_policy(live))
+            .redirect(redirect_policy(Arc::clone(&live)))
             // Un proxy resolvería el nombre por su cuenta y se saltaría `PublicResolver`.
             .no_proxy()
             .dns_resolver(PublicResolver)
@@ -132,7 +133,11 @@ impl ReqwestCoverFetcher {
             .user_agent(USER_AGENT)
             .build()?;
 
-        Ok(Self { runtime, client })
+        Ok(Self {
+            runtime,
+            client,
+            live,
+        })
     }
 }
 
@@ -167,6 +172,9 @@ impl CoverFetcher for ReqwestCoverFetcher {
 
             let mut buf = Vec::new();
             loop {
+                if !self.live.load(Ordering::Relaxed) {
+                    return FetchResponse::TransientError("covers turned off".to_owned());
+                }
                 match response.chunk().await {
                     Ok(Some(chunk)) => {
                         if buf.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
@@ -767,6 +775,9 @@ pub fn fetch_cover_with_fetcher(
                             Some(current) if !should_refresh_store_cover(data_dir, game_id, req) => {
                                 Ok(CoverFetchOutcome::Cached(current))
                             }
+                            // O apagar las portadas de internet: entonces no se guarda.
+                            current if !config.allows_network() => Ok(current
+                                .map_or(CoverFetchOutcome::SkippedDisabled, CoverFetchOutcome::Cached)),
                             _ => {
                                 held?;
                                 save_permanent_cover_bytes(data_dir, game_id, &bytes, &meta)
@@ -890,6 +901,49 @@ pub fn fetch_covers_batch<F, Cb>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// Descarga bien, pero mientras tanto el usuario apaga las portadas de internet.
+    struct TurnedOff(Arc<AtomicBool>);
+
+    impl CoverFetcher for TurnedOff {
+        fn fetch(&self, _: &str) -> FetchResponse {
+            self.0.store(false, Ordering::Relaxed);
+            let mut png = Cursor::new(Vec::new());
+            image::RgbImage::new(60, 90)
+                .write_to(&mut png, ImageFormat::Png)
+                .unwrap();
+            FetchResponse::Ok(png.into_inner())
+        }
+    }
+
+    #[test]
+    fn turning_covers_off_during_a_download_saves_and_shows_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let req = CoverFetchRequest {
+            source: GameSource::Steam,
+            store_id: "620".to_owned(),
+            steam_app_id: Some(620),
+            manifest_cover_url: None,
+        };
+        let config = CoverFetchConfig {
+            live: Some(Arc::clone(&live)),
+            ..Default::default()
+        };
+        let fetch = || {
+            fetch_cover_with_fetcher(
+                dir.path(),
+                dir.path(),
+                "g",
+                &req,
+                &config,
+                SystemTime::now(),
+                &TurnedOff(live.clone()),
+            )
+        };
+        assert_eq!(fetch(), CoverFetchOutcome::SkippedDisabled);
+        assert!(find_permanent_cover(dir.path(), "g").is_none());
+    }
 
     struct FakeFetcher {
         responses: Mutex<HashMap<String, Vec<FetchResponse>>>,

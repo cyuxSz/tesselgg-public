@@ -162,6 +162,15 @@ impl Subida {
         }
     }
 
+    /// La misma escena con su imagen agrandada.
+    pub fn agrandada(self, factor: f32) -> Self {
+        Self {
+            x: self.x.map(|x| x * factor),
+            ancho: self.ancho * factor,
+            hasta: self.hasta * factor,
+        }
+    }
+
     pub fn colores(p: &ThemePalette) -> [u32; 5] {
         [p.accent, p.warn, p.ok, p.accent_text, p.border]
     }

@@ -30,7 +30,7 @@ use tessel_core::{
         legacy_epic_id, other_local_covers, scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource,
         UnifiedGameEntry,
     },
-    store_paths::{self, Destination},
+    store_paths::{self, Destination, EpicInstall},
 };
 
 use crate::{
@@ -390,7 +390,8 @@ fn run_launch_command(
                     &source,
                     install_dir.as_deref(),
                     exe,
-                    store_paths::epic_installed_dirs,
+                    &store_id,
+                    store_paths::epic_installs,
                 )
             });
             let steam = steam_app_id.filter(|id| *id > 0 && source == GameSource::Steam);
@@ -986,12 +987,14 @@ fn checks_folder(source: &GameSource) -> bool {
 }
 
 /// Si el programa de una tienda se puede abrir sin pasar por ella. No, si está en la red (mirarlo ya
-/// podría enviar credenciales) o si Epic tiene su lista de instalados y esa carpeta no aparece.
+/// podría enviar credenciales) o si Epic tiene su lista de instalados y ese juego no aparece ahí con
+/// esa carpeta.
 fn opens_directly(
     source: &GameSource,
     install_dir: Option<&Path>,
     exe: &Path,
-    epic_dirs: impl FnOnce() -> Vec<PathBuf>,
+    store_id: &str,
+    epic_installs: impl FnOnce() -> Option<Vec<EpicInstall>>,
 ) -> bool {
     if !checks_folder(source) {
         return true;
@@ -1000,11 +1003,14 @@ fn opens_directly(
         return false;
     }
     let (GameSource::EpicGames, Some(dir)) = (source, install_dir) else { return true };
-    let known = epic_dirs();
-    known.is_empty()
-        || dir.canonicalize().is_ok_and(|dir| {
-            known.iter().any(|known| known.canonicalize().is_ok_and(|known| known == dir))
-        })
+    let Some(known) = epic_installs() else { return true };
+    let app = store_id.strip_prefix("epic-").unwrap_or(store_id);
+    dir.canonicalize().is_ok_and(|dir| {
+        known
+            .iter()
+            .filter(|known| known.app.is_empty() || known.app == app)
+            .any(|known| known.dir.canonicalize().is_ok_and(|known| known == dir))
+    })
 }
 
 /// Si `path` queda dentro de `dir` después de resolver enlaces y `..`.
@@ -1562,22 +1568,44 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         fs::create_dir_all(&other).unwrap();
         let exe = game.join("juego.exe");
-        let opens = |source, folder: &Path, exe: &Path, known: Vec<PathBuf>| {
-            opens_directly(&source, Some(folder), exe, || known)
+        let install = |app: &str, dir: PathBuf| EpicInstall {
+            app: app.to_owned(),
+            dir,
         };
-        assert!(opens(GameSource::EpicGames, &game, &exe, vec![other.clone(), game.join("../Juego")]));
-        assert!(!opens(GameSource::EpicGames, &game, &exe, vec![other.clone()]));
-        // Sin la lista de Epic basta con que esté dentro de su carpeta.
-        assert!(opens(GameSource::EpicGames, &game, &exe, vec![]));
-        assert!(opens(GameSource::GogGalaxy, &game, &exe, vec![other]));
+        let opens = |source, folder: &Path, exe: &Path, known: Option<Vec<EpicInstall>>| {
+            opens_directly(&source, Some(folder), exe, "epic-Quail", || known)
+        };
+        let epic = |known| opens(GameSource::EpicGames, &game, &exe, known);
+        let elsewhere = install("Quail", other);
+        assert!(epic(Some(vec![
+            elsewhere.clone(),
+            install("Quail", game.join("../Juego"))
+        ])));
+        assert!(!epic(Some(vec![elsewhere.clone()])));
+        // La carpeta es la misma, pero ahí Epic instaló otro juego.
+        assert!(!epic(Some(vec![install("Wren", game.clone())])));
+        assert!(epic(Some(vec![install("", game.clone())])));
+        // Sin la lista de Epic basta con que esté dentro de su carpeta; una vacía dice que no está.
+        assert!(epic(None) && !epic(Some(vec![])));
+        assert!(opens(
+            GameSource::GogGalaxy,
+            &game,
+            &exe,
+            Some(vec![elsewhere])
+        ));
         #[cfg(windows)]
         for source in [GameSource::EpicGames, GameSource::GogGalaxy] {
             let share = Path::new(r"\\servidor.invalid\juegos");
-            assert!(!opens(source, share, &share.join("a.exe"), vec![]));
-            assert!(!opens(source, &game, &share.join("a.exe"), vec![]));
+            assert!(!opens(source, share, &share.join("a.exe"), None));
+            assert!(!opens(source, &game, &share.join("a.exe"), None));
         }
         // Lo que añadió el usuario puede estar donde quiera.
-        assert!(opens(GameSource::LocalCustom, &game, Path::new(r"\\nas\a.exe"), vec![]));
+        assert!(opens(
+            GameSource::LocalCustom,
+            &game,
+            Path::new(r"\\nas\a.exe"),
+            None
+        ));
     }
 
     #[test]
@@ -1846,9 +1874,21 @@ mod tests {
             let (ok, why) = launch_game("X", &battlenet, folder, Some(&outside), None, "battlenet-x");
             assert!(!ok && why.contains("fuera de la carpeta"), "{why}");
         }
-        assert!(opens_directly(&battlenet, Some(&game), &game.join("x.exe"), Vec::new));
+        assert!(opens_directly(
+            &battlenet,
+            Some(&game),
+            &game.join("x.exe"),
+            "",
+            || None
+        ));
         #[cfg(windows)]
-        assert!(!opens_directly(&battlenet, Some(&game), Path::new(r"\\nas\a.exe"), Vec::new));
+        assert!(!opens_directly(
+            &battlenet,
+            Some(&game),
+            Path::new(r"\\nas\a.exe"),
+            "",
+            || None
+        ));
     }
 
     /// Cabecera válida y píxeles cortados.

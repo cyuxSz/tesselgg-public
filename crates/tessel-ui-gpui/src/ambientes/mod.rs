@@ -294,6 +294,8 @@ struct Archivo {
 #[derive(Clone, Debug)]
 pub struct Ambiente {
     datos: Archivo,
+    /// De qué archivo de la carpeta salió; vacío en los de fábrica.
+    archivo: String,
     pub de_fabrica: bool,
     /// Contraste que no llega al mínimo, ya redactado. Solo avisa.
     pub avisos: Vec<String>,
@@ -338,6 +340,7 @@ impl Ambiente {
         }
         Ok(Self {
             datos,
+            archivo: String::new(),
             de_fabrica: false,
             avisos,
         })

@@ -34,8 +34,7 @@ pub fn notice_text(notice: PadNotice) -> Option<&'static str> {
              un botón para sentarlo, y desvincula el asiento que sobre."
         }
         PadNotice::TooMany => {
-            "Ya hay ocho mandos conectados. Para usar otro, desconecta uno y vuelve a conectar el \
-             nuevo."
+            "Ya hay ocho mandos conectados. Para usar el nuevo, desconecta uno."
         }
     })
 }
@@ -174,7 +173,7 @@ impl SessionStore {
         let Some(slot) = self.pads.get_mut(pad) else {
             return;
         };
-        *slot = Some(kind);
+        let arrived = slot.replace(kind) != Some(kind);
         if self.unsure[pad] {
             return;
         }
@@ -184,7 +183,23 @@ impl SessionStore {
                 pad: Some(pad),
                 connected: true,
             });
+        } else if arrived && let Some(seat) = self.reserved_seat(kind) {
+            // Puede ser el que ese asiento sigue esperando: se pregunta también por este.
+            if let Some(device) = &mut self.seats[seat].device {
+                device.pad = Some(pad);
+            }
+            self.unsure[pad] = true;
         }
+    }
+
+    /// Asiento que rechazó a un mando parecido y sigue esperando al suyo, de ese mismo tipo.
+    fn reserved_seat(&self, kind: DeviceKind) -> Option<usize> {
+        self.seats.iter().position(|seat| {
+            seat.reserved
+                && seat
+                    .device
+                    .is_some_and(|d| d.kind == kind && d.pad.is_none() && !d.connected)
+        })
     }
 
     /// Se fue un mando. El asiento lo espera.
@@ -193,9 +208,18 @@ impl SessionStore {
             *slot = None;
         }
         self.dismiss_question(pad);
-        for device in self.seats.iter_mut().filter_map(|seat| seat.device.as_mut()) {
-            if device.pad == Some(pad) {
+        for seat in &mut self.seats {
+            if let Some(device) = seat
+                .device
+                .as_mut()
+                .filter(|device| device.pad == Some(pad))
+            {
                 device.connected = false;
+                if seat.reserved {
+                    // Se fue sin contestar: el asiento puede preguntarle a otro.
+                    device.pad = None;
+                    self.unsure[pad] = false;
+                }
             }
         }
     }
@@ -235,9 +259,23 @@ impl SessionStore {
         }
     }
 
-    /// La pregunta ya se dibujó: desde ahora se puede contestar.
-    pub fn question_shown(&mut self, pad: usize) {
-        self.asked |= self.asking == Some(pad);
+    /// Esa pregunta (`question_id`) ya se dibujó: desde ahora se puede contestar. Si ya se está
+    /// haciendo otra, aunque sea sobre el mismo hueco, no cuenta para ella.
+    pub fn question_shown(&mut self, question: u64) {
+        self.asked |= self.asking.is_some() && self.question_id == question;
+    }
+
+    /// El aviso que está a la vista: mientras se le pregunta algo a un mando, ninguno.
+    pub fn visible_notice(&self) -> Option<&str> {
+        self.notice.as_deref().filter(|_| self.question().is_none())
+    }
+
+    /// Un aviso que no puede esperar su turno. El mando sin confirmar vuelve a preguntar cuando
+    /// pulse otro botón.
+    pub fn notice_first(&mut self, notice: String) {
+        self.asking = None;
+        self.asked = false;
+        self.notice = Some(notice);
     }
 
     /// El mando conectado que falta confirmar en ese asiento.
@@ -269,6 +307,7 @@ impl SessionStore {
         if self.asking != Some(pad) {
             self.asking = Some(pad);
             self.asked = false;
+            self.question_id += 1;
             return None;
         }
         // Otra pulsación que llegó a la vez: nadie había visto la pregunta.
@@ -289,6 +328,7 @@ impl SessionStore {
             && let Some(seat) = self.seat_of_pad(pad)
         {
             self.forget_doubt(pad);
+            self.seats[seat].reserved = !same;
             if same {
                 self.pad_seen(pad, kind);
             } else if let Some(device) = &mut self.seats[seat].device {
@@ -351,7 +391,10 @@ impl SessionStore {
 
     fn sit(&mut self, seat: usize, device: SeatDevice) -> bool {
         match self.seats.get_mut(seat) {
-            Some(slot) if slot.device.is_none() => slot.device = Some(device),
+            Some(slot) if slot.device.is_none() => {
+                slot.device = Some(device);
+                slot.reserved = false;
+            }
             _ => return false,
         }
         // En grupo, quien se suma aparece en la mesa.
@@ -557,6 +600,11 @@ impl ControllerStore {
         }
         let pad = device.and_then(|d| d.pad);
         match pad.and_then(|pad| self.rumble[pad]) {
+            // SDL lo pasa a otro modo para que vibre, y así se queda hasta apagarlo.
+            None if device.is_some_and(|d| d.kind == DeviceKind::PlayStation) => {
+                "Vibra un momento y se detiene sola. Si lo usas por Bluetooth, apágalo y préndelo \
+                 después de probar: hasta entonces, algunos juegos pueden no reconocerlo bien."
+            }
             None => "Vibra un momento y se detiene sola.",
             Some(RumbleStatus::Started) => "Vibrando…",
             Some(RumbleStatus::Stopped) => "Listo: el mando recibió la vibración y ya se detuvo.",
@@ -912,9 +960,9 @@ mod tests {
         // La primera pulsación nunca contesta: nadie había visto la pregunta.
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(1);
+        session.question_shown(session.question_id - 1);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         let question = session.question().unwrap();
         assert!(question.contains("P1") && question.contains('✕') && question.contains('○'));
         // Ni otro botón ni los dos a la vez son una respuesta.
@@ -931,7 +979,7 @@ mod tests {
     fn a_lookalike_that_is_another_sits_apart() {
         let mut session = in_doubt();
         session.unsure_pressed(0, EAST);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         assert_eq!(session.unsure_pressed(0, EAST), Some(Link::New(2)));
         // El asiento sigue esperando al suyo, y el nuevo no lo toca.
         let waiting = session.device(0).unwrap();
@@ -948,19 +996,84 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_that_said_no_still_recognizes_its_own_pad() {
+        let mut session = in_doubt();
+        assert_eq!(session.settle_pad(0, false), Link::New(2));
+        // Uno de otro tipo no puede ser el suyo; uno igual se pregunta, aunque llegue a otro hueco.
+        session.pad_seen(4, DeviceKind::Xbox);
+        assert_eq!(
+            (session.unsure_pad(0), session.loose_pads()),
+            (None, vec![4])
+        );
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.unsure_pad(0), Some(5));
+        assert!(!session.device(0).unwrap().connected);
+        // Si se va sin contestar, se le puede preguntar a otro.
+        session.pad_gone(5);
+        assert_eq!(
+            (session.unsure_pad(0), session.unsure),
+            (None, [false; MAX_PADS])
+        );
+        session.pad_seen(6, DeviceKind::PlayStation);
+        assert_eq!(session.settle_pad(6, true), Link::Already(0));
+        assert!(session.device(0).unwrap().connected);
+        assert_eq!(session.seat_of_pad(0), Some(2));
+        // Confirmado, el siguiente igual ya no es de nadie.
+        session.pad_seen(7, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [4, 7]);
+        // Y si se desvincula, no queda ninguna reserva.
+        let mut session = in_doubt();
+        session.settle_pad(0, false);
+        session.unlink(0);
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [5]);
+    }
+
+    #[test]
+    fn a_late_frame_does_not_count_for_the_next_question() {
+        let mut session = in_doubt();
+        session.unsure_pressed(0, SOUTH);
+        let first = session.question_id;
+        // Se va y vuelve antes de que llegue el aviso de que la primera se dibujó.
+        session.pad_gone(0);
+        session.pad_seen(0, DeviceKind::PlayStation);
+        session.unsure_pressed(0, SOUTH);
+        session.question_shown(first);
+        assert_eq!(session.unsure_pressed(0, SOUTH), None);
+        session.question_shown(session.question_id);
+        assert_eq!(session.unsure_pressed(0, SOUTH), Some(Link::Already(0)));
+    }
+
+    #[test]
+    fn a_notice_under_a_question_has_not_been_seen() {
+        let mut session = in_doubt();
+        session.notice = Some("antes".to_owned());
+        assert_eq!(session.visible_notice(), Some("antes"));
+        session.unsure_pressed(0, SOUTH);
+        assert_eq!(session.visible_notice(), None);
+        // El de cerrar sin guardar no espera, y el mando sigue sin confirmar.
+        session.notice_first("cierre".to_owned());
+        assert_eq!(
+            (session.visible_notice(), session.question()),
+            (Some("cierre"), None)
+        );
+        assert_eq!(session.unsure_pad(0), Some(0));
+    }
+
+    #[test]
     fn only_the_pad_that_was_asked_can_answer() {
         let mut session = in_doubt();
         session.pad_lookalike(1);
         session.pad_seen(1, DeviceKind::Xbox);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         // El segundo no contesta por el primero: ahora la pregunta es la suya.
         assert_eq!(session.unsure_pressed(1, SOUTH), None);
         assert!(session.question().unwrap().contains("P2"));
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
         // Haberla visto antes no vale para la nueva.
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         assert_eq!(session.unsure_pressed(0, SOUTH), Some(Link::Already(0)));
         assert!(!session.device(1).unwrap().connected);
     }

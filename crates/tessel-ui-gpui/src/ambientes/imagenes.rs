@@ -50,6 +50,14 @@ impl Clave {
         }
     }
 
+    /// Cuánto hay que agrandar esta imagen para que cubra lo que se `pidio`; nunca la encoge.
+    pub fn cubrir(&self, pidio: &Self) -> f32 {
+        let falta = |hay: u32, hace_falta: u32| hace_falta as f32 / hay as f32;
+        falta(self.ancho, pidio.ancho)
+            .max(falta(self.alto, pidio.alto))
+            .max(1.)
+    }
+
     fn escala(&self) -> f32 {
         self.escala_pct as f32 / 100.
     }
@@ -115,6 +123,21 @@ pub fn pedir(clave: Clave) -> Option<(Clave, Arc<RenderImage>)> {
             return None;
         }
         Some((anterior, estado.cache.get(&anterior)?))
+    })
+}
+
+/// El tamaño de la imagen que da `pedir` para esa clave, sin pedir nada. Si no hay ninguna, el suyo.
+pub fn vigente(clave: Clave) -> Clave {
+    ESTADO.with_borrow_mut(|estado| {
+        if estado.cache.get(&clave).is_some() {
+            return clave;
+        }
+        let anterior = clave
+            .ranura()
+            .and_then(|ranura| estado.ultimas.get(&ranura).copied());
+        anterior
+            .filter(|otra| otra.paleta == clave.paleta && estado.cache.get(otra).is_some())
+            .unwrap_or(clave)
     })
 }
 
@@ -244,9 +267,22 @@ mod tests {
         // Otro tamaño: se ve el anterior mientras llega.
         assert_eq!(pedir(clave(900.)).unwrap().0, clave(300.));
         assert_eq!(rx.len(), 1);
+        // Los remates siguen a la que se ve, y mientras tanto tapa todo el hueco nuevo.
+        assert_eq!(vigente(clave(900.)), clave(300.));
+        assert_eq!(rx.len(), 1);
+        let factor = clave(300.).cubrir(&clave(900.));
+        assert!(clave(300.).ancho as f32 * factor >= clave(900.).ancho as f32);
+        assert_eq!(
+            (
+                clave(900.).cubrir(&clave(300.)),
+                clave(300.).cubrir(&clave(300.))
+            ),
+            (1., 1.)
+        );
         // De otro ambiente no se reutiliza nada.
         let otra = Catalogo::de_fabrica().ambientes[4].paleta(false);
-        assert!(pedir(Clave::new(otra, Capa::Fija, 300., 200., 1.)).is_none());
+        let otra = Clave::new(otra, Capa::Fija, 300., 200., 1.);
+        assert!(pedir(otra).is_none() && vigente(otra) == otra);
 
         // Escondida la ventana no queda nada; al volver se pide otra vez, una sola.
         assert_eq!(vaciar().len(), 1);
