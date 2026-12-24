@@ -447,6 +447,7 @@ pub fn run_app() {
                 nav_section: startup_view.nav_section(demo),
             };
 
+            perf::watch_memory(cx);
             teso::imagenes::arrancar(cx);
             ambientes::imagenes::arrancar(cx);
             let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);

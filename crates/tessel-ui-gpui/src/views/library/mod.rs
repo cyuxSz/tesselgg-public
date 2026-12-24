@@ -2475,6 +2475,7 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::artwork::begin_covers();
         let (palette, couch_mode, collection_style, static_mode) = {
             let theme = self.stores.theme_atmosphere.read(cx);
             (
