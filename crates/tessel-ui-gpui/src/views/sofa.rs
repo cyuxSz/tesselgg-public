@@ -345,6 +345,20 @@ fn nearest_towards(from: Rect, all: &[Rect], direction: Direction) -> Option<usi
     best.map(|(_, i)| i)
 }
 
+/// Lo mismo para las flechas del teclado dentro de una capa, donde no hay barra lateral.
+pub(super) fn towards(
+    from: &Bounds<Pixels>,
+    all: &[Bounds<Pixels>],
+    direction: Direction,
+) -> Option<usize> {
+    let inside = |bounds: &Bounds<Pixels>| {
+        let r = rect(bounds);
+        (r.0 + RAIL, r.1, r.2 + RAIL, r.3)
+    };
+    let all: Vec<_> = all.iter().map(inside).collect();
+    nearest_towards(inside(from), &all, direction)
+}
+
 fn nearest(to: Rect, all: &[Rect]) -> Option<usize> {
     let (x, y) = center(to);
     let distance = |r: Rect| {

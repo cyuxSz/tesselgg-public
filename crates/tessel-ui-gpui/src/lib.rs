@@ -80,6 +80,8 @@ pub enum StartupView {
     Perfiles(u8),
     /// Tablero completo con los perfiles de cada asiento a la vista.
     DockPerfiles,
+    /// Editor de Vista dividida: `dividida-<caso>`, siempre con pantallas de muestra.
+    Dividida(u8),
     /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
     Tablero {
         style: DockStyle,
@@ -126,6 +128,7 @@ impl StartupView {
             "dock-perfiles" => Self::DockPerfiles,
             _ => Self::teso_from_name(name)
                 .or_else(|| Self::perfiles_from_name(name))
+                .or_else(|| Self::dividida_from_name(name))
                 .or_else(|| Self::board_from_name(name))
                 .unwrap_or(Self::Biblioteca),
         }
@@ -144,6 +147,12 @@ impl StartupView {
         };
         let i = views::teso::DIALOGOS.iter().position(|d| *d == dialogo)?;
         Some(Self::Perfiles(i as u8))
+    }
+
+    fn dividida_from_name(name: &str) -> Option<Self> {
+        let sample = name.strip_prefix("dividida-")?;
+        let i = views::split_editor::SAMPLES.iter().position(|(name, _)| *name == sample)?;
+        Some(Self::Dividida(i as u8))
     }
 
     fn board_from_name(name: &str) -> Option<Self> {
@@ -173,9 +182,9 @@ impl StartupView {
         })
     }
 
-    /// Las vistas del tablero traen su juego de muestra aunque falte `--demo`.
+    /// Las vistas del tablero y de Vista dividida traen su juego de muestra aunque falte `--demo`.
     fn needs_samples(self) -> bool {
-        matches!(self, Self::Tablero { .. })
+        matches!(self, Self::Tablero { .. } | Self::Dividida(_))
     }
 
     /// Vistas de captura que fuerzan un tema o sirven para probar: no deben pisar los ajustes guardados.
@@ -192,6 +201,7 @@ impl StartupView {
                 | Self::SofaTablero
                 | Self::Teso(_)
                 | Self::TesoHoja
+                | Self::Dividida(_)
                 | Self::Tablero { .. }
         )
     }
@@ -433,6 +443,7 @@ pub fn run_app() {
             let theme_atmosphere = cx.new(|_| settings.theme);
             let theme_for_games = theme_atmosphere.clone();
             let own_data = collections_dir.clone();
+            let split_dir = split_dir(collections_dir.as_deref(), demo, startup_view);
             let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
@@ -470,6 +481,7 @@ pub fn run_app() {
                 theme_atmosphere,
                 perfiles,
                 collections: std::rc::Rc::new(collections),
+                split_dir,
                 nav_section: startup_view.nav_section(demo),
             };
 
@@ -701,6 +713,11 @@ pub fn run_app() {
             })
             .detach();
         });
+}
+
+/// Dónde se guardan los acomodos de Vista dividida. Las muestras no leen ni escriben los del usuario.
+fn split_dir(data_dir: Option<&Path>, demo: bool, view: StartupView) -> Option<PathBuf> {
+    data_dir.filter(|_| !demo && !view.overrides_theme()).map(Path::to_owned)
 }
 
 /// Abre los perfiles en otro hilo. Sin una carpeta estable no hay perfiles, y los de muestra solo
@@ -947,6 +964,26 @@ mod tests {
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
         assert_eq!(StartupView::from_name("teso-otro"), StartupView::Biblioteca);
+    }
+
+    #[::core::prelude::v1::test]
+    fn split_views_bring_their_samples_and_never_touch_the_saved_layouts() {
+        let names = ["1p2", "2p4", "3p8", "tomado", "borde", "adaptada", "sin-monitores"];
+        assert_eq!(views::split_editor::SAMPLES.map(|(name, _)| name), names);
+        let data = Path::new("datos");
+        for (i, name) in names.iter().enumerate() {
+            let view = StartupView::from_name(&format!("dividida-{name}"));
+            assert_eq!(view, StartupView::Dividida(i as u8));
+            assert!(view.overrides_theme() && view.needs_samples());
+            assert_eq!(split_dir(Some(data), false, view), None);
+        }
+        for bad in ["dividida", "dividida-", "dividida-4p9"] {
+            assert_eq!(StartupView::from_name(bad), StartupView::Biblioteca, "{bad}");
+        }
+        let normal = StartupView::Biblioteca;
+        assert_eq!(split_dir(Some(data), false, normal), Some(data.to_owned()));
+        assert_eq!(split_dir(Some(data), true, normal), None);
+        assert_eq!(split_dir(None, false, normal), None);
     }
 
     #[::core::prelude::v1::test]
