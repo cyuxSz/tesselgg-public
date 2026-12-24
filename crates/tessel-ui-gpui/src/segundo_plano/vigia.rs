@@ -194,17 +194,12 @@ mod tests {
         use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
         let seguimiento = Seguimiento::preparar(Some(dir.path()), None, true);
-        let hijo = Command::new("cmd")
+        let mut hijo = Command::new("cmd")
             .args(["/C", "start", "/B", "ping", "-n", "6", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = hijo.id();
-        let limite = Instant::now() + Duration::from_secs(60);
-        while process_list::is_running(pid) != Some(false) {
-            assert!(Instant::now() < limite);
-            thread::sleep(Duration::from_millis(20));
-        }
+        hijo.wait().unwrap();
         let mut seguimiento = seguimiento.con_hijo(Some(hijo));
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
         assert!(seguimiento.hijo.is_none());
@@ -224,11 +219,11 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = hijo.id();
         seguimiento = seguimiento.con_hijo(Some(hijo));
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
         let limite = Instant::now() + Duration::from_secs(60);
-        while process_list::is_running(pid) != Some(false) {
+        // Windows apunta la hora del final un poco antes de darlo por terminado.
+        while !matches!(seguimiento.hijo.as_mut().unwrap().try_wait(), Ok(Some(_))) {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(20));
         }
