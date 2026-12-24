@@ -37,7 +37,7 @@ impl Clave {
     pub fn new(paleta: ThemePalette, capa: Capa, ancho: f32, alto: f32, escala: f32) -> Self {
         let salto = |v: f32| ((v - 0.5).max(1.) / SALTO).ceil() * SALTO;
         let (ancho, alto) = match capa {
-            Capa::Fija | Capa::Movil => (salto(ancho), salto(alto)),
+            Capa::Fija | Capa::Movil | Capa::Junta => (salto(ancho), salto(alto)),
             Capa::Textura(_) | Capa::Miniatura => (ancho.max(1.).ceil(), alto.max(1.).ceil()),
         };
         let cabe = (MAX_PIXELES / (ancho * alto)).sqrt();
@@ -50,6 +50,14 @@ impl Clave {
         }
     }
 
+    /// Cuánto hay que agrandar esta imagen para que cubra lo que se `pidio`; nunca la encoge.
+    pub fn cubrir(&self, pidio: &Self) -> f32 {
+        let falta = |hay: u32, hace_falta: u32| hace_falta as f32 / hay as f32;
+        falta(self.ancho, pidio.ancho)
+            .max(falta(self.alto, pidio.alto))
+            .max(1.)
+    }
+
     fn escala(&self) -> f32 {
         self.escala_pct as f32 / 100.
     }
@@ -59,9 +67,19 @@ impl Clave {
         lado(self.ancho) * lado(self.alto) * 4
     }
 
+    /// Si con esta capa de ventana la `otra` ya no hace falta: es de otro tamaño, de otro ambiente
+    /// o de cuando el fondo se movía (o no). Cada una pesa lo que la ventana entera.
+    fn sustituye(&self, otra: &Self) -> bool {
+        let (Some(una), Some(dos)) = (self.ranura(), otra.ranura()) else {
+            return false;
+        };
+        let juntas = [una, dos].iter().filter(|capa| **capa == Capa::Junta).count();
+        self != otra && (una == dos || juntas == 1 || self.paleta != otra.paleta)
+    }
+
     /// Las capas del tamaño de la ventana: al cambiar de tamaño solo importa la última.
     fn ranura(&self) -> Option<Capa> {
-        matches!(self.capa, Capa::Fija | Capa::Movil).then_some(self.capa)
+        matches!(self.capa, Capa::Fija | Capa::Movil | Capa::Junta).then_some(self.capa)
     }
 }
 
@@ -105,6 +123,21 @@ pub fn pedir(clave: Clave) -> Option<(Clave, Arc<RenderImage>)> {
             return None;
         }
         Some((anterior, estado.cache.get(&anterior)?))
+    })
+}
+
+/// El tamaño de la imagen que da `pedir` para esa clave, sin pedir nada. Si no hay ninguna, el suyo.
+pub fn vigente(clave: Clave) -> Clave {
+    ESTADO.with_borrow_mut(|estado| {
+        if estado.cache.get(&clave).is_some() {
+            return clave;
+        }
+        let anterior = clave
+            .ranura()
+            .and_then(|ranura| estado.ultimas.get(&ranura).copied());
+        anterior
+            .filter(|otra| otra.paleta == clave.paleta && estado.cache.get(otra).is_some())
+            .unwrap_or(clave)
     })
 }
 
@@ -152,6 +185,11 @@ fn trabajar(pedidos: Receiver<Clave>, hechos: Sender<Hecho>) {
     }
 }
 
+/// Lo que pesan las imágenes guardadas.
+pub(crate) fn bytes() -> usize {
+    ESTADO.with_borrow(|estado| estado.cache.bytes())
+}
+
 /// Suelta las imágenes. Lo pedido sigue en camino y se vuelve a pedir si hace falta.
 pub(crate) fn vaciar() -> Vec<Arc<RenderImage>> {
     ESTADO.with_borrow_mut(|estado| estado.cache.vaciar())
@@ -165,6 +203,7 @@ fn recibir(hechos: Vec<Hecho>, guardar: bool) -> Vec<Arc<RenderImage>> {
             estado.pendientes.remove(&clave);
             match imagen {
                 Some(imagen) if guardar => {
+                    fuera.extend(estado.cache.quitar(|otra| clave.sustituye(otra)));
                     fuera.extend(estado.cache.insert(clave, imagen, clave.bytes()));
                 }
                 sobra => fuera.extend(sobra),
@@ -228,9 +267,22 @@ mod tests {
         // Otro tamaño: se ve el anterior mientras llega.
         assert_eq!(pedir(clave(900.)).unwrap().0, clave(300.));
         assert_eq!(rx.len(), 1);
+        // Los remates siguen a la que se ve, y mientras tanto tapa todo el hueco nuevo.
+        assert_eq!(vigente(clave(900.)), clave(300.));
+        assert_eq!(rx.len(), 1);
+        let factor = clave(300.).cubrir(&clave(900.));
+        assert!(clave(300.).ancho as f32 * factor >= clave(900.).ancho as f32);
+        assert_eq!(
+            (
+                clave(900.).cubrir(&clave(300.)),
+                clave(300.).cubrir(&clave(300.))
+            ),
+            (1., 1.)
+        );
         // De otro ambiente no se reutiliza nada.
         let otra = Catalogo::de_fabrica().ambientes[4].paleta(false);
-        assert!(pedir(Clave::new(otra, Capa::Fija, 300., 200., 1.)).is_none());
+        let otra = Clave::new(otra, Capa::Fija, 300., 200., 1.);
+        assert!(pedir(otra).is_none() && vigente(otra) == otra);
 
         // Escondida la ventana no queda nada; al volver se pide otra vez, una sola.
         assert_eq!(vaciar().len(), 1);
@@ -241,6 +293,23 @@ mod tests {
         assert_eq!(recibir(vec![(clave(300.), Some(imagen))], false).len(), 1);
         assert!(pedir(clave(300.)).is_none());
         assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn a_window_layer_replaces_the_ones_it_makes_useless() {
+        let imagen = || Some(dibujar(&Clave::new(paleta(), Capa::Fija, 64., 64., 1.)).unwrap());
+        let clave = |capa, ancho| Clave::new(paleta(), capa, ancho, 64., 1.);
+        let sale = |clave| recibir(vec![(clave, imagen())], true).len();
+        assert_eq!(sale(clave(Capa::Miniatura, 20.)), 0);
+        assert_eq!(sale(clave(Capa::Fija, 64.)) + sale(clave(Capa::Movil, 64.)), 0);
+        // Otro tamaño solo cambia su capa; la imagen única quita las dos.
+        assert_eq!(sale(clave(Capa::Fija, 128.)), 1);
+        assert_eq!(sale(clave(Capa::Junta, 128.)), 2);
+        assert_eq!(sale(clave(Capa::Movil, 128.)), 1);
+        // Otro ambiente también, y las miniaturas se quedan.
+        let otra = Catalogo::de_fabrica().ambientes[4].paleta(false);
+        assert_eq!(sale(Clave::new(otra, Capa::Fija, 64., 64., 1.)), 1);
+        assert_eq!(vaciar().len(), 2);
     }
 
     #[test]

@@ -33,6 +33,16 @@ pub enum Dialogo {
     Limpiar(Vec<PathBuf>),
 }
 
+/// Un «es mi perfil» que falta guardar, con lo que había antes por si no se puede.
+struct Eleccion {
+    turno: u64,
+    id: String,
+    activo: Option<String>,
+    primero: Option<String>,
+    /// El asiento que dejó para pasar al primero.
+    dejo: Option<usize>,
+}
+
 pub struct PerfilesStore {
     pub carga: Carga,
     pub indice: ProfileIndex,
@@ -52,6 +62,11 @@ pub struct PerfilesStore {
     /// Último pedido enviado y última respuesta recibida.
     turno: u64,
     recibido: u64,
+    /// Los cambios que no se guardaron, con el número de su pedido.
+    fallos: Vec<(u64, String)>,
+    /// Falló un cambio y no se pudo volver a leer: lo que se ve puede no estar en disco.
+    sin_confirmar: bool,
+    elecciones: Vec<Eleccion>,
 }
 
 impl PerfilesStore {
@@ -70,6 +85,9 @@ impl PerfilesStore {
             tx: None,
             turno: 0,
             recibido: 0,
+            fallos: Vec::new(),
+            sin_confirmar: false,
+            elecciones: Vec::new(),
         }
     }
 
@@ -203,6 +221,22 @@ impl PerfilesStore {
         }
     }
 
+    /// Falso si lo que se ve puede no ser lo guardado.
+    pub fn confirmado(&self) -> bool {
+        !self.sin_confirmar
+    }
+
+    /// El último pedido, si aún no tiene respuesta.
+    pub fn pendiente(&self) -> Option<u64> {
+        (self.recibido < self.turno).then_some(self.turno)
+    }
+
+    /// Cómo terminó un cambio, o `None` si todavía se está guardando.
+    pub fn como_quedo(&self, turno: u64) -> Option<Result<(), String>> {
+        let fallo = self.fallos.iter().find(|(suyo, _)| *suyo == turno);
+        (self.recibido >= turno).then(|| fallo.map_or(Ok(()), |(_, error)| Err(error.clone())))
+    }
+
     // ---- Cambios ----
 
     fn pedir(&mut self, pedido: Pedido) -> bool {
@@ -257,12 +291,68 @@ impl PerfilesStore {
     /// El perfil pasa a ser el del usuario, en el primer asiento. Si estaba en otro, lo deja.
     pub fn elegir(&mut self, id: &str) {
         let antes = self.asiento_de(id).filter(|&asiento| asiento != 0);
+        let (activo, primero) = (self.indice.active.clone(), self.asientos[0].clone());
         if self.cambiar(Cambio::Elegir(id.to_owned())) {
+            if let Some(turno) = self.pendiente() {
+                self.elecciones.push(Eleccion {
+                    turno,
+                    id: id.to_owned(),
+                    activo,
+                    primero,
+                    dejo: antes,
+                });
+            }
             if let Some(antes) = antes {
                 self.asientos[antes] = None;
                 self.mensaje = Some((format!("Pasó de P{} a P1.", antes + 1), false));
             }
             self.asientos[0] = Some(id.to_owned());
+        }
+    }
+
+    /// Atiende la respuesta de una elección. Si no se guardó, cada uno vuelve a su asiento, salvo lo
+    /// que se haya movido después. `leido`: el índice ya es el del disco.
+    fn cerrar_eleccion(&mut self, turno: u64, guardada: bool, leido: bool) {
+        let Some(i) = self
+            .elecciones
+            .iter()
+            .position(|eleccion| eleccion.turno == turno)
+        else {
+            return;
+        };
+        let Eleccion {
+            id,
+            activo,
+            primero,
+            dejo,
+            ..
+        } = self.elecciones.remove(i);
+        if guardada {
+            return;
+        }
+        if let Some(siguiente) = self.elecciones.get_mut(i) {
+            // Otra elección salió de esta: si también falla, se vuelve a lo de antes de las dos.
+            if siguiente.activo.as_ref() == Some(&id) {
+                siguiente.activo = activo;
+            }
+            if siguiente.primero.as_ref() == Some(&id) {
+                siguiente.primero = primero;
+            }
+        } else {
+            if !leido {
+                self.indice.active = activo;
+            }
+            if self.asientos[0].as_ref() == Some(&id) {
+                if let Some(otro) = primero.as_deref().and_then(|suyo| self.asiento_de(suyo)) {
+                    self.asientos[otro] = None;
+                }
+                self.asientos[0] = primero;
+            }
+        }
+        if let Some(asiento) = dejo.filter(|&asiento| self.asientos[asiento].is_none())
+            && self.asiento_de(&id).is_none()
+        {
+            self.asientos[asiento] = Some(id);
         }
     }
 
@@ -369,14 +459,19 @@ impl PerfilesStore {
         let Respuesta { turno, foto, resultado } = respuesta;
         self.recibido = turno;
         self.ocupado.take_if(|(suyo, _)| *suyo == turno);
+        // Si después se pidió otro cambio, esta foto todavía no lo tiene.
+        let leido = foto.is_some() && turno == self.turno;
         if let Some(Foto { indice, recuperadas, copias }) = foto {
             self.recuperadas = recuperadas;
             self.copias = copias;
-            // Si después se pidió otro cambio, esta foto todavía no lo tiene.
-            if turno == self.turno {
+            if leido {
                 self.indice = indice;
+                self.sin_confirmar = false;
             }
         }
+        let fallo = matches!(resultado, Resultado::Fallo(_));
+        self.sin_confirmar |= fallo && !leido;
+        self.cerrar_eleccion(turno, !fallo, leido);
         let mut aviso = None;
         match resultado {
             Resultado::Abierto(mut avisos) => {
@@ -392,11 +487,12 @@ impl PerfilesStore {
                 }
                 aviso = (!avisos.is_empty()).then(|| avisos.join("\n"));
             }
-            Resultado::NoAbre(error) => {
-                aviso = Some(format!(
+            Resultado::NoAbre { error, mut avisos } => {
+                avisos.push(format!(
                     "No se pudieron abrir tus perfiles: {error}. Mientras tanto se usan los \
                      ajustes sin perfil. Puedes reintentar en Tu Teso › Perfiles."
                 ));
+                aviso = Some(avisos.join("\n"));
                 self.carga = Carga::Fallo(error);
             }
             Resultado::Hecho(texto) => {
@@ -407,6 +503,7 @@ impl PerfilesStore {
             Resultado::Fallo(error) => {
                 // Puede llegar con la pantalla de perfiles cerrada, como al cambiar un mapeo.
                 aviso = Some(format!("Perfiles: {error}"));
+                self.fallos.push((turno, error.clone()));
                 self.mensaje = Some((error, true));
                 if let Some(Dialogo::Respaldos { lista: None, .. }) = self.dialogo {
                     self.dialogo = None;
@@ -426,8 +523,12 @@ impl PerfilesStore {
                     *lista = Some(nueva);
                 }
             }
-            Resultado::Importado(nombre) => {
-                self.mensaje = Some((format!("{nombre} se importó."), false));
+            Resultado::Importado(perfil) => {
+                self.mensaje = Some((format!("{} se importó.", perfil.nickname), false));
+                if !leido {
+                    // Ya está en disco, aunque no se haya podido volver a leer la lista.
+                    self.indice.store.upsert(*perfil);
+                }
             }
             Resultado::Conflicto { paquete, conflicto, locales } => {
                 self.dialogo = Some(Dialogo::Conflicto { paquete, conflicto, locales });

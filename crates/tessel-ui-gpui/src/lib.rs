@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-pub mod actions;
 pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+pub mod locales;
 mod mandos;
 pub mod perf;
 pub mod perfiles;
@@ -63,8 +63,14 @@ pub enum StartupView {
     Ajustes,
     /// Ajustes con el selector de ambientes abierto.
     AjustesAmbientes,
+    /// Ajustes con el aviso de la primera carpeta de juegos.
+    AjustesLocales,
+    /// El selector de ambientes con el resultado de una acción encima.
+    AjustesAviso,
     Filtros,
     Sofa,
+    /// El modo sofá con el tablero completo.
+    SofaTablero,
     /// Editor de «Tu Teso» en una de sus pestañas: `teso` o `teso-<pestaña>`.
     Teso(u8),
     /// Todos los animales, mandos y tamaños.
@@ -74,6 +80,8 @@ pub enum StartupView {
     Perfiles(u8),
     /// Tablero completo con los perfiles de cada asiento a la vista.
     DockPerfiles,
+    /// Editor de Vista dividida: `dividida-<caso>`, siempre con pantallas de muestra.
+    Dividida(u8),
     /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
     Tablero {
         style: DockStyle,
@@ -110,13 +118,17 @@ impl StartupView {
             "audio" => Self::Audio,
             "ajustes" => Self::Ajustes,
             "ajustes-ambientes" => Self::AjustesAmbientes,
+            "ajustes-locales" => Self::AjustesLocales,
+            "ajustes-aviso" => Self::AjustesAviso,
             "filtros" => Self::Filtros,
             "sofa" => Self::Sofa,
+            "sofa-tablero" => Self::SofaTablero,
             "teso" => Self::Teso(0),
             "teso-hoja" => Self::TesoHoja,
             "dock-perfiles" => Self::DockPerfiles,
             _ => Self::teso_from_name(name)
                 .or_else(|| Self::perfiles_from_name(name))
+                .or_else(|| Self::dividida_from_name(name))
                 .or_else(|| Self::board_from_name(name))
                 .unwrap_or(Self::Biblioteca),
         }
@@ -135,6 +147,12 @@ impl StartupView {
         };
         let i = views::teso::DIALOGOS.iter().position(|d| *d == dialogo)?;
         Some(Self::Perfiles(i as u8))
+    }
+
+    fn dividida_from_name(name: &str) -> Option<Self> {
+        let sample = name.strip_prefix("dividida-")?;
+        let i = views::split_editor::SAMPLES.iter().position(|(name, _)| *name == sample)?;
+        Some(Self::Dividida(i as u8))
     }
 
     fn board_from_name(name: &str) -> Option<Self> {
@@ -164,9 +182,9 @@ impl StartupView {
         })
     }
 
-    /// Las vistas del tablero traen su juego de muestra aunque falte `--demo`.
+    /// Las vistas del tablero y de Vista dividida traen su juego de muestra aunque falte `--demo`.
     fn needs_samples(self) -> bool {
-        matches!(self, Self::Tablero { .. })
+        matches!(self, Self::Tablero { .. } | Self::Dividida(_))
     }
 
     /// Vistas de captura que fuerzan un tema o sirven para probar: no deben pisar los ajustes guardados.
@@ -180,8 +198,10 @@ impl StartupView {
                 | Self::AmbienteRetro
                 | Self::AmbienteVaporwave
                 | Self::Sofa
+                | Self::SofaTablero
                 | Self::Teso(_)
                 | Self::TesoHoja
+                | Self::Dividida(_)
                 | Self::Tablero { .. }
         )
     }
@@ -285,12 +305,28 @@ fn storage_dirs(
     }
 }
 
-fn startup_view_from_process() -> StartupView {
+fn startup_view_from_process() -> (StartupView, (f32, f32)) {
     let name = std::env::args()
         .find_map(|arg| arg.strip_prefix("--vista=").map(str::to_owned))
         .or_else(|| std::env::var("TESSEL_VISTA").ok())
         .unwrap_or_else(|| "biblioteca".to_owned());
-    StartupView::from_name(&name)
+    let (name, size) = split_window_size(&name);
+    (StartupView::from_name(name), size)
+}
+
+const WINDOW_SIZE: (f32, f32) = (1280., 800.);
+
+/// `--vista=<nombre>+<ancho>x<alto>` abre la ventana con ese tamaño, para las capturas. Un tamaño
+/// que no se entiende o no cabe en ninguna pantalla no cuenta.
+fn split_window_size(name: &str) -> (&str, (f32, f32)) {
+    let Some((view, size)) = name.split_once('+') else {
+        return (name, WINDOW_SIZE);
+    };
+    let size = size.split_once('x').and_then(|(w, h)| {
+        let side = |text: &str| text.parse::<u16>().ok().filter(|v| (400..=8000).contains(v));
+        Some((side(w)?.into(), side(h)?.into()))
+    });
+    (view, size.unwrap_or(WINDOW_SIZE))
 }
 
 /// `--ambiente=<id>`, `--ambiente=<id>:claro` u `:oscuro`: para capturas y para probar un archivo.
@@ -357,7 +393,7 @@ pub fn run_app() {
     {
         return;
     }
-    let startup_view = startup_view_from_process();
+    let (startup_view, window_size) = startup_view_from_process();
     let explicit_demo = std::env::args().any(|arg| arg == "--demo");
     let demo = startup_view.needs_samples() || explicit_demo;
     gpui_kit::application()
@@ -407,6 +443,7 @@ pub fn run_app() {
             let theme_atmosphere = cx.new(|_| settings.theme);
             let theme_for_games = theme_atmosphere.clone();
             let own_data = collections_dir.clone();
+            let split_dir = split_dir(collections_dir.as_deref(), demo, startup_view);
             let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
@@ -444,9 +481,11 @@ pub fn run_app() {
                 theme_atmosphere,
                 perfiles,
                 collections: std::rc::Rc::new(collections),
+                split_dir,
                 nav_section: startup_view.nav_section(demo),
             };
 
+            perf::watch_memory(cx);
             teso::imagenes::arrancar(cx);
             ambientes::imagenes::arrancar(cx);
             let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);
@@ -484,6 +523,7 @@ pub fn run_app() {
 
             let startup_tx = command_tx.clone();
             let initial_fetch_covers = stores.theme_atmosphere.read(cx).fetch_store_covers;
+            let initial_folders = locales::rutas(stores.theme_atmosphere.read(cx));
             let demo_cloud_targets: Vec<bridge::CloudCoverTarget> = views::u7_data::GAMES
                 .iter()
                 .filter(|g| demo && !g.installed && g.store == "steam")
@@ -592,7 +632,7 @@ pub fn run_app() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1280.0), px(800.0)),
+                    size(px(window_size.0), px(window_size.1)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -649,6 +689,10 @@ pub fn run_app() {
                         initial_fetch_covers,
                     ))
                     .await;
+                // Antes del escaneo, para que las incluya.
+                let _ = startup_tx
+                    .send_async(bridge::BackendCommand::SetLocalFolders(initial_folders))
+                    .await;
                 // El modo de muestra es el de las capturas de referencia: nunca lleva logos ajenos.
                 if !demo {
                     let _ = startup_tx
@@ -669,6 +713,11 @@ pub fn run_app() {
             })
             .detach();
         });
+}
+
+/// Dónde se guardan los acomodos de Vista dividida. Las muestras no leen ni escriben los del usuario.
+fn split_dir(data_dir: Option<&Path>, demo: bool, view: StartupView) -> Option<PathBuf> {
+    data_dir.filter(|_| !demo && !view.overrides_theme()).map(Path::to_owned)
 }
 
 /// Abre los perfiles en otro hilo. Sin una carpeta estable no hay perfiles, y los de muestra solo
@@ -778,12 +827,12 @@ fn warn_before_closing(
     window.on_window_should_close(cx, move |_, cx| {
         let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
         let flushed = settings.and(perfiles.read(cx).terminar());
-        let shown = session.read(cx).notice.as_deref();
+        let shown = session.read(cx).visible_notice();
         let Some(notice) = settings::closing_notice(flushed, shown) else {
             return true;
         };
         session.update(cx, |session, cx| {
-            session.notice = Some(notice);
+            session.notice_first(notice);
             cx.notify();
         });
         // «Salir» desde el ícono: el aviso no se vería con la ventana escondida.
@@ -848,6 +897,18 @@ mod tests {
         let picker = StartupView::from_name("ajustes-ambientes");
         assert_eq!(picker, StartupView::AjustesAmbientes);
         assert!(!picker.overrides_theme());
+        for (name, expected) in [
+            ("ajustes", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800x600", ("ajustes", (800., 600.))),
+            ("ajustes+1900x1000", ("ajustes", (1900., 1000.))),
+            ("ajustes+", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+0x600", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+-800x600", ("ajustes", WINDOW_SIZE)),
+            ("", ("", WINDOW_SIZE)),
+        ] {
+            assert_eq!(split_window_size(name), expected, "{name}");
+        }
         // Fuerza un ancho de tarjetas: no puede guardarse encima del elegido.
         let slim = StartupView::from_name("coleccion-steam-delgado");
         assert_eq!(slim, StartupView::ColeccionSteamDelgado);
@@ -903,6 +964,26 @@ mod tests {
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
         assert_eq!(StartupView::from_name("teso-otro"), StartupView::Biblioteca);
+    }
+
+    #[::core::prelude::v1::test]
+    fn split_views_bring_their_samples_and_never_touch_the_saved_layouts() {
+        let names = ["1p2", "2p4", "3p8", "tomado", "borde", "adaptada", "sin-monitores"];
+        assert_eq!(views::split_editor::SAMPLES.map(|(name, _)| name), names);
+        let data = Path::new("datos");
+        for (i, name) in names.iter().enumerate() {
+            let view = StartupView::from_name(&format!("dividida-{name}"));
+            assert_eq!(view, StartupView::Dividida(i as u8));
+            assert!(view.overrides_theme() && view.needs_samples());
+            assert_eq!(split_dir(Some(data), false, view), None);
+        }
+        for bad in ["dividida", "dividida-", "dividida-4p9"] {
+            assert_eq!(StartupView::from_name(bad), StartupView::Biblioteca, "{bad}");
+        }
+        let normal = StartupView::Biblioteca;
+        assert_eq!(split_dir(Some(data), false, normal), Some(data.to_owned()));
+        assert_eq!(split_dir(Some(data), true, normal), None);
+        assert_eq!(split_dir(None, false, normal), None);
     }
 
     #[::core::prelude::v1::test]

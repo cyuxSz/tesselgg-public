@@ -9,8 +9,8 @@ use std::{
 
 use image::{imageops::FilterType, ImageFormat, ImageReader, Limits};
 
-const THUMBNAIL_WIDTH: u32 = 300;
-const THUMBNAIL_HEIGHT: u32 = 450;
+pub(crate) const THUMBNAIL_WIDTH: u32 = 300;
+pub(crate) const THUMBNAIL_HEIGHT: u32 = 450;
 const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE_DIMENSION: u32 = 4096;
 const MAX_SOURCE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;

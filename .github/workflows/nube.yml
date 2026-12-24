@@ -1,0 +1,124 @@
+name: Pruebas en la nube
+on:
+  push:
+    branches: ['nube/**']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+jobs:
+  pruebas:
+    if: contains(github.event.head_commit.message, '[pruebas]')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: pruebas-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: pruebas-${{ hashFiles('Cargo.lock') }}-
+      - shell: bash
+        run: |
+          find crates -name '*.rs' -exec touch {} +
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee pruebas.log | grep -E '^test result|FAILED|panicked|^error|^warning: unused|Finished' || true
+          awk '/^test result/{p+=$4;f+=$6} END{print "TOTAL correctas",p,"fallos",f}' pruebas.log
+          grep -qE '^error|FAILED' pruebas.log && { grep -E '^error|FAILED|panicked' -A12 pruebas.log | head -200; exit 1; } || true
+          grep -q 'Finished' pruebas.log
+  ram:
+    if: contains(github.event.head_commit.message, '[ram]')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ram-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: ram-${{ hashFiles('Cargo.lock') }}-
+      - shell: bash
+        run: |
+          find crates -name '*.rs' -exec touch {} +
+          cargo build --profile release-fast --locked -p tessel-ui-gpui 2>&1 | grep -E '^(error|warning: unused)|Finished' -A8
+          test -f target/release-fast/tesselgg-gpui.exe
+      - shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Output "resolucion: $_" }
+          python -m pip install -q pillow
+          python .nube/ram.py target/release-fast/tesselgg-gpui.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ram
+          path: |
+            ram-*.png
+            target/release-fast/tesselgg-gpui.exe
+          retention-days: 3
+  medir:
+    if: contains(github.event.head_commit.message, '[medir:')
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MENSAJE: ${{ github.event.head_commit.message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Output "resolucion: $_" }
+          python -m pip install -q pillow
+          $exes = [regex]::Matches($env:MENSAJE, '\[medir:(\d+)\]') | ForEach-Object {
+            $id = $_.Groups[1].Value
+            gh run download $id -R $env:GITHUB_REPOSITORY -n ram -D "v$id" | Out-Null
+            (Get-ChildItem "v$id" -Recurse -Filter *.exe).FullName }
+          python .nube/ram.py @exes
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: capturas, path: ram-*.png, retention-days: 3 }
+  fotos:
+    if: contains(github.event.head_commit.message, '[fotos')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      MENSAJE: ${{ github.event.head_commit.message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ram-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: ram-${{ hashFiles('Cargo.lock') }}-
+      - shell: bash
+        run: |
+          find crates -name '*.rs' -exec touch {} +
+          cargo build --profile release-fast --locked -p tessel-ui-gpui 2>&1 | grep -E '^(error|warning: unused)|Finished' -A8
+          test -f target/release-fast/tesselgg-gpui.exe
+      - shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Output "resolucion: $_" }
+          python -m pip install -q pillow
+          $a = @('', 'Estandar:oscuro,Estandar:claro', 'normal@100,normal@150,chica@100,grande@100')
+          if ($env:MENSAJE -match '\[fotos:([^\]]*)\]') {
+            $p = $Matches[1].Split('|'); for ($i = 0; $i -lt $p.Count -and $i -lt 3; $i++) { if ($p[$i]) { $a[$i] = $p[$i] } } }
+          python .nube/fotos.py (Resolve-Path target/release-fast/tesselgg-gpui.exe) fotos-nube $a[0] $a[1] $a[2]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: fotos, path: fotos-nube, retention-days: 3 }
