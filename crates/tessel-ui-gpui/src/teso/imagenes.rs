@@ -73,6 +73,10 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
             .collect()
     }
 
+    pub(crate) fn hay(&self, cual: impl Fn(&K) -> bool) -> bool {
+        self.entradas.keys().any(cual)
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
