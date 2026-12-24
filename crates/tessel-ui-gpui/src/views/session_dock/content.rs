@@ -14,6 +14,7 @@ use crate::{
         color_alpha, optica::{self, cifras},
         modes_modal::PLAYER_COLORS,
         sofa::{self, SofaTarget},
+        split_editor,
         teso::asiento,
         theme::{ThemePalette, shape},
         u7_data::art_for,
@@ -1464,6 +1465,26 @@ impl SessionDockView {
                         })),
                 );
             }
+        }
+        let split = self.launch_mode == LaunchMode::SplitScreen;
+        if split {
+            let ready = scene.game.is_some();
+            launch_type = launch_type.child(
+                action(p, "arrange-screens", split_editor::ICON, split_editor::TITLE, false)
+                    .sofa_focus(&self.split_focus)
+                    .h(px(sofa::zona(36.)))
+                    .when(!ready, |el| {
+                        el.opacity(0.45)
+                            .cursor_not_allowed()
+                            .tooltip(dock_tooltip("Elige un juego primero", p))
+                    })
+                    .when(ready, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| this.arrange_screens(window, cx)))
+                    }),
+            );
+        }
+        if split || self.menu {
+            launch_type = launch_type.child(note(p, split_editor::HONEST.to_owned()));
         }
         column()
             .gap(px(11.))

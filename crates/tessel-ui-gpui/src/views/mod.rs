@@ -11,6 +11,7 @@ pub mod sections;
 pub mod session_dock;
 pub mod shell;
 mod sofa;
+pub mod split_editor;
 pub mod store_logo;
 pub mod teso;
 pub mod theme;

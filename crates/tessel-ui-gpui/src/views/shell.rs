@@ -23,9 +23,10 @@ use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
 use crate::views::sections::{bezier, Section, SectionsView};
 use crate::views::session_dock::{
-    cover_spot, dock_space, drop_panel, topbar_seats, SessionDockView,
+    cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
 use crate::views::sofa::{self, SofaTarget};
+use crate::views::split_editor::{self, SplitEditorView};
 use crate::views::teso::{asiento, TesoView};
 use crate::views::theme::ThemePalette;
 use crate::StartupView;
@@ -163,6 +164,7 @@ pub struct MainWindow {
     settings_popover: SettingsPopoverLayer,
     controller_lab: Entity<ControllerLabView>,
     teso: Entity<TesoView>,
+    split_editor: Entity<SplitEditorView>,
     section: NavSection,
     palette: ThemePalette,
     sofa: Transition,
@@ -235,6 +237,17 @@ impl MainWindow {
                 session.set_player_count(players);
             });
         }
+        if let StartupView::Dividida(i) = startup {
+            let (_, players) = split_editor::SAMPLES[usize::from(i)];
+            stores.catalog.update(cx, |catalog, _| {
+                catalog.selected_game_id = Some("minecraft-local".into());
+            });
+            stores.session.update(cx, |session, _| {
+                session.dock = DockState::Completo;
+                session.multi_mode = true;
+                session.set_player_count(players);
+            });
+        }
         if matches!(startup, StartupView::Sofa | StartupView::SofaTablero) {
             stores.theme_atmosphere.update(cx, |theme, _| {
                 theme.couch_mode = true;
@@ -302,7 +315,12 @@ impl MainWindow {
         });
         let session_dock =
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
+        let split_editor = cx.new(|cx| SplitEditorView::new(stores.clone(), startup, cx));
         session_dock.update(cx, |dock, _| {
+            dock.set_split_editor(split_editor.clone());
+            if matches!(startup, StartupView::Dividida(_)) {
+                dock.launch_mode = LaunchMode::SplitScreen;
+            }
             dock.audio_expanded = startup == StartupView::Audio;
             dock.show_profiles = startup == StartupView::DockPerfiles;
         });
@@ -481,6 +499,7 @@ impl MainWindow {
             settings_popover,
             controller_lab,
             teso,
+            split_editor,
             palette,
             sofa: Transition::default(),
             intensity: Transition::default(),
@@ -1529,6 +1548,14 @@ impl Render for MainWindow {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                // El foco puede estar en un aviso, encima del editor: lo de abajo sigue sin enterarse.
+                if this.split_editor.read(cx).is_open() {
+                    if ks.key == "escape" {
+                        this.split_editor.update(cx, |editor, cx| editor.back(window, cx));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if opens_search(ks) {
                     // Con Modos abierto el teclado es suyo.
                     if !this.modes_modal.read(cx).open {
@@ -1638,6 +1665,7 @@ impl Render for MainWindow {
             ))
             .child(self.modes_modal.clone())
             .child(self.teso.clone())
+            .child(self.split_editor.clone())
             // Encima de los paneles: dice qué pasó con lo que se acaba de pulsar en ellos.
             .when_some(notice, |el, notice| {
                 let session = self.stores.session.clone();

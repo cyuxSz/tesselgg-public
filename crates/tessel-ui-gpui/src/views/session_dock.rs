@@ -21,6 +21,7 @@ use tessel_core::scanners::GameSource;
 
 use super::{
     color_alpha,
+    split_editor::SplitEditorView,
     u7_data::{steam_app_id_for_u7, store_id_for_u7},
 };
 pub use layout::{DockSpace, Panel, split_grid_for_players, topbar_seats};
@@ -29,7 +30,7 @@ pub use motion::{
     MultiExpandMotion, SeatsMotion,
 };
 pub(super) use layout::cover_spot;
-pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD};
+pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD, column, control, row};
 #[cfg(test)]
 pub(super) use widgets::PLAY as ICON_PLAY;
 use widgets::table_shape;
@@ -231,6 +232,9 @@ pub struct SessionDockView {
     grip_focus: FocusHandle,
     play_focus: FocusHandle,
     menu_focus: FocusHandle,
+    /// El botón «Acomodar pantallas»: a él vuelve el foco al cerrar el editor.
+    split_focus: FocusHandle,
+    split_editor: Option<Entity<SplitEditorView>>,
     /// Adonde vuelve el teclado al cerrar el tablero.
     home_focus: Option<FocusHandle>,
     previous: Option<LastSession>,
@@ -284,6 +288,8 @@ impl SessionDockView {
             grip_focus: stop(cx),
             play_focus: stop(cx),
             menu_focus: stop(cx),
+            split_focus: stop(cx),
+            split_editor: None,
             home_focus: None,
             previous: None,
             role: SessionRole::Host,
@@ -295,6 +301,17 @@ impl SessionDockView {
 
     pub(super) fn set_home_focus(&mut self, focus: FocusHandle) {
         self.home_focus = Some(focus);
+    }
+
+    pub(super) fn set_split_editor(&mut self, editor: Entity<SplitEditorView>) {
+        self.split_editor = Some(editor);
+    }
+
+    fn arrange_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.split_editor {
+            let back = self.split_focus.clone();
+            editor.update(cx, |editor, cx| editor.open(back, window, cx));
+        }
     }
 
     /// Tras elegir una carta con el mando, lo siguiente es jugar.

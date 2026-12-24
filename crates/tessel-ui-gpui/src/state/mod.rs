@@ -791,6 +791,8 @@ pub struct AppStores {
     pub perfiles: Entity<PerfilesStore>,
     /// Colecciones guardadas al abrir la app y dónde se guardan.
     pub collections: std::rc::Rc<crate::collections::Collections>,
+    /// Carpeta de los acomodos de Vista dividida. `None` si no se guardan: sesión temporal o muestra.
+    pub split_dir: Option<std::path::PathBuf>,
     pub nav_section: NavSection,
 }
 

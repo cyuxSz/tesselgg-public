@@ -48,6 +48,7 @@ struct Screen {
     section: NavSection,
     dock: DockState,
     teso: u8,
+    split: u8,
     settings: bool,
     filters: bool,
     search: bool,
@@ -96,7 +97,11 @@ impl MainWindow {
     /// Arranca el hilo de lectura y atiende lo que cuenta. Se llama una vez, con la ventana lista.
     pub(super) fn start_pads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_focus_lost(window, |this, window, cx| {
-            this.focus_handle.focus(window, cx);
+            if this.split_editor.read(cx).is_open() {
+                this.split_editor.update(cx, |editor, cx| editor.regain_focus(cx));
+            } else {
+                this.focus_handle.focus(window, cx);
+            }
             this.settle_sofa_focus(window, cx);
         })
         .detach();
@@ -268,6 +273,10 @@ impl MainWindow {
         if !self.sofa_on(window, cx) {
             return;
         }
+        // Con un borde tomado, el mando lo mueve a él y no al foco.
+        if self.split_editor.update(cx, |editor, cx| editor.pad_step(direction, cx)) {
+            return;
+        }
         match sofa::step(direction, window, cx) {
             Some(id) => self.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx)),
             // Debajo del abanico está «Todos», igual que con la flecha abajo.
@@ -312,6 +321,7 @@ impl MainWindow {
             section: self.section,
             dock: self.stores.session.read(cx).dock,
             teso: self.teso.read(cx).pantalla(),
+            split: self.split_editor.read(cx).screen(),
             settings: self.settings_open,
             filters: self.filters_open,
             search: self.search_motion.expanded,
@@ -395,6 +405,7 @@ impl MainWindow {
             || self.search_motion.expanded
             || self.section != NavSection::Bibliotecas
             || self.teso.read(cx).abierto()
+            || self.split_editor.read(cx).is_open()
             || self.modes_modal.read(cx).open
             || self.stores.session.read(cx).dock.is_open()
             || self.library_view.read(cx).collection_open()
@@ -402,7 +413,9 @@ impl MainWindow {
 
     /// Botón derecho del mando: cierra lo de encima y, sin nada encima, vuelve a la pantalla anterior.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.teso.update(cx, |teso, cx| teso.volver(window, cx)) {
+        if self.teso.update(cx, |teso, cx| teso.volver(window, cx))
+            || self.split_editor.update(cx, |editor, cx| editor.back(window, cx))
+        {
             return;
         }
         if self.modes_modal.read(cx).open {
