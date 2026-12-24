@@ -1200,12 +1200,7 @@ mod tests {
         for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
             child.env(name, &address);
         }
-        child.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-        let child = {
-            let _alone = crate::profiles::LAUNCHING.write();
-            child.spawn().unwrap()
-        };
-        let output = child.wait_with_output().unwrap();
+        let output = child.output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && text.contains("1 passed"), "{text}");
         let connection = proxy.accept();
