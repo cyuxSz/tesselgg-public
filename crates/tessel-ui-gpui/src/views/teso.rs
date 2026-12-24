@@ -380,9 +380,13 @@ impl TesoView {
             return;
         };
         match resultado {
-            // Lo que se cambió mientras se guardaba todavía no está guardado.
-            Ok(()) if *self.editor.actual() != teso => self.aviso = None,
-            Ok(()) => self.guardado = self.modo == Modo::Editor,
+            Ok(()) => {
+                self.editor.marcar_guardado(teso);
+                self.aviso = None;
+                // Lo que se cambió mientras se guardaba todavía no está guardado, y en «Perfiles» no
+                // hay editor que cerrar.
+                self.guardado = self.modo == Modo::Editor && !self.editor.cambiado();
+            }
             Err(error) => {
                 self.sin_guardar = true;
                 self.aviso = Some((format!("No se guardó: {error}. Tu Teso sigue aquí."), true));

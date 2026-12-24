@@ -387,6 +387,8 @@ pub struct SessionStore {
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
     pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// Los asientos que cada mando ya dijo que no son el suyo, un bit por asiento.
+    pub refused: [u32; tessel_input::gamepad::MAX_PADS],
     /// El mando sin confirmar al que se le está preguntando.
     pub asking: Option<usize>,
     /// Esa pregunta ya se vio en pantalla.
@@ -415,6 +417,7 @@ impl Default for SessionStore {
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
             unsure: Default::default(),
+            refused: Default::default(),
             asking: None,
             asked: false,
             question_id: 0,
@@ -817,7 +820,7 @@ impl AppStores {
     /// Contesta por el usuario si el mando que volvió es el de su asiento.
     pub fn settle_pad(&self, pad: usize, same: bool, cx: &mut App) {
         self.session.update(cx, |session, cx| {
-            if session.settle_pad(pad, same) == Link::Full {
+            if session.settle_pad(pad, same) == Some(Link::Full) {
                 session.notice = Some(SEATS_FULL.to_owned());
             }
             cx.notify();
