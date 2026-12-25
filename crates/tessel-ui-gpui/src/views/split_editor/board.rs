@@ -320,18 +320,23 @@ pub(super) fn pushed(layout: &Layout, id: &BorderId, forward: bool, guide: bool)
 }
 
 /// Si el borde está justo en una guía, cómo se dice.
-pub(super) fn guide_name(layout: &Layout, id: &BorderId) -> Option<&'static str> {
-    const NAMES: [(i32, &str); 5] = [
-        (FULL / 2, "a la mitad"),
-        (FULL / 3, "a un tercio"),
-        (FULL / 3 * 2, "a dos tercios"),
-        (FULL / 4, "a un cuarto"),
-        (FULL / 4 * 3, "a tres cuartos"),
+pub(super) fn guide_name(
+    layout: &Layout,
+    id: &BorderId,
+    idioma: crate::idioma::Idioma,
+) -> Option<&'static str> {
+    use crate::idioma::dividida as i18n;
+    const NAMES: [(i32, crate::idioma::Par); 5] = [
+        (FULL / 2, i18n::GUIA_MITAD),
+        (FULL / 3, i18n::GUIA_UN_TERCIO),
+        (FULL / 3 * 2, i18n::GUIA_DOS_TERCIOS),
+        (FULL / 4, i18n::GUIA_UN_CUARTO),
+        (FULL / 4 * 3, i18n::GUIA_TRES_CUARTOS),
     ];
     let place = layout.border(id)?.place();
     layout.guides(id).contains(&place).then(|| {
         let name = NAMES.into_iter().find(|(guide, _)| *guide == place);
-        name.map_or("alineado con otro borde", |(_, name)| name)
+        name.map_or(i18n::GUIA_ALINEADO.get(idioma), |(_, par)| par.get(idioma))
     })
 }
 
@@ -583,11 +588,11 @@ mod tests {
     fn a_held_border_moves_by_steps_and_by_guides_until_its_limit() {
         let mut layout = Layout::equal(&setups()[0], 2).unwrap();
         let id = layout.borders()[0].id.clone();
-        assert_eq!(guide_name(&layout, &id), Some("a la mitad"));
+        assert_eq!(guide_name(&layout, &id, crate::idioma::Idioma::Es), Some("a la mitad"));
         assert_eq!(pushed(&layout, &id, true, false), Some(FULL / 2 + STEP));
         assert_eq!(pushed(&layout, &id, true, true), Some(FULL / 3 * 2));
         layout.move_border(&id, FULL / 2 + STEP);
-        assert_eq!(guide_name(&layout, &id), None);
+        assert_eq!(guide_name(&layout, &id, crate::idioma::Idioma::Es), None);
         assert_eq!(pushed(&layout, &id, false, true), Some(FULL / 2));
         layout.move_border(&id, FULL);
         assert_eq!(pushed(&layout, &id, true, false), None);

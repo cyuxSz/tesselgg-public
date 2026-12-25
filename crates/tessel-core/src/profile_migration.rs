@@ -3,11 +3,62 @@
 //! El origen nunca se modifica y el destino aparece completo, con un solo cambio de nombre.
 use crate::authorized_backup::{copy_tree_except, ordinary, verify_tree_except};
 use crate::profiles::{IMPORT_LOCK, ProfileStore, create_private_dir, lock_without_recovery};
-use crate::safe_store::write_atomic_with;
-use anyhow::{Context, Result, ensure};
+use crate::reason::Because;
+use crate::safe_store::{DamagedFileNotice, write_atomic_with};
+use anyhow::{Result, ensure};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+
+/// Aviso tipado de apertura o migración de perfiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationNotice {
+    Copied(PathBuf),
+    BothHaveData(PathBuf),
+    Untrusted(PathBuf),
+    DamagedIndex(DamagedFileNotice),
+}
+
+/// Error tipado al migrar perfiles de versiones anteriores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationError {
+    ReadDirFailed(PathBuf),
+    NoParentDir,
+    CreateParentFailed(PathBuf),
+    CopyInProgress,
+    LegacyNotLocalDir,
+    LegacyNotDir,
+    LegacyInUse,
+    PartialNotLocalDir,
+    RemovePartialFailed,
+    CopyFailed,
+    VerifyFailed,
+    TargetNotLocalDir,
+    PublishFailed,
+}
+
+impl fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadDirFailed(path) => write!(f, "No se puede leer {}", path.display()),
+            Self::NoParentDir => f.write_str("La carpeta de perfiles no tiene carpeta superior"),
+            Self::CreateParentFailed(path) => write!(f, "No se pudo crear {}", path.display()),
+            Self::CopyInProgress => f.write_str("Otra ventana está copiando los perfiles"),
+            Self::LegacyNotLocalDir => f.write_str("La ubicación anterior no es una carpeta local"),
+            Self::LegacyNotDir => f.write_str("La ubicación anterior no es una carpeta"),
+            Self::LegacyInUse => f.write_str("Los perfiles de la ubicación anterior están en uso; cierra la otra ventana"),
+            Self::PartialNotLocalDir => f.write_str("La copia parcial no es una carpeta local"),
+            Self::RemovePartialFailed => f.write_str("No se pudo descartar la copia interrumpida"),
+            Self::CopyFailed => f.write_str("No se pudieron copiar los perfiles anteriores"),
+            Self::VerifyFailed => f.write_str("La copia de los perfiles anteriores no coincide con el original"),
+            Self::TargetNotLocalDir => f.write_str("La carpeta de perfiles no es una carpeta local"),
+            Self::PublishFailed => f.write_str("No se pudo publicar la copia de los perfiles"),
+        }
+    }
+}
+
+impl std::error::Error for MigrationError {}
 
 const MARKER: &str = "migracion-perfiles-v1.txt";
 const PARTIAL: &str = ".migracion-perfiles-v1.parcial";
@@ -40,6 +91,7 @@ pub fn legacy_profiles_dir() -> PathBuf {
 pub struct OpenedProfiles {
     pub store: ProfileStore,
     pub notices: Vec<String>,
+    pub typed_notices: Vec<MigrationNotice>,
     /// Partidas que un juego guardó durante una importación que no terminó.
     pub recovered: Vec<PathBuf>,
 }
@@ -49,35 +101,48 @@ pub struct OpenedProfiles {
 /// Los avisos van aparte del resultado de cada operación para que ninguna los tape.
 pub fn open_profiles(dir: &Path, legacy: Option<&Path>) -> Result<OpenedProfiles> {
     let mut notices = Vec::new();
+    let mut typed_notices = Vec::new();
     if let Some(old) = legacy {
         match migrate_legacy_profiles(old, dir)? {
             LegacyMigration::NotNeeded | LegacyMigration::AlreadyDone => {}
-            LegacyMigration::Copied => notices.push(format!(
-                "Se copiaron los perfiles de {}; el original se conserva.",
-                old.display()
-            )),
-            LegacyMigration::BothHaveData => notices.push(format!(
-                "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
-                old.display()
-            )),
-            LegacyMigration::Untrusted => notices.push(format!(
-                "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
-                old.display()
-            )),
+            LegacyMigration::Copied => {
+                typed_notices.push(MigrationNotice::Copied(old.to_path_buf()));
+                notices.push(format!(
+                    "Se copiaron los perfiles de {}; el original se conserva.",
+                    old.display()
+                ));
+            }
+            LegacyMigration::BothHaveData => {
+                typed_notices.push(MigrationNotice::BothHaveData(old.to_path_buf()));
+                notices.push(format!(
+                    "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
+                    old.display()
+                ));
+            }
+            LegacyMigration::Untrusted => {
+                typed_notices.push(MigrationNotice::Untrusted(old.to_path_buf()));
+                notices.push(format!(
+                    "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
+                    old.display()
+                ));
+            }
         }
     }
     let (loaded, recovered) = ProfileStore::open_with_recovered_saves(dir)?;
+    if let Some(notice) = loaded.warning_notice {
+        typed_notices.push(MigrationNotice::DamagedIndex(notice));
+    }
     if let Some(warning) = loaded.warning {
         notices.push(format!("Aviso: {warning}"));
     }
-    Ok(OpenedProfiles { store: loaded.value, notices, recovered })
+    Ok(OpenedProfiles { store: loaded.value, notices, typed_notices, recovered })
 }
 
 fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("No se puede leer {}", dir.display())),
+        Err(e) => return Err(e).because_with(|| MigrationError::ReadDirFailed(dir.to_path_buf())),
     };
     for entry in entries {
         let name = entry?.file_name();
@@ -127,7 +192,8 @@ fn only_written_by(path: &Path, uid: u32, whole: bool) -> std::io::Result<bool> 
 fn unless_denied(result: Result<bool>, denied: bool) -> Result<bool> {
     match result {
         Err(e)
-            if e.downcast_ref::<std::io::Error>()
+            if e.chain()
+                .find_map(|link| link.downcast_ref::<std::io::Error>())
                 .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
         {
             Ok(denied)
@@ -166,15 +232,15 @@ fn migrate_with(
     if cfg!(not(unix)) && !is_ours(old, true)? {
         return Ok(LegacyMigration::Untrusted);
     }
-    let parent = new.parent().context("La carpeta de perfiles no tiene carpeta superior")?;
-    fs::create_dir_all(parent).with_context(|| format!("No se pudo crear {}", parent.display()))?;
+    let parent = new.parent().because(MigrationError::NoParentDir)?;
+    fs::create_dir_all(parent).because_with(|| MigrationError::CreateParentFailed(parent.to_path_buf()))?;
     let lock = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(parent.join(LOCK))?;
-    crate::safe_store::try_lock(&lock).context("Otra ventana está copiando los perfiles")?;
+    crate::safe_store::try_lock(&lock).because(MigrationError::CopyInProgress)?;
 
     if new.join(MARKER).is_file() {
         return Ok(LegacyMigration::AlreadyDone);
@@ -187,44 +253,45 @@ fn migrate_with(
     }
 
     ensure!(
-        ordinary(old).context("La ubicación anterior no es una carpeta local")?.is_dir(),
-        "La ubicación anterior no es una carpeta"
+        ordinary(old).because(MigrationError::LegacyNotLocalDir)?.is_dir(),
+        MigrationError::LegacyNotDir
     );
     let _source = lock_without_recovery(old)
-        .context("Los perfiles de la ubicación anterior están en uso; cierra la otra ventana")?;
+        .because(MigrationError::LegacyInUse)?;
     let partial = parent.join(PARTIAL);
     match fs::symlink_metadata(&partial) {
         // Restos de una copia interrumpida: solo se descarta la copia, nunca el origen.
         Ok(_) => {
-            ordinary(&partial).context("La copia parcial no es una carpeta local")?;
-            fs::remove_dir_all(&partial).context("No se pudo descartar la copia interrumpida")?;
+            ordinary(&partial).because(MigrationError::PartialNotLocalDir)?;
+            fs::remove_dir_all(&partial).because(MigrationError::RemovePartialFailed)?;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     // Privada desde antes de copiar y también al publicarla: nadie más puede entrar a su contenido.
     create_private_dir(&partial)?;
-    copy_tree_except(old, &partial, SKIP).context("No se pudieron copiar los perfiles anteriores")?;
+    copy_tree_except(old, &partial, SKIP).because(MigrationError::CopyFailed)?;
     verify_tree_except(old, &partial, SKIP)
-        .context("La copia de los perfiles anteriores no coincide con el original")?;
+        .because(MigrationError::VerifyFailed)?;
     write_atomic_with(&partial.join(MARKER), |out| {
         Ok(out.write_all("Perfiles copiados desde la ubicación anterior.\n".as_bytes())?)
     })?;
     match fs::symlink_metadata(new) {
         Ok(_) => {
-            ordinary(new).context("La carpeta de perfiles no es una carpeta local")?;
+            ordinary(new).because(MigrationError::TargetNotLocalDir)?;
             fs::remove_dir(new)?; // Solo funciona si sigue vacía.
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    publish(&partial, new).context("No se pudo publicar la copia de los perfiles")?;
+    publish(&partial, new).because(MigrationError::PublishFailed)?;
     Ok(LegacyMigration::Copied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use crate::profiles::ProfileStore;
     use std::path::PathBuf;
 

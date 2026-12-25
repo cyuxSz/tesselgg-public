@@ -14,7 +14,7 @@ use std::{
 
 use tessel_core::split_screen::{
     Rect,
-    placement::{LIMIT, Placement, Seen, Status, summary},
+    placement::{LIMIT, Placement, Seen, Status, problems},
 };
 use tessel_win32_ffi::{
     game_window::{self, GameWindow},
@@ -23,6 +23,7 @@ use tessel_win32_ffi::{
 };
 
 use super::partida::{Familia, Vista};
+use crate::idioma::{self, dividida};
 
 /// Cuántos hilos están acomodando ventanas.
 static EN_CURSO: AtomicUsize = AtomicUsize::new(0);
@@ -119,7 +120,7 @@ fn a_windows(rect: Rect) -> DisplayRect {
 }
 
 /// Acomoda las ventanas hasta [`LIMIT`], hasta que se cierren todas las copias o hasta que se lance otro
-/// juego. `avisar` recibe si todo está en su lugar y el texto, solo cuando cambia, y devuelve falso si
+/// juego. `avisar` recibe si todo está en su lugar y el texto en el idioma de ese momento, solo cuando cambia, y devuelve falso si
 /// ya nadie escucha.
 pub fn acomodar(
     mut acomodo: Acomodo,
@@ -135,10 +136,18 @@ pub fn acomodar(
         while vigente.load(Ordering::SeqCst) == turno {
             let desde = inicio.elapsed();
             let estados = acomodo.mirar(desde);
-            let ahora = summary(&estados);
+            let ahora = problems(&estados);
             if ahora.is_some() && ahora != dicho {
                 dicho.clone_from(&ahora);
-                if ahora.is_some_and(|(bien, texto)| !avisar(bien, texto)) {
+                if ahora.is_some_and(|problemas| {
+                    let idioma = idioma::actual();
+                    let texto = if problemas.is_empty() {
+                        dividida::VENTANAS_EN_SU_LUGAR.get(idioma).to_owned()
+                    } else {
+                        dividida::ventanas_con_problema(idioma, &problemas)
+                    };
+                    !avisar(problemas.is_empty(), texto)
+                }) {
                     return;
                 }
             }
@@ -191,7 +200,7 @@ mod tests {
             let _ = hijo.wait();
         }
         let (bien, texto) = dicho.unwrap();
-        assert!(!bien && texto.starts_with("Jugador 3: el juego se cerró"), "{texto}");
+        assert!(!bien && (texto.starts_with("Player 3: the game closed") || texto.starts_with("Jugador 3: el juego se cerró")), "{texto}");
         assert_eq!(sitios, [Some(zonas[0]), Some(zonas[1]), None]);
     }
 }

@@ -16,6 +16,7 @@ pub mod portable_vault;
 pub mod profile_migration;
 pub mod profiles;
 pub mod quick_resume;
+pub mod reason;
 pub mod resources;
 pub mod room_validation;
 pub mod safe_store;

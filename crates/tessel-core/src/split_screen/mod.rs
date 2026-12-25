@@ -27,7 +27,7 @@ mod store;
 pub use area::{Axis, Rect, Side};
 pub use editor::{Drag, LayoutEditor};
 pub use layout::{Border, BorderId, Layout, Template, Zone};
-pub use store::{Fitted, Origin, SplitLayouts};
+pub use store::{Fitted, Origin, SplitLayouts, SplitOpenNotice, SplitStoreError};
 
 use serde::{Deserialize, Serialize};
 

@@ -710,7 +710,7 @@ mod tests {
         poller.set_active(true);
         look(&mut session, &mut poller);
         assert_eq!(ready(&session), [true, true]);
-        assert!(session.question().is_none());
+        assert!(session.question(crate::idioma::Idioma::Es).is_none());
         drop(pads);
     }
 
