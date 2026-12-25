@@ -229,8 +229,13 @@ mod tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         // `child` sigue sujetándolo, pero ya terminó.
-        assert!(!table.refresh().unwrap().contains_key(&pid));
         assert_eq!(is_running(pid), Some(false));
+        // La lista de Windows puede tardar un momento en quitarlo.
+        let ended = std::time::Instant::now();
+        while table.refresh().unwrap().contains_key(&pid) {
+            assert!(ended.elapsed().as_secs() < 5, "sigue en la lista");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(is_running(0), Some(false));
     }
 }
