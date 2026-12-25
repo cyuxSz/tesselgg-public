@@ -1983,6 +1983,20 @@ mod tests {
             let backward = walk("shift-tab", window, cx);
             assert_eq!(backward.len(), forward.len(), "{backward:?}");
 
+            // En una colección, las cartas del abanico también se enciman.
+            while sofa::chosen(window).is_none_or(|id| id.to_string() != "pack-HUB") {
+                window.press("tab", cx);
+            }
+            window.press("enter", cx);
+            assert!(shell.read(cx).library_view.read(cx).collection_open());
+            window.press("tab", cx);
+            let games = shell.read(cx).stores.catalog.read(cx).games.len().min(7);
+            for key in ["tab", "shift-tab"] {
+                let fan = walk(key, window, cx);
+                let place = |id: &String| id.starts_with("fan-");
+                assert_eq!(fan.iter().filter(|id| place(id)).count(), games, "{fan:?}");
+            }
+
             // Con Ajustes abierto, lo de abajo queda fuera.
             shell.update(cx, |shell, cx| {
                 shell.settings_open = true;
@@ -1991,7 +2005,7 @@ mod tests {
             let inside = walk("tab", window, cx);
             assert!(!inside.is_empty());
             assert!(
-                !inside.iter().any(|id| id.starts_with("recent-") || id.starts_with("navrail-")),
+                !inside.iter().any(|id| id.starts_with("fan-") || id.starts_with("navrail-")),
                 "{inside:?}"
             );
             // Con el ratón todo vuelve a como estaba.
