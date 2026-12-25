@@ -1994,7 +1994,7 @@ mod tests {
             let games = shell.read(cx).stores.catalog.read(cx).games.len().min(7);
             for key in ["tab", "shift-tab"] {
                 let fan = walk(key, window, cx);
-                let place = |id: &String| id.starts_with("fan-");
+                let place = |id: &String| id.starts_with("fan-") && !id.ends_with("-btn");
                 assert_eq!(fan.iter().filter(|id| place(id)).count(), games, "{fan:?}");
             }
 
