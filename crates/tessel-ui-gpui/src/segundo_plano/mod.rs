@@ -5,12 +5,14 @@
 //! - `vigia`: el hilo que mira.
 //! - `control`: qué hacer con la ventana ante cada aviso.
 //! - `acomodo`: lleva cada ventana del juego a la zona de su jugador.
+//! - `relevo`: cierra la app mientras se juega y deja un vigilante pequeño que la vuelve a abrir.
 //! - `pausa`: detiene a los hilos de imágenes mientras no hay nada que enseñar.
 
 pub(crate) mod acomodo;
 mod control;
 pub(crate) mod partida;
 pub mod pausa;
+pub mod relevo;
 pub(crate) mod vigia;
 
 use std::{
@@ -28,6 +30,8 @@ use tessel_win32_ffi::{
 
 use crate::state::OnLaunch;
 use control::{Control, Orden};
+use relevo::Vigilante;
+use vigia::Rastro;
 pub(crate) use partida::Estado;
 
 const TEXTOS: TrayTexts =
@@ -35,6 +39,14 @@ const TEXTOS: TrayTexts =
 
 /// Cuánto se espera, ya escondida la ventana, para devolver la memoria que quedó libre.
 const RECORTAR_TRAS: Duration = Duration::from_secs(2);
+/// Cuánto lleva escondida cuando se intenta dejar al vigilante, y cada cuánto se vuelve a intentar si
+/// había algo a medias.
+const RELEVAR_TRAS: Duration = Duration::from_secs(5);
+const RELEVAR_CADA: Duration = Duration::from_secs(20);
+
+/// Guarda lo pendiente y devuelve lo que hace falta para volver, ya en texto. `None` si ahora no se
+/// puede cerrar la app sin perder algo.
+type Despedida = Box<dyn Fn(Option<Place>, &mut App) -> Option<String>>;
 
 #[derive(Default)]
 struct SegundoPlano {
@@ -48,6 +60,10 @@ struct SegundoPlano {
     lugar: Option<Place>,
     /// La minimizó la app y no el usuario: al terminar el juego se deshace.
     minimizada_por_la_app: bool,
+    /// El juego en curso, para que otro proceso lo siga mirando.
+    rastro: Option<Rastro>,
+    /// `None` si la app no se puede cerrar y volver igual, como en una muestra.
+    despedida: Option<Despedida>,
 }
 
 impl Global for SegundoPlano {}
@@ -108,6 +124,67 @@ pub fn conectar(datos: Option<&Path>, window: &mut Window, cx: &mut App) {
     .detach();
 }
 
+/// Deja que la app se cierre mientras se juega. `despedida` prepara la vuelta.
+pub fn permitir_relevo(
+    despedida: impl Fn(Option<Place>, &mut App) -> Option<String> + 'static,
+    cx: &mut App,
+) {
+    cx.default_global::<SegundoPlano>().despedida = Some(Box::new(despedida));
+}
+
+/// Con la ventana escondida, deja un vigilante y cierra la app. Mientras no se pueda, sigue escondida
+/// como siempre y lo vuelve a intentar.
+fn relevar(turno: u64, cx: &mut App) {
+    if cx.default_global::<SegundoPlano>().despedida.is_none() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut espera = RELEVAR_TRAS;
+        loop {
+            cx.background_executor().timer(espera).await;
+            espera = RELEVAR_CADA;
+            let sigue = cx.update(|app| app.default_global::<SegundoPlano>().control.con_icono(turno));
+            if !sigue {
+                return;
+            }
+            let Some((clave, rastro, lugar)) = cx.update(despedirse) else { continue };
+            let vigilante = cx.background_executor().spawn(async move {
+                Vigilante::abrir(clave, rastro.ceder(), lugar)
+            });
+            // Sin vigilante la app sigue haciendo su trabajo: no se insiste.
+            let Ok(vigilante) = vigilante.await else { return };
+            let sobra = cx.update(|app| {
+                // Mientras tanto terminó el juego, o alguien pidió ver la ventana.
+                if !app.default_global::<SegundoPlano>().control.con_icono(turno) {
+                    return Some(vigilante);
+                }
+                if vigilante.adelante() {
+                    app.quit();
+                }
+                None
+            });
+            if let Some(vigilante) = sobra {
+                cx.background_executor().spawn(async move { vigilante.cancelar() }).detach();
+            }
+            return;
+        }
+    })
+    .detach();
+}
+
+fn despedirse(cx: &mut App) -> Option<(String, Rastro, String)> {
+    if acomodo::en_curso() {
+        return None;
+    }
+    let plano = cx.default_global::<SegundoPlano>();
+    let (clave, rastro, lugar) = (plano.clave.clone(), plano.rastro.clone()?, plano.lugar);
+    // Fuera del estado global: guardar puede necesitarlo.
+    let despedida = plano.despedida.take()?;
+    let texto = despedida(lugar, cx);
+    cx.default_global::<SegundoPlano>().despedida = Some(despedida);
+    Some((clave, rastro, texto?))
+}
+
 /// Empieza un lanzamiento: los avisos de los anteriores dejan de contar.
 pub fn nuevo_turno(cx: &mut App) -> u64 {
     cx.default_global::<SegundoPlano>().control.lanzar()
@@ -119,8 +196,11 @@ pub fn turno(cx: &mut App) -> u64 {
 }
 
 /// Atiende un cambio del juego lanzado en `turno`.
-pub fn aviso(turno: u64, estado: Estado, ajuste: OnLaunch, cx: &mut App) {
+pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
+    if turno == plano.control.turno() {
+        plano.rastro = Some(rastro);
+    }
     match plano.control.aviso(turno, estado, ajuste) {
         Orden::Nada => {}
         Orden::PonerIcono => poner_icono(turno, cx),
@@ -173,6 +253,7 @@ fn poner_icono(turno: u64, cx: &mut App) {
                 plano.minimizada_por_la_app = false;
                 plano.icono = icono;
                 dormir(app);
+                relevar(turno, app);
             } else {
                 soltar_icono(icono, &app.to_async());
                 minimizar(app);

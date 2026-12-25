@@ -10,6 +10,7 @@ mod widgets;
 use std::{path::{Path, PathBuf}, time::Instant};
 
 use gpui_kit::{prelude::FluentBuilder, *};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     bridge::{BackendCommand, Reparto},
@@ -163,13 +164,13 @@ pub fn cpu_per_instance_percent(player_count: u8) -> u32 {
     resource_budget_for_players(player_count).cpu_percent
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionRole {
     Host,
     Guest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchMode {
     MultiInstance,
     SplitScreen,
@@ -208,6 +209,20 @@ pub(super) fn drop_panel(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -
 
 /// RAM, hilos, modo de lanzamiento, jugadores, si estaba en grupo y si era el anfitrión.
 type LastSession = (u8, u8, LaunchMode, u8, bool, bool);
+
+/// Lo que hay que recordar del tablero para volver a él.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct LugarTablero {
+    rol: SessionRole,
+    lanzamiento: LaunchMode,
+    ram_gb: u8,
+    hilos: u8,
+    /// Para «Repetir última».
+    anterior: Option<LastSession>,
+    perfiles: bool,
+    audio: bool,
+    desplazado: (f32, f32),
+}
 
 pub struct SessionDockView {
     stores: AppStores,
@@ -251,6 +266,44 @@ pub struct SessionDockView {
 }
 
 impl SessionDockView {
+    pub(super) fn lugar(&self) -> LugarTablero {
+        let desplazado = self.scroll.offset();
+        LugarTablero {
+            rol: self.role,
+            lanzamiento: self.launch_mode,
+            ram_gb: self.ram_gb,
+            hilos: self.cpu_threads,
+            anterior: self.previous,
+            perfiles: self.show_profiles,
+            audio: self.audio_expanded,
+            desplazado: (desplazado.x.into(), desplazado.y.into()),
+        }
+    }
+
+    /// Lo deja como estaba, ya abierto o cerrado, sin animarlo.
+    pub(super) fn volver_a(&mut self, lugar: LugarTablero, cx: &App) {
+        self.role = lugar.rol;
+        self.launch_mode = lugar.lanzamiento;
+        self.ram_gb = lugar.ram_gb;
+        self.cpu_threads = lugar.hilos;
+        self.previous = lugar.anterior;
+        self.show_profiles = lugar.perfiles;
+        self.audio_expanded = lugar.audio;
+        self.scroll.set_offset(point(px(lugar.desplazado.0), px(lugar.desplazado.1)));
+        let (dock, multi) = {
+            let session = self.stores.session.read(cx);
+            (session.dock, session.multi_mode)
+        };
+        let full = dock == DockState::Completo;
+        self.motion = DockWidthMotion::new(dock.is_open());
+        self.size_motion = DockWidthMotion::new(full);
+        self.multi_motion = MultiExpandMotion::new(multi);
+        self.seats_motion = SeatsMotion::new(self.stores.players(cx).into());
+        self.last_view = (dock, self.stores.theme_atmosphere.read(cx).dock_style);
+        self.shown_full = full;
+        self.last_selected_game_id = self.stores.catalog.read(cx).selected_game_id.clone();
+    }
+
     pub fn new(
         stores: AppStores,
         command_tx: flume::Sender<BackendCommand>,

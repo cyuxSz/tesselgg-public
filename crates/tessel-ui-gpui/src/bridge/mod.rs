@@ -42,7 +42,7 @@ use crate::{
         acomodo,
         partida::Estado,
         pausa,
-        vigia::{self, Seguimiento},
+        vigia::{self, Rastro, Seguimiento},
     },
     state::{CatalogStore, GameCardModel},
 };
@@ -147,6 +147,8 @@ pub enum BackendEvent {
     Partida {
         turno: u64,
         estado: Estado,
+        /// Para que otro proceso pueda seguir mirándolo.
+        rastro: Rastro,
     },
     /// Terminó de usarse una imagen del usuario como carátula; `error` dice qué falló.
     CoverImportFinished {
@@ -477,8 +479,8 @@ fn run_launch_command(
             });
         }
         let evt_tx = evt_tx.clone();
-        vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado| {
-            evt_tx.send(BackendEvent::Partida { turno, estado }).is_ok()
+        vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado, rastro| {
+            evt_tx.send(BackendEvent::Partida { turno, estado, rastro: rastro.clone() }).is_ok()
         });
     }
     None

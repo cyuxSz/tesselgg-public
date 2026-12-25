@@ -208,6 +208,21 @@ impl PerfilesStore {
         self.asientos.iter().position(|suyo| suyo.as_deref() == Some(id))
     }
 
+    pub fn asientos(&self) -> &[Option<String>] {
+        &self.asientos
+    }
+
+    /// Los perfiles que tenían los demás asientos la última vez. Al terminar de leerlos se quitan los
+    /// que ya no existan. El primero es siempre el del usuario.
+    pub fn recordar_asientos(&mut self, antes: Vec<Option<String>>) {
+        for (asiento, antes) in self.asientos.iter_mut().zip(antes).skip(1) {
+            *asiento = antes;
+        }
+        if self.lista() {
+            self.revisar_asientos();
+        }
+    }
+
     pub fn ocupado(&self) -> Option<&'static str> {
         self.ocupado.map(|(_, que)| que)
     }

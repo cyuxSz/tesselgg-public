@@ -6,7 +6,7 @@ use std::{
     process::Child,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -23,6 +23,29 @@ use tessel_win32_ffi::{
 };
 
 use super::partida::{Familia, Vista};
+
+/// Cuántos hilos están acomodando ventanas.
+static EN_CURSO: AtomicUsize = AtomicUsize::new(0);
+
+/// Todavía se están acomodando ventanas: la app no se puede ir.
+pub fn en_curso() -> bool {
+    EN_CURSO.load(Ordering::SeqCst) > 0
+}
+
+struct Turno;
+
+impl Turno {
+    fn tomar() -> Self {
+        EN_CURSO.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Turno {
+    fn drop(&mut self) {
+        EN_CURSO.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 const CADA: Duration = Duration::from_secs(1);
 
@@ -104,7 +127,9 @@ pub fn acomodar(
     vigente: Arc<AtomicU64>,
     avisar: impl Fn(bool, String) -> bool + Send + 'static,
 ) {
+    let ocupado = Turno::tomar();
     let _ = thread::Builder::new().name("tessel-acomodo".to_owned()).spawn(move || {
+        let _ocupado = ocupado;
         let inicio = Instant::now();
         let mut dicho = None;
         while vigente.load(Ordering::SeqCst) == turno {

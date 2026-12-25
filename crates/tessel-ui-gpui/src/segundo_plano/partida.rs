@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use tessel_win32_ffi::process_list::{FileTime, ProcessInfo};
 
 /// Un programa que se cierra antes solo abría otro, o falló al empezar.
@@ -53,6 +54,11 @@ pub struct Partida {
 impl Partida {
     pub fn new(ahora: Instant) -> Self {
         Self { inicio: ahora, estado: Estado::Esperando, desde: None }
+    }
+
+    /// La de un juego que ya se sabe que está abierto.
+    pub fn en_marcha(ahora: Instant) -> Self {
+        Self { inicio: ahora, estado: Estado::Jugando, desde: None }
     }
 
     pub fn estado(&self) -> Estado {
@@ -107,7 +113,7 @@ const AJENOS: [&str; 14] = [
 ];
 
 /// Un proceso del juego. Si termina, otro puede heredar su número.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Miembro {
     creado: Option<FileTime>,
     /// Lo más tarde que pudo terminar: cuando se vio que ya no estaba o cuando nació el que heredó su
@@ -116,7 +122,7 @@ struct Miembro {
 }
 
 /// Los procesos de un juego: el que se abrió, los que abren ellos y los de su carpeta.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Familia {
     carpeta: Option<PathBuf>,
     /// Lo que ya estaba abierto antes de lanzarlo no es de esta partida.

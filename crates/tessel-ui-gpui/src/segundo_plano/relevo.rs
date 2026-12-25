@@ -1,0 +1,373 @@
+//! El relevo: con el juego en marcha y la ventana escondida, la app se cierra del todo y deja en su sitio
+//! un vigilante, este mismo programa sin ventana ni motor gráfico. Al terminar el juego, o si alguien
+//! la pide, el vigilante la vuelve a abrir donde estaba.
+//!
+//! Lo que hay que recordar pasa de uno a otro por su entrada, nunca por un archivo. La app solo se
+//! cierra cuando el vigilante ya puso su ícono; si algo falla, todo sigue como si no existiera.
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tessel_win32_ffi::{
+    background_window, process_list,
+    tray::{Tray, TrayEvent},
+};
+
+use super::{
+    TEXTOS,
+    partida::Partida,
+    vigia::{CADA_JUGANDO, Cedido, Seguimiento},
+};
+
+const VIGILAR: &str = "--vigilar";
+const VOLVER: &str = "--volver=";
+const LISTO: &str = "listo";
+const ADELANTE: &str = "adelante";
+/// Ni la biblioteca más grande se acerca.
+const MAXIMO: u64 = 64 * 1024 * 1024;
+/// Lo que se espera a que la app que vuelve tenga su ventana. Menos de lo que otra copia espera al ícono.
+const ESPERA_APP: Duration = Duration::from_secs(20);
+/// Entre un intento fallido de volver y el siguiente. Después solo queda el ícono.
+const REINTENTOS: [Duration; 4] =
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
+
+/// Por qué se vuelve a abrir la app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motivo {
+    Termino,
+    /// El usuario la pidió desde el ícono o abriendo otra copia.
+    Pedida,
+    /// Sin ícono no habría cómo llegar a ella.
+    SinIcono,
+}
+
+impl Motivo {
+    const TODOS: [(Self, &str); 3] =
+        [(Self::Termino, "termino"), (Self::Pedida, "pedida"), (Self::SinIcono, "sin-icono")];
+
+    fn nombre(self) -> &'static str {
+        Self::TODOS.iter().find(|(motivo, _)| *motivo == self).map_or("", |(_, nombre)| nombre)
+    }
+
+    /// El de estos argumentos, si a esta copia la abrió un vigilante.
+    pub fn de_argumentos(args: impl IntoIterator<Item = String>) -> Option<Self> {
+        args.into_iter().find_map(|arg| {
+            let nombre = arg.strip_prefix(VOLVER)?;
+            Self::TODOS.iter().find(|(_, suyo)| *suyo == nombre).map(|(motivo, _)| *motivo)
+        })
+    }
+}
+
+/// Lo que recibe el vigilante. `lugar` no lo mira: se lo devuelve a la app.
+#[derive(Serialize, Deserialize)]
+struct Encargo {
+    clave: String,
+    partida: Cedido,
+    lugar: String,
+}
+
+/// Una línea, sin el salto. El JSON no lleva saltos dentro.
+fn leer_linea(entrada: &mut impl BufRead) -> Option<String> {
+    let mut linea = String::new();
+    entrada.take(MAXIMO).read_line(&mut linea).ok()?;
+    linea.ends_with('\n').then(|| linea.trim_end().to_owned())
+}
+
+/// Lo que el vigilante guardó, para la app que acaba de abrir. `None` si no llegó entero.
+pub fn recibir<T: DeserializeOwned>() -> Option<T> {
+    serde_json::from_str(&leer_linea(&mut io::stdin().lock())?).ok()
+}
+
+/// Le dice al vigilante que la app ya está en su sitio: hasta entonces él no se va.
+pub fn ya_volvi() {
+    let mut salida = io::stdout();
+    let _ = writeln!(salida, "{LISTO}").and_then(|()| salida.flush());
+}
+
+/// Este mismo programa, sin compartir más que la entrada y la salida que se le piden.
+fn otra_copia(argumento: &str) -> io::Result<Command> {
+    let mut copia = Command::new(std::env::current_exe()?);
+    copia.arg(argumento).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(copia)
+}
+
+/// Un vigilante que ya tiene su ícono y espera a que la app se vaya.
+pub struct Vigilante {
+    hijo: Child,
+    entrada: ChildStdin,
+}
+
+impl Vigilante {
+    /// Lo abre y espera a que esté listo. Bloquea: hay que llamarla fuera del hilo de la interfaz.
+    pub fn abrir(clave: String, partida: Cedido, lugar: String) -> io::Result<Self> {
+        let encargo = serde_json::to_string(&Encargo { clave, partida, lugar })?;
+        let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
+        let preparar = |hijo: &mut Child| {
+            let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
+            let mut entrada = hijo.stdin.take().ok_or_else(sin_tuberia)?;
+            let salida = hijo.stdout.take().ok_or_else(sin_tuberia)?;
+            writeln!(entrada, "{encargo}")?;
+            entrada.flush()?;
+            match leer_linea(&mut BufReader::new(salida)).as_deref() {
+                Some(LISTO) => Ok(entrada),
+                _ => Err(io::Error::other("el vigilante no pudo empezar")),
+            }
+        };
+        match preparar(&mut hijo) {
+            Ok(entrada) => Ok(Self { hijo, entrada }),
+            Err(error) => {
+                let _ = hijo.kill();
+                let _ = hijo.wait();
+                Err(error)
+            }
+        }
+    }
+
+    /// Desde aquí manda él: la app debe cerrarse. Falso si ya no está.
+    pub fn adelante(mut self) -> bool {
+        let mandado = writeln!(self.entrada, "{ADELANTE}").and_then(|()| self.entrada.flush());
+        mandado.is_ok() && matches!(self.hijo.try_wait(), Ok(None))
+    }
+
+    /// Ya no hace falta. Al quedarse sin entrada quita su ícono y termina solo.
+    pub fn cancelar(self) {
+        let Self { mut hijo, entrada } = self;
+        drop(entrada);
+        let _ = hijo.wait();
+    }
+}
+
+/// Lo que pasa mientras se vigila.
+#[derive(Debug, PartialEq, Eq)]
+enum Paso {
+    Seguir,
+    Salir,
+    Abrir(Motivo),
+}
+
+fn del_icono(evento: TrayEvent) -> Paso {
+    match evento {
+        TrayEvent::Open => Paso::Abrir(Motivo::Pedida),
+        // Todo quedó guardado antes del relevo.
+        TrayEvent::Quit => Paso::Salir,
+        TrayEvent::Lost => Paso::Abrir(Motivo::SinIcono),
+    }
+}
+
+/// Si a esta copia la abrieron para vigilar, lo hace hasta el final y devuelve verdadero. No toca la
+/// interfaz ni el motor gráfico: hay que llamarla antes que a nada.
+pub fn vigilar_si_toca() -> bool {
+    if std::env::args().nth(1).as_deref() != Some(VIGILAR) {
+        return false;
+    }
+    let mut entrada = BufReader::new(io::stdin().lock());
+    if let Some(encargo) = leer_linea(&mut entrada).and_then(|linea| serde_json::from_str(&linea).ok()) {
+        vigilar(encargo, entrada);
+    }
+    true
+}
+
+fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
+    let Encargo { clave, partida, lugar } = encargo;
+    let (tx, eventos) = mpsc::channel();
+    let Ok(icono) = Tray::show(&clave, TEXTOS, move |evento| {
+        let _ = tx.send(evento);
+    }) else {
+        return;
+    };
+    let mut salida = io::stdout();
+    if writeln!(salida, "{LISTO}").and_then(|()| salida.flush()).is_err()
+        || leer_linea(&mut entrada).as_deref() != Some(ADELANTE)
+    {
+        return;
+    }
+    drop(entrada);
+    let mut seguimiento = Seguimiento::retomar(partida);
+    let mut partida = Partida::en_marcha(Instant::now());
+    let mut vuelta: Option<Vuelta> = None;
+    process_list::release_memory();
+    loop {
+        let paso = match eventos.recv_timeout(CADA_JUGANDO) {
+            Ok(evento) => del_icono(evento),
+            Err(motivo) if vuelta.is_some() => {
+                if motivo == RecvTimeoutError::Disconnected {
+                    thread::sleep(CADA_JUGANDO);
+                }
+                match vuelta.as_mut().map(|vuelta| vuelta.toca(Instant::now())) {
+                    Some(Some(motivo)) => Paso::Abrir(motivo),
+                    // Sin ícono y sin poder volver, no queda nada que hacer. Todo está guardado.
+                    Some(None) if vuelta.as_ref().is_some_and(Vuelta::perdida) => Paso::Salir,
+                    _ => Paso::Seguir,
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let estado = partida.ver(seguimiento.mirar(), Instant::now());
+                if estado.is_some_and(|estado| estado.es_final()) {
+                    Paso::Abrir(Motivo::Termino)
+                } else {
+                    Paso::Seguir
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => Paso::Abrir(Motivo::SinIcono),
+        };
+        match paso {
+            Paso::Seguir => {}
+            Paso::Salir => return,
+            Paso::Abrir(motivo) => {
+                if reabrir(motivo, &lugar).unwrap_or(false) {
+                    break;
+                }
+                // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
+                if motivo != Motivo::Pedida {
+                    vuelta.get_or_insert(Vuelta { motivo, fallos: 0, desde: Instant::now() }).fallo(motivo);
+                }
+            }
+        }
+    }
+    drop(icono);
+}
+
+/// Una vuelta que no se pudo hacer.
+struct Vuelta {
+    motivo: Motivo,
+    fallos: usize,
+    desde: Instant,
+}
+
+impl Vuelta {
+    fn fallo(&mut self, motivo: Motivo) {
+        // Quedarse sin ícono pesa más: ya no hay cómo pedirla.
+        if motivo == Motivo::SinIcono && self.motivo != motivo {
+            (self.motivo, self.fallos) = (motivo, 0);
+        }
+        self.fallos += 1;
+        self.desde = Instant::now();
+    }
+
+    /// Si ya toca intentarlo otra vez.
+    fn toca(&self, ahora: Instant) -> Option<Motivo> {
+        let espera = REINTENTOS.get(self.fallos.checked_sub(1)?)?;
+        (ahora.saturating_duration_since(self.desde) >= *espera).then_some(self.motivo)
+    }
+
+    fn perdida(&self) -> bool {
+        self.motivo == Motivo::SinIcono && self.fallos > REINTENTOS.len()
+    }
+}
+
+/// Abre la app y espera a que diga que ya tiene su ventana. Si no lo dice, la cierra: nunca quedan dos.
+fn reabrir(motivo: Motivo, lugar: &str) -> io::Result<bool> {
+    let mut app = otra_copia(&format!("{VOLVER}{}", motivo.nombre()))?.stdout(Stdio::piped()).spawn()?;
+    if motivo == Motivo::Pedida {
+        background_window::let_foreground(app.id());
+    }
+    let volvio = confirmar(app.stdin.take(), app.stdout.take(), lugar.to_owned(), ESPERA_APP);
+    if !volvio {
+        let _ = app.kill();
+        let _ = app.wait();
+    }
+    Ok(volvio)
+}
+
+/// Entrega `lugar` y espera la respuesta en otro hilo: una app colgada no detiene al vigilante.
+fn confirmar(
+    entrada: Option<impl Write + Send + 'static>,
+    salida: Option<impl Read + Send + 'static>,
+    lugar: String,
+    espera: Duration,
+) -> bool {
+    let (Some(mut entrada), Some(salida)) = (entrada, salida) else {
+        return false;
+    };
+    let (tx, respuesta) = mpsc::channel();
+    let hilo = thread::Builder::new().name("tessel-vuelta".to_owned()).spawn(move || {
+        // Si no lo recibe entero, se abre como siempre.
+        let _ = writeln!(entrada, "{lugar}").and_then(|()| entrada.flush());
+        drop(entrada);
+        let _ = tx.send(leer_linea(&mut BufReader::new(salida)).as_deref() == Some(LISTO));
+    });
+    hilo.is_ok() && respuesta.recv_timeout(espera).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_only_taken_whole() {
+        let leer = |texto: &str| leer_linea(&mut texto.as_bytes());
+        assert_eq!(leer("adelante\nmás\n").as_deref(), Some("adelante"));
+        // La app se cerró a media frase o sin decir nada.
+        assert_eq!(leer("adelan"), None);
+        assert_eq!(leer(""), None);
+    }
+
+    #[test]
+    fn each_reason_survives_the_arguments() {
+        for (motivo, _) in Motivo::TODOS {
+            let args = ["app".to_owned(), format!("{VOLVER}{}", motivo.nombre())];
+            assert_eq!(Motivo::de_argumentos(args), Some(motivo));
+        }
+        for otro in ["--volver=", "--volver=nada", "--demo", "termino"] {
+            assert_eq!(Motivo::de_argumentos([otro.to_owned()]), None);
+        }
+    }
+
+    #[test]
+    fn the_app_is_back_only_when_it_says_so() {
+        let probar = |dice: &'static str| {
+            confirmar(Some(io::sink()), Some(dice.as_bytes()), "{}".to_owned(), Duration::from_secs(5))
+        };
+        assert!(probar("listo\n"));
+        // Se cerró al arrancar.
+        assert!(!probar(""));
+        assert!(!probar("lis"));
+    }
+
+    #[test]
+    fn a_hung_app_does_not_hang_the_watcher() {
+        struct Colgada;
+        impl Read for Colgada {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+        let antes = Instant::now();
+        assert!(!confirmar(Some(io::sink()), Some(Colgada), String::new(), Duration::from_millis(50)));
+        assert!(antes.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_failed_return_is_tried_again_a_few_times() {
+        let ahora = Instant::now();
+        let mut vuelta = Vuelta { motivo: Motivo::Termino, fallos: 0, desde: ahora };
+        for espera in REINTENTOS {
+            vuelta.fallo(Motivo::Termino);
+            assert_eq!(vuelta.toca(vuelta.desde), None);
+            assert_eq!(vuelta.toca(vuelta.desde + espera), Some(Motivo::Termino));
+        }
+        vuelta.fallo(Motivo::Termino);
+        assert_eq!(vuelta.toca(vuelta.desde + Duration::from_secs(3600)), None);
+        // Con ícono se queda; sin él empieza la cuenta otra vez y al final se va.
+        assert!(!vuelta.perdida());
+        for _ in 0..=REINTENTOS.len() {
+            assert!(!vuelta.perdida());
+            vuelta.fallo(Motivo::SinIcono);
+        }
+        assert!(vuelta.perdida());
+    }
+
+    #[test]
+    fn what_the_icon_asks_is_done() {
+        assert_eq!(del_icono(TrayEvent::Open), Paso::Abrir(Motivo::Pedida));
+        assert_eq!(del_icono(TrayEvent::Quit), Paso::Salir);
+        assert_eq!(del_icono(TrayEvent::Lost), Paso::Abrir(Motivo::SinIcono));
+    }
+}
