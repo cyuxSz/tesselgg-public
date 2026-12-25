@@ -1181,7 +1181,7 @@ fn sin_cadenas_visibles_en_espanol_fuera_de_idioma() {
                 }
                 continue;
             }
-            if trimmed.starts_with("#[cfg(test)]") {
+            if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
                 solo_pruebas = Some(sangria);
                 continue;
             }
