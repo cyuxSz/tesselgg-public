@@ -67,6 +67,7 @@ pub(in crate::views) struct Handlers {
     nota: Option<Nota>,
     /// Lo que no se devolvió al deshacer, porque cambió después.
     cambiados: Option<(PathBuf, Vec<String>)>,
+    scroll: ScrollHandle,
 }
 
 fn nombre(handler: &Handler, idioma: Idioma) -> &str {
@@ -126,6 +127,10 @@ impl SectionsView {
             let _ = this.update(cx, |this, cx| {
                 this.handlers.ocupado = false;
                 luego(this, resultado, cx);
+                // Sin un handler abierto, el aviso sale arriba.
+                if this.handlers.nota.is_some() && this.handlers.elegido.is_none() {
+                    this.handlers.scroll.set_offset(Point::default());
+                }
                 cx.notify();
             });
         })
@@ -372,14 +377,8 @@ impl SectionsView {
             return self.page("handlers-page").child(page.child(aviso));
         }
 
-        let nota = self.handlers.nota.as_ref().map(|nota| {
-            let color = match nota {
-                Nota::Fallo(_) => p.danger,
-                Nota::SinCambios => p.ink,
-                _ => p.ok,
-            };
-            self.tarjeta().child(self.texto(nota.texto(idioma), color))
-        });
+        let abierto = self.handlers.elegido.is_some();
+        let nota = self.render_nota().filter(|_| !abierto).map(|nota| self.tarjeta().child(nota));
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
             .collect();
@@ -396,7 +395,7 @@ impl SectionsView {
             let texto = if self.handlers.ocupado { i18n::LEYENDO } else { i18n::VACIO };
             self.tarjeta().child(self.texto(texto.get(idioma), p.ink_muted))
         });
-        self.page("handlers-page").child(
+        self.page("handlers-page").track_scroll(&self.handlers.scroll).child(
             page.children(nota)
                 .when(!aplicados.is_empty(), |el| {
                     el.child(self.titulo(i18n::APLICADOS.get(idioma), 17.)).children(aplicados)
@@ -406,6 +405,18 @@ impl SectionsView {
                 .children(handlers)
                 .children(rotos),
         )
+    }
+
+    fn render_nota(&self) -> Option<Div> {
+        let p = self.palette;
+        self.handlers.nota.as_ref().map(|nota| {
+            let color = match nota {
+                Nota::Fallo(_) => p.danger,
+                Nota::SinCambios => p.ink,
+                _ => p.ok,
+            };
+            self.texto(nota.texto(self.idioma), color)
+        })
     }
 
     fn render_aplicado(&self, i: usize, dir: &Path, aplicado: &Applied, cx: &mut Context<Self>) -> Div {
@@ -550,6 +561,7 @@ impl SectionsView {
                     .child(mas),
             )
             .child(div().flex().child(ver))
+            .children(self.render_nota())
             .when_some(elegido.plan.as_ref(), |el, (_, cambios)| {
                 let aplicar = self.boton("handlers-apply", i18n::APLICAR.get(idioma), true, cx, |this, cx| {
                     this.aplicar_handler(cx)
