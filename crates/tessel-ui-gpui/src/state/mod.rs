@@ -20,7 +20,7 @@ use crate::views::{
 /// Texto para cualquier dato que la app no conoce.
 pub const NO_RECORD: &str = "Sin registro";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameCardModel {
     pub canonical_id: String,
     pub title: String,
@@ -329,14 +329,14 @@ impl SeatSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchState {
     Pending,
     Done,
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchStatus {
     pub game_id: String,
     pub message: String,
@@ -346,7 +346,7 @@ pub struct LaunchStatus {
 }
 
 /// Tamaño del tablero de sesión.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DockState {
     #[default]
     Cerrado,
@@ -772,7 +772,7 @@ impl ThemeAtmosphereStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NavSection {
     Bibliotecas,
     Handlers,

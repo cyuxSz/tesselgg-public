@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use gpui_kit::{prelude::FluentBuilder, *};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     bridge::{self, BackendCommand},
@@ -118,7 +119,7 @@ impl Render for DraggedCardPreview {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum CollectionKind {
     All,
     Steam,
@@ -185,7 +186,7 @@ impl CollectionKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum LibraryViewMode {
     Fan,
     All,
@@ -296,6 +297,18 @@ pub struct CardChosen {
 
 impl EventEmitter<CardChosen> for LibraryView {}
 
+/// Lo que hay que recordar de la biblioteca para volver a ella.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct LugarBiblioteca {
+    coleccion: Option<CollectionKind>,
+    todos: bool,
+    detalles: bool,
+    carta: usize,
+    /// La página, el abanico y la tabla.
+    desplazados: [(f32, f32); 3],
+}
+
 pub struct LibraryView {
     scroll: ScrollHandle,
     /// Dónde empieza la lista larga a la vista, sin contar el desplazamiento.
@@ -330,6 +343,30 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
+    pub(super) fn lugar(&self) -> LugarBiblioteca {
+        LugarBiblioteca {
+            coleccion: self.open_collection,
+            todos: self.view_mode == LibraryViewMode::All,
+            detalles: self.details_mode,
+            carta: self.focused_index,
+            desplazados: [&self.scroll, &self.fan_scroll, &self.details_scroll].map(|handle| {
+                let offset = handle.offset();
+                (offset.x.into(), offset.y.into())
+            }),
+        }
+    }
+
+    pub(super) fn volver_a(&mut self, lugar: LugarBiblioteca) {
+        self.open_collection = lugar.coleccion;
+        self.view_mode = if lugar.todos { LibraryViewMode::All } else { LibraryViewMode::Fan };
+        self.details_mode = lugar.detalles;
+        self.focused_index = lugar.carta;
+        let handles = [&self.scroll, &self.fan_scroll, &self.details_scroll];
+        for (handle, (x, y)) in handles.into_iter().zip(lugar.desplazados) {
+            handle.set_offset(point(px(x), px(y)));
+        }
+    }
+
     pub fn new(stores: AppStores, command_tx: flume::Sender<BackendCommand>) -> Self {
         Self {
             stores,

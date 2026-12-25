@@ -1,4 +1,7 @@
 mod pads;
+mod regreso;
+
+pub(crate) use regreso::{EstadoVentana, Lugar, LugarVentana};
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},

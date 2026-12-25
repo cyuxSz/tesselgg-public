@@ -21,10 +21,12 @@ use std::{
 
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use segundo_plano::relevo::Motivo;
 use state::{
     AppStores, AudioPrivacyStore, CatalogStore, ControllerStore, DockState, DockStyle, GameSource,
     SessionStore,
 };
+use views::{EstadoVentana, Lugar, LugarVentana};
 
 pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -375,6 +377,67 @@ fn session_for_startup(explicit_demo: bool) -> SessionStore {
     session
 }
 
+/// La app que vuelve después de un juego.
+struct Vuelta {
+    motivo: Motivo,
+    /// Puede ponerse delante sin quitarle el foco a otro programa.
+    activar: bool,
+    lugar: Option<Lugar>,
+}
+
+impl Vuelta {
+    fn recibir(motivo: Motivo) -> Self {
+        let lugar = segundo_plano::relevo::recibir();
+        let activar = match motivo {
+            Motivo::Pedida => true,
+            Motivo::Termino => tessel_win32_ffi::background_window::focus_is_free(),
+            Motivo::SinIcono => false,
+        };
+        Self { motivo, activar, lugar }
+    }
+
+    fn ventana(&self) -> Option<LugarVentana> {
+        self.lugar.as_ref()?.ventana
+    }
+
+    /// Enseña la ventana sin ponerla delante.
+    fn mostrar_detras(motivo: Motivo, ventana: Option<LugarVentana>, hwnd: isize) {
+        use tessel_win32_ffi::background_window::{self, Place};
+        let place = ventana
+            .and_then(|ventana| ventana.pixeles)
+            .map(|[left, top, right, bottom]| Place { left, top, right, bottom });
+        let maximizada = ventana.is_some_and(|ventana| ventana.estado != EstadoVentana::Normal);
+        if motivo == Motivo::SinIcono {
+            background_window::show_minimized(hwnd);
+            // Minimizada no se dibuja, y es el primer dibujo el que la descubre.
+            tessel_win32_ffi::window_ops::set_window_cloaked(hwnd, false);
+        } else if maximizada {
+            background_window::show_maximized(hwnd, place);
+        } else {
+            background_window::show(hwnd, place, false, false);
+        }
+    }
+}
+
+/// Prepara la app para irse mientras se juega: guarda todo y apunta dónde estaba el usuario. `None` si
+/// ahora se perdería algo.
+fn preparar_relevo(
+    view: &Entity<views::MainWindow>,
+    writer: &settings::SettingsWriter,
+    stores: &AppStores,
+    ventana: AnyWindowHandle,
+    place: Option<tessel_win32_ffi::background_window::Place>,
+    cx: &mut App,
+) -> Option<String> {
+    let mut lugar = view.read(cx).lugar(cx)?;
+    let bounds = ventana.update(cx, |_, window, _| window.window_bounds()).ok()?;
+    let pixeles = place.map(|place| [place.left, place.top, place.right, place.bottom]);
+    lugar.ventana = Some(LugarVentana::de(bounds, pixeles));
+    writer.flush(stores.theme_atmosphere.read(cx).clone()).ok()?;
+    stores.perfiles.read(cx).terminar().ok()?;
+    serde_json::to_string(&lugar).ok()
+}
+
 /// Abierta sin pedir nada especial. Una vista de captura o de prueba siempre abre su propia ventana.
 fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> bool {
     !forced_view
@@ -384,10 +447,15 @@ fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> 
 }
 
 pub fn run_app() {
+    if segundo_plano::relevo::vigilar_si_toca() {
+        return;
+    }
     perf::init_process_start();
+    let vuelta = Motivo::de_argumentos(std::env::args().skip(1)).map(Vuelta::recibir);
     let stable = resolve_user_storage_dirs();
     // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
     if let Some((data_dir, ..)) = &stable
+        && vuelta.is_none()
         && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some())
         && segundo_plano::mostrar_la_escondida(data_dir)
     {
@@ -627,9 +695,9 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
-                        bridge::BackendEvent::Partida { turno, estado } => {
+                        bridge::BackendEvent::Partida { turno, estado, rastro } => {
                             let on_launch = theme_for_games.read(app).on_launch;
-                            segundo_plano::aviso(turno, estado, on_launch, app);
+                            segundo_plano::aviso(turno, estado, rastro, on_launch, app);
                         }
                         bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
@@ -643,11 +711,12 @@ pub fn run_app() {
             .detach();
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(window_size.0), px(window_size.1)),
-                    cx,
-                ))),
+                window_bounds: Some(
+                    vuelta.as_ref().and_then(|vuelta| vuelta.ventana()?.bounds()).unwrap_or_else(|| {
+                        let tamano = size(px(window_size.0), px(window_size.1));
+                        WindowBounds::Windowed(Bounds::centered(None, tamano, cx))
+                    }),
+                ),
                 titlebar: Some(TitlebarOptions {
                     title: Some("TesselGG".into()),
                     // La app dibuja su propia barra; ver `render_window_controls`.
@@ -659,8 +728,16 @@ pub fn run_app() {
                 ..Default::default()
             };
 
+            let relevo_permitido = own_data.is_some()
+                && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some());
+            let detras = vuelta
+                .as_ref()
+                .filter(|vuelta| !vuelta.activar)
+                .map(|vuelta| (vuelta.motivo, vuelta.ventana()));
+            let vuelve = vuelta.is_some();
+            let lugar = vuelta.and_then(|vuelta| vuelta.lugar);
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                warn_before_closing(settings_writer, &stores, window, cx);
+                warn_before_closing(settings_writer.clone(), &stores, window, cx);
                 segundo_plano::conectar(own_data.as_deref(), window, cx);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
@@ -681,6 +758,23 @@ pub fn run_app() {
                         cx,
                     )
                 });
+                if let Some(lugar) = lugar {
+                    view.update(cx, |view, cx| view.volver_a(lugar, cx));
+                }
+                if let Some(writer) = settings_writer.filter(|_| relevo_permitido) {
+                    let (view, ventana) = (view.clone(), Window::window_handle(window));
+                    segundo_plano::permitir_relevo(
+                        move |place, cx| preparar_relevo(&view, &writer, &stores, ventana, place, cx),
+                        cx,
+                    );
+                }
+                if let Some((motivo, sitio)) = detras
+                    && let Some(hwnd) = window_hwnd(window)
+                {
+                    // Fuera de esta actualización: Windows avisa a la ventana antes de volver.
+                    cx.spawn(async move |_| Vuelta::mostrar_detras(motivo, sitio, hwnd)).detach();
+                    return view;
+                }
                 // Activa la ventana mientras está oculta por DWMWA_CLOAK para que GPUI dibuje y
                 // presente el primer frame opaco antes de mostrarla al usuario.
                 window.activate_window();
@@ -690,7 +784,10 @@ pub fn run_app() {
             // Arranca el precalentamiento de portadas visibles y el escaneo de bibliotecas justo
             // tras abrir la ventana para no competir con la inicialización D3D11 ni el primer frame.
             cx.spawn(async move |cx| {
-                let _ = open_task.await;
+                let abierta = open_task.await.is_ok();
+                if vuelve && abierta {
+                    segundo_plano::relevo::ya_volvi();
+                }
                 let _ = cx.update(|_| {
                     views::artwork::preheat_visible_startup_rasters(
                         &initial_palette,

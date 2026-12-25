@@ -145,6 +145,26 @@ mod native {
         }
     }
 
+    /// Muestra maximizada, en la pantalla de `place`, una ventana que todavía no se ha visto. No pide
+    /// ponerse delante: si el usuario está en otro programa, Windows no se lo quita.
+    pub fn show_maximized(window: isize, place: Option<Place>) -> bool {
+        let Some(window) = handle(window) else { return false };
+        // SAFETY: la ventana existe y es de este programa.
+        unsafe {
+            put_back(window, place);
+            let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
+            IsWindowVisible(window).as_bool()
+        }
+    }
+
+    /// Le cede a ese programa el permiso de ponerse delante, si este lo tiene.
+    pub fn let_foreground(pid: u32) {
+        // SAFETY: solo recibe un número.
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+
     /// Lo mismo que pulsar la X.
     pub fn request_close(window: isize) -> bool {
         let Some(window) = handle(window) else { return false };
@@ -234,7 +254,10 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{focus_is_free, hide, is_minimized, request_close, show, show_minimized};
+pub use native::{
+    focus_is_free, hide, is_minimized, let_foreground, request_close, show, show_maximized,
+    show_minimized,
+};
 
 #[cfg(not(windows))]
 mod other {
@@ -252,6 +275,10 @@ mod other {
     pub fn show(_window: isize, _place: Option<Place>, _activate: bool, _unminimize: bool) -> bool {
         false
     }
+    pub fn show_maximized(_window: isize, _place: Option<Place>) -> bool {
+        false
+    }
+    pub fn let_foreground(_pid: u32) {}
     pub fn focus_is_free() -> bool {
         false
     }

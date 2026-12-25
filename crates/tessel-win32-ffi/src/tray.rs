@@ -84,8 +84,9 @@ mod native {
     const ADD_ATTEMPTS: u32 = 5;
     const ADD_WAIT: Duration = Duration::from_millis(200);
     const CLOSE_WAIT: Duration = Duration::from_secs(2);
-    /// Lo que se espera a que la otra copia se muestre.
-    const WAKE_WAIT: Duration = Duration::from_secs(3);
+    /// Lo que se espera a que la otra copia se muestre. Si es un vigilante, tiene que abrir la app
+    /// entera: con menos espera se abrirían dos.
+    const WAKE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 25 });
 
     struct State {
         texts: TrayTexts,

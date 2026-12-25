@@ -18,6 +18,7 @@ pub mod theme;
 pub mod u7_data;
 
 pub use shell::MainWindow;
+pub(crate) use shell::{EstadoVentana, Lugar, LugarVentana};
 
 fn color_alpha(color: u32, alpha: u8) -> gpui_kit::Rgba {
     gpui_kit::rgba((color << 8) | u32::from(alpha))

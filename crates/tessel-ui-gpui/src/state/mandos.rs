@@ -40,7 +40,7 @@ pub fn notice_text(notice: PadNotice) -> Option<&'static str> {
 }
 
 /// Tipo de dispositivo detectado. De aquí salen el dibujo y los nombres de los botones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceKind {
     KeyboardMouse,
     Xbox,

@@ -45,6 +45,11 @@ impl Control {
         self.turno
     }
 
+    /// Si sigue escondida junto al reloj por el juego de ese turno.
+    pub fn con_icono(&self, turno: u64) -> bool {
+        turno == self.turno && self.ventana == Ventana::ConIcono
+    }
+
     pub fn aviso(&mut self, turno: u64, estado: Estado, ajuste: OnLaunch) -> Orden {
         if turno != self.turno {
             return Orden::Nada;
@@ -136,7 +141,9 @@ mod tests {
     #[test]
     fn the_window_hides_with_the_game_and_comes_back_after_it() {
         let (mut control, turno) = escondido();
+        assert!(control.con_icono(turno) && !control.con_icono(turno + 1));
         assert_eq!(control.aviso(turno, Terminado, OnLaunch::Hide), Orden::Volver);
+        assert!(!control.con_icono(turno));
         assert_eq!(control.aviso(turno, Terminado, OnLaunch::Hide), Orden::Nada);
         assert!(!control.a_la_vista());
     }

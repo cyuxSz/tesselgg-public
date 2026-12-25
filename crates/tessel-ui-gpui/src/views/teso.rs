@@ -320,6 +320,11 @@ impl TesoView {
         self.modo as u8
     }
 
+    /// Hay algo que se perdería al cerrar la app.
+    pub(super) fn a_medias(&self) -> bool {
+        self.abierto() || self.sin_guardar || self.guardando.is_some()
+    }
+
     pub(super) fn abierto(&self) -> bool {
         self.modo != Modo::Cerrado
     }
