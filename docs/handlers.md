@@ -1,0 +1,84 @@
+# Escribe un handler
+
+Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es un solo archivo de texto, `.toml`: no lleva programas, scripts ni descargas.
+
+> Por ahora la aplicación comprueba el formato, pero todavía no tiene una pantalla para usar handlers.
+
+## Lo que puede hacer
+
+| Permiso | Qué permite |
+|---|---|
+| `opciones` | Pasar opciones al abrir cada copia del juego. |
+| `cambiar-archivos` | Cambiar archivos de configuración que ya existen. |
+| `crear-archivos` | Crear archivos de configuración nuevos. |
+
+Hay que declarar justo los permisos que se usan: si falta uno o sobra, el handler se rechaza.
+
+No puede tocar nada fuera de la carpeta del juego, ni programas, bibliotecas `.dll`, partidas o el registro de Windows. Tampoco usar la red.
+
+## Ejemplo
+
+```toml
+formato = 1
+id = "configuracion-local"
+version = "1.0.0"
+autor = "Tu nombre"
+licencia = "CC0-1.0"
+permisos = ["opciones", "cambiar-archivos", "crear-archivos"]
+argumentos = ["-player={jugador}"]
+
+[nombre]
+en = "Local setup"
+es = "Configuración local"
+
+[juego]
+programa = "bin/juego.exe"
+jugadores = [2, 8]
+
+[[archivo]]
+accion = "opcion"
+ruta = "config/video.ini"
+seccion = "Video"
+clave = "PantallaCompleta"
+valor = "0"
+
+[[archivo]]
+accion = "cambiar"
+ruta = "config/red.cfg"
+buscar = "max_jugadores 1"
+poner = "max_jugadores {jugadores}"
+
+[[archivo]]
+accion = "crear"
+ruta = "config/tessel.txt"
+texto = """
+jugadores={jugadores}
+"""
+```
+
+Hay más en [`crates/tessel-handlers/ejemplos`](../crates/tessel-handlers/ejemplos).
+
+## Cambios a archivos
+
+| `accion` | Campos | Qué hace |
+|---|---|---|
+| `opcion` | `ruta`, `seccion` (opcional), `clave`, `valor` | Pone `clave=valor` en un archivo como los `.ini`. |
+| `cambiar` | `ruta`, `buscar`, `poner` | Cambia un texto que debe aparecer una sola vez. |
+| `crear` | `ruta`, `texto` | Crea un archivo que no existía. |
+
+- Las rutas empiezan en la carpeta del juego y se separan con `/`.
+- Solo valen archivos de texto: `cfg`, `conf`, `config`, `ini`, `json`, `properties`, `settings`, `toml`, `txt`, `xml`, `yaml` y `yml`.
+
+## Valores que se rellenan solos
+
+| Valor | Opciones | Archivos |
+|---|---|---|
+| `{jugadores}`: cuántos juegan | Sí | Sí |
+| `{jugador}`: número de esta copia, desde 1 | Sí | No |
+| `{ancho}`, `{alto}`, `{x}`, `{y}`: su ventana | Sí | No |
+
+Los archivos los comparten todas las copias, por eso no pueden depender del jugador.
+
+## Límites
+
+64 KiB por handler, 32 opciones, 32 cambios y de 1 a 8 jugadores.
