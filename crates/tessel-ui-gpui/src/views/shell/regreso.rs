@@ -222,7 +222,7 @@ impl MainWindow {
             || self.teso.read(cx).a_medias()
             || self.split_editor.read(cx).is_open()
             || self.filters_popover.read(cx).open
-            || perfiles.ocupado().is_some()
+            || perfiles.ocupado(self.stores.idioma(cx)).is_some()
             || perfiles.dialogo.is_some()
             || sesion.asking.is_some();
         if a_medias {
