@@ -120,7 +120,7 @@ pares! {
     pub const SORPRESA = ("Surprise", "Sorpresa");
     pub const LANZAR_DADO = ("Roll the die", "Lanzar el dado");
     pub const MODO_VOTACION = ("Voting mode", "Modo votación");
-    pub const POR_TURNOS = ("Turn by turn (2–8 players)", "Por turnos (2–8 jugadores)");
+    pub const POR_TURNOS = ("Take turns (2–8)", "Por turnos (2–8)");
     pub const MODO_DECISION = ("Decision mode", "Modo de decisión");
     pub const MESA_SORTEO = ("Roll table", "Mesa de sorteo");
     pub const SIN_JUEGOS_COMPATIBLES = ("No compatible games", "Sin juegos compatibles");

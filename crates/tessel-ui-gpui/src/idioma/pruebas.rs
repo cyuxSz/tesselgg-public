@@ -956,7 +956,8 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
 #[test]
 fn an_error_with_a_cause_is_translated_too() {
     // Leer una carpeta como archivo falla en todos los sistemas, con la causa debajo.
-    let carpeta = std::env::temp_dir();
+    let raiz = tempfile::tempdir().unwrap();
+    let carpeta = raiz.path().to_path_buf();
     let error = tessel_core::safe_store::load_toml::<std::collections::BTreeMap<String, String>>(&carpeta)
         .err()
         .expect("una carpeta no se lee como archivo");
