@@ -1,11 +1,25 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use super::{
-    carga::{cargar, carpeta, duplicar, preparar},
+    carga::{carpeta, copia_lista},
+    carpeta::Carpeta,
     contraste::{TEXTO, Tintas, contraste, luminancia},
     *,
 };
+use crate::idioma::Idioma;
 use crate::views::theme::mix;
+
+fn cargar(dir: Option<&Path>) -> Catalogo {
+    super::carga::cargar(dir, Idioma::Es)
+}
+
+fn preparar(dir: &Path) -> Result<(), String> {
+    super::carga::preparar(dir, Idioma::Es)
+}
+
+fn duplicar(dir: &Path, catalogo: &Catalogo, id: &AmbienteId) -> Result<AmbienteId, String> {
+    super::carga::duplicar(dir, catalogo, id, Idioma::Es)
+}
 
 const GUIA: &str = include_str!("../../../../docs/ambientes.md");
 
@@ -42,7 +56,7 @@ fn con_id(id: &str) -> String {
 }
 
 fn error(toml: &str) -> String {
-    match Ambiente::leer(toml) {
+    match Ambiente::leer(toml, Idioma::Es) {
         Ok(_) => panic!("se aceptó:\n{toml}"),
         Err(error) => error,
     }
@@ -54,7 +68,7 @@ fn textos(p: &ThemePalette) -> [u32; 6] {
 
 #[test]
 fn the_guide_example_is_valid_and_readable() {
-    let ambiente = Ambiente::leer(&ejemplo()).unwrap();
+    let ambiente = Ambiente::leer(&ejemplo(), Idioma::Es).unwrap();
     assert!(ambiente.avisos.is_empty(), "{:?}", ambiente.avisos);
     assert_eq!(ambiente.variantes().count(), 2);
 }
@@ -88,7 +102,7 @@ fn the_fourteen_are_the_known_ids_in_order() {
     let nombres: Vec<_> = catalogo
         .ambientes
         .iter()
-        .map(|a| (a.id().as_str(), a.nombre()))
+        .map(|a| (a.id().as_str(), a.nombre(Idioma::Es)))
         .collect();
     assert_eq!(
         nombres,
@@ -129,7 +143,7 @@ fn factory_contrast_is_enough_in_every_variant() {
         assert!(
             ambiente.avisos.is_empty(),
             "{}: {:?}",
-            ambiente.nombre(),
+            ambiente.nombre(Idioma::Es),
             ambiente.avisos
         );
     }
@@ -154,7 +168,7 @@ fn inks_never_lower_the_contrast_in_any_mixture() {
                                 assert!(
                                     contraste(texto, fondo) >= TEXTO,
                                     "{} {fondo:06x}",
-                                    ambiente.nombre()
+                                    ambiente.nombre(Idioma::Es)
                                 );
                             }
                         }
@@ -172,9 +186,94 @@ fn inks_never_lower_the_contrast_in_any_mixture() {
 }
 
 #[test]
+fn without_a_safe_base_there_are_no_inks() {
+    let mut p = Catalogo::de_fabrica().ambientes[0].paleta(false);
+    (p.bg, p.surface, p.surface_2, p.mat_bg) = (0xF90000, 0xF90000, 0xF90000, 0xF90000);
+    (p.ink, p.ink_muted, p.accent_text) = (0, 0, 0);
+    (p.ok, p.warn, p.danger) = (0, 0, 0);
+    (p.border, p.accent) = (0x00FF00, 0x00FF00);
+    // El texto se lee sobre el fondo, pero a mitad de camino hacia el verde ya no.
+    assert!(contraste(0, p.bg) >= TEXTO);
+    assert!((1..100).any(|t| contraste(0, mix(p.bg, 0x00FF00, t as f32 / 100.)) < TEXTO));
+    let tintas = Tintas::new(p.bg, &p);
+    for color in [0x00FF00, 0xFFFFFF, 0x000000, 0x0000FF] {
+        for t in [0., 0.3, 1.] {
+            assert_eq!(tintas.tinta(color, t), p.bg);
+        }
+    }
+}
+
+#[test]
+fn a_copy_never_takes_an_id_that_arrived_after_loading() {
+    let raiz = tempfile::tempdir().unwrap();
+    let dir = &carpeta(raiz.path());
+    preparar(dir).unwrap();
+    let viejo = cargar(Some(dir));
+    // Llegan después: uno con el id de la primera copia y otro nombre de archivo, uno ilegible y
+    // uno con el nombre de archivo de la segunda.
+    fs::write(dir.join("otro.toml"), con_id("RetroTv-copia")).unwrap();
+    fs::write(dir.join("roto.toml"), "id = ").unwrap();
+    fs::write(dir.join("RetroTv-copia-2.toml"), con_id("distinto")).unwrap();
+    let nuevo = duplicar(dir, &viejo, &AmbienteId::RETRO_TV).unwrap();
+    assert_eq!(nuevo.as_str(), "RetroTv-copia-3");
+    let ahora = cargar(Some(dir));
+    assert_eq!(ahora.ambientes.len(), 17);
+    // Solo el ilegible: nadie perdió su id.
+    assert_eq!(ahora.danados.len(), 1);
+    assert_eq!(ahora.danados[0].archivo, "roto.toml");
+}
+
+#[test]
+fn a_copy_is_used_only_if_its_own_file_was_the_one_accepted() {
+    let raiz = tempfile::tempdir().unwrap();
+    let dir = &carpeta(raiz.path());
+    let nuevo = duplicar(dir, &cargar(None), &AmbienteId::RETRO_TV).unwrap();
+    assert!(copia_lista(&cargar(Some(dir)), &nuevo));
+    // Otro archivo con el mismo id llega antes de recargar, y va primero en la carpeta.
+    fs::write(dir.join("A.toml"), con_id(nuevo.as_str())).unwrap();
+    let ahora = cargar(Some(dir));
+    assert!(ahora.buscar(&nuevo).is_some() && !copia_lista(&ahora, &nuevo));
+    assert_eq!(ahora.danados[0].archivo, "RetroTv-copia.toml");
+    assert!(!copia_lista(&cargar(None), &nuevo));
+}
+
+#[test]
+fn a_failed_copy_removes_only_the_file_it_created() {
+    let raiz = tempfile::tempdir().unwrap();
+    let abierta = Carpeta::abrir(raiz.path(), Idioma::Es).unwrap().unwrap();
+    let nombre = "copia.toml".as_ref();
+    let mia = abierta.crear(nombre).unwrap();
+    abierta.descartar(nombre, mia).unwrap();
+    assert!(!raiz.path().join(nombre).exists());
+    // A media copia, otro programa la quita y pone la suya.
+    let mia = abierta.crear(nombre).unwrap();
+    fs::rename(raiz.path().join(nombre), raiz.path().join("aparte")).unwrap();
+    fs::write(raiz.path().join(nombre), "ajeno").unwrap();
+    let _ = abierta.descartar(nombre, mia);
+    assert_eq!(
+        fs::read_to_string(raiz.path().join(nombre)).unwrap(),
+        "ajeno"
+    );
+}
+
+#[test]
+fn a_folder_full_of_other_things_is_not_read_whole() {
+    let raiz = tempfile::tempdir().unwrap();
+    for i in 0..5_001 {
+        fs::write(raiz.path().join(format!("{i}.txt")), "").unwrap();
+    }
+    let abierta = Carpeta::abrir(raiz.path(), Idioma::Es).unwrap().unwrap();
+    assert!(abierta.nombres(10).unwrap().len() < 5_001);
+    let catalogo = cargar(Some(raiz.path()));
+    assert_eq!(catalogo.ambientes.len(), 14);
+    assert!(catalogo.danados[0].error.contains("más de 5000 archivos"));
+    assert!(duplicar(raiz.path(), &catalogo, &AmbienteId::RETRO_TV).is_err());
+}
+
+#[test]
 fn low_contrast_only_warns() {
     let (toml, _) = cambiar("ink_muted", "ink_muted = \"#808080\"");
-    let ambiente = Ambiente::leer(&toml).unwrap();
+    let ambiente = Ambiente::leer(&toml, Idioma::Es).unwrap();
     assert_eq!(ambiente.avisos.len(), 1, "{:?}", ambiente.avisos);
     assert!(ambiente.avisos[0].contains("ink_muted"));
     assert!(ambiente.avisos[0].contains("mínimo 4.5:1"));
@@ -248,7 +347,7 @@ fn unusual_but_valid_files_are_accepted() {
     let base = ejemplo();
     // Bloc de notas: marca de orden de bytes y saltos de Windows. Y colores en minúscula.
     let notas = base.to_ascii_lowercase().replace('\n', "\r\n");
-    Ambiente::leer(&format!("\u{FEFF}{notas}")).unwrap();
+    Ambiente::leer(&format!("\u{FEFF}{notas}"), Idioma::Es).unwrap();
     for (campo, linea) in [
         ("grosor", "grosor = 1"),
         ("grosor", "grosor = 4.0"),
@@ -259,10 +358,10 @@ fn unusual_but_valid_files_are_accepted() {
         ("es", "pt-BR = \"Exemplo\""),
         ("es", ""),
     ] {
-        Ambiente::leer(&cambiar(campo, linea).0).unwrap_or_else(|e| panic!("{linea}: {e}"));
+        Ambiente::leer(&cambiar(campo, linea).0, Idioma::Es).unwrap_or_else(|e| panic!("{linea}: {e}"));
     }
     // Una sola variante sirve para los dos modos.
-    let solo_claro = Ambiente::leer(base.split("[oscuro]").next().unwrap()).unwrap();
+    let solo_claro = Ambiente::leer(base.split("[oscuro]").next().unwrap(), Idioma::Es).unwrap();
     assert_eq!(solo_claro.paleta(true), solo_claro.paleta(false));
 }
 
@@ -271,8 +370,8 @@ fn a_missing_choice_uses_standard_and_says_so() {
     let catalogo = Catalogo::de_fabrica();
     let perdido = AmbienteId::new("mi-tema").unwrap();
     assert_eq!(catalogo.elegir(&perdido).id(), &AmbienteId::ESTANDAR);
-    assert!(catalogo.aviso_si_falta(&perdido).unwrap().contains("mi-tema"));
-    assert!(catalogo.aviso_si_falta(&AmbienteId::RETRO_TV).is_none());
+    assert!(catalogo.aviso_si_falta(&perdido, Idioma::Es).unwrap().contains("mi-tema"));
+    assert!(catalogo.aviso_si_falta(&AmbienteId::RETRO_TV, Idioma::Es).is_none());
 }
 
 #[test]
@@ -458,20 +557,22 @@ fn swapping_an_open_folder_does_not_redirect_it() {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("a.toml"), "dentro").unwrap();
 
-    let abierta = super::carpeta::Carpeta::abrir(&dir).unwrap().unwrap();
+    let abierta = super::carpeta::Carpeta::abrir(&dir, Idioma::Es).unwrap().unwrap();
     // Windows no deja moverla mientras está abierta; en los demás se mueve, pero no se sigue.
     let cambiada = fs::rename(&dir, &movida).is_ok();
     assert_eq!(cambiada, cfg!(unix));
     if cambiada {
         unir(&fuera, &dir);
     }
-    let archivo = abierta.leer("a.toml".as_ref()).unwrap();
+    let archivo = abierta.leer("a.toml".as_ref(), Idioma::Es).unwrap();
     assert_eq!(std::io::read_to_string(archivo).unwrap(), "dentro");
-    drop(abierta.crear("b.toml".as_ref()).unwrap());
+    let nuevo = abierta.crear("b.toml".as_ref()).unwrap();
     assert!(!fuera.join("b.toml").exists());
-    assert_eq!(abierta.nombres().unwrap().len(), 2);
-    abierta.borrar("a.toml".as_ref()).unwrap();
-    assert_eq!(fs::read(fuera.join("a.toml")).unwrap(), b"fuera");
+    assert_eq!(abierta.nombres(9).unwrap().len(), 2);
+    fs::write(fuera.join("b.toml"), "fuera").unwrap();
+    abierta.descartar("b.toml".as_ref(), nuevo).unwrap();
+    assert_eq!(abierta.nombres(9).unwrap(), ["a.toml"]);
+    assert_eq!(fs::read(fuera.join("b.toml")).unwrap(), b"fuera");
 }
 
 /// Lo mismo si lo que cambia es una carpeta de más arriba: abrir la de ambientes no la sujeta.
@@ -486,7 +587,7 @@ fn swapping_a_linked_parent_does_not_redirect_an_open_folder() {
     }
     fs::write(carpeta(&mala).join("solo-fuera.toml"), "fuera").unwrap();
     unir(&buena, &datos);
-    let abierta = super::carpeta::Carpeta::abrir(&carpeta(&datos));
+    let abierta = super::carpeta::Carpeta::abrir(&carpeta(&datos), Idioma::Es);
     let abierta = abierta.unwrap().unwrap();
     // Una unión de Windows se quita como carpeta; un enlace de los demás, como archivo.
     let quitar = if cfg!(windows) {
@@ -498,16 +599,17 @@ fn swapping_a_linked_parent_does_not_redirect_an_open_folder() {
     unir(&mala, &datos);
     assert!(carpeta(&datos).join("solo-fuera.toml").exists());
 
-    assert_eq!(abierta.nombres().unwrap(), ["a.toml"]);
-    let archivo = abierta.leer("a.toml".as_ref()).unwrap();
+    assert_eq!(abierta.nombres(9).unwrap(), ["a.toml"]);
+    let archivo = abierta.leer("a.toml".as_ref(), Idioma::Es).unwrap();
     assert_eq!(std::io::read_to_string(archivo).unwrap(), "dentro");
-    assert!(abierta.leer("solo-fuera.toml".as_ref()).is_err());
-    drop(abierta.crear("b.toml".as_ref()).unwrap());
+    assert!(abierta.leer("solo-fuera.toml".as_ref(), Idioma::Es).is_err());
+    let nuevo = abierta.crear("b.toml".as_ref()).unwrap();
     assert!(carpeta(&buena).join("b.toml").exists());
     assert!(!carpeta(&mala).join("b.toml").exists());
-    abierta.borrar("a.toml".as_ref()).unwrap();
-    assert!(!carpeta(&buena).join("a.toml").exists());
-    assert_eq!(fs::read(carpeta(&mala).join("a.toml")).unwrap(), b"fuera");
+    fs::write(carpeta(&mala).join("b.toml"), "fuera").unwrap();
+    abierta.descartar("b.toml".as_ref(), nuevo).unwrap();
+    assert!(!carpeta(&buena).join("b.toml").exists());
+    assert_eq!(fs::read(carpeta(&mala).join("b.toml")).unwrap(), b"fuera");
 }
 
 /// Abrir una tubería sin nadie al otro lado dejaría la app esperando.
@@ -532,7 +634,7 @@ fn a_copy_is_the_same_theme_and_never_overwrites() {
         let catalogo = cargar(Some(&dir));
         assert!(catalogo.danados.is_empty(), "{:?}", catalogo.danados);
         let copia = catalogo.buscar(&id).unwrap();
-        assert!(!copia.de_fabrica && copia.nombre().ends_with("(copia)"));
+        assert!(!copia.de_fabrica && copia.nombre(Idioma::Es).ends_with("(copia)"));
         assert_eq!(copia.paleta(true), original.paleta(true));
         assert_eq!(copia.paleta(false), original.paleta(false));
     }

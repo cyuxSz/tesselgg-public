@@ -9,6 +9,7 @@ pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
 pub use mandos::*;
 
 use crate::ambientes::AmbienteId;
+use crate::idioma::{self, Idioma};
 use crate::perfiles::{self, Cambio, PerfilesStore};
 use crate::teso::{Teso, de_asiento};
 use crate::views::{
@@ -16,9 +17,6 @@ use crate::views::{
     theme::ThemePalette,
     u7_data::{self, Game},
 };
-
-/// Texto para cualquier dato que la app no conoce.
-pub const NO_RECORD: &str = "Sin registro";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameCardModel {
@@ -52,30 +50,32 @@ impl GameCardModel {
             .or_else(|| (self.multiplayer == Some(false)).then_some(1))
     }
 
-    pub fn players_label(&self) -> &'static str {
+    pub fn players_label(&self, idioma: Idioma) -> &'static str {
         match (self.sample(), self.multiplayer) {
             (Some(game), _) => game.max_players_label,
-            (None, Some(true)) => "Multijugador",
+            (None, Some(true)) => idioma::general::MULTIJUGADOR.get(idioma),
             (None, Some(false)) => "1P",
-            (None, None) => "Sin verificar",
+            (None, None) => idioma::general::SIN_VERIFICAR.get(idioma),
         }
     }
 
-    pub fn last_played_label(&self) -> &'static str {
+    pub fn last_played_label(&self, idioma: Idioma) -> &'static str {
         match self.sample().map(|game| game.last_played_order) {
-            None => NO_RECORD,
-            Some(1 | 2) => "hace 5 días",
-            Some(3 | 4) => "hace 1 sem.",
-            Some(5 | 6) => "hace 2 sem.",
-            Some(7) => "hace 3 sem.",
-            Some(8) => "hace 4 sem.",
-            Some(_) => "hace 1 mes",
+            None => idioma::general::SIN_REGISTRO.get(idioma),
+            Some(1 | 2) => idioma::general::HACE_5_DIAS.get(idioma),
+            Some(3 | 4) => idioma::general::HACE_1_SEM.get(idioma),
+            Some(5 | 6) => idioma::general::HACE_2_SEM.get(idioma),
+            Some(7) => idioma::general::HACE_3_SEM.get(idioma),
+            Some(8) => idioma::general::HACE_4_SEM.get(idioma),
+            Some(_) => idioma::general::HACE_1_MES.get(idioma),
         }
     }
 
-    pub fn hours_label(&self) -> String {
-        self.hours_played
-            .map_or_else(|| NO_RECORD.to_owned(), |hours| format!("{hours:.0} h"))
+    pub fn hours_label(&self, idioma: Idioma) -> String {
+        self.hours_played.map_or_else(
+            || idioma::general::SIN_REGISTRO.get(idioma).to_owned(),
+            |hours| format!("{hours:.0} h"),
+        )
     }
 }
 
@@ -138,7 +138,7 @@ impl Default for CatalogStore {
             filter_multiplayer: false,
             selected_game_id: None,
             is_scanning: false,
-            status_line: String::from("Listo para escanear bibliotecas"),
+            status_line: idioma::general::LISTO_PARA_ESCANEAR.get(Idioma::En).to_owned(),
             criteria: FilterCriteria::default(),
             demo: false,
         }
@@ -188,9 +188,24 @@ impl CatalogStore {
         games
     }
 
-    pub fn begin_scan(&mut self) {
+    pub fn begin_scan(&mut self, idioma: Idioma) {
         self.is_scanning = true;
-        self.status_line = "Escaneando bibliotecas…".to_owned();
+        self.status_line = idioma::general::ESCANEANDO_BIBLIOTECAS.get(idioma).to_owned();
+    }
+
+    /// Actualiza `status_line` si muestra uno de los estados fijos del catálogo.
+    pub fn refresh_idioma(&mut self, prev: Idioma, next: Idioma) {
+        for par in [
+            idioma::general::LISTO_PARA_ESCANEAR,
+            idioma::general::ESCANEANDO_BIBLIOTECAS,
+            idioma::general::BIBLIOTECA_DEMO,
+            idioma::tablero::BRIDGE_ESCANEO_OK,
+        ] {
+            if self.status_line == par.get(prev) {
+                self.status_line = par.get(next).to_owned();
+                break;
+            }
+        }
     }
 
     pub fn finish_scan(&mut self, games: Vec<GameCardModel>, status: String) {
@@ -205,7 +220,7 @@ impl CatalogStore {
     }
 
     /// Catálogo del modo `--demo`, con los más recientes primero.
-    pub fn with_samples() -> Self {
+    pub fn with_samples(idioma: Idioma) -> Self {
         let games = u7_data::recent_games()
             .into_iter()
             .map(|game| GameCardModel {
@@ -223,7 +238,7 @@ impl CatalogStore {
         Self {
             games,
             demo: true,
-            status_line: String::from("Mostrando biblioteca de demostración"),
+            status_line: idioma::general::BIBLIOTECA_DEMO.get(idioma).to_owned(),
             ..Self::default()
         }
     }
@@ -302,7 +317,7 @@ impl CatalogStore {
 
         Self {
             games,
-            status_line: String::from("Mostrando biblioteca de demostración"),
+            status_line: idioma::general::BIBLIOTECA_DEMO.get(Idioma::En).to_owned(),
             ..Self::default()
         }
     }
@@ -314,6 +329,8 @@ pub struct SeatSlot {
     pub label: String,
     /// `None`: asiento libre.
     pub device: Option<SeatDevice>,
+    /// Alguien dijo que el mando que volvió era otro: el suyo todavía puede llegar.
+    pub reserved: bool,
 }
 
 impl SeatSlot {
@@ -322,6 +339,7 @@ impl SeatSlot {
             slot,
             label: format!("P{slot}"),
             device: None,
+            reserved: false,
         }
     }
 }
@@ -384,10 +402,14 @@ pub struct SessionStore {
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
     pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// Los asientos que cada mando ya dijo que no son el suyo, un bit por asiento.
+    pub refused: [u32; tessel_input::gamepad::MAX_PADS],
     /// El mando sin confirmar al que se le está preguntando.
     pub asking: Option<usize>,
     /// Esa pregunta ya se vio en pantalla.
     pub asked: bool,
+    /// Cambia con cada pregunta.
+    pub question_id: u64,
     /// El último mando sentado que se usó: las indicaciones llevan sus símbolos.
     pub last_pad: Option<usize>,
     /// En un mando de Nintendo, enseñar las letras que trae impresas y no las de uno de Xbox.
@@ -410,8 +432,10 @@ impl Default for SessionStore {
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
             unsure: Default::default(),
+            refused: Default::default(),
             asking: None,
             asked: false,
+            question_id: 0,
             last_pad: None,
             swap_abxy: true,
             lan_enabled: false,
@@ -560,12 +584,21 @@ pub enum DockStyle {
 impl DockStyle {
     pub const ALL: [Self; 4] = [Self::Mesa, Self::Bandeja, Self::Lateral, Self::Libro];
 
-    pub fn label(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::Mesa => "Mesa",
-            Self::Bandeja => "Bandeja",
-            Self::Lateral => "Lateral",
-            Self::Libro => "Libro",
+            Self::Mesa => "mesa",
+            Self::Bandeja => "bandeja",
+            Self::Lateral => "lateral",
+            Self::Libro => "libro",
+        }
+    }
+
+    pub fn label(self, idioma: Idioma) -> &'static str {
+        match self {
+            Self::Mesa => idioma::general::TABLERO_MESA.get(idioma),
+            Self::Bandeja => idioma::general::TABLERO_BANDEJA.get(idioma),
+            Self::Lateral => idioma::general::TABLERO_LATERAL.get(idioma),
+            Self::Libro => idioma::general::TABLERO_LIBRO.get(idioma),
         }
     }
 }
@@ -582,11 +615,19 @@ pub enum CardWidth {
 impl CardWidth {
     pub const ALL: [Self; 3] = [Self::Delgado, Self::Normal, Self::Ancho];
 
-    pub fn label(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::Delgado => "Delgado",
-            Self::Normal => "Normal",
-            Self::Ancho => "Ancho",
+            Self::Delgado => "delgado",
+            Self::Normal => "normal",
+            Self::Ancho => "ancho",
+        }
+    }
+
+    pub fn label(self, idioma: Idioma) -> &'static str {
+        match self {
+            Self::Delgado => idioma::general::ANCHO_DELGADO.get(idioma),
+            Self::Normal => idioma::general::ANCHO_NORMAL.get(idioma),
+            Self::Ancho => idioma::general::ANCHO_ANCHO.get(idioma),
         }
     }
 }
@@ -603,24 +644,37 @@ pub enum OnLaunch {
 impl OnLaunch {
     pub const ALL: [Self; 3] = [Self::Hide, Self::Minimize, Self::Keep];
 
-    pub fn label(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::Hide => "Esconder junto al reloj",
-            Self::Minimize => "Minimizar",
-            Self::Keep => "Dejar abierta",
+            Self::Hide => "hide",
+            Self::Minimize => "minimize",
+            Self::Keep => "keep",
+        }
+    }
+
+    pub fn label(self, idioma: Idioma) -> &'static str {
+        match self {
+            Self::Hide => idioma::general::AL_ABRIR_ESCONDER.get(idioma),
+            Self::Minimize => idioma::general::AL_ABRIR_MINIMIZAR.get(idioma),
+            Self::Keep => idioma::general::AL_ABRIR_DEJAR.get(idioma),
         }
     }
 }
 
-/// Fuerza (%) y nombre de cada nivel de las líneas de Retro TV.
-pub const RETRO_LEVELS: [(u8, &str); 5] = [
-    (0, "Apagado"),
-    (10, "Suave"),
-    (15, "Intermedio"),
-    (20, "Marcado"),
-    (36, "Fuerte"),
-];
+/// Fuerza (%) de cada nivel de las líneas de Retro TV.
+pub const RETRO_LEVELS: [u8; 5] = [0, 10, 15, 20, 36];
 const RETRO_DEFAULT: u8 = 15;
+
+pub fn retro_level_label(level: u8, idioma: Idioma) -> &'static str {
+    match level {
+        0 => idioma::general::RETRO_APAGADO.get(idioma),
+        10 => idioma::general::RETRO_SUAVE.get(idioma),
+        15 => idioma::general::RETRO_INTERMEDIO.get(idioma),
+        20 => idioma::general::RETRO_MARCADO.get(idioma),
+        36 => idioma::general::RETRO_FUERTE.get(idioma),
+        _ => "",
+    }
+}
 
 /// Un valor que esta versión no conoce vuelve al de fábrica sin perder los demás ajustes.
 fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -635,15 +689,20 @@ where
 fn retro_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?.as_u64();
     Ok(RETRO_LEVELS
-        .iter()
-        .map(|(level, _)| *level)
+        .into_iter()
         .find(|level| value == Some(u64::from(*level)))
         .unwrap_or(RETRO_DEFAULT))
+}
+
+fn local_folders<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+    Ok(crate::locales::leer(&serde_json::Value::deserialize(json)?).0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeAtmosphereStore {
+    #[serde(deserialize_with = "known_or_default")]
+    pub idioma: Idioma,
     pub dark_mode: bool,
     pub couch_mode: bool,
     pub deck_view: bool,
@@ -668,6 +727,11 @@ pub struct ThemeAtmosphereStore {
     #[serde(alias = "static_mode")]
     pub reduce_motion: bool,
     pub fetch_store_covers: bool,
+    /// Ya se leyó el aviso de los juegos locales: ver `locales::RESPONSABILIDAD`.
+    pub local_notice_accepted: bool,
+    /// Carpetas de juegos locales. Lo dañado se descarta y lo demás se conserva.
+    #[serde(deserialize_with = "local_folders")]
+    pub local_folders: Vec<String>,
     /// La mascota de quien juega sin perfil; se guarda como su código para compartir. Con un perfil
     /// elegido manda la del perfil: ver `AppStores::mi_teso`.
     #[serde(deserialize_with = "known_or_default")]
@@ -680,6 +744,7 @@ pub struct ThemeAtmosphereStore {
 impl Default for ThemeAtmosphereStore {
     fn default() -> Self {
         Self {
+            idioma: Idioma::default(),
             dark_mode: true,
             couch_mode: false,
             deck_view: true,
@@ -693,6 +758,8 @@ impl Default for ThemeAtmosphereStore {
             animated_background: false,
             reduce_motion: false,
             fetch_store_covers: true,
+            local_notice_accepted: false,
+            local_folders: Vec::new(),
             teso: Teso::default(),
             seat_profiles: Vec::new(),
         }
@@ -720,7 +787,7 @@ impl ThemeAtmosphereStore {
         let mut palette = ThemePalette::for_preset(&self.atmosphere, self.dark_mode);
         if self.atmosphere == AmbienteId::RETRO_TV {
             // Su nivel más fuerte es la textura entera.
-            let (strongest, _) = RETRO_LEVELS[RETRO_LEVELS.len() - 1];
+            let strongest = RETRO_LEVELS[RETRO_LEVELS.len() - 1];
             let level = u32::from(self.retro_lines_pct) * 100 / u32::from(strongest);
             palette.estilo.textura_pct = level.min(100) as u8;
         }
@@ -771,10 +838,16 @@ pub struct AppStores {
     pub perfiles: Entity<PerfilesStore>,
     /// Colecciones guardadas al abrir la app y dónde se guardan.
     pub collections: std::rc::Rc<crate::collections::Collections>,
+    /// Carpeta de los acomodos de Vista dividida. `None` si no se guardan: sesión temporal o muestra.
+    pub split_dir: Option<std::path::PathBuf>,
     pub nav_section: NavSection,
 }
 
 impl AppStores {
+    pub fn idioma(&self, cx: &App) -> Idioma {
+        self.theme_atmosphere.read(cx).idioma
+    }
+
     /// Pone un juego en el tablero. Quien ya estaba en la sesión sigue en ella.
     pub fn choose_game(&self, canonical_id: String, cx: &mut App) {
         self.catalog.update(cx, |catalog, cx| {
@@ -789,8 +862,9 @@ impl AppStores {
 
     /// Sienta al teclado y ratón, porque el usuario lo eligió. Si no se puede, lo explica.
     pub fn choose_keyboard(&self, seat: usize, cx: &mut App) {
+        let idioma = self.idioma(cx);
         self.session.update(cx, |session, cx| {
-            if let Err(why) = session.link_keyboard(seat) {
+            if let Err(why) = session.link_keyboard(seat, idioma) {
                 session.notice = Some(why);
             }
             cx.notify();
@@ -799,9 +873,10 @@ impl AppStores {
 
     /// Contesta por el usuario si el mando que volvió es el de su asiento.
     pub fn settle_pad(&self, pad: usize, same: bool, cx: &mut App) {
+        let idioma = self.idioma(cx);
         self.session.update(cx, |session, cx| {
-            if session.settle_pad(pad, same) == Link::Full {
-                session.notice = Some(SEATS_FULL.to_owned());
+            if session.settle_pad(pad, same) == Some(Link::Full) {
+                session.notice = Some(idioma::mandos::ASIENTOS_LLENOS.get(idioma).to_owned());
             }
             cx.notify();
         });
@@ -822,10 +897,17 @@ impl AppStores {
     }
 
     /// Guarda el Teso en el perfil `id` o, sin él, en el del usuario. Si no hay perfiles porque la
-    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado.
-    pub fn guardar_teso(&self, id: Option<&str>, teso: Teso, cx: &mut App) -> Result<(), String> {
+    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado. Un número es
+    /// el pedido que todavía se está escribiendo: ver `PerfilesStore::como_quedo`.
+    pub fn guardar_teso(
+        &self,
+        id: Option<&str>,
+        teso: Teso,
+        cx: &mut App,
+    ) -> Result<Option<u64>, String> {
+        let idioma = self.idioma(cx);
         let store = self.perfiles.read(cx);
-        if let Some(motivo) = store.impedimento() {
+        if let Some(motivo) = store.impedimento(idioma) {
             return Err(motivo.to_owned());
         }
         let Some(id) = id.map(str::to_owned).or_else(|| store.activo().map(|p| p.id.clone())) else {
@@ -835,17 +917,22 @@ impl AppStores {
                     cx.notify();
                 }
             });
-            return Ok(());
+            return Ok(None);
         };
-        if store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso) {
-            return Ok(());
+        if store.confirmado()
+            && store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso)
+        {
+            return Ok(None);
         }
         self.perfiles.update(cx, |store, cx| {
             cx.notify();
             if store.cambiar(Cambio::Teso(id, teso)) {
-                return Ok(());
+                return Ok(store.pendiente());
             }
-            Err(store.mensaje.as_ref().map_or_else(|| "No se guardó".to_owned(), |(texto, _)| texto.clone()))
+            Err(store.mensaje.as_ref().map_or_else(
+                || idioma::general::NO_SE_GUARDO.get(idioma).to_owned(),
+                |(texto, _)| texto.clone(),
+            ))
         })
     }
 
@@ -864,10 +951,11 @@ impl AppStores {
         cambio: CambioBoton,
         cx: &mut App,
     ) {
+        let idioma = self.idioma(cx);
         let store = self.perfiles.read(cx);
         // Lo que se cambiara ahora en el primer asiento quedaría tapado por su perfil.
         if store.carga == perfiles::Carga::Cargando {
-            let aviso = store.impedimento().unwrap_or_default().to_owned();
+            let aviso = store.impedimento(idioma).unwrap_or_default().to_owned();
             return self.session.update(cx, |session, cx| {
                 session.notice = Some(aviso);
                 cx.notify();
@@ -881,7 +969,11 @@ impl AppStores {
         };
         let error = self.perfiles.update(cx, |store, cx| {
             cx.notify();
-            if store.cambiar(Cambio::Mapeo { id, teclado, cambio }) { None } else { store.mensaje.clone() }
+            if store.cambiar(Cambio::Mapeo { id, teclado, cambio }) {
+                None
+            } else {
+                store.mensaje.clone()
+            }
         });
         if let Some((error, _)) = error {
             self.session.update(cx, |session, cx| {
@@ -1032,6 +1124,7 @@ mod tests {
     fn theme_defaults_to_dark_mode_with_a_quiet_background() {
         let mut theme = ThemeAtmosphereStore::default();
 
+        assert_eq!(theme.idioma, Idioma::En);
         assert!(theme.dark_mode);
         assert!(!theme.reduce_motion);
         assert!(!theme.animated_background);
@@ -1040,7 +1133,7 @@ mod tests {
         assert_eq!(theme.intensity_pct, 50);
         assert_eq!(theme.atmosphere, AmbienteId::RETRO_TV);
         assert_eq!(theme.dock_style, DockStyle::Mesa);
-        assert!(RETRO_LEVELS.contains(&(theme.retro_lines_pct, "Intermedio")));
+        assert_eq!(retro_level_label(theme.retro_lines_pct, Idioma::Es), "Intermedio");
 
         theme.set_intensity(255);
         assert_eq!(theme.intensity_pct, 100);
@@ -1053,7 +1146,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(theme.background_pct(), 100);
-        let strengths = RETRO_LEVELS.map(|(level, _)| {
+        let strengths = RETRO_LEVELS.map(|level| {
             theme.retro_lines_pct = level;
             theme.palette().estilo.textura_pct
         });
@@ -1104,18 +1197,18 @@ mod tests {
         let game = real_game("Valheim", GameSource::Steam);
         assert_eq!(game.canonical_id, "valheim");
         assert!(game.sample().is_none());
-        assert_eq!(game.hours_label(), "Sin registro");
-        assert_eq!(game.last_played_label(), "Sin registro");
-        assert_eq!(game.players_label(), "Sin verificar");
+        assert_eq!(game.hours_label(Idioma::Es), "Sin registro");
+        assert_eq!(game.last_played_label(Idioma::Es), "Sin registro");
+        assert_eq!(game.players_label(Idioma::Es), "Sin verificar");
         assert_eq!(game.max_players(), None);
     }
 
     #[test]
     fn samples_only_live_in_the_demo_catalog() {
         assert!(CatalogStore::default().games.is_empty());
-        let mut demo = CatalogStore::with_samples();
+        let mut demo = CatalogStore::with_samples(Idioma::Es);
         assert_eq!(demo.games.len(), 14);
-        assert_eq!(demo.games[0].hours_label(), "64 h");
+        assert_eq!(demo.games[0].hours_label(Idioma::Es), "64 h");
 
         let real = real_game("Celeste", GameSource::Steam);
         demo.finish_scan(vec![real.clone()], "Listo".into());
@@ -1123,7 +1216,7 @@ mod tests {
         assert_eq!(demo.games.len(), 15);
 
         let mut catalog = CatalogStore::default();
-        catalog.begin_scan();
+        catalog.begin_scan(Idioma::Es);
         assert!(catalog.is_scanning && catalog.status_line.contains("Escaneando"));
         catalog.finish_scan(vec![real], "Listo".into());
         assert!(!catalog.is_scanning);

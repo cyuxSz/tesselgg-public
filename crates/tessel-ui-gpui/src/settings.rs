@@ -11,6 +11,7 @@ use std::{
 
 use flume::{Receiver, Sender};
 
+use crate::idioma::{self, Idioma, ajustes::ParteDanada};
 use crate::state::{SeatProfile, ThemeAtmosphereStore, read_profiles};
 
 pub const SETTINGS_FILE: &str = "ajustes.json";
@@ -18,9 +19,6 @@ pub const SETTINGS_FILE: &str = "ajustes.json";
 /// lo borra al guardar los ajustes; este archivo no lo toca.
 const MAPPINGS_FILE: &str = "mapeos.json";
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
-const COVERS_OFF: &str = "Las portadas de internet quedan apagadas por si las habías apagado; \
-     puedes encenderlas en Ajustes.";
-const CLOSE_AGAIN: &str = "Cierra otra vez para salir sin guardar.";
 
 /// Quien espera un guardado y su resultado.
 type Ack = Sender<Result<(), String>>;
@@ -52,6 +50,7 @@ fn has_mappings(settings: &Path) -> bool {
 
 /// Recupera el mapeo de su copia. Si está dañada, la aparta antes de que se escriba encima.
 fn restore_mappings(dir: &Path, loaded: &mut Loaded) {
+    let idioma = loaded.theme.idioma;
     let path = dir.join(MAPPINGS_FILE);
     let (profiles, lost) = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -59,15 +58,21 @@ fn restore_mappings(dir: &Path, loaded: &mut Loaded) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
         Err(error) => {
             loaded.writable = false;
-            return add_notice(loaded, format!(
-                "No se pudo leer el mapeo de los mandos: {error}. Los ajustes no se guardarán en \
-                 esta sesión."
-            ));
+            return add_notice(
+                loaded,
+                idioma::ajustes::ajustes_error_leer_mapeo(idioma, &error.to_string()),
+            );
         }
     };
     loaded.theme.seat_profiles = profiles;
     if lost {
-        let (notice, writable) = keep_damaged_copy(dir, &path, DAMAGED_MAPPINGS_PREFIX);
+        let (notice, writable) = keep_damaged_copy(
+            dir,
+            &path,
+            DAMAGED_MAPPINGS_PREFIX,
+            ParteDanada::Mapeos,
+            idioma,
+        );
         loaded.writable = writable;
         if let Some(notice) = notice {
             add_notice(loaded, notice);
@@ -84,6 +89,7 @@ fn add_notice(loaded: &mut Loaded, notice: String) {
 
 fn load_settings(dir: &Path) -> Loaded {
     let path = dir.join(SETTINGS_FILE);
+    let default_idioma = Idioma::default();
     let defaults = |notice, writable| Loaded {
         theme: ThemeAtmosphereStore::default(),
         notice,
@@ -91,7 +97,10 @@ fn load_settings(dir: &Path) -> Loaded {
     };
     // Había ajustes y no se pueden leer: quizá el usuario había apagado las portadas de internet.
     let unknown = |notice: String, writable| {
-        let mut loaded = defaults(Some(format!("{notice} {COVERS_OFF}")), writable);
+        let mut loaded = defaults(
+            Some(idioma::ajustes::ajustes_con_portadas_apagadas(default_idioma, &notice)),
+            writable,
+        );
         loaded.theme.fetch_store_covers = false;
         loaded
     };
@@ -100,22 +109,32 @@ fn load_settings(dir: &Path) -> Loaded {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // La sesión que apartó los dañados pudo cerrarse sin llegar a guardar otros.
             return if has_damaged_copy(dir) {
-                unknown("Los ajustes anteriores estaban dañados y se usan los de fábrica.".into(), true)
+                unknown(
+                    idioma::ajustes::AJUSTES_ANTERIORES_DANADOS
+                        .get(default_idioma)
+                        .to_owned(),
+                    true,
+                )
             } else {
                 defaults(None, true)
             };
         }
-        Err(error) => return unknown(format!("No se pudieron leer los ajustes: {error}."), false),
+        Err(error) => {
+            return unknown(
+                idioma::ajustes::ajustes_error_leer(default_idioma, &error.to_string()),
+                false,
+            );
+        }
     };
     // Una lista también se leería, pero nunca la escribió esta app.
     let parsed = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
         .and_then(|_| serde_json::from_slice::<ThemeAtmosphereStore>(&bytes));
     if let Ok(mut theme) = parsed {
         theme.intensity_pct = theme.intensity_pct.min(100);
-        let (notice, writable) = if profiles_were_damaged(&bytes) {
-            keep_damaged_copy(dir, &path, DAMAGED_PREFIX)
-        } else {
-            (None, true)
+        let idioma = theme.idioma;
+        let (notice, writable) = match damaged_part(&bytes) {
+            Some(part) => keep_damaged_copy(dir, &path, DAMAGED_PREFIX, part, idioma),
+            None => (None, true),
         };
         return Loaded {
             theme,
@@ -127,13 +146,11 @@ fn load_settings(dir: &Path) -> Loaded {
     let aside = damaged_name(DAMAGED_PREFIX);
     match fs::rename(&path, dir.join(&aside)).map(|()| make_private(&dir.join(&aside))) {
         Ok(()) => unknown(
-            format!(
-                "Los ajustes estaban dañados. Se apartaron en «{aside}» y se usan los de fábrica."
-            ),
+            idioma::ajustes::ajustes_danados_apartados(default_idioma, &aside),
             true,
         ),
         Err(error) => unknown(
-            format!("Los ajustes están dañados y no se pudieron apartar: {error}."),
+            idioma::ajustes::ajustes_danados_no_apartados(default_idioma, &error.to_string()),
             false,
         ),
     }
@@ -156,14 +173,27 @@ fn damaged_name(prefix: &str) -> String {
     format!("{prefix}{stamp}.json")
 }
 
-/// Si al leer el mapeo de los mandos hubo que descartar algo.
-fn profiles_were_damaged(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .is_ok_and(|json| json.get("seat_profiles").is_some_and(|saved| read_profiles(saved).1))
+/// De qué parte de los ajustes hubo que descartar algo al leerlos.
+fn damaged_part(bytes: &[u8]) -> Option<ParteDanada> {
+    let json = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let mappings = json.get("seat_profiles").is_some_and(|saved| read_profiles(saved).1);
+    let folders = json.get("local_folders").is_some_and(|saved| crate::locales::leer(saved).1);
+    match (mappings, folders) {
+        (true, true) => Some(ParteDanada::Ambos),
+        (true, false) => Some(ParteDanada::Mapeos),
+        (false, true) => Some(ParteDanada::Locales),
+        (false, false) => None,
+    }
 }
 
 /// Guarda el original antes de que el próximo cambio lo pise. Sin copia, no se escribe encima.
-fn keep_damaged_copy(dir: &Path, path: &Path, prefix: &str) -> (Option<String>, bool) {
+fn keep_damaged_copy(
+    dir: &Path,
+    path: &Path,
+    prefix: &str,
+    part: ParteDanada,
+    idioma: Idioma,
+) -> (Option<String>, bool) {
     let aside = damaged_name(prefix);
     let copied = fs::File::open(path).and_then(|mut from| {
         let mut to = create_private(&dir.join(&aside))?;
@@ -172,14 +202,14 @@ fn keep_damaged_copy(dir: &Path, path: &Path, prefix: &str) -> (Option<String>, 
     });
     match copied {
         Ok(_) => (
-            Some(format!(
-                "Una parte del mapeo de los mandos estaba dañada y no se usó.                  El archivo original quedó en «{aside}»."
-            )),
+            Some(idioma::ajustes::ajustes_parte_danada_apartada(idioma, part, &aside)),
             true,
         ),
         Err(error) => (
-            Some(format!(
-                "Una parte del mapeo de los mandos está dañada y no se pudo copiar el archivo:                  {error}. Los ajustes no se guardarán en esta sesión."
+            Some(idioma::ajustes::ajustes_parte_danada_no_copiada(
+                idioma,
+                part,
+                &error.to_string(),
             )),
             false,
         ),
@@ -220,8 +250,10 @@ fn unique_suffix() -> String {
 
 pub fn save(dir: &Path, theme: &ThemeAtmosphereStore) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    save_mappings(dir, &theme.seat_profiles)?;
-    write_whole(dir, SETTINGS_FILE, &serde_json::to_vec_pretty(theme)?)
+    // Los ajustes ya llevan el mapeo: que falle su copia no impide guardarlos, solo se avisa.
+    let copied = save_mappings(dir, &theme.seat_profiles);
+    write_whole(dir, SETTINGS_FILE, &serde_json::to_vec_pretty(theme)?)?;
+    copied
 }
 
 /// Pone al día la copia del mapeo. No hace nada si ya dice lo mismo, o si nunca hubo mapeo.
@@ -280,9 +312,16 @@ impl SettingsWriter {
                     let result = if saved.as_ref() == Some(&theme) {
                         Ok(())
                     } else {
+                        // Si falla a medias, lo que hay en disco ya no es lo último que se guardó.
+                        saved = None;
                         save(&dir, &theme)
-                            .map(|()| saved = Some(theme))
-                            .map_err(|error| format!("No se pudieron guardar los ajustes: {error}"))
+                            .map(|()| saved = Some(theme.clone()))
+                            .map_err(|error| {
+                                idioma::ajustes::ajustes_error_guardar(
+                                    theme.idioma,
+                                    &error.to_string(),
+                                )
+                            })
                     };
                     if let (Err(error), true) = (&result, acks.is_empty()) {
                         let _ = error_tx.send(error.clone());
@@ -302,21 +341,26 @@ impl SettingsWriter {
 
     /// Guarda y espera a que esté en disco. Se usa al cerrar. Tardar demasiado también es un error.
     pub fn flush(&self, theme: ThemeAtmosphereStore) -> Result<(), String> {
+        let idioma = theme.idioma;
         let (ack, done) = flume::bounded(1);
         self.tx
             .send((theme, Some(ack)))
-            .map_err(|_| "No se pudieron guardar los ajustes: el guardado se detuvo".to_owned())?;
-        done.recv_timeout(FLUSH_TIMEOUT).unwrap_or_else(|_| {
-            Err("No se pudo confirmar que los ajustes se guardaran: el disco no responde".to_owned())
-        })
+            .map_err(|_| idioma::ajustes::GUARDADO_DETENIDO.get(idioma).to_owned())?;
+        done.recv_timeout(FLUSH_TIMEOUT)
+            .unwrap_or_else(|_| Err(idioma::ajustes::DISCO_NO_RESPONDE.get(idioma).to_owned()))
     }
 }
 
 /// Aviso que detiene el cierre, o `None` si se puede cerrar: todo quedó guardado, o el usuario
 /// insiste con el aviso (`shown`) todavía a la vista.
-pub fn closing_notice(flushed: Result<(), String>, shown: Option<&str>) -> Option<String> {
-    let notice = format!("{}. {CLOSE_AGAIN}", flushed.err()?);
-    let insists = shown.is_some_and(|shown| shown.ends_with(CLOSE_AGAIN));
+pub fn closing_notice(
+    flushed: Result<(), String>,
+    shown: Option<&str>,
+    idioma: Idioma,
+) -> Option<String> {
+    let notice = idioma::ajustes::ajustes_aviso_cierre(idioma, &flushed.err()?);
+    let tail = idioma::ajustes::CIERRA_OTRA_VEZ.get(idioma);
+    let insists = shown.is_some_and(|shown| shown.ends_with(tail));
     (!insists).then_some(notice)
 }
 
@@ -329,6 +373,7 @@ mod tests {
 
     fn custom() -> ThemeAtmosphereStore {
         ThemeAtmosphereStore {
+            idioma: Idioma::Es,
             dark_mode: false,
             couch_mode: true,
             deck_view: false,
@@ -342,6 +387,8 @@ mod tests {
             animated_background: true,
             reduce_motion: true,
             fetch_store_covers: false,
+            local_notice_accepted: true,
+            local_folders: vec![std::env::temp_dir().to_str().unwrap().to_owned()],
             // Un animal que no se ofrece: lo guardado no se pierde.
             teso: ANIMALES[3].clone(),
             seat_profiles: vec![
@@ -390,6 +437,38 @@ mod tests {
         });
         assert_eq!(load(dir.path()).theme, custom());
         assert_eq!(files(dir.path()), [SETTINGS_FILE, MAPPINGS_FILE]);
+    }
+
+    #[test]
+    fn a_failed_copy_of_the_mappings_does_not_lose_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        // Una carpeta con ese nombre no se puede reemplazar por un archivo.
+        fs::create_dir_all(dir.path().join(MAPPINGS_FILE).join("dentro")).unwrap();
+        assert!(custom() != ThemeAtmosphereStore::default() && !custom().fetch_store_covers);
+        assert!(save(dir.path(), &custom()).is_err());
+        assert_eq!(load(dir.path()).theme, custom());
+    }
+
+    #[test]
+    fn going_back_to_what_was_saved_after_a_failure_writes_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _errors) = SettingsWriter::start(dir.path().to_path_buf());
+        let first = custom();
+        writer.flush(first.clone()).unwrap();
+        // Los ajustes no se pueden escribir, pero la copia del mapeo sí.
+        let settings = dir.path().join(SETTINGS_FILE);
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir_all(settings.join("dentro")).unwrap();
+        let second = ThemeAtmosphereStore { seat_profiles: vec![SeatProfile::default()], ..custom() };
+        assert!(writer.flush(second).is_err());
+        fs::remove_dir_all(&settings).unwrap();
+        writer.flush(first.clone()).unwrap();
+        assert_eq!(load(dir.path()).theme, first);
+        let copy = fs::read(dir.path().join(MAPPINGS_FILE)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&copy).unwrap(),
+            serde_json::to_value(&first.seat_profiles).unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -537,12 +616,15 @@ mod tests {
         assert_eq!(
             loaded.theme,
             ThemeAtmosphereStore {
+                idioma: Idioma::En,
                 dock_style: DockStyle::Mesa,
                 card_width: CardWidth::Ancho,
                 on_launch: OnLaunch::Hide,
                 atmosphere: AmbienteId::ESTANDAR,
                 retro_lines_pct: 15,
                 animated_background: false,
+                local_notice_accepted: false,
+                local_folders: Vec::new(),
                 teso: Teso::default(),
                 seat_profiles: Vec::new(),
                 ..custom()
@@ -568,7 +650,7 @@ mod tests {
             assert!(loaded.notice.is_none() && loaded.writable);
             assert_eq!(loaded.theme.intensity_pct, 7);
             assert_eq!(&loaded.theme.atmosphere, atmosphere.id());
-            assert!(catalog.aviso_si_falta(&loaded.theme.atmosphere).is_none());
+            assert!(catalog.aviso_si_falta(&loaded.theme.atmosphere, Idioma::Es).is_none());
             save(dir.path(), &loaded.theme).unwrap();
             let json = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
             assert!(json.contains(&format!(r#""atmosphere": "{name}""#)), "{json}");
@@ -720,11 +802,12 @@ mod tests {
         let names = files(dir.path());
         assert_eq!(names.len(), 1);
         assert!(names[0].starts_with("ajustes.danado-"));
+        let covers_off = idioma::ajustes::PORTADAS_APAGADAS.get(Idioma::default());
         let notice = loaded.notice.unwrap();
-        assert!(notice.contains(&names[0]) && notice.contains(COVERS_OFF));
+        assert!(notice.contains(&names[0]) && notice.contains(covers_off));
         // Si se cierra sin guardar, la próxima vez tampoco se encienden solas.
         let again = load(dir.path());
-        assert!(again.writable && again.notice.unwrap().contains(COVERS_OFF));
+        assert!(again.writable && again.notice.unwrap().contains(covers_off));
         assert_eq!(again.theme, safe);
         assert_eq!(
             fs::read(dir.path().join(&names[0])).unwrap(),
@@ -738,6 +821,7 @@ mod tests {
 
     #[test]
     fn settings_that_cannot_be_understood_keep_internet_covers_off() {
+        let covers_off = idioma::ajustes::PORTADAS_APAGADAS.get(Idioma::default());
         let whole = serde_json::to_vec(&ThemeAtmosphereStore::default()).unwrap();
         let odd = br#"{"dark_mode":false,"fetch_store_covers":"no"}"#;
         for bytes in [&b""[..], b"null", b"[]", b"\xff\xfe", odd, &whole[..whole.len() - 1]] {
@@ -745,14 +829,14 @@ mod tests {
             fs::write(dir.path().join(SETTINGS_FILE), bytes).unwrap();
             let loaded = load(dir.path());
             assert!(!loaded.theme.fetch_store_covers, "{bytes:?}");
-            assert!(loaded.notice.unwrap().contains(COVERS_OFF));
+            assert!(loaded.notice.unwrap().contains(covers_off));
         }
         // Tampoco si el archivo no se puede leer; y entonces no se pisa.
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(SETTINGS_FILE)).unwrap();
         let loaded = load(dir.path());
         assert!(!loaded.theme.fetch_store_covers && !loaded.writable);
-        assert!(loaded.notice.unwrap().contains(COVERS_OFF));
+        assert!(loaded.notice.unwrap().contains(covers_off));
 
         // Un archivo sano y viejo, de antes de ese ajuste, no pudo apagarlas.
         let dir = tempfile::tempdir().unwrap();
@@ -791,11 +875,51 @@ mod tests {
 
     #[test]
     fn closing_warns_once_when_settings_are_not_saved() {
-        assert_eq!(closing_notice(Ok(()), None), None);
-        let notice = closing_notice(Err("Falló".into()), Some("Otro aviso")).unwrap();
+        assert_eq!(closing_notice(Ok(()), None, Idioma::Es), None);
+        let notice = closing_notice(Err("Falló".into()), Some("Otro aviso"), Idioma::Es).unwrap();
         assert!(notice.contains("Falló"));
         // Con el aviso a la vista, cerrar otra vez cierra. Si ya lo quitó, se avisa de nuevo.
-        assert_eq!(closing_notice(Err("Falló".into()), Some(&notice)), None);
-        assert!(closing_notice(Err("Falló".into()), None).is_some());
+        assert_eq!(closing_notice(Err("Falló".into()), Some(&notice), Idioma::Es), None);
+        assert!(closing_notice(Err("Falló".into()), None, Idioma::Es).is_some());
+    }
+
+    #[test]
+    fn language_defaults_to_english_handles_unknown_values_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        // Archivo anterior sin el campo `idioma`: se lee completo y usa inglés.
+        let mut legacy = serde_json::to_value(custom()).unwrap();
+        legacy.as_object_mut().unwrap().remove("idioma").unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), legacy.to_string()).unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.notice.is_none() && loaded.writable);
+        assert_eq!(loaded.theme.idioma, Idioma::En);
+        assert_eq!(loaded.theme.intensity_pct, custom().intensity_pct);
+        assert_eq!(loaded.theme.atmosphere, custom().atmosphere);
+        assert_eq!(loaded.theme.card_width, custom().card_width);
+
+        // Valor desconocido en `idioma`: vuelve a inglés sin perder los demás ajustes.
+        for bad in [
+            serde_json::json!("Fr"),
+            serde_json::json!("pt-BR"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            let mut raw = serde_json::to_value(custom()).unwrap();
+            raw["idioma"] = bad.clone();
+            fs::write(dir.path().join(SETTINGS_FILE), raw.to_string()).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable, "{bad}");
+            assert_eq!(loaded.theme.idioma, Idioma::En, "{bad}");
+            assert_eq!(loaded.theme.intensity_pct, custom().intensity_pct, "{bad}");
+        }
+
+        // Cada idioma se guarda y se vuelve a leer igual.
+        for idioma in Idioma::ALL {
+            let theme = ThemeAtmosphereStore { idioma, ..custom() };
+            save(dir.path(), &theme).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable, "{idioma:?}");
+            assert_eq!(loaded.theme, theme, "{idioma:?}");
+        }
     }
 }

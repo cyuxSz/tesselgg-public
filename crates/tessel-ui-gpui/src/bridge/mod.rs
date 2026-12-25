@@ -30,7 +30,7 @@ use tessel_core::{
         legacy_epic_id, other_local_covers, scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource,
         UnifiedGameEntry,
     },
-    store_paths::{self, Destination},
+    store_paths::{self, Destination, EpicInstall},
 };
 
 use crate::{
@@ -64,6 +64,8 @@ impl CloudCoverTarget {
 
 pub enum BackendCommand {
     ScanLibraries,
+    /// Las carpetas de juegos locales que incluirá el próximo escaneo.
+    SetLocalFolders(Vec<PathBuf>),
     /// Lee los logos de las tiendas instaladas, en su propio hilo.
     LoadStoreLogos,
     RefreshAudioDevices,
@@ -158,13 +160,31 @@ pub fn request_scan(
         if catalog.is_scanning {
             return;
         }
-        catalog.begin_scan();
+        let idioma = crate::idioma::actual();
+        catalog.begin_scan(idioma);
         if let Err(error) = command_tx.try_send(BackendCommand::ScanLibraries) {
             catalog.is_scanning = false;
-            catalog.status_line = format!("No se pudo iniciar el escaneo: {error}");
+            catalog.status_line =
+                crate::idioma::tablero::bridge_escaneo_error(idioma, &error.to_string());
         }
         cx.notify();
     });
+}
+
+/// Cambia las carpetas de juegos locales y vuelve a escanear. Si ya había un escaneo empezó sin este
+/// cambio, así que se pide otro detrás.
+pub fn change_local_folders(
+    folders: Vec<PathBuf>,
+    catalog: &Entity<CatalogStore>,
+    command_tx: &Sender<BackendCommand>,
+    cx: &mut App,
+) {
+    let _ = command_tx.try_send(BackendCommand::SetLocalFolders(folders));
+    if catalog.read(cx).is_scanning {
+        let _ = command_tx.try_send(BackendCommand::ScanLibraries);
+    } else {
+        request_scan(catalog, command_tx, cx);
+    }
 }
 
 /// Carpetas de datos y de portadas. Sin ellas, el puente no lee ni escribe portadas en disco.
@@ -180,12 +200,21 @@ pub struct BackendBridge {
 
 impl BackendBridge {
     pub fn start(dirs: CoverDirs) -> Self {
-        Self::start_with_scanner(dirs, || scan_all_sources(&[]))
+        Self::start_scanning(dirs, scan_all_sources)
     }
 
+    #[cfg(test)]
     fn start_with_scanner(
         dirs: CoverDirs,
         scan: impl Fn() -> Vec<DiscoveredGame> + Send + 'static,
+    ) -> Self {
+        Self::start_scanning(dirs, move |_| scan())
+    }
+
+    /// `scan` recibe las carpetas de juegos locales.
+    fn start_scanning(
+        dirs: CoverDirs,
+        scan: impl Fn(&[PathBuf]) -> Vec<DiscoveredGame> + Send + 'static,
     ) -> Self {
         let (cmd_tx, all_rx) = flume::unbounded();
         let (work_tx, cmd_rx) = flume::unbounded();
@@ -221,18 +250,20 @@ impl BackendBridge {
             .spawn(move || {
                 let mut last_cloud_targets: Vec<CloudCoverTarget> = Vec::new();
                 let mut covers_on = false;
+                let mut local_folders: Vec<PathBuf> = Vec::new();
 
                 while let Ok(command) = cmd_rx.recv() {
                     match command {
                         BackendCommand::ScanLibraries => {
                             let targets = scan_libraries(
-                                scan(),
+                                scan(&local_folders),
                                 dirs.as_ref(),
                                 &evt_tx,
                                 &fetch_enabled,
                             );
                             last_cloud_targets = targets;
                         }
+                        BackendCommand::SetLocalFolders(folders) => local_folders = folders,
                         BackendCommand::LoadStoreLogos => {
                             let cache_dir = dirs.as_ref().map(|(_, cache_dir)| cache_dir.clone());
                             let evt_tx = evt_tx.clone();
@@ -361,7 +392,8 @@ fn run_launch_command(
                     &source,
                     install_dir.as_deref(),
                     exe,
-                    store_paths::epic_installed_dirs,
+                    &store_id,
+                    store_paths::epic_installs,
                 )
             });
             let steam = steam_app_id.filter(|id| *id > 0 && source == GameSource::Steam);
@@ -423,17 +455,25 @@ fn import_user_cover(
     source_path: &Path,
     evt_tx: &Sender<BackendEvent>,
 ) -> Result<(), String> {
-    let (data_dir, cache_dir) = dirs
-        .ok_or("Esta sesión no tiene carpeta de datos: la carátula no se puede guardar")?;
+    let idioma = crate::idioma::actual();
+    let (data_dir, cache_dir) = dirs.ok_or_else(|| {
+        crate::idioma::tablero::BRIDGE_SIN_CARPETA_CARATULA
+            .get(idioma)
+            .to_owned()
+    })?;
     import_permanent_cover(data_dir, game_id, source_path).map_err(|error| match error {
-        CoverFetchError::Io(error) => format!("No se pudo guardar la carátula: {error}"),
-        CoverFetchError::TooLarge => "La imagen pesa más de 8 MB".to_owned(),
-        _ => "No se pudo usar esa imagen como carátula".to_owned(),
+        CoverFetchError::Io(error) => {
+            crate::idioma::tablero::bridge_caratula_guardar_error(idioma, &error.to_string())
+        }
+        CoverFetchError::TooLarge => {
+            crate::idioma::tablero::BRIDGE_IMAGEN_GRANDE.get(idioma).to_owned()
+        }
+        _ => crate::idioma::tablero::BRIDGE_IMAGEN_INVALIDA.get(idioma).to_owned(),
     })?;
     if show_cover((data_dir, cache_dir), game_id, None, true, evt_tx) {
         Ok(())
     } else {
-        Err("La carátula se guardó, pero no se pudo preparar su miniatura".to_owned())
+        Err(crate::idioma::tablero::BRIDGE_MINIATURA_FALLO.get(idioma).to_owned())
     }
 }
 
@@ -560,8 +600,9 @@ fn scan_libraries(
 ) -> Vec<CloudCoverTarget> {
     let unified = unify_discovered_games(raw);
 
+    let idioma = crate::idioma::actual();
     let games: Vec<GameCardModel> = unified.iter().filter_map(game_card_from_entry).collect();
-    let mut status = "Bibliotecas escaneadas correctamente".to_owned();
+    let mut status = crate::idioma::tablero::BRIDGE_ESCANEO_OK.get(idioma).to_owned();
     let Some((data_dir, cache_dir)) = dirs else {
         let icons = icon_programs(&games, |game| game.preferred_cover.is_some());
         let _ = evt_tx.send(BackendEvent::ScanCompleted { games, status });
@@ -604,9 +645,7 @@ fn scan_libraries(
     }
 
     if foreign_covers > 0 {
-        status += &format!(
-            ". Portadas sin descargar porque su servidor no es de la tienda: {foreign_covers}"
-        );
+        status += &crate::idioma::tablero::bridge_portadas_ajenas(idioma, foreign_covers);
     }
     let with_cover: HashSet<&str> = local_covers.iter().map(|(id, _)| id.as_str()).collect();
     let icons = icon_programs(&games, |game| with_cover.contains(game.canonical_id.as_str()));
@@ -792,16 +831,23 @@ pub fn store_install_uri(
                 .parse::<u32>()
                 .ok()
                 .filter(|&id| id > 0);
+            let idioma = crate::idioma::actual();
             let app_id = steam_app_id
                 .filter(|&id| id > 0)
                 .or(parsed_from_id)
-                .ok_or_else(|| "el Steam App ID no es válido para instalar".to_owned())?;
+                .ok_or_else(|| {
+                    crate::idioma::tablero::BRIDGE_STEAM_ID_INSTALAR.get(idioma).to_owned()
+                })?;
             Ok(format!("steam://install/{app_id}"))
         }
         GameSource::EpicGames => {
             let clean = store_id.strip_prefix("epic-").unwrap_or(store_id);
             if !is_safe_store_id(clean) {
-                return Err("el identificador de Epic no es válido".to_owned());
+                return Err(
+                    crate::idioma::tablero::BRIDGE_EPIC_ID_INVALIDO
+                        .get(crate::idioma::actual())
+                        .to_owned(),
+                );
             }
             Ok(format!(
                 "com.epicgames.launcher://apps/{clean}?action=install"
@@ -810,20 +856,28 @@ pub fn store_install_uri(
         GameSource::GogGalaxy => {
             let clean = store_id.strip_prefix("gog-").unwrap_or(store_id);
             if !is_safe_store_id(clean) {
-                return Err("el identificador de GOG no es válido".to_owned());
+                return Err(
+                    crate::idioma::tablero::BRIDGE_GOG_ID_INVALIDO
+                        .get(crate::idioma::actual())
+                        .to_owned(),
+                );
             }
             Ok(format!("goggalaxy://openGameView/{clean}"))
         }
         GameSource::BattleNet => {
             let clean = store_id.strip_prefix("battlenet-").unwrap_or(store_id);
             if !is_safe_store_id(clean) {
-                return Err("el identificador de Battle.net no es válido".to_owned());
+                return Err(
+                    crate::idioma::tablero::BRIDGE_BNET_ID_INVALIDO
+                        .get(crate::idioma::actual())
+                        .to_owned(),
+                );
             }
             Ok(format!("battlenet://{clean}"))
         }
-        GameSource::LocalCustom => {
-            Err("los juegos locales no tienen instalador en tienda".to_owned())
-        }
+        GameSource::LocalCustom => Err(crate::idioma::tablero::BRIDGE_LOCAL_SIN_INSTALADOR
+            .get(crate::idioma::actual())
+            .to_owned()),
     }
 }
 
@@ -833,12 +887,16 @@ fn install_game(
     steam_app_id: Option<u32>,
     store_id: &str,
 ) -> (bool, String) {
+    let idioma = crate::idioma::actual();
     match store_install_uri(source, steam_app_id, store_id) {
         Ok(uri) => open_uri(
             &uri,
-            &format!("Se abrió {} para instalar «{title}»", source.label()),
+            &crate::idioma::tablero::bridge_abrio_instalar(idioma, source.label(), title),
         ),
-        Err(reason) => (false, format!("No se pudo instalar «{title}»: {reason}")),
+        Err(reason) => (
+            false,
+            crate::idioma::tablero::bridge_no_pudo_instalar(idioma, title, &reason),
+        ),
     }
 }
 
@@ -866,6 +924,7 @@ fn open_game(
     steam_app_id: Option<u32>,
     store_id: &str,
 ) -> Result<(Option<Child>, String), String> {
+    let idioma = crate::idioma::actual();
     if let Some(exe) = exe_path {
         if exe.exists() {
             // La ruta viene de un archivo de la tienda que otro programa pudo cambiar.
@@ -873,15 +932,17 @@ fn open_game(
                 match install_dir.map_or(Ok(None), |dir| pin_inside(dir, exe)) {
                     Ok(Some(pinned)) => Some(pinned),
                     Ok(None) => {
-                        return Err(format!(
-                            "No se lanzó «{title}»: su programa está fuera de la carpeta donde \
-                             {} lo instaló",
-                            source.label()
+                        return Err(crate::idioma::tablero::bridge_fuera_de_carpeta(
+                            idioma,
+                            title,
+                            source.label(),
                         ));
                     }
                     Err(error) => {
-                        return Err(format!(
-                            "No se lanzó «{title}»: no se pudo comprobar su programa: {error}"
+                        return Err(crate::idioma::tablero::bridge_no_comprobar_programa(
+                            idioma,
+                            title,
+                            &error.to_string(),
                         ));
                     }
                 }
@@ -893,8 +954,10 @@ fn open_game(
             validate_executable(exe).and_then(|()| validate_executable(run))?;
             let parent = run.parent().unwrap_or_else(|| Path::new("."));
             return match Command::new(run).current_dir(parent).spawn() {
-                Ok(child) => Ok((Some(child), format!("Se lanzó «{title}» correctamente"))),
-                Err(error) => Err(format!("No se pudo lanzar «{title}»: {error}")),
+                Ok(child) => Ok((Some(child), crate::idioma::tablero::bridge_lanzo_ok(idioma, title))),
+                Err(error) => {
+                    Err(crate::idioma::tablero::bridge_no_lanzo(idioma, title, &error.to_string()))
+                }
             };
         }
     }
@@ -909,43 +972,37 @@ fn open_game(
             let app_id = match steam_app_id {
                 Some(id) if id > 0 => id,
                 _ => {
-                    return Err(format!(
-                        "No se pudo lanzar «{title}»: el Steam App ID no es válido"
-                    ));
+                    return Err(crate::idioma::tablero::bridge_no_lanzo_steam_id(idioma, title));
                 }
             };
 
             open_uri(
                 &format!("steam://rungameid/{app_id}"),
-                &format!("Se abrió Steam para lanzar «{title}»"),
+                &crate::idioma::tablero::bridge_abrio_steam(idioma, title),
             )
         }
         GameSource::EpicGames => {
             if !is_safe_store_id(store_id) {
-                return Err(format!(
-                    "No se pudo lanzar «{title}»: el identificador de Epic no es válido"
-                ));
+                return Err(crate::idioma::tablero::bridge_no_lanzo_epic_id(idioma, title));
             }
 
             open_uri(
                 &format!("com.epicgames.launcher://apps/{store_id}?action=launch&silent=true"),
-                &format!("Se abrió Epic Games para lanzar «{title}»"),
+                &crate::idioma::tablero::bridge_abrio_epic(idioma, title),
             )
         }
         GameSource::GogGalaxy => {
             if !is_safe_store_id(store_id) {
-                return Err(format!(
-                    "No se pudo lanzar «{title}»: el identificador de GOG no es válido"
-                ));
+                return Err(crate::idioma::tablero::bridge_no_lanzo_gog_id(idioma, title));
             }
 
             open_uri(
                 &format!("goggalaxy://runGame/{store_id}"),
-                &format!("Se abrió GOG Galaxy para lanzar «{title}»"),
+                &crate::idioma::tablero::bridge_abrio_gog(idioma, title),
             )
         }
         GameSource::BattleNet | GameSource::LocalCustom => {
-            return Err(format!("No se pudo lanzar «{title}»: no hay un ejecutable válido"));
+            return Err(crate::idioma::tablero::bridge_sin_ejecutable(idioma, title));
         }
     };
     if ok { Ok((None, message)) } else { Err(message) }
@@ -957,12 +1014,14 @@ fn checks_folder(source: &GameSource) -> bool {
 }
 
 /// Si el programa de una tienda se puede abrir sin pasar por ella. No, si está en la red (mirarlo ya
-/// podría enviar credenciales) o si Epic tiene su lista de instalados y esa carpeta no aparece.
+/// podría enviar credenciales) o si Epic tiene su lista de instalados y ese juego no aparece ahí con
+/// esa carpeta.
 fn opens_directly(
     source: &GameSource,
     install_dir: Option<&Path>,
     exe: &Path,
-    epic_dirs: impl FnOnce() -> Vec<PathBuf>,
+    store_id: &str,
+    epic_installs: impl FnOnce() -> Option<Vec<EpicInstall>>,
 ) -> bool {
     if !checks_folder(source) {
         return true;
@@ -971,11 +1030,14 @@ fn opens_directly(
         return false;
     }
     let (GameSource::EpicGames, Some(dir)) = (source, install_dir) else { return true };
-    let known = epic_dirs();
-    known.is_empty()
-        || dir.canonicalize().is_ok_and(|dir| {
-            known.iter().any(|known| known.canonicalize().is_ok_and(|known| known == dir))
-        })
+    let Some(known) = epic_installs() else { return true };
+    let app = store_id.strip_prefix("epic-").unwrap_or(store_id);
+    dir.canonicalize().is_ok_and(|dir| {
+        known
+            .iter()
+            .filter(|known| known.app.is_empty() || known.app == app)
+            .any(|known| known.dir.canonicalize().is_ok_and(|known| known == dir))
+    })
 }
 
 /// Si `path` queda dentro de `dir` después de resolver enlaces y `..`.
@@ -984,6 +1046,18 @@ pub(crate) fn is_inside(dir: &Path, path: &Path) -> bool {
         (Ok(dir), Ok(path)) => path != dir && path.starts_with(dir),
         _ => false,
     }
+}
+
+/// Si `exe` sirve para abrir el juego instalado en `dir`, con las mismas reglas que al lanzarlo. El
+/// error dice por qué no.
+pub(crate) fn check_program(dir: &Path, exe: &Path) -> Result<(), String> {
+    if !is_inside(dir, exe) {
+        return Err(crate::idioma::tablero::bridge_programa_no_dentro(
+            crate::idioma::actual(),
+            &dir.display().to_string(),
+        ));
+    }
+    validate_executable(exe)
 }
 
 /// Un programa ya comprobado. Mientras existe, Windows no deja cambiar el archivo ni mover las
@@ -1032,11 +1106,12 @@ fn plain_path(real: PathBuf) -> PathBuf {
 }
 
 fn validate_executable(path: &Path) -> Result<(), String> {
+    let idioma = crate::idioma::actual();
     let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("El ejecutable no se puede leer: {error}"))?;
+        .map_err(|error| crate::idioma::tablero::bridge_exe_no_leer(idioma, &error.to_string()))?;
 
     if !metadata.file_type().is_file() {
-        return Err("El ejecutable indicado no es un archivo regular".to_owned());
+        return Err(crate::idioma::tablero::BRIDGE_EXE_NO_REGULAR.get(idioma).to_owned());
     }
 
     #[cfg(windows)]
@@ -1047,16 +1122,16 @@ fn validate_executable(path: &Path) -> Result<(), String> {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
 
         if !is_exe {
-            return Err("El ejecutable indicado debe tener extensión .exe".to_owned());
+            return Err(crate::idioma::tablero::BRIDGE_EXE_EXTENSION.get(idioma).to_owned());
         }
     }
 
     let parent = path
         .parent()
-        .ok_or_else(|| "El ejecutable no tiene una carpeta contenedora válida".to_owned())?;
+        .ok_or_else(|| crate::idioma::tablero::BRIDGE_EXE_SIN_CARPETA.get(idioma).to_owned())?;
 
     if !parent.is_dir() {
-        return Err("La carpeta del ejecutable no existe".to_owned());
+        return Err(crate::idioma::tablero::BRIDGE_EXE_CARPETA_NO_EXISTE.get(idioma).to_owned());
     }
 
     Ok(())
@@ -1083,7 +1158,13 @@ fn open_uri(uri: &str, success_message: &str) -> (bool, String) {
 
     match result {
         Ok(_) => (true, success_message.to_owned()),
-        Err(error) => (false, format!("No se pudo abrir el lanzador: {error}")),
+        Err(error) => (
+            false,
+            crate::idioma::tablero::bridge_no_abrir_lanzador(
+                crate::idioma::actual(),
+                &error.to_string(),
+            ),
+        ),
     }
 }
 
@@ -1248,6 +1329,7 @@ mod tests {
 
     #[test]
     fn importing_a_cover_replaces_the_thumbnail_or_reports_the_error() {
+        crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
         let dir = tempfile::tempdir().unwrap();
         let bridge = BackendBridge::start_with_scanner(
             Some((dir.path().join("datos"), dir.path().join("cache"))),
@@ -1287,10 +1369,12 @@ mod tests {
             next,
             BackendEvent::CoverImportFinished { error: Some(why), .. } if why.contains("esa imagen")
         ));
+        });
     }
 
     #[test]
     fn a_saved_cover_without_a_thumbnail_is_not_called_a_bad_image() {
+        crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
         let dir = tempfile::tempdir().unwrap();
         let good = picture(dir.path().join("buena.png"), 60, 90);
         // Un archivo donde va la carpeta de miniaturas.
@@ -1305,6 +1389,7 @@ mod tests {
         let dirs = (dirs.1, dir.path().join("cache2"));
         let error = import_user_cover(Some(&dirs), "a", &good, &tx).unwrap_err();
         assert!(error.contains("No se pudo guardar"), "{error}");
+        });
     }
 
     #[test]
@@ -1328,6 +1413,38 @@ mod tests {
         }
         assert!(!seen.load(Ordering::SeqCst));
         drop(release);
+    }
+
+    #[test]
+    fn a_scan_uses_the_local_folders_of_that_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        for game in ["Uno/uno.exe", "Dos_y_medio/dos.exe"] {
+            let exe = dir.path().join(game);
+            fs::create_dir(exe.parent().unwrap()).unwrap();
+            fs::write(exe, b"exe").unwrap();
+        }
+        let bridge = BackendBridge::start_scanning(None, |folders| {
+            folders.iter().flat_map(|folder| tessel_core::scanners::scan_custom_folder(folder)).collect()
+        });
+        let mut scan = |folders: Option<Vec<PathBuf>>| {
+            if let Some(folders) = folders {
+                bridge.cmd_tx.send(BackendCommand::SetLocalFolders(folders)).unwrap();
+            }
+            bridge.cmd_tx.send(BackendCommand::ScanLibraries).unwrap();
+            match bridge.evt_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                BackendEvent::ScanCompleted { games, .. } => {
+                    games.into_iter().map(|game| game.title).collect::<Vec<_>>()
+                }
+                _ => panic!("falta el resultado del escaneo"),
+            }
+        };
+        assert!(scan(None).is_empty());
+        let added = vec![dir.path().to_path_buf(), dir.path().join("no-esta")];
+        assert_eq!(scan(Some(added)), ["Dos y medio", "Uno"]);
+        // Sigue en los siguientes, hasta que se quita. En el disco no cambia nada.
+        assert_eq!(scan(None).len(), 2);
+        assert!(scan(Some(Vec::new())).is_empty());
+        assert!(dir.path().join("Uno/uno.exe").is_file());
     }
 
     #[test]
@@ -1456,6 +1573,7 @@ mod tests {
         assert!(!is_inside(&game, &game));
 
         let escaped = game.join("..").join("otro.exe");
+        crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
         for source in [GameSource::GogGalaxy, GameSource::EpicGames] {
             for bad in [&outside, &sibling, &escaped] {
                 assert!(bad.exists() && !is_inside(&game, bad));
@@ -1468,6 +1586,7 @@ mod tests {
                 assert!(!ok && why.contains("fuera de la carpeta"), "{why}");
             }
         }
+        });
 
         // Un enlace dentro de la carpeta que lleva a otra parte.
         let link = game.join("enlace");
@@ -1501,22 +1620,44 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         fs::create_dir_all(&other).unwrap();
         let exe = game.join("juego.exe");
-        let opens = |source, folder: &Path, exe: &Path, known: Vec<PathBuf>| {
-            opens_directly(&source, Some(folder), exe, || known)
+        let install = |app: &str, dir: PathBuf| EpicInstall {
+            app: app.to_owned(),
+            dir,
         };
-        assert!(opens(GameSource::EpicGames, &game, &exe, vec![other.clone(), game.join("../Juego")]));
-        assert!(!opens(GameSource::EpicGames, &game, &exe, vec![other.clone()]));
-        // Sin la lista de Epic basta con que esté dentro de su carpeta.
-        assert!(opens(GameSource::EpicGames, &game, &exe, vec![]));
-        assert!(opens(GameSource::GogGalaxy, &game, &exe, vec![other]));
+        let opens = |source, folder: &Path, exe: &Path, known: Option<Vec<EpicInstall>>| {
+            opens_directly(&source, Some(folder), exe, "epic-Quail", || known)
+        };
+        let epic = |known| opens(GameSource::EpicGames, &game, &exe, known);
+        let elsewhere = install("Quail", other);
+        assert!(epic(Some(vec![
+            elsewhere.clone(),
+            install("Quail", game.join("../Juego"))
+        ])));
+        assert!(!epic(Some(vec![elsewhere.clone()])));
+        // La carpeta es la misma, pero ahí Epic instaló otro juego.
+        assert!(!epic(Some(vec![install("Wren", game.clone())])));
+        assert!(epic(Some(vec![install("", game.clone())])));
+        // Sin la lista de Epic basta con que esté dentro de su carpeta; una vacía dice que no está.
+        assert!(epic(None) && !epic(Some(vec![])));
+        assert!(opens(
+            GameSource::GogGalaxy,
+            &game,
+            &exe,
+            Some(vec![elsewhere])
+        ));
         #[cfg(windows)]
         for source in [GameSource::EpicGames, GameSource::GogGalaxy] {
             let share = Path::new(r"\\servidor.invalid\juegos");
-            assert!(!opens(source, share, &share.join("a.exe"), vec![]));
-            assert!(!opens(source, &game, &share.join("a.exe"), vec![]));
+            assert!(!opens(source, share, &share.join("a.exe"), None));
+            assert!(!opens(source, &game, &share.join("a.exe"), None));
         }
         // Lo que añadió el usuario puede estar donde quiera.
-        assert!(opens(GameSource::LocalCustom, &game, Path::new(r"\\nas\a.exe"), vec![]));
+        assert!(opens(
+            GameSource::LocalCustom,
+            &game,
+            Path::new(r"\\nas\a.exe"),
+            None
+        ));
     }
 
     #[test]
@@ -1781,13 +1922,27 @@ mod tests {
         let outside = dir.path().join("ajeno.exe");
         fs::write(&outside, b"nada").unwrap();
         let battlenet = GameSource::BattleNet;
+        crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
         for folder in [Some(game.as_path()), None] {
             let (ok, why) = launch_game("X", &battlenet, folder, Some(&outside), None, "battlenet-x");
             assert!(!ok && why.contains("fuera de la carpeta"), "{why}");
         }
-        assert!(opens_directly(&battlenet, Some(&game), &game.join("x.exe"), Vec::new));
+        });
+        assert!(opens_directly(
+            &battlenet,
+            Some(&game),
+            &game.join("x.exe"),
+            "",
+            || None
+        ));
         #[cfg(windows)]
-        assert!(!opens_directly(&battlenet, Some(&game), Path::new(r"\\nas\a.exe"), Vec::new));
+        assert!(!opens_directly(
+            &battlenet,
+            Some(&game),
+            Path::new(r"\\nas\a.exe"),
+            "",
+            || None
+        ));
     }
 
     /// Cabecera válida y píxeles cortados.

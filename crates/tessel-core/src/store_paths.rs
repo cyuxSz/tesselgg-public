@@ -116,12 +116,17 @@ pub(crate) fn read_limited_inside(root: &Path, relative: &Path, max: u64) -> Opt
 
 /// Ruta absoluta de este equipo; una de red podría tardar o enviar credenciales.
 pub(crate) fn local_path(raw: &str) -> Option<PathBuf> {
+    path_on_a_drive(raw).filter(|path| !is_network_path(path))
+}
+
+/// Ruta absoluta con su disco. Puede ser una unidad de red ya conectada, pero no `\\servidor`.
+fn path_on_a_drive(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches('"').trim();
     let path = if cfg!(windows) { PathBuf::from(raw.replace('/', "\\")) } else { PathBuf::from(raw) };
-    let local = path.is_absolute()
+    let on_a_drive = path.is_absolute()
         && !path.to_string_lossy().starts_with(r"\\")
-        && !is_network_path(&path);
-    local.then_some(path)
+        && !is_network_path_with(&path, |_| false);
+    on_a_drive.then_some(path)
 }
 
 /// Si la ruta no es de un disco de este equipo, por cómo está escrita o porque su letra es una
@@ -243,6 +248,26 @@ fn existing_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> 
     found
 }
 
+/// Como `existing_dirs`, pero conserva las que están en la red: hay quien tiene ahí su biblioteca de
+/// Steam. Esas se quedan con la ruta que se conoce, sin seguir sus enlaces una a una.
+fn existing_steam_dirs(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    destination: impl Fn(&Path) -> Destination,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in candidates {
+        let dir = match destination(&dir) {
+            Destination::Local(real) => real,
+            Destination::Network => dir,
+            Destination::Unknown => continue,
+        };
+        if dir.is_dir() && !found.contains(&dir) {
+            found.push(dir);
+        }
+    }
+    found
+}
+
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute())
 }
@@ -287,14 +312,14 @@ pub fn steam_roots() -> Vec<PathBuf> {
         (Hive::LocalMachine, r"SOFTWARE\Valve\Steam", "InstallPath"),
     ]
     .into_iter()
-    .filter_map(|(hive, key, value)| local_path(&read_string(hive, key, value)?))
+    .filter_map(|(hive, key, value)| path_on_a_drive(&read_string(hive, key, value)?))
     .chain(program_files().into_iter().map(|dir| dir.join("Steam")))
     .collect();
     #[cfg(not(windows))]
     let candidates = env_dir("HOME").map_or_else(Vec::new, |home| {
         unix_steam_dirs(&home, env_dir("XDG_DATA_HOME"), cfg!(target_os = "macos"))
     });
-    existing_dirs(candidates)
+    existing_steam_dirs(candidates, destination)
 }
 
 /// Carpetas `Data` del lanzador de Epic que existen.
@@ -319,9 +344,18 @@ pub fn epic_data_dirs() -> Vec<PathBuf> {
     existing_dirs(candidates)
 }
 
-/// Carpetas de los juegos que el lanzador de Epic da por instalados. Salen de su propio registro y
-/// no del manifiesto de cada juego: sirven para comprobar lo que diga ese manifiesto.
-pub fn epic_installed_dirs() -> Vec<PathBuf> {
+/// Un juego que el lanzador de Epic da por instalado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpicInstall {
+    /// Su `AppName`; vacío si el registro no lo dice.
+    pub app: String,
+    pub dir: PathBuf,
+}
+
+/// Los juegos que el lanzador de Epic da por instalados. Salen de su propio registro y no del
+/// manifiesto de cada juego: sirven para comprobar lo que diga ese manifiesto. `None` si no hay
+/// registro o no se entiende, que no es lo mismo que no tener ninguno.
+pub fn epic_installs() -> Option<Vec<EpicInstall>> {
     let base = if cfg!(windows) {
         Some(env_dir("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")))
     } else if cfg!(target_os = "macos") {
@@ -329,21 +363,36 @@ pub fn epic_installed_dirs() -> Vec<PathBuf> {
     } else {
         None
     };
-    base.map_or_else(Vec::new, |base| {
-        epic_dirs_in(&base.join("Epic").join("UnrealEngineLauncher").join("LauncherInstalled.dat"))
-    })
+    epic_installs_in(
+        &base?
+            .join("Epic")
+            .join("UnrealEngineLauncher")
+            .join("LauncherInstalled.dat"),
+    )
 }
 
 /// La carpeta del registro tampoco puede ser un enlace.
-fn epic_dirs_in(record: &Path) -> Vec<PathBuf> {
-    let raw = record.parent().and_then(|dir| {
-        let root = dir.parent()?;
-        read_limited_inside(root, record.strip_prefix(root).ok()?, MAX_EPIC_RECORD_BYTES)
-    });
-    let Some(raw) = raw else { return Vec::new() };
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
-    let games = raw["InstallationList"].as_array().map_or(&[][..], Vec::as_slice);
-    games.iter().filter_map(|game| local_path(game["InstallLocation"].as_str()?)).collect()
+fn epic_installs_in(record: &Path) -> Option<Vec<EpicInstall>> {
+    let root = record.parent()?.parent()?;
+    let raw = read_limited_inside(root, record.strip_prefix(root).ok()?, MAX_EPIC_RECORD_BYTES)?;
+    let raw = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    let install = |game: &serde_json::Value| {
+        Some(EpicInstall {
+            app: game["AppName"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            dir: local_path(game["InstallLocation"].as_str()?)?,
+        })
+    };
+    Some(
+        raw["InstallationList"]
+            .as_array()?
+            .iter()
+            .filter_map(install)
+            .collect(),
+    )
 }
 
 /// Programas que Windows ofrece desinstalar; vacío en otros sistemas.
@@ -467,10 +516,10 @@ mod tests {
     }
 
     #[test]
-    fn epic_folders_come_from_the_launcher_record() {
+    fn epic_installs_come_from_the_launcher_record() {
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("LauncherInstalled.dat");
-        assert!(epic_dirs_in(&record).is_empty());
+        assert_eq!(epic_installs_in(&record), None);
         let (one, two) = (dir.path().join("Uno"), dir.path().join("Dos ñ"));
         let game = |location: serde_json::Value| {
             serde_json::json!({"InstallLocation": location, "AppName": "Quail"})
@@ -483,14 +532,24 @@ mod tests {
             game("relativa".into()),
             game(r"\\servidor\juegos".into()),
             "suelto",
-            game(two.to_str().into()),
+            {"InstallLocation": two.to_str()},
         ]});
         fs::write(&record, mixed.to_string()).unwrap();
-        assert_eq!(epic_dirs_in(&record), [one, two]);
-        for useless in ["", "roto", "[]", "{}", r#"{"InstallationList":{}}"#, r#"{"InstallationList":[]}"#] {
+        let install = |app: &str, dir| EpicInstall {
+            app: app.to_owned(),
+            dir,
+        };
+        assert_eq!(
+            epic_installs_in(&record),
+            Some(vec![install("Quail", one), install("", two)])
+        );
+        for useless in ["", "roto", "[]", "{}", r#"{"InstallationList":{}}"#] {
             fs::write(&record, useless).unwrap();
-            assert!(epic_dirs_in(&record).is_empty(), "{useless}");
+            assert_eq!(epic_installs_in(&record), None, "{useless}");
         }
+        // Una lista vacía sí dice algo: Epic no tiene ningún juego instalado.
+        fs::write(&record, r#"{"InstallationList":[]}"#).unwrap();
+        assert_eq!(epic_installs_in(&record), Some(Vec::new()));
     }
 
     #[test]
@@ -507,6 +566,26 @@ mod tests {
         }
         let mac = unix_steam_dirs(home, None, true);
         assert_eq!(mac, [home.join("Library/Application Support/Steam")]);
+    }
+
+    #[test]
+    fn steam_libraries_on_a_network_drive_are_kept() {
+        let mapped = if cfg!(windows) { "Z:/Steam" } else { "/red/Steam" };
+        assert!(path_on_a_drive(mapped).is_some());
+        for bad in ["", "Steam", r"\\servidor\Steam", "//?/UNC/servidor/Steam"] {
+            assert!(cfg!(not(windows)) && bad.starts_with("//") || path_on_a_drive(bad).is_none(), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, gone) = (dir.path().join("red"), dir.path().join("apagada"));
+        fs::create_dir(&shared).unwrap();
+        let found = existing_steam_dirs(
+            [shared.clone(), gone, dir.path().to_path_buf(), shared.clone()],
+            |path| if path == dir.path() { Destination::Unknown } else { Destination::Network },
+        );
+        assert_eq!(found, [shared.clone()]);
+        // Las de este equipo siguen saliendo con su ruta verdadera, una sola vez.
+        let found = existing_steam_dirs([shared.join("."), shared.clone()], destination);
+        assert_eq!(found, existing_dirs([shared]));
     }
 
     #[test]

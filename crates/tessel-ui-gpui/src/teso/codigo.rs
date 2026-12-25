@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use super::modelo::{Adorno, Parte, Teso, MAX_ADORNOS};
+use crate::idioma::{self, Idioma};
 
 const PREFIJO: &str = "TESO-";
 const VERSION: u8 = 1;
@@ -33,18 +34,24 @@ pub enum CodigoError {
     Rango,
 }
 
+impl CodigoError {
+    pub fn mensaje(self, idioma: Idioma) -> String {
+        match self {
+            Self::Vacio => idioma::teso::COD_VACIO.get(idioma).to_owned(),
+            Self::SinPrefijo => idioma::teso::cod_prefijo_invalido(idioma, PREFIJO),
+            Self::Largo => idioma::teso::COD_LARGO.get(idioma).to_owned(),
+            Self::Incompleto => idioma::teso::COD_CORTO.get(idioma).to_owned(),
+            Self::Letra => idioma::teso::COD_CARACTER.get(idioma).to_owned(),
+            Self::Version(v) => idioma::teso::cod_version_desconocida(idioma, v),
+            Self::Suma => idioma::teso::COD_DANADO.get(idioma).to_owned(),
+            Self::Rango => idioma::teso::COD_RANGO.get(idioma).to_owned(),
+        }
+    }
+}
+
 impl fmt::Display for CodigoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Vacio => write!(f, "No hay ningún código copiado."),
-            Self::SinPrefijo => write!(f, "Eso no es un Teso: el código empieza con «{PREFIJO}»."),
-            Self::Largo => write!(f, "El código es demasiado largo."),
-            Self::Incompleto => write!(f, "Al código le falta una parte."),
-            Self::Letra => write!(f, "El código tiene letras que no corresponden."),
-            Self::Version(v) => write!(f, "Esta versión de TesselGG no conoce ese código (v{v})."),
-            Self::Suma => write!(f, "El código está dañado: vuelve a copiarlo."),
-            Self::Rango => write!(f, "El código pide piezas que no existen."),
-        }
+        f.write_str(&self.mensaje(Idioma::En))
     }
 }
 

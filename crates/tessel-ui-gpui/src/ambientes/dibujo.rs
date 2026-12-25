@@ -21,6 +21,8 @@ const ESCENA_MINI: f32 = 560.;
 pub enum Capa {
     Fija,
     Movil,
+    /// Las dos en una sola imagen, para cuando nada se mueve.
+    Junta,
     /// Una loseta sobre este color de base.
     Textura(u32),
     Miniatura,
@@ -157,6 +159,15 @@ impl Subida {
             }),
             ancho: grueso - Self::SEPARACION,
             hasta: h * 0.5,
+        }
+    }
+
+    /// La misma escena con su imagen agrandada.
+    pub fn agrandada(self, factor: f32) -> Self {
+        Self {
+            x: self.x.map(|x| x * factor),
+            ancho: self.ancho * factor,
+            hasta: self.hasta * factor,
         }
     }
 
@@ -752,6 +763,10 @@ pub fn svg(p: ThemePalette, capa: Capa, w: u32, h: u32) -> String {
             let (w, h) = (ancho - 2. * MARGEN, alto - 2. * MARGEN);
             (escena(p, true, w.max(1.), h.max(1.)), [-MARGEN, -MARGEN, ancho, alto])
         }
+        Capa::Junta => (
+            escena(p, false, ancho, alto) + &escena(p, true, ancho, alto),
+            [0., 0., ancho, alto],
+        ),
         Capa::Textura(base) => (loseta(p, base), [0., 0., ancho, alto]),
         Capa::Miniatura => {
             let alto = ESCENA_MINI * alto / ancho;
@@ -808,7 +823,7 @@ mod tests {
                         assert!(
                             contraste(texto, fondo) >= TEXTO,
                             "{} {oscuro}: {texto:06x} sobre {fondo:06x}",
-                            ambiente.nombre()
+                            ambiente.nombre(crate::idioma::Idioma::Es)
                         );
                     }
                 }
