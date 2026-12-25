@@ -1825,6 +1825,8 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // La prueba con ventana usa `#[test]` por dentro: que sea el normal y no el de la biblioteca.
+    use ::core::prelude::v1::test;
 
     #[::core::prelude::v1::test]
     fn the_search_bar_does_not_restart_towards_the_same_target() {
