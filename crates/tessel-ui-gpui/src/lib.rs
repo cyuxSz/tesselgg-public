@@ -468,6 +468,7 @@ pub fn run_app() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::base::init(cx);
+            views::bind_keys(cx);
             fonts::register(cx);
 
             // En una sesión temporal no se confirma un guardado que se perdería al cerrar.

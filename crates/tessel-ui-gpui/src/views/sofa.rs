@@ -1,7 +1,8 @@
-//! Modo sofá: qué controles puede recorrer el mando y cuál queda en cada dirección.
+//! Qué controles puede recorrer el mando en el modo sofá, o Tab en cualquiera, y cuál queda en cada
+//! dirección.
 //!
 //! Cada control se apunta con [`SofaTarget::sofa`] mientras se dibuja, así el foco sigue a lo que
-//! de verdad está en pantalla. Fuera del modo sofá no se añade nada.
+//! de verdad está en pantalla. Fuera del modo sofá no se añade nada hasta que alguien usa Tab.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -29,8 +30,12 @@ pub(super) struct Target {
 
 #[derive(Default)]
 struct Registry {
+    /// Se apunta lo que se dibuja: en el modo sofá o mientras se recorre con Tab.
     on: bool,
-    /// Lo último que movió el foco fue un mando.
+    couch: bool,
+    /// Alguien recorre los controles con Tab. Dura hasta que se usa el ratón.
+    tabbing: bool,
+    /// Lo último que movió el foco fue un mando o Tab.
     in_use: bool,
     spare: Vec<FocusHandle>,
     focus: HashMap<ElementId, FocusHandle>,
@@ -93,9 +98,11 @@ fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 }
 
 /// Prepara un dibujado de la ventana.
-pub(super) fn begin_frame(on: bool, cx: &App) {
+pub(super) fn begin_frame(couch: bool, cx: &App) {
     with(|r| {
+        let on = couch || r.tabbing;
         r.on = on;
+        r.couch = couch;
         r.in_use &= on;
         r.layers = 0;
         if on {
@@ -108,7 +115,7 @@ pub(super) fn begin_frame(on: bool, cx: &App) {
     });
 }
 
-/// Si el foco que se ve lo puso un mando.
+/// Si el foco que se ve lo puso un mando o Tab.
 pub(super) fn in_use() -> bool {
     with(|r| r.in_use)
 }
@@ -119,7 +126,7 @@ const ZONA_SOFA: f32 = 44.;
 
 /// El alto (o ancho) de un control que en el dibujo mide `lado`.
 pub(super) fn zona(lado: f32) -> f32 {
-    lado.max(if with(|r| r.on) { ZONA_SOFA } else { ZONA })
+    lado.max(if with(|r| r.couch) { ZONA_SOFA } else { ZONA })
 }
 
 /// Lo que hay que agrandar por cada lado la zona de algo que mide `lado`, sin mover lo demás: se
@@ -133,12 +140,66 @@ pub(super) fn changed() {
     with(|r| r.moved = true);
 }
 
-/// El usuario tomó el ratón.
-pub(super) fn rest() {
+/// El usuario tomó el ratón. Cierto si hay que volver a dibujar sin lo de Tab.
+pub(super) fn rest() -> bool {
     with(|r| {
         r.in_use = false;
         r.pressed.clear();
+        if !r.couch {
+            r.last = None;
+        }
+        std::mem::take(&mut r.tabbing)
+    })
+}
+
+/// Empieza a recorrer con Tab. Cierto si ya está apuntado lo que se ve; si no, falta un dibujado.
+pub(super) fn start_tabbing() -> bool {
+    with(|r| {
+        r.tabbing = true;
+        r.on
+    })
+}
+
+/// Pasa al control siguiente o al anterior, en el orden en que se ven. Lo que está debajo de un
+/// panel se salta. `home` es el foco de la ventana, el que queda cuando desaparece el control elegido:
+/// desde ahí se sigue cerca de donde estaba. Devuelve el elegido, si el mando también llega a él.
+pub(super) fn tab(
+    back: bool,
+    home: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<ElementId> {
+    if home.is_focused(window) && with(|r| r.last.is_some()) {
+        return ensure(window, cx);
+    }
+    let before = window.focused(cx);
+    let covered: Vec<FocusHandle> = with(|r| {
+        let seen = |id: &ElementId| r.targets.iter().any(|target| target.id == *id);
+        r.focus.iter().filter(|(id, _)| !seen(id)).map(|(_, focus)| focus.clone()).collect()
     });
+    // Como mucho una vuelta entera: lo tapado y lo que se ve.
+    let mut tries = covered.len() + with(|r| r.targets.len()) + 1;
+    loop {
+        if back {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        let now = window.focused(cx);
+        if !now.as_ref().is_some_and(|focus| covered.contains(focus)) {
+            break;
+        }
+        tries -= 1;
+        if tries == 0 {
+            if let Some(before) = before {
+                before.focus(window, cx);
+            }
+            return None;
+        }
+    }
+    window.refresh();
+    let target = focused(window)?;
+    Some(choose(target, window, cx))
 }
 
 fn marker(f: impl FnOnce(&mut Registry) + 'static) -> impl IntoElement {
@@ -177,8 +238,14 @@ pub(super) fn leaving(leaving: bool) -> impl IntoElement {
     marker(move |r| r.leaving = leaving)
 }
 
+/// El lugar de un control entre sus vecinos, cuando el elegido se dibuja al final para quedar encima. Va
+/// dentro de un `tab_group` y después de `.sofa()`.
+pub(super) fn in_order(el: Stateful<Div>, index: usize) -> Stateful<Div> {
+    if with(|r| r.on) { el.tab_index(index as isize).tab_group() } else { el }
+}
+
 pub(super) trait SofaTarget: Sized {
-    /// El mando puede llegar a este control. Va después de `.id(…)`.
+    /// El mando y Tab pueden llegar a este control. Va después de `.id(…)`.
     fn sofa(self) -> Self;
     /// Igual, con un foco que ya existe.
     fn sofa_focus(self, focus: &FocusHandle) -> Self;
@@ -210,7 +277,10 @@ impl SofaTarget for Stateful<Div> {
         let id = Element::id(&self);
         let el = self.track_focus(focus);
         match id {
-            Some(id) if with(|r| r.on) => el.child(mark(id, focus.clone())),
+            Some(id) if with(|r| r.on) => {
+                with(|r| r.focus.insert(id.clone(), focus.clone()));
+                el.child(mark(id, focus.clone()))
+            }
             _ => el,
         }
     }
@@ -591,7 +661,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn everything_that_is_pressed_has_enough_room() {
         for (on, least) in [(false, 32.), (true, 44.), (false, 32.)] {
-            with(|r| r.on = on);
+            with(|r| r.couch = on);
             for side in [0., 16., 24., 30., 32., 40., 44., 48.] {
                 assert_eq!(zona(side), f32::max(side, least));
                 assert_eq!(side + 2. * margen(side), zona(side));

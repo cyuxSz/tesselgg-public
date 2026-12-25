@@ -81,7 +81,7 @@ fn next_step(same: bool, place: Place, tries: u8) -> Step {
 
 /// Corre cuando lo que cambió ya se dibujó: el primer aviso llega antes de dibujar y el segundo,
 /// después.
-fn after_draw(
+pub(super) fn after_draw(
     window: &mut Window,
     cx: &mut Context<MainWindow>,
     then: impl FnOnce(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static,
@@ -113,6 +113,11 @@ impl MainWindow {
         })
         .detach();
 
+        // Las pruebas con ventana no dependen de los mandos de la PC.
+        if cfg!(test) {
+            self.controller(cx, ControllerStore::no_source);
+            return;
+        }
         let (tx, rx) = flume::unbounded();
         let reader = PadReader::start_with(mandos::source, move |turn, event| {
             let _ = tx.send((turn, event));
