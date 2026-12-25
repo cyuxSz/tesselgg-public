@@ -293,7 +293,9 @@ impl TesoView {
     fn seguir_perfil(&mut self, cx: &App) {
         let activo = self.stores.perfiles.read(cx).activo().map(|p| &p.id);
         let mismo = activo == self.editando.as_ref();
-        if !self.editor.cambiado()
+        // Mientras se guarda no se sabe todavía contra qué comparar: se mira al terminar.
+        if self.guardando.is_none()
+            && !self.editor.cambiado()
             && !self.editor.en_gesto()
             && perfiles::otro_teso(self.editor.actual(), &self.stores.mi_teso(cx), mismo)
         {

@@ -1579,7 +1579,8 @@ impl SessionDockView {
         };
         let entity = cx.entity();
         column()
-            .gap(px(4.))
+            // La zona de la barra es más alta que ella: aquí no debe tapar su nombre.
+            .gap(px(sofa::margen(18.).max(4.)))
             .child(
                 row()
                     .justify_between()

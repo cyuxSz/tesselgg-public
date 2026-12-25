@@ -337,6 +337,14 @@ fn si_no_se_guarda_quien_es_el_mio_cada_uno_vuelve_a_su_asiento() {
     assert!(mesa.store.sentar(0, None));
     mesa.esperar();
     assert!(mesa.store.en_asiento(0).is_none() && mesa.store.activo().unwrap().id == yo);
+    // Si el que estaba en P1 se sentó en otro lugar, ahí se queda.
+    assert!(mesa.store.sentar(3, None) && mesa.store.sentar(0, Some(&yo)));
+    mesa.esperar();
+    mesa.store.elegir(&otro);
+    assert!(mesa.store.sentar(2, Some(&yo)));
+    mesa.esperar();
+    assert_eq!(mesa.store.asiento_de(&yo), Some(2));
+    assert!(mesa.store.en_asiento(0).is_none() && mesa.store.activo().unwrap().id == yo);
     fs::write(mesa.dir().join(INDICE), bueno).unwrap();
     mesa.store.elegir(&otro);
     assert_eq!(mesa.esperar(), None);
@@ -371,6 +379,22 @@ fn lo_importado_se_ve_aunque_no_se_pueda_releer_la_lista() {
         resultado,
     });
     assert_eq!(mesa.store.perfil(&nuevo.id), Some(&nuevo));
+}
+
+#[test]
+fn lo_importado_no_tapa_un_cambio_posterior_del_mismo_perfil() {
+    let mut mesa = Mesa::nueva();
+    let mut importado = mesa.store.perfil(&mesa.id(0)).unwrap().clone();
+    importado.nickname = "Del archivo".to_owned();
+    let foto = Foto { indice: mesa.store.indice.clone(), ..Default::default() };
+    assert!(mesa.store.cambiar(Cambio::Renombrar(importado.id.clone(), "Reciente".to_owned())));
+    // Responde una importación pedida antes que el nombre nuevo.
+    mesa.store.recibir(Respuesta {
+        turno: 1,
+        foto: Some(foto),
+        resultado: Resultado::Importado(Box::new(importado.clone())),
+    });
+    assert_eq!(mesa.store.perfil(&importado.id).unwrap().nickname, "Reciente");
 }
 
 #[test]

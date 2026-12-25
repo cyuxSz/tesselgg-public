@@ -318,6 +318,13 @@ pub fn local_carpeta_agregada(idioma: Idioma, name: &str, games: usize) -> Strin
     }
 }
 
+pub fn local_carpeta_ilegible(idioma: Idioma, name: &str, error: &str) -> String {
+    match idioma {
+        Idioma::En => format!("Added \"{name}\", but it could not be read: {error}"),
+        Idioma::Es => format!("Se agregó «{name}», pero no se pudo leer: {error}"),
+    }
+}
+
 // Colecciones en disco
 pub fn col_no_se_pueden_leer(idioma: Idioma, error: &str) -> String {
     match idioma {

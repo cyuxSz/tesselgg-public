@@ -370,10 +370,8 @@ impl PerfilesStore {
                 self.indice.active = activo;
             }
             if self.asientos[0].as_ref() == Some(&id) {
-                if let Some(otro) = primero.as_deref().and_then(|suyo| self.asiento_de(suyo)) {
-                    self.asientos[otro] = None;
-                }
-                self.asientos[0] = primero;
+                // Si mientras tanto se sentó en otro lugar, ahí se queda.
+                self.asientos[0] = primero.filter(|suyo| self.asiento_de(suyo).is_none());
             }
         }
         if let Some(asiento) = dejo.filter(|&asiento| self.asientos[asiento].is_none())
@@ -495,7 +493,8 @@ impl PerfilesStore {
         self.recibido = turno;
         self.ocupado.take_if(|(suyo, _)| *suyo == turno);
         // Si después se pidió otro cambio, esta foto todavía no lo tiene.
-        let leido = foto.is_some() && turno == self.turno;
+        let hay_foto = foto.is_some();
+        let leido = hay_foto && turno == self.turno;
         if let Some(Foto { indice, recuperadas, copias }) = foto {
             self.recuperadas = recuperadas;
             self.copias = copias;
@@ -561,8 +560,9 @@ impl PerfilesStore {
                     idioma::teso::perfil_se_importo(self.idioma, &perfil.nickname),
                     false,
                 ));
-                if !leido {
-                    // Ya está en disco, aunque no se haya podido volver a leer la lista.
+                // Ya está en disco, aunque no se haya podido volver a leer la lista. Con lista, lo que
+                // falta es un cambio posterior de ese mismo perfil: no se tapa con lo importado.
+                if !leido && !(hay_foto && self.perfil(&perfil.id).is_some()) {
                     self.indice.store.upsert(*perfil);
                 }
             }
