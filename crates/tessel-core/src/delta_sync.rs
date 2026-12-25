@@ -69,7 +69,10 @@ pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(
 pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
 /// Falla mientras hay una importación en curso: copiaría partidas a medio cambiar.
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
-    let root = pdir.parent().because(ProfileError::ProfileNoParentDir)?.canonicalize()?;
+    let parent = pdir.parent().because(ProfileError::ProfileNoParentDir)?;
+    // El de una ruta relativa de un solo nombre está vacío: es la carpeta actual.
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let root = parent.canonicalize()?;
     let _guard = crate::profiles::lock_and_recover(&root)?;
     create_rollback_snapshot_in(pdir, pdir, false)
 }

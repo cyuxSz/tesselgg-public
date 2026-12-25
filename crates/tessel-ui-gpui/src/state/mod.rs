@@ -121,6 +121,8 @@ pub struct CatalogStore {
     pub filter_multiplayer: bool,
     pub selected_game_id: Option<String>,
     pub is_scanning: bool,
+    /// Escaneos pedidos detrás del que está en curso.
+    pub scans_queued: u32,
     pub status_line: String,
     pub criteria: FilterCriteria,
     /// Modo `--demo`: permite juegos de muestra y secciones sin datos reales.
@@ -138,6 +140,7 @@ impl Default for CatalogStore {
             filter_multiplayer: false,
             selected_game_id: None,
             is_scanning: false,
+            scans_queued: 0,
             status_line: idioma::general::LISTO_PARA_ESCANEAR.get(Idioma::En).to_owned(),
             criteria: FilterCriteria::default(),
             demo: false,
@@ -215,8 +218,13 @@ impl CatalogStore {
         } else {
             self.games = games;
         }
-        self.is_scanning = false;
-        self.status_line = status;
+        // Sigue en marcha mientras falten los que se pidieron detrás.
+        if self.scans_queued > 0 {
+            self.scans_queued -= 1;
+        } else {
+            self.is_scanning = false;
+            self.status_line = status;
+        }
     }
 
     /// Catálogo del modo `--demo`, con los más recientes primero.
@@ -1235,6 +1243,15 @@ mod tests {
         catalog.finish_scan(vec![real], "Listo".into());
         assert!(!catalog.is_scanning);
         assert_eq!(catalog.games.len(), 1);
+
+        // Con otros dos detrás, solo el último lo da por terminado.
+        catalog.begin_scan(Idioma::Es);
+        catalog.scans_queued = 2;
+        catalog.finish_scan(Vec::new(), "Listo".into());
+        catalog.finish_scan(Vec::new(), "Listo".into());
+        assert!(catalog.is_scanning && catalog.status_line.contains("Escaneando"));
+        catalog.finish_scan(Vec::new(), "Listo".into());
+        assert!(!catalog.is_scanning && catalog.status_line == "Listo");
     }
 
     #[test]

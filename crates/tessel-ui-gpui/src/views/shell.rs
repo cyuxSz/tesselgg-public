@@ -1611,8 +1611,9 @@ impl Render for MainWindow {
                     return;
                 }
                 if opens_search(ks) {
-                    // Con Modos abierto el teclado es suyo.
-                    if !this.modes_modal.read(cx).open {
+                    // Con Modos o el aviso de juegos locales abierto, el teclado es suyo.
+                    let aviso = this.settings_open && this.settings_popover.aviso_local.abierto();
+                    if !aviso && !this.modes_modal.read(cx).open {
                         this.open_search(window, cx);
                     }
                     cx.stop_propagation();

@@ -47,6 +47,10 @@ impl Aviso {
         self.abierto.set(true);
     }
 
+    pub(super) fn abierto(&self) -> bool {
+        self.abierto.get()
+    }
+
     /// Dice si estaba abierto.
     pub(super) fn cerrar(&self) -> bool {
         self.marcada.set(false);
@@ -389,19 +393,34 @@ fn elegir(stores: &AppStores, command_tx: &Sender<BackendCommand>, cx: &mut App)
         let ruta: PathBuf = carpeta.clone();
         let juegos = cx
             .background_executor()
-            .spawn(async move { tessel_core::scanners::scan_custom_folder(&ruta).len() })
+            .spawn(async move {
+                tessel_core::scanners::try_scan_custom_folder(&ruta)
+                    .map(|juegos| juegos.len())
+                    .map_err(|error| error.to_string())
+            })
             .await;
         cx.update(|cx| {
             let idioma = stores.idioma(cx);
-            say(&stores, texto_agregada(&carpeta, juegos, idioma), cx);
+            let texto = match juegos {
+                Ok(juegos) => texto_agregada(&carpeta, juegos, idioma),
+                Err(error) => texto_ilegible(&carpeta, &error, idioma),
+            };
+            say(&stores, texto, cx);
         });
     })
     .detach();
 }
 
+fn nombre(carpeta: &Path) -> std::borrow::Cow<'_, str> {
+    carpeta.file_name().unwrap_or(carpeta.as_os_str()).to_string_lossy()
+}
+
 fn texto_agregada(carpeta: &Path, juegos: usize, idioma: Idioma) -> String {
-    let nombre = carpeta.file_name().unwrap_or(carpeta.as_os_str()).to_string_lossy();
-    idioma::biblioteca::local_carpeta_agregada(idioma, &nombre, juegos)
+    idioma::biblioteca::local_carpeta_agregada(idioma, &nombre(carpeta), juegos)
+}
+
+fn texto_ilegible(carpeta: &Path, error: &str, idioma: Idioma) -> String {
+    idioma::biblioteca::local_carpeta_ilegible(idioma, &nombre(carpeta), error)
 }
 
 #[cfg(test)]

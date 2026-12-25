@@ -197,7 +197,9 @@ pub fn change_local_folders(
 ) {
     let _ = command_tx.try_send(BackendCommand::SetLocalFolders(folders));
     if catalog.read(cx).is_scanning {
-        let _ = command_tx.try_send(BackendCommand::ScanLibraries);
+        if command_tx.try_send(BackendCommand::ScanLibraries).is_ok() {
+            catalog.update(cx, |catalog, _| catalog.scans_queued += 1);
+        }
     } else {
         request_scan(catalog, command_tx, cx);
     }
@@ -410,6 +412,7 @@ fn run_launch_command(
                     &source,
                     install_dir.as_deref(),
                     exe,
+                    &title,
                     &store_id,
                     store_paths::epic_installs,
                 )
@@ -1061,6 +1064,7 @@ fn opens_directly(
     source: &GameSource,
     install_dir: Option<&Path>,
     exe: &Path,
+    title: &str,
     store_id: &str,
     epic_installs: impl FnOnce() -> Option<Vec<EpicInstall>>,
 ) -> bool {
@@ -1073,10 +1077,12 @@ fn opens_directly(
     let (GameSource::EpicGames, Some(dir)) = (source, install_dir) else { return true };
     let Some(known) = epic_installs() else { return true };
     let app = store_id.strip_prefix("epic-").unwrap_or(store_id);
+    // Sin `AppName` en su manifiesto, el identificador sale del título: solo queda mirar la carpeta.
+    let from_title = tessel_core::scanners::legacy_epic_id(title).strip_prefix("epic-") == Some(app);
     dir.canonicalize().is_ok_and(|dir| {
         known
             .iter()
-            .filter(|known| known.app.is_empty() || known.app == app)
+            .filter(|known| from_title || known.app.is_empty() || known.app == app)
             .any(|known| known.dir.canonicalize().is_ok_and(|known| known == dir))
     })
 }
@@ -1669,7 +1675,7 @@ mod tests {
             dir,
         };
         let opens = |source, folder: &Path, exe: &Path, known: Option<Vec<EpicInstall>>| {
-            opens_directly(&source, Some(folder), exe, "epic-Quail", || known)
+            opens_directly(&source, Some(folder), exe, "Otro Juego", "epic-Quail", || known)
         };
         let epic = |known| opens(GameSource::EpicGames, &game, &exe, known);
         let elsewhere = install("Quail", other);
@@ -1678,6 +1684,12 @@ mod tests {
             install("Quail", game.join("../Juego"))
         ])));
         assert!(!epic(Some(vec![elsewhere.clone()])));
+        // Un manifiesto sin `AppName`: el identificador es el título y decide la carpeta.
+        let by_title = |known| {
+            opens_directly(&GameSource::EpicGames, Some(&game), &exe, "Otro Juego", "epic-otro juego", || known)
+        };
+        assert!(by_title(Some(vec![install("Quail", game.clone())])));
+        assert!(!by_title(Some(vec![elsewhere.clone()])));
         // La carpeta es la misma, pero ahí Epic instaló otro juego.
         assert!(!epic(Some(vec![install("Wren", game.clone())])));
         assert!(epic(Some(vec![install("", game.clone())])));
@@ -1977,6 +1989,7 @@ mod tests {
             Some(&game),
             &game.join("x.exe"),
             "",
+            "",
             || None
         ));
         #[cfg(windows)]
@@ -1984,6 +1997,7 @@ mod tests {
             &battlenet,
             Some(&game),
             Path::new(r"\\nas\a.exe"),
+            "",
             "",
             || None
         ));

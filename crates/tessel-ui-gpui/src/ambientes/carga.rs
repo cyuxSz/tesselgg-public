@@ -204,7 +204,8 @@ pub fn duplicar(
         let base = id.as_str();
         let base = &base[..base.len().min(MAX_ID - cola.len())];
         let nuevo = AmbienteId::new(&format!("{base}{cola}"))?;
-        if actual.dueno(nuevo.as_str()).is_some() {
+        // Los que se cargaron antes siguen ocupados aunque su archivo no se pueda leer ahora.
+        if actual.dueno(nuevo.as_str()).or_else(|| catalogo.dueno(nuevo.as_str())).is_some() {
             continue;
         }
         let nombre = OsString::from(nombre_de_copia(&nuevo));
