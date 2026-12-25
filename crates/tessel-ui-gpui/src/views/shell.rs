@@ -186,7 +186,35 @@ pub struct MainWindow {
     applied_chrome: Option<(bool, u32, u32)>,
 }
 
+actions!(tessel, [NextControl, PreviousControl]);
+
+const KEY_CONTEXT: &str = "Tessel";
+
+/// Tab y Mayús+Tab, en toda la ventana.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NextControl, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousControl, Some(KEY_CONTEXT)),
+    ]);
+}
+
 impl MainWindow {
+    /// Pasa al control siguiente o al anterior.
+    fn tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if sofa::start_tabbing() {
+            self.tab_now(back, window, cx);
+        } else {
+            // Todavía no se apuntó qué hay en pantalla.
+            pads::after_draw(window, cx, move |this, window, cx| this.tab_now(back, window, cx));
+        }
+    }
+
+    fn tab_now(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = sofa::tab(back, &self.focus_handle, window, cx) {
+            self.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx));
+        }
+    }
+
     pub fn new(
         stores: AppStores,
         command_tx: Sender<BackendCommand>,
@@ -828,6 +856,9 @@ impl MainWindow {
 
         let mut search_box = div()
             .id("topbar-search")
+            // Con el mando no se escribe: aquí solo se llega con Tab.
+            .tab_index(0)
+            .focus_visible(move |s| s.bg(super::color_alpha(palette.warn, 90)))
             .relative()
             .w(px(cur_w))
             .h(px(SEARCH_COLLAPSED_HEIGHT))
@@ -1577,10 +1608,15 @@ impl Render for MainWindow {
             .font_family(crate::fonts::family())
             .text_color(self.palette.ink_color())
             .track_focus(&self.focus_handle)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &NextControl, window, cx| this.tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousControl, window, cx| this.tab(true, window, cx)))
             .child(sofa::only_from_here())
             // Quien usa el ratón o el teclado aquí ya volvió del juego.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                sofa::rest();
+                if sofa::rest() {
+                    cx.notify();
+                }
                 this.controller(cx, ControllerStore::back_from_game);
             }))
             .capture_key_down(cx.listener(|this, _, _, cx| {
@@ -1883,6 +1919,83 @@ mod tests {
         let (instant_close, anim_close) = motion.sample(t2, true);
         assert!(!anim_close);
         assert_eq!(instant_close, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn tab_reaches_every_card_and_stays_inside_an_open_panel(cx: &mut TestAppContext) {
+        use crate::{idioma::Idioma, perfiles::PerfilesStore, state::*, teso::Teso};
+        use gpui_kit::{base::Root, test::TestWindowExt};
+
+        cx.update(|cx| {
+            gpui_kit::base::init(cx);
+            bind_keys(cx);
+        });
+        let theme = cx.new(|_| ThemeAtmosphereStore::default());
+        let stores = AppStores {
+            catalog: cx.new(|_| CatalogStore::with_samples(Idioma::En)),
+            session: cx.new(|_| SessionStore::default()),
+            audio_privacy: cx.new(|_| AudioPrivacyStore::with_defaults()),
+            controller: cx.new(|_| ControllerStore::default()),
+            theme_atmosphere: theme.clone(),
+            perfiles: cx.new(|_| PerfilesStore::de_muestra(&Teso::default(), Idioma::En)),
+            collections: std::rc::Rc::new(crate::collections::open(None, None, Idioma::En)),
+            split_dir: None,
+            nav_section: NavSection::Bibliotecas,
+        };
+        theme.update(cx, |theme, _| theme.reduce_motion = true);
+        let (tx, _rx) = flume::unbounded();
+        let mut shell = None;
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| {
+                MainWindow::new_with_startup(stores, tx, StartupView::Biblioteca, cx)
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.read(cx).focus_handle.clone().focus(window, cx);
+            // Con el primero se empieza a apuntar lo que se dibuja.
+            window.press("tab", cx);
+            let walk = |key: &str, window: &mut Window, cx: &mut App| {
+                let mut seen: Vec<String> = Vec::new();
+                for _ in 0..200 {
+                    window.press(key, cx);
+                    let Some(id) = sofa::chosen(window) else { continue };
+                    let id = id.to_string();
+                    if seen.first() == Some(&id) {
+                        break;
+                    }
+                    seen.push(id);
+                }
+                seen
+            };
+            let forward = walk("tab", window, cx);
+            let cards = forward.iter().filter(|id| id.starts_with("recent-")).count();
+            assert!(cards >= 5, "{forward:?}");
+            assert!(forward.iter().any(|id| id.starts_with("navrail-")), "{forward:?}");
+            let mut unique = forward.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), forward.len(), "{forward:?}");
+            let backward = walk("shift-tab", window, cx);
+            assert_eq!(backward.len(), forward.len(), "{backward:?}");
+
+            // Con Ajustes abierto, lo de abajo queda fuera.
+            shell.update(cx, |shell, cx| {
+                shell.settings_open = true;
+                cx.notify();
+            });
+            let inside = walk("tab", window, cx);
+            assert!(!inside.is_empty());
+            assert!(
+                !inside.iter().any(|id| id.starts_with("recent-") || id.starts_with("navrail-")),
+                "{inside:?}"
+            );
+            // Con el ratón todo vuelve a como estaba.
+            assert!(sofa::rest() && !sofa::in_use());
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]

@@ -81,7 +81,7 @@ fn next_step(same: bool, place: Place, tries: u8) -> Step {
 
 /// Corre cuando lo que cambió ya se dibujó: el primer aviso llega antes de dibujar y el segundo,
 /// después.
-fn after_draw(
+pub(super) fn after_draw(
     window: &mut Window,
     cx: &mut Context<MainWindow>,
     then: impl FnOnce(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static,

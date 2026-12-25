@@ -17,7 +17,7 @@ pub mod teso;
 pub mod theme;
 pub mod u7_data;
 
-pub use shell::MainWindow;
+pub use shell::{MainWindow, bind_keys};
 pub(crate) use shell::{EstadoVentana, Lugar, LugarVentana};
 
 fn color_alpha(color: u32, alpha: u8) -> gpui_kit::Rgba {
