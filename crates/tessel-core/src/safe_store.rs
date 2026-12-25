@@ -128,6 +128,11 @@ pub fn write_atomic_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result
     publish(file, true, write)
 }
 
+/// Lo mismo, pero falla si `file` ya existe, también si aparece mientras se escribe.
+pub fn create_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result<R>) -> Result<R> {
+    publish(file, false, write)
+}
+
 /// Sin `replace` falla si `file` ya existe, también si aparece mientras se escribe.
 pub(crate) fn publish<R>(file: &Path, replace: bool, write: impl FnOnce(&mut File) -> Result<R>) -> Result<R> {
     let taken = || SafeStoreError::AlreadyExists(file.to_path_buf());
