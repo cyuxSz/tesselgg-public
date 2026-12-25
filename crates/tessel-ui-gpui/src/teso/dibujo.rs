@@ -785,7 +785,7 @@ mod tests {
         for (color, nombre) in PELAJES {
             let ojos = (luz(color) - luz(tinta_sobre(color))).abs();
             let boca = luz(mezcla(color, 0xFFFFFF, 0.7)) - luz(TINTA);
-            assert!(ojos > 90 && boca > 150, "{nombre}: {ojos} {boca}");
+            assert!(ojos > 90 && boca > 150, "{}: {ojos} {boca}", nombre.es);
         }
     }
 

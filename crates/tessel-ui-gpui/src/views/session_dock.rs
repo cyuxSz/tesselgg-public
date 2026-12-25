@@ -13,6 +13,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
     bridge::BackendCommand,
+    idioma::{Idioma, tablero as i18n},
     state::{AppStores, DockState, DockStyle, GameCardModel, LaunchState},
     views::theme::ThemePalette,
 };
@@ -42,18 +43,15 @@ pub fn dock_actions_need_compact(right_col_width: f32, multi: bool) -> bool {
 }
 
 impl LaunchMode {
-    fn label(self) -> &'static str {
+    fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::MultiInstance => "Multi-instancia aislada",
-            Self::SplitScreen => "Pantalla dividida",
-            Self::CoopStream => "Streaming cooperativo P2P",
-            Self::SoloLocal => "Individual local",
+            Self::MultiInstance => i18n::MODO_MULTI_INSTANCIA.get(idioma),
+            Self::SplitScreen => i18n::MODO_PANTALLA_DIVIDIDA.get(idioma),
+            Self::CoopStream => i18n::MODO_STREAMING_P2P.get(idioma),
+            Self::SoloLocal => i18n::MODO_INDIVIDUAL.get(idioma),
         }
     }
 }
-
-const MULTI_UNAVAILABLE: &str =
-    "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
 
 /// La tienda de la edición que se abre. La del juego puede ser otra, y de ella dependen las
 /// comprobaciones del programa.
@@ -419,8 +417,9 @@ impl SessionDockView {
     }
 
     fn launch_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         if game.sample().is_some() {
-            let message = "Juego de muestra: no se puede lanzar".to_owned();
+            let message = i18n::JUEGO_MUESTRA_NO_LANZA.get(idioma).to_owned();
             self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
             return;
         }
@@ -447,23 +446,27 @@ impl SessionDockView {
             ));
         }
         let (state, message) = match result {
-            Ok(()) => (LaunchState::Pending, "Lanzando…".to_owned()),
-            Err(error) => (LaunchState::Failed, format!("No se pudo lanzar: {error}")),
+            Ok(()) => (LaunchState::Pending, i18n::LANZANDO.get(idioma).to_owned()),
+            Err(error) => (
+                LaunchState::Failed,
+                i18n::no_se_pudo_lanzar(idioma, &error.to_string()),
+            ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
     }
 
     fn install_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let result = self.command_tx.try_send(install_command(game));
 
         let (state, message) = match result {
             Ok(()) => (
                 LaunchState::Pending,
-                format!("Abriendo {} para instalar…", edition_source(game).label()),
+                i18n::abriendo_tienda_instalar(idioma, edition_source(game).label()),
             ),
             Err(error) => (
                 LaunchState::Failed,
-                format!("No se pudo abrir la tienda: {error}"),
+                i18n::no_se_pudo_abrir_tienda(idioma, &error.to_string()),
             ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
@@ -471,18 +474,24 @@ impl SessionDockView {
 
     /// Pregunta qué programa abre el juego y lo lanza. Solo vale uno de su carpeta.
     fn pick_program(&mut self, mut game: GameCardModel, install_dir: PathBuf, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Elegir programa".into()),
+            prompt: Some(i18n::ELEGIR_PROGRAMA.get(idioma).into()),
         });
         let id = game.canonical_id.clone();
-        let message = format!("Elige el programa de «{}» en {}", game.title, install_dir.display());
+        let message = i18n::elige_programa_de_juego(
+            idioma,
+            &game.title,
+            &install_dir.display().to_string(),
+        );
         self.set_launch(&id, LaunchState::Pending, message, false, cx);
         cx.spawn(async move |this, cx| {
             let result = picked.await;
             let _ = this.update(cx, |this, cx| {
+                let idioma = this.stores.idioma(cx);
                 let problem = match result {
                     Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                         Some(exe) => match remember_program(&mut game, &install_dir, exe) {
@@ -499,10 +508,10 @@ impl SessionDockView {
                             }
                             Err(why) => why,
                         },
-                        None => "No se eligió ningún programa".to_owned(),
+                        None => i18n::SIN_PROGRAMA_ELEGIDO.get(idioma).to_owned(),
                     },
-                    Ok(Err(error)) => format!("No se pudo abrir el selector de archivos: {error}"),
-                    _ => "No se eligió ningún programa".to_owned(),
+                    Ok(Err(error)) => i18n::selector_archivos_error(idioma, &error.to_string()),
+                    _ => i18n::SIN_PROGRAMA_ELEGIDO.get(idioma).to_owned(),
                 };
                 this.set_launch(&id, LaunchState::Failed, problem, true, cx);
             });
@@ -512,11 +521,12 @@ impl SessionDockView {
 
     /// Elige una imagen y la usa como carátula del juego.
     fn pick_cover(&mut self, game_id: String, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Elegir carátula".into()),
+            prompt: Some(i18n::ELEGIR_CARATULA.get(idioma).into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -530,7 +540,8 @@ impl SessionDockView {
                     }
                 }
                 Ok(Err(error)) => {
-                    let message = format!("No se pudo abrir el selector de archivos: {error}");
+                    let idioma = this.stores.idioma(cx);
+                    let message = i18n::selector_archivos_error(idioma, &error.to_string());
                     this.stores.session.update(cx, |session, cx| {
                         session.finish_cover(game_id, Some(message));
                         cx.notify();

@@ -6,7 +6,7 @@ use tessel_input::gamepad::{Direction, EAST, PadEvent, PadNotice, PadReader, SOU
 use super::MainWindow;
 use crate::{
     mandos,
-    state::{ControllerStore, DockState, Link, NavSection, SEATS_FULL, notice_text},
+    state::{ControllerStore, DockState, Link, NavSection, notice_text},
     views::{session_dock::PlaySubject, sofa::{self, Place}},
 };
 
@@ -121,7 +121,11 @@ impl MainWindow {
             Ok(reader) => self.controller(cx, |controller| controller.attach(reader)),
             Err(error) => {
                 self.controller(cx, ControllerStore::no_source);
-                self.notify_once(format!("No se pudieron leer los mandos: {error}"), cx);
+                let idioma = self.stores.idioma(cx);
+                self.notify_once(
+                    crate::idioma::general::no_se_pudieron_leer_mandos(idioma, &error.to_string()),
+                    cx,
+                );
                 return;
             }
         }
@@ -211,7 +215,8 @@ impl MainWindow {
                     self.controller(cx, ControllerStore::no_source);
                     session.update(cx, |_, cx| cx.notify());
                 }
-                if let Some(text) = notice_text(notice) {
+                let idioma = self.stores.idioma(cx);
+                if let Some(text) = notice_text(notice, idioma) {
                     self.notify_once(text.to_owned(), cx);
                 }
             }
@@ -233,7 +238,11 @@ impl MainWindow {
                     });
                 }
                 if link == Some(Link::Full) {
-                    self.notify_once(SEATS_FULL.to_owned(), cx);
+                    let idioma = self.stores.idioma(cx);
+                    self.notify_once(
+                        crate::idioma::mandos::ASIENTOS_LLENOS.get(idioma).to_owned(),
+                        cx,
+                    );
                 }
             }
             PadEvent::Moved { slot, .. } if session.read(cx).unsure[slot] => {}
@@ -251,7 +260,11 @@ impl MainWindow {
                     link
                 });
                 if link == Link::Full {
-                    self.notify_once(SEATS_FULL.to_owned(), cx);
+                    let idioma = self.stores.idioma(cx);
+                    self.notify_once(
+                        crate::idioma::mandos::ASIENTOS_LLENOS.get(idioma).to_owned(),
+                        cx,
+                    );
                 }
             }
             PadEvent::Moved { slot, direction } => {

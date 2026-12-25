@@ -2,20 +2,78 @@
 //! Lectura y escritura comunes de los archivos de datos del usuario.
 //! Un guardado deja siempre el archivo anterior o el nuevo, nunca uno a medias, y un
 //! archivo ilegible se aparta con otro nombre antes de usar valores iniciales.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+
+use crate::reason::Because;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Error tipado de las operaciones de guardado seguro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafeStoreError {
+    LockIsSymlink(PathBuf),
+    LockBusy,
+    CreateDirFailed(PathBuf),
+    CheckFileFailed(PathBuf),
+    AlreadyExists(PathBuf),
+    SaveOverSymlink(PathBuf),
+    PrepareSaveFailed(PathBuf),
+    SaveFailed(PathBuf),
+    ReadFailed(PathBuf),
+    MissingFileName,
+    SetAsideFailed(PathBuf),
+}
+
+impl fmt::Display for SafeStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LockIsSymlink(path) => write!(f, "{} es un enlace", path.display()),
+            Self::LockBusy => f.write_str("otra ventana del programa los está usando"),
+            Self::CreateDirFailed(path) => write!(f, "No se pudo crear {}", path.display()),
+            Self::CheckFileFailed(path) => write!(f, "No se pudo comprobar {}", path.display()),
+            Self::AlreadyExists(path) => write!(f, "Ya existe {}. Elige otro nombre", path.display()),
+            Self::SaveOverSymlink(path) => write!(f, "No se guarda sobre un enlace: {}", path.display()),
+            Self::PrepareSaveFailed(path) => write!(f, "No se pudo preparar el guardado de {}", path.display()),
+            Self::SaveFailed(path) => write!(f, "No se pudo guardar {}", path.display()),
+            Self::ReadFailed(path) => write!(f, "No se puede leer {}", path.display()),
+            Self::MissingFileName => f.write_str("Falta el nombre del archivo"),
+            Self::SetAsideFailed(path) => write!(f, "No se pudo apartar el archivo dañado {}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for SafeStoreError {}
+
+/// Aviso tipado cuando un archivo dañado se aparta con otro nombre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedFileNotice {
+    pub file: PathBuf,
+    pub aside: PathBuf,
+}
+
+impl fmt::Display for DamagedFileNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} estaba dañado. Se conservó como {}.",
+            self.file.display(),
+            self.aside.display()
+        )
+    }
+}
+
 /// Valor cargado y, si hubo que apartar un archivo dañado, el aviso para mostrar.
 #[derive(Debug, Clone, Default)]
 pub struct Loaded<T> {
     pub value: T,
     pub warning: Option<String>,
+    pub warning_notice: Option<DamagedFileNotice>,
 }
 
 /// Toma el candado sin esperar.
@@ -47,7 +105,7 @@ pub fn lock_file(path: &Path, wait: Duration) -> io::Result<File> {
         fs::create_dir_all(parent)?;
     }
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
-        return Err(io::Error::other(format!("{} es un enlace", path.display())));
+        return Err(io::Error::other(SafeStoreError::LockIsSymlink(path.to_path_buf())));
     }
     let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
     let start = Instant::now();
@@ -58,8 +116,7 @@ pub fn lock_file(path: &Path, wait: Duration) -> io::Result<File> {
                 thread::sleep(Duration::from_millis(10));
             }
             Err(TryLockError::WouldBlock) => {
-                let busy = "otra ventana del programa los está usando";
-                return Err(io::Error::new(ErrorKind::TimedOut, busy));
+                return Err(io::Error::new(ErrorKind::TimedOut, SafeStoreError::LockBusy));
             }
             Err(TryLockError::Error(error)) => return Err(error),
         }
@@ -73,27 +130,27 @@ pub fn write_atomic_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result
 
 /// Sin `replace` falla si `file` ya existe, también si aparece mientras se escribe.
 pub(crate) fn publish<R>(file: &Path, replace: bool, write: impl FnOnce(&mut File) -> Result<R>) -> Result<R> {
-    let taken = || format!("Ya existe {}. Elige otro nombre", file.display());
+    let taken = || SafeStoreError::AlreadyExists(file.to_path_buf());
     let parent = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).with_context(|| format!("No se pudo crear {}", parent.display()))?;
+    fs::create_dir_all(parent).because_with(|| SafeStoreError::CreateDirFailed(parent.to_path_buf()))?;
     let previous = match fs::symlink_metadata(file) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("No se pudo comprobar {}", file.display())),
+        Err(e) => return Err(e).because_with(|| SafeStoreError::CheckFileFailed(file.to_path_buf())),
     };
     ensure!(replace || previous.is_none(), taken());
     if let Some(meta) = &previous {
         // Publicar encima reemplazaría el enlace en vez del archivo al que apunta.
-        ensure!(!meta.is_symlink(), "No se guarda sobre un enlace: {}", file.display());
+        ensure!(!meta.is_symlink(), SafeStoreError::SaveOverSymlink(file.to_path_buf()));
     }
     let mut temp = tempfile::Builder::new()
         .prefix(".tesselgg-")
         .suffix(".tmp")
         .tempfile_in(parent)
-        .with_context(|| format!("No se pudo preparar el guardado de {}", file.display()))?;
+        .because_with(|| SafeStoreError::PrepareSaveFailed(file.to_path_buf()))?;
     let result = write(temp.as_file_mut())?;
     #[cfg(unix)]
     if let Some(meta) = &previous {
@@ -101,11 +158,11 @@ pub(crate) fn publish<R>(file: &Path, replace: bool, write: impl FnOnce(&mut Fil
     }
     temp.as_file().sync_all()?;
     let published = if replace { temp.persist(file) } else { temp.persist_noclobber(file) };
-    published.map_err(|e| e.error).with_context(|| {
+    published.map_err(|e| e.error).because_with(|| {
         if !replace && fs::symlink_metadata(file).is_ok() {
             taken()
         } else {
-            format!("No se pudo guardar {}", file.display())
+            SafeStoreError::SaveFailed(file.to_path_buf())
         }
     })?;
     Ok(result)
@@ -122,29 +179,27 @@ pub fn load_toml<T: DeserializeOwned + Default>(file: &Path) -> Result<Loaded<T>
     let raw = match fs::read(file) {
         Ok(raw) => raw,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Loaded::default()),
-        Err(e) => return Err(e).with_context(|| format!("No se puede leer {}", file.display())),
+        Err(e) => return Err(e).because_with(|| SafeStoreError::ReadFailed(file.to_path_buf())),
     };
     if let Some(value) = std::str::from_utf8(&raw).ok().and_then(|raw| toml::from_str(raw).ok()) {
-        return Ok(Loaded { value, warning: None });
+        return Ok(Loaded { value, warning: None, warning_notice: None });
     }
     let aside = set_aside(file)?;
+    let notice = DamagedFileNotice { file: file.to_path_buf(), aside };
     Ok(Loaded {
         value: T::default(),
-        warning: Some(format!(
-            "{} estaba dañado. Se conservó como {}.",
-            file.display(),
-            aside.display()
-        )),
+        warning: Some(notice.to_string()),
+        warning_notice: Some(notice),
     })
 }
 
 fn set_aside(file: &Path) -> Result<PathBuf> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut name = file.file_name().context("Falta el nombre del archivo")?.to_owned();
+    let mut name = file.file_name().because(SafeStoreError::MissingFileName)?.to_owned();
     name.push(format!(".danado-{secs}-{:016x}", rand::random::<u64>()));
     let aside = file.with_file_name(name);
     fs::rename(file, &aside)
-        .with_context(|| format!("No se pudo apartar el archivo dañado {}", file.display()))?;
+        .because_with(|| SafeStoreError::SetAsideFailed(file.to_path_buf()))?;
     Ok(aside)
 }
 

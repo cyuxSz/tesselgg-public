@@ -1,9 +1,58 @@
 #![forbid(unsafe_code)]
-use anyhow::{bail, Context, Result};
+use anyhow::{Result, bail};
+
+use crate::reason::Because;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
+
+/// Error tipado al validar o extraer paquetes ZIP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipGuardError {
+    TooManySaveFiles { name: String, max_files: usize },
+    EntryTooLarge { name: String, size: u64, max_entry_bytes: u64 },
+    TotalTooLarge { name: String, total: u64, max_total_bytes: u64 },
+    TooManyEntries,
+    OverlappingCheckFailed,
+    OverlappingEntries,
+    ReadEntryNameFailed,
+    SymlinkForbidden,
+    ZipSlip(String),
+    InvalidPath,
+    ZipBombBlocked,
+    PathEscape,
+    ExtractionCapExceeded,
+}
+
+impl fmt::Display for ZipGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManySaveFiles { name, max_files } => {
+                write!(f, "No cabe '{name}': el paquete admite como máximo {max_files} archivos de partida")
+            }
+            Self::EntryTooLarge { name, size, max_entry_bytes } => {
+                write!(f, "No cabe '{name}': ocupa {size} bytes y el máximo por archivo es {max_entry_bytes}")
+            }
+            Self::TotalTooLarge { name, total, max_total_bytes } => {
+                write!(f, "No cabe '{name}': con ese archivo el paquete suma {total} bytes y el máximo total es {max_total_bytes}")
+            }
+            Self::TooManyEntries => f.write_str("Demasiadas entradas ZIP"),
+            Self::OverlappingCheckFailed => f.write_str("No se pudieron verificar los solapes ZIP"),
+            Self::OverlappingEntries => f.write_str("Entradas solapadas ZIP"),
+            Self::ReadEntryNameFailed => f.write_str("No se pudo leer el nombre de la entrada ZIP"),
+            Self::SymlinkForbidden => f.write_str("Symlink prohibido en ZIP"),
+            Self::ZipSlip(name) => write!(f, "Zip Slip: '{name}'"),
+            Self::InvalidPath => f.write_str("Ruta ZIP inválida"),
+            Self::ZipBombBlocked => f.write_str("Zip Bomb bloqueado"),
+            Self::PathEscape => f.write_str("Escape de ruta"),
+            Self::ExtractionCapExceeded => f.write_str("Tope de extracción excedido"),
+        }
+    }
+}
+
+impl std::error::Error for ZipGuardError {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZipExtractPolicy { pub max_files: usize, pub max_entry_bytes: u64, pub max_total_bytes: u64, pub max_expansion_ratio: u64, pub required_prefix: Option<&'static str> }
@@ -18,10 +67,24 @@ impl ZipExtractPolicy {
         let max_files = self.max_files.saturating_sub(reserved);
         let mut total = 0u64;
         for (index, (name, size)) in files.enumerate() {
-            if index >= max_files { bail!("No cabe '{name}': el paquete admite como máximo {max_files} archivos de partida"); }
-            if size > self.max_entry_bytes { bail!("No cabe '{name}': ocupa {size} bytes y el máximo por archivo es {}", self.max_entry_bytes); }
+            if index >= max_files {
+                bail!(ZipGuardError::TooManySaveFiles { name: name.to_owned(), max_files });
+            }
+            if size > self.max_entry_bytes {
+                bail!(ZipGuardError::EntryTooLarge {
+                    name: name.to_owned(),
+                    size,
+                    max_entry_bytes: self.max_entry_bytes,
+                });
+            }
             total = total.saturating_add(size);
-            if total > self.max_total_bytes { bail!("No cabe '{name}': con ese archivo el paquete suma {total} bytes y el máximo total es {}", self.max_total_bytes); }
+            if total > self.max_total_bytes {
+                bail!(ZipGuardError::TotalTooLarge {
+                    name: name.to_owned(),
+                    total,
+                    max_total_bytes: self.max_total_bytes,
+                });
+            }
         }
         Ok(())
     }
@@ -29,27 +92,27 @@ impl ZipExtractPolicy {
 }
 
 pub fn extract_archive_safely<R: Read + Seek>(archive: &mut ZipArchive<R>, dest_root: &Path, policy: ZipExtractPolicy) -> Result<usize> {
-    if archive.len() > policy.max_files { bail!("Demasiadas entradas ZIP"); }
-    if archive.has_overlapping_entries().context("No se pudieron verificar los solapes ZIP")? { bail!("Entradas solapadas ZIP"); }
+    if archive.len() > policy.max_files { bail!(ZipGuardError::TooManyEntries); }
+    if archive.has_overlapping_entries().because(ZipGuardError::OverlappingCheckFailed)? { bail!(ZipGuardError::OverlappingEntries); }
     fs::create_dir_all(dest_root)?;
     let canon_root = fs::canonicalize(dest_root)?;
     let (mut count, mut total_written) = (0usize, 0u64);
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let raw_name = entry.name().context("No se pudo leer el nombre de la entrada ZIP")?.into_owned();
+        let raw_name = entry.name().because(ZipGuardError::ReadEntryNameFailed)?.into_owned();
         if let Some(pfx) = policy.required_prefix { if !raw_name.starts_with(pfx) { continue; } }
-        if entry.is_symlink() { bail!("Symlink prohibido en ZIP"); }
-        let enclosed: PathBuf = entry.enclosed_name().with_context(|| format!("Zip Slip: '{raw_name}'"))?;
-        if enclosed.is_absolute() || !enclosed.components().all(|c| matches!(c, Component::Normal(_))) { bail!("Ruta ZIP inválida"); }
+        if entry.is_symlink() { bail!(ZipGuardError::SymlinkForbidden); }
+        let enclosed: PathBuf = entry.enclosed_name().because_with(|| ZipGuardError::ZipSlip(raw_name.clone()))?;
+        if enclosed.is_absolute() || !enclosed.components().all(|c| matches!(c, Component::Normal(_))) { bail!(ZipGuardError::InvalidPath); }
         let (comp, uncomp) = (entry.compressed_size(), entry.size());
-        if uncomp > policy.max_entry_bytes || policy.exceeds_ratio(uncomp, comp) { bail!("Zip Bomb bloqueado"); }
+        if uncomp > policy.max_entry_bytes || policy.exceeds_ratio(uncomp, comp) { bail!(ZipGuardError::ZipBombBlocked); }
         let target = canon_root.join(&enclosed);
         if entry.is_dir() { fs::create_dir_all(&target)?; continue; }
-        if let Some(p) = target.parent() { fs::create_dir_all(p)?; if !fs::canonicalize(p)?.starts_with(&canon_root) { bail!("Escape de ruta"); } }
+        if let Some(p) = target.parent() { fs::create_dir_all(p)?; if !fs::canonicalize(p)?.starts_with(&canon_root) { bail!(ZipGuardError::PathEscape); } }
         let cap = policy.max_entry_bytes.min(policy.max_total_bytes.saturating_sub(total_written));
         let mut out = File::create(&target)?;
         let written = std::io::copy(&mut entry.take(cap.saturating_add(1)), &mut out)?;
-        if written > cap { drop(out); let _ = fs::remove_file(&target); bail!("Tope de extracción excedido"); }
+        if written > cap { drop(out); let _ = fs::remove_file(&target); bail!(ZipGuardError::ExtractionCapExceeded); }
         total_written += written; count += 1;
     }
     Ok(count)
@@ -58,6 +121,7 @@ pub fn extract_archive_safely<R: Read + Seek>(archive: &mut ZipArchive<R>, dest_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use std::io::{Cursor, Write};
     use std::time::{SystemTime, UNIX_EPOCH};
 
