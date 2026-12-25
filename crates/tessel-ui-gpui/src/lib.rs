@@ -4,6 +4,7 @@ pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+pub mod idioma;
 pub mod locales;
 mod mandos;
 pub mod perf;
@@ -228,8 +229,6 @@ impl StartupView {
 /// Carpetas de datos, portadas y rásteres.
 type StorageDirs = (PathBuf, PathBuf, PathBuf);
 
-const TEMPORARY_SESSION: &str = "No se encontró tu carpeta de usuario. Esta sesión es temporal: \
-     los ajustes, las colecciones y las portadas no se conservarán.";
 const TEMP_DIR_ATTEMPTS: usize = 16;
 
 fn resolve_user_storage_dirs() -> Option<StorageDirs> {
@@ -250,15 +249,16 @@ fn open_storage(
         let loaded = settings::load(&dirs.0);
         return (Some(dirs), loaded);
     }
+    let idioma = idioma::Idioma::default();
     let random_name = || format!("tesselgg-{:032x}", rand::random::<u128>());
     let (dirs, notice) = match create_private_dir(temp_base, random_name) {
         Ok(temp) => (
             Some(with_cache(temp.join("data"), temp.join("cache"))),
-            TEMPORARY_SESSION.to_owned(),
+            idioma::general::SESION_TEMPORAL.get(idioma).to_owned(),
         ),
         Err(error) => (
             None,
-            format!("{TEMPORARY_SESSION} Tampoco se pudo crear una carpeta temporal: {error}"),
+            idioma::general::sesion_temporal_sin_carpeta(idioma, &error.to_string()),
         ),
     };
     let loaded = settings::Loaded {
@@ -358,12 +358,12 @@ impl ForcedAtmosphere {
 }
 
 /// Los juegos de muestra solo existen con `--demo`; sin él se anuncia el primer escaneo.
-fn catalog_for_startup(demo: bool) -> CatalogStore {
+fn catalog_for_startup(demo: bool, idioma: idioma::Idioma) -> CatalogStore {
     if demo {
-        return CatalogStore::with_samples();
+        return CatalogStore::with_samples(idioma);
     }
     let mut catalog = CatalogStore::default();
-    catalog.begin_scan();
+    catalog.begin_scan(idioma);
     catalog
 }
 
@@ -473,6 +473,8 @@ pub fn run_app() {
             // En una sesión temporal no se confirma un guardado que se perdería al cerrar.
             let collections_dir = stable.as_ref().map(|(data_dir, ..)| data_dir.clone());
             let (storage, mut settings) = open_storage(stable, &std::env::temp_dir());
+            let initial_idioma = settings.theme.idioma;
+            idioma::fijar_actual(initial_idioma);
 
             if let Some((data_dir, ..)) = &storage {
                 ambientes::carga::usar_carpeta(ambientes::carga::carpeta(data_dir));
@@ -482,13 +484,16 @@ pub fn run_app() {
             if let Some(forced) = &forced {
                 forced.apply(&mut settings.theme);
             }
-            let atmospheres = ambientes::carga::recargar();
-            settings.notice = [settings.notice, atmospheres.aviso_si_falta(&settings.theme.atmosphere)]
-                .into_iter()
-                .flatten()
-                .reduce(|all, notice| format!("{all}\n{notice}"));
+            let atmospheres = ambientes::carga::recargar(initial_idioma);
+            settings.notice = [
+                settings.notice,
+                atmospheres.aviso_si_falta(&settings.theme.atmosphere, initial_idioma),
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(|all, notice| format!("{all}\n{notice}"));
 
-            let catalog = cx.new(|_| catalog_for_startup(demo));
+            let catalog = cx.new(|_| catalog_for_startup(demo, initial_idioma));
             let session = cx.new(|_| {
                 let mut session = session_for_startup(explicit_demo);
                 session.notice = settings.notice;
@@ -505,6 +510,7 @@ pub fn run_app() {
                 collections_dir.as_deref().filter(|_| !startup_view.overrides_theme()),
                 adopcion,
                 &settings.theme.teso,
+                initial_idioma,
                 &session,
                 cx,
             );
@@ -524,6 +530,7 @@ pub fn run_app() {
             let collections = collections::open(
                 collections_dir.as_deref(),
                 collections::previous_file().as_deref(),
+                initial_idioma,
             );
             if let Some(notice) = &collections.notice {
                 session.update(cx, |session, _| session.add_notice(notice));
@@ -837,13 +844,14 @@ fn open_profiles(
     data_dir: Option<&Path>,
     adopcion: Option<perfiles::Adopcion>,
     teso: &teso::Teso,
+    idioma: idioma::Idioma,
     session: &Entity<SessionStore>,
     cx: &mut App,
 ) -> Entity<perfiles::PerfilesStore> {
     let (store, respuestas) = match data_dir {
-        _ if demo => (perfiles::PerfilesStore::de_muestra(teso), None),
+        _ if demo => (perfiles::PerfilesStore::de_muestra(teso, idioma), None),
         None => (perfiles::PerfilesStore::sin_carpeta(), None),
-        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion)),
+        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion), idioma),
     };
     let store = cx.new(|_| store);
     let Some(respuestas) = respuestas else {
@@ -935,10 +943,12 @@ fn warn_before_closing(
     let perfiles = stores.perfiles.clone();
     let session = stores.session.clone();
     window.on_window_should_close(cx, move |_, cx| {
-        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
+        let current = theme.read(cx).clone();
+        let idioma = current.idioma;
+        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(current));
         let flushed = settings.and(perfiles.read(cx).terminar());
         let shown = session.read(cx).visible_notice();
-        let Some(notice) = settings::closing_notice(flushed, shown) else {
+        let Some(notice) = settings::closing_notice(flushed, shown, idioma) else {
             return true;
         };
         session.update(cx, |session, cx| {
@@ -958,9 +968,9 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn samples_need_the_demo_flag() {
-        let real = catalog_for_startup(false);
+        let real = catalog_for_startup(false, idioma::Idioma::En);
         assert!(real.games.is_empty() && real.is_scanning && !real.demo);
-        let demo = catalog_for_startup(true);
+        let demo = catalog_for_startup(true, idioma::Idioma::En);
         assert_eq!(demo.games.len(), 14);
         assert!(!demo.is_scanning && demo.demo);
     }
@@ -1143,7 +1153,8 @@ mod tests {
 
         let (first, settings) = open_storage(None, base.path());
         assert!(!settings.writable);
-        assert_eq!(settings.notice.unwrap(), TEMPORARY_SESSION);
+        let temporary = idioma::general::SESION_TEMPORAL.get(idioma::Idioma::default());
+        assert_eq!(settings.notice.unwrap(), temporary);
         let (second, _) = open_storage(None, base.path());
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(first.0.starts_with(base.path()) && first.0.parent().unwrap().is_dir());
@@ -1158,7 +1169,8 @@ mod tests {
         let (dirs, settings) = open_storage(None, &blocked);
         assert!(dirs.is_none() && !settings.writable);
         let notice = settings.notice.unwrap();
-        assert!(notice.starts_with(TEMPORARY_SESSION) && notice.len() > TEMPORARY_SESSION.len());
+        let temporary = idioma::general::SESION_TEMPORAL.get(idioma::Idioma::default());
+        assert!(notice.starts_with(temporary) && notice.len() > temporary.len());
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 1);
     }
 

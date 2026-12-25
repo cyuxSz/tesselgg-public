@@ -19,9 +19,11 @@ use tessel_win32_ffi::{
     tray::{Tray, TrayEvent},
 };
 
+use crate::idioma::Idioma;
+
 use super::{
-    TEXTOS,
     partida::Partida,
+    textos,
     vigia::{CADA_JUGANDO, Cedido, Seguimiento},
 };
 
@@ -68,6 +70,7 @@ impl Motivo {
 #[derive(Serialize, Deserialize)]
 struct Encargo {
     clave: String,
+    idioma: Idioma,
     partida: Cedido,
     lugar: String,
 }
@@ -105,8 +108,8 @@ pub struct Vigilante {
 
 impl Vigilante {
     /// Lo abre y espera a que esté listo. Bloquea: hay que llamarla fuera del hilo de la interfaz.
-    pub fn abrir(clave: String, partida: Cedido, lugar: String) -> io::Result<Self> {
-        let encargo = serde_json::to_string(&Encargo { clave, partida, lugar })?;
+    pub fn abrir(clave: String, idioma: Idioma, partida: Cedido, lugar: String) -> io::Result<Self> {
+        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, lugar })?;
         let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
         let preparar = |hijo: &mut Child| {
             let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
@@ -174,9 +177,9 @@ pub fn vigilar_si_toca() -> bool {
 }
 
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
-    let Encargo { clave, partida, lugar } = encargo;
+    let Encargo { clave, idioma, partida, lugar } = encargo;
     let (tx, eventos) = mpsc::channel();
-    let Ok(icono) = Tray::show(&clave, TEXTOS, move |evento| {
+    let Ok(icono) = Tray::show(&clave, textos(idioma), move |evento| {
         let _ = tx.send(evento);
     }) else {
         return;

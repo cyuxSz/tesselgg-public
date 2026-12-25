@@ -21,7 +21,11 @@ use tessel_core::split_screen::{
 };
 use tessel_input::gamepad::Direction;
 
-use crate::{StartupView, state::AppStores};
+use crate::{
+    StartupView,
+    idioma::{dividida as i18n, errores},
+    state::AppStores,
+};
 use board::{Board, Command, Drop};
 use screens::Screens;
 
@@ -29,18 +33,8 @@ pub(crate) use screens::{SAMPLES, connected_screens};
 
 use super::sofa;
 
-pub(super) const TITLE: &str = "Acomodar pantallas";
-pub(super) const HONEST: &str = if cfg!(windows) {
-    "Al jugar se abre una copia por jugador y cada ventana va a su zona. Algunos juegos no lo permiten."
-} else {
-    "Aquí TesselGG todavía no mueve las ventanas del juego: por ahora solo guarda el acomodo."
-};
 pub(super) const ICON: &str =
     r#"<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 4v13M12 10.5h10M8 21h8"/>"#;
-
-const ADAPTED: &str =
-    "Este acomodo se guardó con otras pantallas. Se ajustó a las de ahora: revísalo y guárdalo.";
-const SCREENS_CHANGED: &str = "Tus pantallas cambiaron. El acomodo se ajustó a las de ahora.";
 
 /// Cuánto hay que mover el mouse para que sea un arrastre y no un clic.
 const DRAG_START: f32 = 4.;
@@ -195,7 +189,11 @@ impl SplitEditorView {
                     self.take_border(border.id);
                 }
             }
-            "adaptada" => self.notices.push(ADAPTED.to_owned()),
+            "adaptada" => {
+                let idioma = self.stores.idioma(cx);
+                self.notices
+                    .push(i18n::AVISO_ADAPTADO_GUARDADO.get(idioma).to_owned());
+            }
             _ => {}
         }
     }
@@ -232,10 +230,13 @@ impl SplitEditorView {
         self.back_to = Some(back_to);
         self.focus.focus(window, cx);
         cx.notify();
-        let (turn, dir) = (self.turn, self.stores.split_dir.clone());
+        let (turn, dir, idioma) = (self.turn, self.stores.split_dir.clone(), self.stores.idioma(cx));
         cx.spawn_in(window, async move |this, cx| {
-            let read = cx.background_executor().spawn(async move { SplitLayouts::open(dir.as_deref()) });
+            let read = cx
+                .background_executor()
+                .spawn(async move { SplitLayouts::open_typed(dir.as_deref()) });
             let (layouts, warning) = read.await;
+            let warning = warning.map(|notice| errores::aviso_apertura_dividida(idioma, &notice));
             let _ = this.update(cx, |this, cx| this.loaded(turn, layouts, warning, cx));
         })
         .detach();
@@ -304,10 +305,12 @@ impl SplitEditorView {
             self.let_go();
             let Some(editor) = &self.editor else { return };
             if let Some((editor, stored)) = screens::refit(editor, self.stored, &monitors) {
+                let idioma = self.stores.idioma(cx);
+                let msg = i18n::AVISO_PANTALLAS_CAMBIARON.get(idioma);
                 self.editor = Some(editor);
                 self.stored = stored;
-                self.notices.retain(|notice| notice != SCREENS_CHANGED);
-                self.notices.push(SCREENS_CHANGED.to_owned());
+                self.notices.retain(|notice| notice != msg);
+                self.notices.push(msg.to_owned());
                 self.regain_focus(cx);
             }
             return;
@@ -320,7 +323,9 @@ impl SplitEditorView {
                 self.editor = Some(LayoutEditor::new(layout));
                 self.stored = origin == Origin::Saved;
                 if origin == Origin::Adapted {
-                    self.notices.push(ADAPTED.to_owned());
+                    let idioma = self.stores.idioma(cx);
+                    self.notices
+                        .push(i18n::AVISO_ADAPTADO_GUARDADO.get(idioma).to_owned());
                 }
                 self.regain_focus(cx);
             }
@@ -346,20 +351,25 @@ impl SplitEditorView {
         self.failure = None;
         cx.notify();
         let turn = self.turn;
+        let idioma = self.stores.idioma(cx);
         cx.spawn_in(window, async move |this, cx| {
             let title = subject.title.clone();
             let write = cx.background_executor().spawn(async move {
-                let result = layouts.save(&subject.game, &layout).map_err(|error| format!("{error:#}"));
+                let result = layouts
+                    .save_typed(&subject.game, &layout)
+                    .map(|notice| notice.map(|n| errores::archivo_danado(idioma, &n)))
+                    .map_err(|error| errores::formatear_anyhow(idioma, &error));
                 (layouts, layout, result)
             });
             let (layouts, layout, result) = write.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let idioma = this.stores.idioma(cx);
                 if let Ok(Some(warning)) = &result {
                     this.tell(warning, cx);
                 }
                 if turn != this.turn {
                     if let Err(error) = result {
-                        this.tell(&format!("No se guardó el acomodo de «{title}»: {error}"), cx);
+                        this.tell(&i18n::no_se_guardo_juego(idioma, &title, &error), cx);
                     }
                     return;
                 }
@@ -381,7 +391,8 @@ impl SplitEditorView {
         self.saving = false;
         cx.notify();
         if let Err(error) = result {
-            self.failure = Some(format!("No se guardó: {error}. Tu acomodo sigue aquí."));
+            let idioma = self.stores.idioma(cx);
+            self.failure = Some(i18n::no_se_guardo_sigue_aqui(idioma, &error));
             return;
         }
         self.stored = true;

@@ -34,8 +34,13 @@ use relevo::Vigilante;
 use vigia::Rastro;
 pub(crate) use partida::Estado;
 
-const TEXTOS: TrayTexts =
-    TrayTexts { tip: "TesselGG", open: "Abrir TesselGG", quit: "Salir" };
+fn textos(idioma: crate::idioma::Idioma) -> TrayTexts {
+    TrayTexts {
+        tip: "TesselGG",
+        open: crate::idioma::tablero::BANDEJA_ABRIR.get(idioma),
+        quit: crate::idioma::tablero::BANDEJA_SALIR.get(idioma),
+    }
+}
 
 /// Cuánto se espera, ya escondida la ventana, para devolver la memoria que quedó libre.
 const RECORTAR_TRAS: Duration = Duration::from_secs(2);
@@ -149,7 +154,7 @@ fn relevar(turno: u64, cx: &mut App) {
             }
             let Some((clave, rastro, lugar)) = cx.update(despedirse) else { continue };
             let vigilante = cx.background_executor().spawn(async move {
-                Vigilante::abrir(clave, rastro.ceder(), lugar)
+                Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), lugar)
             });
             // Sin vigilante la app sigue haciendo su trabajo: no se insiste.
             let Ok(vigilante) = vigilante.await else { return };
@@ -214,7 +219,7 @@ pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &
 pub fn avisar(texto: &str, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     if let Some(icono) = &plano.icono {
-        icono.notify(TEXTOS.tip, texto);
+        icono.notify(textos(crate::idioma::actual()).tip, texto);
     } else if plano.control.oculta()
         && let Some(ventana) = plano.ventana
     {
@@ -226,8 +231,9 @@ pub fn avisar(texto: &str, cx: &mut App) {
 fn poner_icono(turno: u64, cx: &mut App) {
     let clave = cx.default_global::<SegundoPlano>().clave.clone();
     let (tx, eventos) = flume::unbounded();
+    let textos = textos(crate::idioma::actual());
     let icono = cx.background_executor().spawn(async move {
-        Tray::show(&clave, TEXTOS, move |evento| {
+        Tray::show(&clave, textos, move |evento| {
             let _ = tx.send(evento);
         })
     });

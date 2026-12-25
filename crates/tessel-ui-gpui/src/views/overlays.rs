@@ -10,7 +10,10 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::ambientes::{self, AmbienteId, carga};
 use crate::bridge::BackendCommand;
-use crate::state::{AppStores, CardWidth, CollectionStyle, DockStyle, OnLaunch, RETRO_LEVELS};
+use crate::idioma::{self, Idioma};
+use crate::state::{
+    AppStores, CardWidth, CollectionStyle, DockStyle, OnLaunch, RETRO_LEVELS, retro_level_label,
+};
 use crate::views::sofa::{self, SofaTarget};
 use crate::views::{
     ambiente, artwork, locales, optica,
@@ -48,6 +51,7 @@ impl SettingsPopoverLayer {
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let theme = stores.theme_atmosphere.read(cx).clone();
+        let idioma = theme.idioma;
         let p = theme.palette();
         if self.visible != open {
             self.visible = open;
@@ -112,10 +116,7 @@ impl SettingsPopoverLayer {
                 .hover(move |s| s.border_color(rgb(p.ink_muted)))
         };
         let retro = theme.atmosphere == AmbienteId::RETRO_TV;
-        let retro_name = RETRO_LEVELS
-            .iter()
-            .find(|(level, _)| *level == theme.retro_lines_pct)
-            .map_or("", |(_, name)| *name);
+        let retro_name = retro_level_label(theme.retro_lines_pct, idioma);
         let segment = |id: SharedString, label: String, active: bool| {
             div()
                 .id(id)
@@ -324,7 +325,7 @@ impl SettingsPopoverLayer {
         let choose = self.atmospheres.clone();
         let current = ambientes::catalogo()
             .elegir(&theme.atmosphere)
-            .nombre()
+            .nombre(idioma)
             .to_owned();
         let atmosphere = div()
             .flex()
@@ -345,7 +346,11 @@ impl SettingsPopoverLayer {
                     .px(px(14.0))
                     .bg(rgb(if picking { p.accent } else { p.surface }))
                     .text_color(rgb(if picking { p.on_accent() } else { p.ink }))
-                    .child(if picking { "Listo" } else { "Cambiar" })
+                    .child(if picking {
+                        idioma::ajustes::LISTO.get(idioma)
+                    } else {
+                        idioma::ajustes::CAMBIAR.get(idioma)
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         choose.set(!choose.get());
                         cx.notify();
@@ -371,7 +376,7 @@ impl SettingsPopoverLayer {
                             .text_size(px(20.0))
                             .line_height(px(24.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("Ajustes"),
+                            .child(idioma::ajustes::AJUSTES.get(idioma)),
                     )
                     .child(
                         control("close-settings-popover")
@@ -389,20 +394,41 @@ impl SettingsPopoverLayer {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(p.accent_text))
-                    .child("PERSONALIZACIÓN"),
+                    .child(idioma::ajustes::PERSONALIZACION.get(idioma)),
             )
             .child(
-                section("Tema").child(
+                section(idioma::ajustes::IDIOMA_TITULO.get(idioma)).child(group().children(
+                    Idioma::ALL.map(|choice| {
+                        let store = store.clone();
+                        let id = format!("language-{}", choice.codigo());
+                        segment(id.into(), choice.nombre().to_owned(), theme.idioma == choice)
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |t, cx| {
+                                    t.idioma = choice;
+                                    cx.notify();
+                                })
+                            })
+                    }),
+                )),
+            )
+            .child(
+                section(idioma::ajustes::TEMA.get(idioma)).child(
                     group()
-                        .child(option("theme-dark", "Oscuro", theme.dark_mode, |t| {
-                            t.dark_mode = true
-                        }))
-                        .child(option("theme-light", "Claro", !theme.dark_mode, |t| {
-                            t.dark_mode = false
-                        })),
+                        .child(option(
+                            "theme-dark",
+                            idioma::ajustes::OSCURO.get(idioma),
+                            theme.dark_mode,
+                            |t| t.dark_mode = true,
+                        ))
+                        .child(option(
+                            "theme-light",
+                            idioma::ajustes::CLARO.get(idioma),
+                            !theme.dark_mode,
+                            |t| t.dark_mode = false,
+                        )),
                 ),
             )
-            .child(section("Ambiente visual").child(atmosphere))
+            .child(section(idioma::ajustes::AMBIENTE_VISUAL.get(idioma)).child(atmosphere))
             .child(
                 div()
                     .flex()
@@ -413,7 +439,11 @@ impl SettingsPopoverLayer {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(field(if retro { "Líneas de tele" } else { "Intensidad" }))
+                            .child(field(if retro {
+                                idioma::ajustes::LINEAS_DE_TELE.get(idioma)
+                            } else {
+                                idioma::ajustes::INTENSIDAD.get(idioma)
+                            }))
                             .child(if retro {
                                 retro_name.to_owned()
                             } else {
@@ -425,7 +455,7 @@ impl SettingsPopoverLayer {
                     )
                     .child(if retro {
                         group()
-                            .children(RETRO_LEVELS.map(|(level, _)| {
+                            .children(RETRO_LEVELS.map(|level| {
                                 let store = store.clone();
                                 let id = format!("retro-lines-{level}");
                                 let active = theme.retro_lines_pct == level;
@@ -443,8 +473,8 @@ impl SettingsPopoverLayer {
                     }),
             )
             .child(switch_row(
-                "Fondo animado",
-                "Solo mueve el ambiente",
+                idioma::ajustes::FONDO_ANIMADO.get(idioma),
+                idioma::ajustes::FONDO_ANIMADO_NOTA.get(idioma),
                 switch_pill("animated-background", theme.animated_background).on_click(
                     move |_, _, cx| {
                         background_store.update(cx, |t, cx| {
@@ -455,8 +485,8 @@ impl SettingsPopoverLayer {
                 ),
             ))
             .child(switch_row(
-                "Reducir movimiento",
-                "Apaga todas las animaciones",
+                idioma::ajustes::REDUCIR_MOVIMIENTO.get(idioma),
+                idioma::ajustes::REDUCIR_MOVIMIENTO_NOTA.get(idioma),
                 switch_pill("reduce-motion", theme.reduce_motion).on_click(move |_, _, cx| {
                     static_store.update(cx, |t, cx| {
                         t.reduce_motion = !t.reduce_motion;
@@ -464,11 +494,11 @@ impl SettingsPopoverLayer {
                     })
                 }),
             ))
-            .child(section("Ancho de tarjetas").child(group().children(
+            .child(section(idioma::ajustes::ANCHO_TARJETAS.get(idioma)).child(group().children(
                 CardWidth::ALL.map(|width| {
                     let store = store.clone();
-                    let id = format!("card-width-{}", width.label());
-                    segment(id.into(), width.label().into(), theme.card_width == width)
+                    let id = format!("card-width-{}", width.id());
+                    segment(id.into(), width.label(idioma).into(), theme.card_width == width)
                         .on_click(move |_, _, cx| {
                             store.update(cx, |t, cx| {
                                 t.card_width = width;
@@ -478,38 +508,44 @@ impl SettingsPopoverLayer {
                 }),
             )))
             .child(
-                section("Estilo de vista").child(
+                section(idioma::ajustes::ESTILO_VISTA.get(idioma)).child(
                     group()
-                        .child(option("view-decks", "Mazos", theme.deck_view, |t| {
-                            t.deck_view = true
-                        }))
-                        .child(option("view-classic", "Clásica", !theme.deck_view, |t| {
-                            t.deck_view = false
-                        })),
+                        .child(option(
+                            "view-decks",
+                            idioma::ajustes::MAZOS.get(idioma),
+                            theme.deck_view,
+                            |t| t.deck_view = true,
+                        ))
+                        .child(option(
+                            "view-classic",
+                            idioma::ajustes::CLASICA.get(idioma),
+                            !theme.deck_view,
+                            |t| t.deck_view = false,
+                        )),
                 ),
             )
             .child(
-                section("Estilo de colección").child(
+                section(idioma::ajustes::ESTILO_COLECCION.get(idioma)).child(
                     group()
                         .child(option(
                             "collection-style-original",
-                            "Original",
+                            idioma::ajustes::ORIGINAL.get(idioma),
                             theme.collection_style == CollectionStyle::Original,
                             |t| t.collection_style = CollectionStyle::Original,
                         ))
                         .child(option(
                             "collection-style-tarjeta",
-                            "Tarjeta",
+                            idioma::ajustes::TARJETA.get(idioma),
                             theme.collection_style == CollectionStyle::Tarjeta,
                             |t| t.collection_style = CollectionStyle::Tarjeta,
                         )),
                 ),
             )
-            .child(section("Estilo del tablero").child(group().children(
+            .child(section(idioma::ajustes::ESTILO_TABLERO.get(idioma)).child(group().children(
                 DockStyle::ALL.map(|style| {
                     let store = store.clone();
-                    let id = format!("dock-style-{}", style.label());
-                    segment(id.into(), style.label().into(), theme.dock_style == style)
+                    let id = format!("dock-style-{}", style.id());
+                    segment(id.into(), style.label(idioma).into(), theme.dock_style == style)
                         .on_click(move |_, _, cx| {
                             store.update(cx, |t, cx| {
                                 t.dock_style = style;
@@ -519,11 +555,11 @@ impl SettingsPopoverLayer {
                 }),
             )))
             // Los nombres son largos: uno por renglón.
-            .child(section("Al abrir un juego").child(group().flex_col().children(
+            .child(section(idioma::ajustes::AL_ABRIR_JUEGO.get(idioma)).child(group().flex_col().children(
                 OnLaunch::ALL.map(|choice| {
                     let store = store.clone();
-                    let id = format!("on-launch-{}", choice.label());
-                    segment(id.into(), choice.label().into(), theme.on_launch == choice)
+                    let id = format!("on-launch-{}", choice.id());
+                    segment(id.into(), choice.label(idioma).into(), theme.on_launch == choice)
                         .flex_none()
                         .w_full()
                         .on_click(move |_, _, cx| {
@@ -535,8 +571,8 @@ impl SettingsPopoverLayer {
                 }),
             )))
             .child(switch_row(
-                "Modo sofá",
-                "Para jugar desde lejos con el mando",
+                idioma::ajustes::MODO_SOFA.get(idioma),
+                idioma::ajustes::MODO_SOFA_NOTA.get(idioma),
                 switch_pill("couch-mode", theme.couch_mode).on_click(move |_, _, cx| {
                     sofa.update(cx, |t, cx| {
                         t.couch_mode = !t.couch_mode;
@@ -545,7 +581,7 @@ impl SettingsPopoverLayer {
                 }),
             ))
             .child(switch_row(
-                "Portadas desde la tienda (internet)",
+                idioma::ajustes::PORTADAS_TIENDA.get(idioma),
                 "",
                 switch_pill("fetch-store-covers", theme.fetch_store_covers).on_click(
                     move |_, _, cx| {
@@ -559,10 +595,10 @@ impl SettingsPopoverLayer {
                     },
                 ),
             ))
-            .child(section("Juegos locales").child(
+            .child(section(idioma::ajustes::JUEGOS_LOCALES.get(idioma)).child(
                 self.aviso_local.seccion(p, stores, command_tx, cx),
             ))
-            .child(section("Acerca de").child(locales::acerca_de(p)))
+            .child(section(idioma::ajustes::ACERCA_DE.get(idioma)).child(locales::acerca_de(p, idioma)))
             // LAN, audio y privacidad aún no actúan: solo en la demostración.
             .when(demo, |el| el.child(
                 div()
@@ -573,7 +609,7 @@ impl SettingsPopoverLayer {
                     .pt(px(10.0))
                     .pb(px(6.0))
                     .cursor_pointer()
-                    .child(field("Ajustes avanzados"))
+                    .child(field(idioma::ajustes::AJUSTES_AVANZADOS.get(idioma)))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         advanced.set(!advanced.get());
                         cx.notify();
@@ -590,7 +626,7 @@ impl SettingsPopoverLayer {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(field("Descubrimiento LAN automático"))
+                    .child(field(idioma::ajustes::LAN_AUTOMATICO.get(idioma)))
                     .child(switch_pill("auto-lan", lan).on_click(move |_, _, cx| {
                         session.update(cx, |s, cx| {
                             s.lan_enabled = !s.lan_enabled;
@@ -601,13 +637,13 @@ impl SettingsPopoverLayer {
             for (id, label, value, game_only) in [
                 (
                     "adv-game-audio",
-                    "Solo audio del juego",
+                    idioma::ajustes::SOLO_AUDIO_JUEGO.get(idioma),
                     privacy.game_only_no_discord_echo,
                     true,
                 ),
                 (
                     "adv-privacy-curtain",
-                    "Privacidad al cambiar de ventana",
+                    idioma::ajustes::PRIVACIDAD_ALT_TAB.get(idioma),
                     privacy.privacy_curtain_alt_tab,
                     false,
                 ),
@@ -685,6 +721,7 @@ impl SettingsPopoverLayer {
         window: &mut Window,
         cx: &mut Context<super::shell::MainWindow>,
     ) -> Div {
+        let idioma = theme.idioma;
         let view = window.viewport_size();
         let (left, width) = picker_place(view.width.into());
         let columns = (((width - 32.0 + 10.0) / 130.0).floor() as usize).clamp(2, 4);
@@ -704,12 +741,12 @@ impl SettingsPopoverLayer {
                     window,
                 );
                 let id = info.id().clone();
-                let name = info.nombre().to_owned();
-                let (author, author_color) = if info.avisos.is_empty() {
-                    (format!("de {}", info.autor()), p.ink_muted)
-                } else {
-                    (format!("poco contraste · de {}", info.autor()), p.warn)
-                };
+                let name = info.nombre(idioma).to_owned();
+                let low_contrast = !info.avisos.is_empty();
+                let (author, author_color) = (
+                    idioma::ajustes::ambiente_autor(idioma, info.autor(), low_contrast),
+                    if low_contrast { p.warn } else { p.ink_muted },
+                );
                 let store = stores.theme_atmosphere.clone();
                 row = row.child(
                     div()
@@ -809,14 +846,14 @@ impl SettingsPopoverLayer {
                                 div()
                                     .text_size(px(18.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Ambiente visual"),
+                                    .child(idioma::ajustes::AMBIENTE_VISUAL.get(idioma)),
                             )
                             .child(
                                 div()
                                     .id("close-atmosphere-picker")
                                     .sofa()
                                     .role(Role::Button)
-                                    .aria_label("Cerrar el selector")
+                                    .aria_label(idioma::ajustes::CERRAR_SELECTOR.get(idioma))
                                     .size(px(sofa::zona(36.0)))
                                     .flex()
                                     .items_center()
@@ -840,8 +877,8 @@ impl SettingsPopoverLayer {
                             ),
                     )
                     .child(tiles)
-                    .children(atmosphere_problems(&catalog, &theme.atmosphere, p))
-                    .child(atmosphere_actions(stores, p)),
+                    .children(atmosphere_problems(&catalog, &theme.atmosphere, p, idioma))
+                    .child(atmosphere_actions(stores, p, idioma)),
             )
             .child(sofa::panel_end())
     }
@@ -904,19 +941,23 @@ fn atmosphere_problems(
     catalog: &ambientes::Catalogo,
     chosen: &AmbienteId,
     p: ThemePalette,
+    idioma: Idioma,
 ) -> Vec<Div> {
     let chosen = catalog.elegir(chosen);
     let low = (!chosen.avisos.is_empty()).then(|| {
         (
-            format!("«{}» se puede usar, pero cuesta leerlo", chosen.nombre()),
+            idioma::ajustes::ambiente_cuesta_leerlo(idioma, chosen.nombre(idioma)),
             chosen.avisos.join("\n"),
             p.warn,
         )
     });
-    let broken = catalog
-        .danados
-        .iter()
-        .map(|bad| (format!("{} no se puede usar", bad.archivo), bad.error.clone(), p.danger));
+    let broken = catalog.danados.iter().map(|bad| {
+        (
+            idioma::ajustes::ambiente_no_se_puede_usar(idioma, &bad.archivo),
+            bad.error.clone(),
+            p.danger,
+        )
+    });
     low.into_iter()
         .chain(broken)
         .map(|(title, detail, color)| {
@@ -938,7 +979,7 @@ fn atmosphere_problems(
 }
 
 /// Los botones para hacer y probar ambientes propios.
-fn atmosphere_actions(stores: &AppStores, p: ThemePalette) -> Div {
+fn atmosphere_actions(stores: &AppStores, p: ThemePalette, idioma: Idioma) -> Div {
     let button = |id: &'static str, label: &'static str| {
         div()
             .id(id)
@@ -967,43 +1008,58 @@ fn atmosphere_actions(stores: &AppStores, p: ThemePalette) -> Div {
         .flex()
         .flex_wrap()
         .gap(px(8.0))
-        .child(button("open-atmospheres", "Abrir carpeta").on_click(move |_, _, cx| {
-            let ready = atmosphere_folder().and_then(|dir| carga::preparar(dir).map(|()| dir));
-            match ready {
-                Ok(dir) => cx.open_with_system(dir),
-                Err(error) => say(&open, error, cx),
-            }
-        }))
-        .child(button("reload-atmospheres", "Volver a cargar").on_click(move |_, _, cx| {
-            reload_atmospheres(&reload, cx);
-        }))
-        .child(button("duplicate-atmosphere", "Duplicar para editar").on_click(move |_, _, cx| {
-            let catalog = ambientes::catalogo();
-            let chosen = &duplicate.theme_atmosphere.read(cx).atmosphere;
-            let source = catalog.elegir(chosen).id().clone();
-            let copied = atmosphere_folder().and_then(|dir| carga::duplicar(dir, &catalog, &source));
-            match copied {
-                Ok(id) => {
-                    let mut file =
-                        format!("Se creó «{}.toml» en la carpeta de ambientes.", id.as_str());
-                    reload_atmospheres(&duplicate, cx);
-                    if carga::copia_lista(&ambientes::catalogo(), &id) {
-                        duplicate.theme_atmosphere.update(cx, |theme, cx| {
-                            theme.atmosphere = id;
-                            cx.notify();
-                        });
-                    } else {
-                        file.push_str(" No se pudo usar: mira abajo qué archivo tiene el problema.");
+        .child(
+            button("open-atmospheres", idioma::ajustes::ABRIR_CARPETA.get(idioma)).on_click(
+                move |_, _, cx| {
+                    let idioma = open.idioma(cx);
+                    let ready = atmosphere_folder(idioma)
+                        .and_then(|dir| carga::preparar(dir, idioma).map(|()| dir));
+                    match ready {
+                        Ok(dir) => cx.open_with_system(dir),
+                        Err(error) => say(&open, error, cx),
                     }
-                    say(&duplicate, file, cx);
-                }
-                Err(error) => say(&duplicate, error, cx),
-            }
-        }))
+                },
+            ),
+        )
+        .child(
+            button("reload-atmospheres", idioma::ajustes::VOLVER_A_CARGAR.get(idioma)).on_click(
+                move |_, _, cx| {
+                    reload_atmospheres(&reload, cx);
+                },
+            ),
+        )
+        .child(
+            button("duplicate-atmosphere", idioma::ajustes::DUPLICAR_PARA_EDITAR.get(idioma))
+                .on_click(move |_, _, cx| {
+                    let idioma = duplicate.idioma(cx);
+                    let catalog = ambientes::catalogo();
+                    let chosen = &duplicate.theme_atmosphere.read(cx).atmosphere;
+                    let source = catalog.elegir(chosen).id().clone();
+                    let copied = atmosphere_folder(idioma)
+                        .and_then(|dir| carga::duplicar(dir, &catalog, &source, idioma));
+                    match copied {
+                        Ok(id) => {
+                            reload_atmospheres(&duplicate, cx);
+                            let usable = carga::copia_lista(&ambientes::catalogo(), &id);
+                            let notice =
+                                idioma::ajustes::ambiente_copia_creada(idioma, id.as_str(), usable);
+                            if usable {
+                                duplicate.theme_atmosphere.update(cx, |theme, cx| {
+                                    theme.atmosphere = id;
+                                    cx.notify();
+                                });
+                            }
+                            say(&duplicate, notice, cx);
+                        }
+                        Err(error) => say(&duplicate, error, cx),
+                    }
+                }),
+        )
 }
 
-fn atmosphere_folder() -> Result<&'static std::path::Path, String> {
-    carga::mi_carpeta().ok_or_else(|| "Esta sesión no tiene carpeta de datos.".to_owned())
+fn atmosphere_folder(idioma: Idioma) -> Result<&'static std::path::Path, String> {
+    carga::mi_carpeta()
+        .ok_or_else(|| idioma::ajustes::SESION_SIN_CARPETA_DATOS.get(idioma).to_owned())
 }
 
 pub(super) fn say(stores: &AppStores, notice: String, cx: &mut App) {
@@ -1014,8 +1070,9 @@ pub(super) fn say(stores: &AppStores, notice: String, cx: &mut App) {
 }
 
 fn reload_atmospheres(stores: &AppStores, cx: &mut App) {
-    let catalog = carga::recargar();
-    let missing = catalog.aviso_si_falta(&stores.theme_atmosphere.read(cx).atmosphere);
+    let idioma = stores.idioma(cx);
+    let catalog = carga::recargar(idioma);
+    let missing = catalog.aviso_si_falta(&stores.theme_atmosphere.read(cx).atmosphere, idioma);
     // Aunque el ajuste sea el mismo, sus colores pueden haber cambiado.
     stores.theme_atmosphere.update(cx, |_, cx| cx.notify());
     if let Some(missing) = missing {

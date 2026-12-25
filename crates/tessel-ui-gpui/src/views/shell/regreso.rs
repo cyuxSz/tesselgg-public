@@ -222,7 +222,7 @@ impl MainWindow {
             || self.teso.read(cx).a_medias()
             || self.split_editor.read(cx).is_open()
             || self.filters_popover.read(cx).open
-            || perfiles.ocupado().is_some()
+            || perfiles.ocupado(self.stores.idioma(cx)).is_some()
             || perfiles.dialogo.is_some()
             || sesion.asking.is_some();
         if a_medias {
@@ -335,7 +335,7 @@ mod tests {
 
     fn sesion(mandos: usize) -> SessionStore {
         let mut sesion = SessionStore::default();
-        sesion.link_keyboard(0).unwrap();
+        sesion.link_keyboard(0, crate::idioma::Idioma::Es).unwrap();
         for mando in 0..mandos {
             sesion.pad_seen(mando, DeviceKind::Xbox);
             sesion.link_pad(mando);

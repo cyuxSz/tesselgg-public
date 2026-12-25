@@ -136,35 +136,17 @@ fn fits(rect: Rect, zone: Rect) -> bool {
     near(rect.x, zone.x) && near(rect.y, zone.y) && near(rect.w, zone.w) && near(rect.h, zone.h)
 }
 
-/// Lo que hay que decir de las ventanas, y si todo salió bien. `None` mientras falte alguna por saber.
-/// El primer jugador es el 0.
-pub fn summary(statuses: &[Status]) -> Option<(bool, String)> {
+/// Los jugadores con un problema, agrupados por lo que pasó: vacío si todo salió bien. `None` mientras
+/// falte alguna ventana por saber. El primer jugador es el 0.
+pub fn problems(statuses: &[Status]) -> Option<Vec<(Status, Vec<usize>)>> {
     if statuses.contains(&Status::Waiting) {
         return None;
     }
     let of = |wanted: Status| {
-        let players: Vec<_> = (1..).zip(statuses).filter(|(_, own)| **own == wanted).collect();
-        let names: Vec<_> = players.iter().map(|(player, _)| player.to_string()).collect();
-        match names.split_last() {
-            None => None,
-            Some((only, [])) => Some(format!("Jugador {only}")),
-            Some((last, others)) => Some(format!("Jugadores {} y {last}", others.join(", "))),
-        }
+        let players: Vec<_> = (0..).zip(statuses).filter(|(_, own)| **own == wanted).map(|(at, _)| at).collect();
+        (!players.is_empty()).then_some((wanted, players))
     };
-    let problems: Vec<_> = [
-        (Status::Missing, "no apareció su ventana"),
-        (Status::Closed, "el juego se cerró; puede que no deje abrir varias copias"),
-        (Status::Refused, "el juego no dejó acomodar su ventana; prueba a ponerlo en modo ventana"),
-        (Status::Moved, "su ventana cambió de sitio y se dejó así"),
-    ]
-    .into_iter()
-    .filter_map(|(status, what)| Some(format!("{}: {what}.", of(status)?)))
-    .collect();
-    Some(if problems.is_empty() {
-        (true, "Cada ventana está en su lugar".to_owned())
-    } else {
-        (false, problems.join(" "))
-    })
+    Some([Status::Missing, Status::Closed, Status::Refused, Status::Moved].into_iter().filter_map(of).collect())
 }
 
 #[cfg(test)]
@@ -243,14 +225,11 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_names_the_players_with_a_problem() {
-        use Status::{Closed, Missing, Placed, Refused, Waiting};
-        assert_eq!(summary(&[Placed, Waiting]), None);
-        assert_eq!(summary(&[Placed, Placed]).map(|(ok, _)| ok), Some(true));
-        let (ok, text) = summary(&[Placed, Missing, Missing, Closed]).unwrap();
-        assert!(!ok);
-        assert!(text.starts_with("Jugadores 2 y 3: no apareció su ventana. Jugador 4: el juego se cerró"));
-        let (_, text) = summary(&[Refused; 3]).unwrap();
-        assert!(text.starts_with("Jugadores 1, 2 y 3: "));
+    fn players_are_grouped_by_their_problem() {
+        use Status::{Closed, Missing, Placed, Waiting};
+        assert_eq!(problems(&[Placed, Waiting]), None);
+        assert_eq!(problems(&[Placed, Placed]), Some(Vec::new()));
+        let found = problems(&[Placed, Closed, Missing, Missing]);
+        assert_eq!(found, Some(vec![(Missing, vec![2, 3]), (Closed, vec![1])]));
     }
 }

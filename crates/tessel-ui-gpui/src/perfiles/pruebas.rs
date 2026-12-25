@@ -44,7 +44,7 @@ fn carpetas(raiz: &TempDir, adopcion: Option<Adopcion>) -> Carpetas {
 }
 
 fn abrir(carpetas: &Carpetas) -> (Foto, Vec<String>) {
-    match carpetas.atender(Pedido::Abrir) {
+    match carpetas.atender(Pedido::Abrir, crate::idioma::Idioma::Es) {
         (Some(foto), Resultado::Abierto(avisos)) => (foto, avisos),
         (_, otro) => panic!("{otro:?}"),
     }
@@ -60,10 +60,14 @@ struct Mesa {
 impl Mesa {
     fn nueva() -> Self {
         let raiz = tempfile::tempdir().unwrap();
-        let (store, respuestas) = PerfilesStore::abrir(carpetas(&raiz, Some(mio())));
+        let (store, respuestas) =
+            PerfilesStore::abrir(carpetas(&raiz, Some(mio())), crate::idioma::Idioma::Es);
         let mut mesa = Self { store, respuestas: respuestas.unwrap(), raiz };
         assert_eq!(mesa.store.carga, Carga::Cargando);
-        assert!(mesa.store.activo().is_none() && mesa.store.impedimento().is_some());
+        assert!(
+            mesa.store.activo().is_none()
+                && mesa.store.impedimento(crate::idioma::Idioma::Es).is_some()
+        );
         assert_eq!(mesa.esperar(), None);
         assert!(mesa.store.lista());
         mesa
@@ -175,13 +179,17 @@ fn un_indice_danado_se_aparta_y_se_avisa() {
 fn si_no_se_pueden_abrir_no_se_crea_nada_y_se_puede_reintentar() {
     let raiz = tempfile::tempdir().unwrap();
     fs::write(raiz.path().join("datos"), b"").unwrap();
-    let (mut store, respuestas) = PerfilesStore::abrir(carpetas(&raiz, Some(mio())));
+    let (mut store, respuestas) =
+        PerfilesStore::abrir(carpetas(&raiz, Some(mio())), crate::idioma::Idioma::Es);
     let respuestas = respuestas.unwrap();
     let esperar = |store: &mut PerfilesStore| {
         store.recibir(respuestas.recv_timeout(Duration::from_secs(20)).unwrap())
     };
     assert!(esperar(&mut store).unwrap().contains("No se pudieron abrir tus perfiles"));
-    assert!(matches!(store.carga, Carga::Fallo(_)) && store.impedimento().is_some());
+    assert!(
+        matches!(store.carga, Carga::Fallo(_))
+            && store.impedimento(crate::idioma::Idioma::Es).is_some()
+    );
     assert!(!store.cambiar(Cambio::Elegir("x".to_owned())) && store.crear().is_none());
     fs::remove_file(raiz.path().join("datos")).unwrap();
     store.reintentar();
@@ -395,9 +403,9 @@ fn un_perfil_que_ya_existe_se_pregunta_y_valen_las_dos_opciones() {
 
     let preguntar = |mesa: &mut Mesa| {
         mesa.store.importar(paquete.clone());
-        assert!(mesa.store.ocupado().is_some());
+        assert!(mesa.store.ocupado(crate::idioma::Idioma::Es).is_some());
         assert_eq!(mesa.esperar(), None);
-        assert!(mesa.store.ocupado().is_none());
+        assert!(mesa.store.ocupado(crate::idioma::Idioma::Es).is_none());
         let Some(Dialogo::Conflicto { conflicto, locales, .. }) = &mesa.store.dialogo else {
             panic!("{:?}", mesa.store.dialogo);
         };
@@ -464,7 +472,7 @@ fn reemplazar_no_pisa_lo_que_otra_ventana_cambio_con_la_pregunta_abierta() {
     mesa.esperar();
     let nuevo = LISTOS[4].1.clone();
     ProfileStore::edit(&mesa.dir(), |indice| {
-        disco::Cambio::Teso(yo.id.clone(), nuevo.clone()).aplicar(indice)
+        disco::Cambio::Teso(yo.id.clone(), nuevo.clone()).aplicar(indice, crate::idioma::Idioma::Es)
     })
     .unwrap();
     mesa.store.confirmar(Some(ImportChoice::Replace));
@@ -482,7 +490,7 @@ fn cambiar_un_boton_respeta_lo_que_otra_ventana_cambio_en_los_demas() {
     let mut mesa = Mesa::nueva();
     let yo = mesa.store.activo().unwrap().id.clone();
     let otra_ventana = |mesa: &Mesa, cambio: Cambio| {
-        ProfileStore::edit(&mesa.dir(), |indice| cambio.aplicar(indice)).unwrap();
+        ProfileStore::edit(&mesa.dir(), |indice| cambio.aplicar(indice, crate::idioma::Idioma::Es)).unwrap();
     };
     let en_disco = |mesa: &Mesa| mapeo_de(&mesa.en_disco()[0]);
     // Esta ventana sigue viendo solo A y W.
@@ -609,7 +617,7 @@ fn un_paquete_malo_no_cambia_nada() {
     for paquete in [malo, mesa.raiz.path().join("no-existe"), mesa.raiz.path().to_owned()] {
         mesa.store.importar(paquete);
         assert!(mesa.esperar().unwrap().contains("No se importó"));
-        assert!(mesa.store.ocupado().is_none() && mesa.store.mensaje.as_ref().unwrap().1);
+        assert!(mesa.store.ocupado(crate::idioma::Idioma::Es).is_none() && mesa.store.mensaje.as_ref().unwrap().1);
     }
     assert_eq!(indice(&mesa.dir()), antes);
 }
@@ -619,7 +627,11 @@ fn exportar_completa_el_nombre_y_no_pisa_archivos_ajenos() {
     let raiz = tempfile::tempdir().unwrap();
     let suyas = carpetas(&raiz, Some(mio()));
     let id = abrir(&suyas).0.indice.active.unwrap();
-    let exportar = |destino: PathBuf| suyas.atender(Pedido::Exportar { id: id.clone(), destino }).1;
+    let exportar = |destino: PathBuf| {
+        suyas
+            .atender(Pedido::Exportar { id: id.clone(), destino }, crate::idioma::Idioma::Es)
+            .1
+    };
     let fallo = |resultado| match resultado {
         Resultado::Fallo(error) => error,
         otro => panic!("{otro:?}"),
@@ -653,7 +665,7 @@ fn una_partida_recuperada_se_avisa_hasta_que_se_revisa() {
     fs::write(retirada.join("next/saves/slot"), b"del juego").unwrap();
     fs::write(retirada.join("recovered-saves-v1.notice"), "next").unwrap();
 
-    let (mut store, respuestas) = PerfilesStore::abrir(suyas);
+    let (mut store, respuestas) = PerfilesStore::abrir(suyas, crate::idioma::Idioma::Es);
     let respuestas = respuestas.unwrap();
     let esperar = |store: &mut PerfilesStore| {
         store.recibir(respuestas.recv_timeout(Duration::from_secs(20)).unwrap())
@@ -670,14 +682,14 @@ fn una_partida_recuperada_se_avisa_hasta_que_se_revisa() {
 
 #[test]
 fn las_muestras_no_tocan_el_disco() {
-    let mut store = PerfilesStore::de_muestra(&LISTOS[0].1);
+    let mut store = PerfilesStore::de_muestra(&LISTOS[0].1, crate::idioma::Idioma::Es);
     assert!(store.es_muestra() && store.carpeta.is_none());
     let id = store.crear().unwrap();
     store.elegir(&id);
     assert_eq!(store.activo().unwrap().id, id);
     store.importar(PathBuf::from("no-existe"));
     store.exportar(id, PathBuf::from("no-existe"));
-    assert!(store.ocupado().is_none() && !store.mensaje.as_ref().unwrap().1);
+    assert!(store.ocupado(crate::idioma::Idioma::Es).is_none() && !store.mensaje.as_ref().unwrap().1);
     assert_eq!(store.terminar(), Ok(()));
     for dialogo in &crate::views::teso::DIALOGOS[1..] {
         store.dialogo = None;

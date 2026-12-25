@@ -7,8 +7,9 @@ use tessel_core::profiles::{ImportChoice, PlayerProfile};
 
 use super::{Modo, TesoView, boton, caja, columna, marcado, rejilla, retrato, rotulo, titulo, ventana};
 use crate::{
+    idioma::{Idioma, tablero, teso as i18n},
     perfiles::{
-        Cambio, Carga, Dialogo, PerfilesStore, contar, disco::EXTENSION, mapeo_en_texto, ruta_simple, teso_de,
+        Cambio, Carga, Dialogo, PerfilesStore, disco::EXTENSION, mapeo_en_texto, ruta_simple, teso_de,
     },
     teso::{Teso, Vista},
     views::{
@@ -37,26 +38,32 @@ fn escribir(nombre: &mut String, texto: &str) {
 }
 
 /// Un nombre de archivo que acepta cualquier sistema.
-fn nombre_de_archivo(nombre: &str) -> String {
+fn nombre_de_archivo(nombre: &str, idioma: Idioma) -> String {
     let limpio: String = nombre
         .chars()
         .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '-' })
         .collect();
     let limpio = limpio.trim_matches([' ', '-']);
-    format!("{}.{EXTENSION}", if limpio.is_empty() { "perfil" } else { limpio })
+    let base = if limpio.is_empty() {
+        i18n::NOMBRE_PERFIL_DEFECTO_ARCHIVO.get(idioma)
+    } else {
+        limpio
+    };
+    format!("{base}.{EXTENSION}")
 }
 
 /// Lo que se sabe de las partidas antes de quitar un perfil.
-fn texto_de_partidas(cuenta: &Result<(usize, usize), String>, carpeta: &str) -> String {
-    let queda = format!("No se borra nada: su carpeta queda en {carpeta}.");
+fn texto_de_partidas(
+    cuenta: &Result<(usize, usize), String>,
+    carpeta: &str,
+    idioma: Idioma,
+) -> String {
     match cuenta {
-        Ok((0, 0)) => "No tiene partidas guardadas.".to_owned(),
-        Ok((partidas, respaldos)) => format!(
-            "Tiene {} y {}. {queda}",
-            contar(*partidas, "archivo de partida", "archivos de partida"),
-            contar(*respaldos, "respaldo", "respaldos"),
-        ),
-        Err(error) => format!("No se pudo comprobar si tiene partidas: {error}. {queda}"),
+        Ok((0, 0)) => i18n::SIN_PARTIDAS_GUARDADAS.get(idioma).to_owned(),
+        Ok((partidas, respaldos)) => {
+            i18n::tiene_partidas_y_respaldos(idioma, *partidas, *respaldos, carpeta)
+        }
+        Err(error) => i18n::no_comprobar_partidas(idioma, error, carpeta),
     }
 }
 
@@ -75,6 +82,7 @@ fn retrato_de(perfil: Option<&PlayerProfile>, size: f32) -> Div {
 impl TesoView {
     /// Las dos pestañas de la ventana.
     pub(super) fn secciones(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let pestana = |id: &'static str, texto: &'static str, modo: Modo, cx: &mut Context<Self>| {
             boton(p, id).when(self.modo == modo, |el| marcado(el, p)).child(texto).on_click(
                 cx.listener(move |este, _, _, cx| {
@@ -91,16 +99,21 @@ impl TesoView {
             .gap(px(8.))
             // La esquina derecha es de los botones de la ventana.
             .pr(px(120.))
-            .child(titulo(super::TITULO))
+            .child(titulo(i18n::TU_TESO.get(idioma)))
             .child(div().w(px(8.)))
-            .child(pestana("teso-seccion-teso", "Teso", Modo::Editor, cx))
-            .child(pestana("teso-seccion-perfiles", "Perfiles", Modo::Perfiles, cx))
+            .child(pestana("teso-seccion-teso", i18n::TAB_TESO.get(idioma), Modo::Editor, cx))
+            .child(pestana(
+                "teso-seccion-perfiles",
+                i18n::TAB_PERFILES.get(idioma),
+                Modo::Perfiles,
+                cx,
+            ))
             .children(activo.map(|nombre| {
                 div()
                     .min_w(px(0.))
                     .truncate()
                     .text_color(rgb(p.ink_muted))
-                    .child(format!("Perfil activo: {nombre}"))
+                    .child(tablero::perfil_activo(idioma, &nombre))
             }))
     }
 
@@ -176,7 +189,8 @@ impl TesoView {
             return;
         };
         if nombre.trim().is_empty() {
-            return self.avisar("Escribe un nombre.", true, cx);
+            let idioma = self.stores.idioma(cx);
+            return self.avisar(i18n::ESCRIBE_UN_NOMBRE.get(idioma), true, cx);
         }
         self.nombre = None;
         self.con_perfiles(cx, |store| {
@@ -198,30 +212,36 @@ impl TesoView {
 
     fn usar(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.editor.cambiado() {
-            let aviso = "Tu Teso tiene cambios sin guardar. Guárdalos o deshazlos en la pestaña Teso.";
-            return self.avisar(aviso, true, cx);
+            let idioma = self.stores.idioma(cx);
+            return self.avisar(i18n::TESO_SIN_GUARDAR.get(idioma), true, cx);
         }
         self.con_perfiles(cx, |store| store.elegir(id));
     }
 
     fn abrir_carpeta(&self, carpeta: &Path, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         if self.stores.perfiles.read(cx).es_muestra() {
-            return self.avisar("Es una muestra: no hay ninguna carpeta que abrir.", false, cx);
+            return self.avisar(i18n::MUESTRA_SIN_CARPETA.get(idioma), false, cx);
         }
         let carpeta = PathBuf::from(ruta_simple(&carpeta.display().to_string()));
         if carpeta.is_dir() {
             cx.open_with_system(&carpeta);
         } else {
-            self.avisar(format!("No se encuentra {}", carpeta.display()), true, cx);
+            self.avisar(
+                i18n::no_se_encuentra_ruta(idioma, &carpeta.display().to_string()),
+                true,
+                cx,
+            );
         }
     }
 
     fn elegir_paquete(&self, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let elegido = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Importar perfil".into()),
+            prompt: Some(i18n::IMPORTAR_PERFIL.get(idioma).into()),
         });
         cx.spawn(async move |este, cx| {
             let elegido = elegido.await;
@@ -232,7 +252,12 @@ impl TesoView {
                     }
                 }
                 Ok(Err(error)) => {
-                    este.avisar(format!("No se pudo abrir el selector de archivos: {error}"), true, cx);
+                    let idioma = este.stores.idioma(cx);
+                    este.avisar(
+                        tablero::selector_archivos_error(idioma, &error.to_string()),
+                        true,
+                        cx,
+                    );
                 }
                 _ => {}
             });
@@ -241,14 +266,20 @@ impl TesoView {
     }
 
     fn exportar(&self, id: String, nombre: &str, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let inicio = std::env::home_dir().filter(|dir| dir.is_dir()).unwrap_or_else(std::env::temp_dir);
-        let elegido = cx.prompt_for_new_path(&inicio, Some(&nombre_de_archivo(nombre)));
+        let elegido = cx.prompt_for_new_path(&inicio, Some(&nombre_de_archivo(nombre, idioma)));
         cx.spawn(async move |este, cx| {
             let elegido = elegido.await;
             let _ = este.update(cx, |este, cx| match elegido {
                 Ok(Ok(Some(destino))) => este.con_perfiles(cx, |store| store.exportar(id, destino)),
                 Ok(Err(error)) => {
-                    este.avisar(format!("No se pudo abrir el selector de archivos: {error}"), true, cx);
+                    let idioma = este.stores.idioma(cx);
+                    este.avisar(
+                        tablero::selector_archivos_error(idioma, &error.to_string()),
+                        true,
+                        cx,
+                    );
                 }
                 _ => {}
             });
@@ -285,34 +316,33 @@ impl TesoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         let ancho = f32::from(area.width).min(984.) - 24.;
         let alto = f32::from(area.height).min(784.) - 24.;
         let entidad = self.stores.perfiles.clone();
         let store = entidad.read(cx);
         let (carga, dialogo) = (store.carga.clone(), store.dialogo.clone());
-        let ocupado = store.ocupado();
+        let ocupado = store.ocupado(idioma);
         let estado = match (ocupado, &store.mensaje) {
             (Some(que), _) => Some((que.to_owned(), p.ink)),
-            (None, Some((texto, true))) => Some((format!("Error: {texto}"), p.danger)),
+            (None, Some((texto, true))) => Some((tablero::error_con_mensaje(idioma, texto), p.danger)),
             (None, Some((texto, false))) => Some((texto.clone(), p.ok)),
             (None, None) => None,
         };
         let cuerpo = match (&carga, dialogo) {
             (Carga::Lista, Some(dialogo)) => self.dialogo(p, dialogo, cx),
             (Carga::Lista, None) => self.lista(p, ancho < 660., window, cx),
-            (Carga::Cargando, _) => parrafo(p, "Abriendo tus perfiles…"),
-            (Carga::SinCarpeta, _) => {
-                parrafo(p, "Esta sesión no guarda nada en tu PC, así que no hay perfiles.")
-            }
+            (Carga::Cargando, _) => parrafo(p, i18n::ABRIENDO_PERFILES.get(idioma)),
+            (Carga::SinCarpeta, _) => parrafo(p, i18n::SESION_SIN_PERFILES.get(idioma)),
             (Carga::Fallo(error), _) => columna()
                 .gap(px(10.))
-                .child(div().font_weight(FontWeight::BOLD).child("Tus perfiles no se pudieron abrir"))
+                .child(div().font_weight(FontWeight::BOLD).child(i18n::PERFILES_NO_ABRIERON.get(idioma)))
                 .child(parrafo(p, error.clone()))
-                .child(parrafo(p, "No se cambió ni se reemplazó nada."))
+                .child(parrafo(p, i18n::NO_SE_CAMBIO_NADA.get(idioma)))
                 .child(div().flex().child(self.hacer(
                     p,
                     "perfiles-reintentar",
-                    "Volver a intentar",
+                    i18n::VOLVER_A_INTENTAR.get(idioma),
                     true,
                     cx,
                     |este, cx| este.con_perfiles(cx, PerfilesStore::reintentar),
@@ -328,7 +358,7 @@ impl TesoView {
             .child(
                 boton(p, "perfiles-cerrar")
                     .px(px(16.))
-                    .child("Cerrar")
+                    .child(i18n::CERRAR.get(idioma))
                     .on_click(cx.listener(|este, _, window, cx| este.cerrar(window, cx))),
             );
         ventana(p, ancho, alto)
@@ -356,8 +386,9 @@ impl TesoView {
 
     /// Partidas recuperadas y copias conservadas.
     fn pendientes(&self, p: ThemePalette, cx: &mut Context<Self>) -> Vec<Div> {
+        let idioma = self.stores.idioma(cx);
         let store = self.stores.perfiles.read(cx);
-        let libre = store.ocupado().is_none();
+        let libre = store.ocupado(idioma).is_none();
         let (recuperadas, copias) = (store.recuperadas.clone(), store.copias.clone());
         let fila = || div().flex().flex_wrap().gap(px(6.));
         let mut avisos = Vec::new();
@@ -368,20 +399,14 @@ impl TesoView {
                 caja(p)
                     .border_color(rgb(p.warn))
                     .bg(rgb(p.surface_2))
-                    .child(div().font_weight(FontWeight::BOLD).child("Partida recuperada"))
-                    .child(parrafo(
-                        p,
-                        format!(
-                            "Una importación no terminó y volvió el perfil anterior. El juego guardó \
-                             mientras tanto, y esa partida está en {ruta}. Copia lo que necesites."
-                        ),
-                    ))
+                    .child(div().font_weight(FontWeight::BOLD).child(i18n::PARTIDA_RECUPERADA.get(idioma)))
+                    .child(parrafo(p, i18n::partida_recuperada_desc(idioma, &ruta)))
                     .child(
                         fila()
                             .child(self.hacer(
                                 p,
                                 ("recuperada-abrir", i),
-                                "Abrir carpeta",
+                                i18n::ABRIR_CARPETA.get(idioma),
                                 true,
                                 cx,
                                 move |este, cx| este.abrir_carpeta(&partida, cx),
@@ -389,7 +414,7 @@ impl TesoView {
                             .child(self.hacer(
                                 p,
                                 ("recuperada-lista", i),
-                                "Ya la revisé",
+                                i18n::YA_LA_REVISE.get(idioma),
                                 libre,
                                 cx,
                                 move |este, cx| {
@@ -401,19 +426,15 @@ impl TesoView {
             );
         }
         if !copias.is_empty() {
-            let cuantas = contar(copias.len(), "copia conservada", "copias conservadas");
+            let cuantas = i18n::copias_conservadas(idioma, copias.len());
             avisos.push(
                 caja(p)
                     .child(div().font_weight(FontWeight::BOLD).child(cuantas))
-                    .child(parrafo(
-                        p,
-                        "Son las partidas que había antes de importar o restaurar. Se guardan por si \
-                         un juego seguía escribiendo en ellas.",
-                    ))
+                    .child(parrafo(p, i18n::COPIAS_CONSERVADAS_DESC.get(idioma)))
                     .child(fila().child(self.hacer(
                         p,
                         "copias-limpiar",
-                        "Limpiar",
+                        i18n::LIMPIAR.get(idioma),
                         libre,
                         cx,
                         move |este, cx| {
@@ -427,6 +448,7 @@ impl TesoView {
     }
 
     fn lista(&self, p: ThemePalette, angosto: bool, window: &Window, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let entidad = self.stores.perfiles.clone();
         let mirado = self.mirado(entidad.read(cx)).map(|perfil| perfil.id.clone());
         let filas: Vec<_> = entidad
@@ -439,10 +461,12 @@ impl TesoView {
         let tarjetas = filas.into_iter().enumerate().map(|(i, (perfil, asiento))| {
             let elegida = mirado.as_ref() == Some(&perfil.id);
             let nota = match (activo.as_ref() == Some(&perfil.id), asiento) {
-                (true, Some(asiento)) => format!("Perfil activo · P{}", asiento + 1),
-                (true, None) => "Perfil activo".to_owned(),
-                (false, Some(asiento)) => format!("En P{}", asiento + 1),
-                (false, None) => perfil.preferred_controller.clone(),
+                (true, Some(asiento)) => i18n::perfil_activo_y_asiento(idioma, asiento + 1),
+                (true, None) => i18n::PERFIL_ACTIVO_ETIQUETA.get(idioma).to_owned(),
+                (false, Some(asiento)) => i18n::perfil_en_p(idioma, asiento + 1),
+                (false, None) => {
+                    i18n::etiqueta_mando_preferido(idioma, &perfil.preferred_controller).to_owned()
+                }
             };
             div()
                 .id(("perfil", i))
@@ -477,7 +501,7 @@ impl TesoView {
                 }))
         });
         let tarjetas: Vec<_> = tarjetas.collect();
-        let libre = entidad.read(cx).ocupado().is_none();
+        let libre = entidad.read(cx).ocupado(idioma).is_none();
         let izquierda = columna()
             .flex_shrink_0()
             .w(px(if angosto { 210. } else { 290. }))
@@ -487,11 +511,28 @@ impl TesoView {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(self.hacer(p, "perfil-crear", "Crear perfil", true, cx, Self::crear).flex_1())
                     .child(
-                        self.hacer(p, "perfil-importar", "Importar", libre, cx, |este, cx| {
-                            este.con_perfiles(cx, |store| store.dialogo = Some(Dialogo::Importar));
-                        })
+                        self.hacer(
+                            p,
+                            "perfil-crear",
+                            i18n::CREAR_PERFIL.get(idioma),
+                            true,
+                            cx,
+                            Self::crear,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        self.hacer(
+                            p,
+                            "perfil-importar",
+                            i18n::IMPORTAR.get(idioma),
+                            libre,
+                            cx,
+                            |este, cx| {
+                                este.con_perfiles(cx, |store| store.dialogo = Some(Dialogo::Importar));
+                            },
+                        )
                         .flex_1(),
                     ),
             );
@@ -505,11 +546,12 @@ impl TesoView {
 
     /// Los datos del perfil que se está mirando.
     fn detalle(&self, p: ThemePalette, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let idioma = self.stores.idioma(cx);
         let store = self.stores.perfiles.read(cx);
         let perfil = self.mirado(store)?.clone();
         let activo = store.activo().is_some_and(|activo| activo.id == perfil.id);
         let unico = store.perfiles().len() < 2;
-        let libre = store.ocupado().is_none();
+        let libre = store.ocupado(idioma).is_none();
         let id = perfil.id.clone();
         let nombre = match self.nombre.as_ref().filter(|(suyo, _)| *suyo == id) {
             Some((_, escrito)) => self.campo_nombre(p, escrito, window, cx),
@@ -527,9 +569,16 @@ impl TesoView {
                             .font_weight(FontWeight::BOLD)
                             .child(perfil.nickname.clone()),
                     )
-                    .child(self.hacer(p, "perfil-renombrar", "Renombrar", true, cx, move |este, _| {
-                        este.nombre = Some((id.clone(), actual.clone()));
-                    }))
+                    .child(self.hacer(
+                        p,
+                        "perfil-renombrar",
+                        i18n::RENOMBRAR.get(idioma),
+                        true,
+                        cx,
+                        move |este, _| {
+                            este.nombre = Some((id.clone(), actual.clone()));
+                        },
+                    ))
             }
         };
         let suyo = &perfil.preferred_controller;
@@ -539,7 +588,8 @@ impl TesoView {
         let mandos: Vec<_> = mandos
             .map(|(i, mando)| {
                 let elegido = *suyo == mando;
-                let (id, texto) = (id.clone(), mando.clone());
+                let texto = i18n::etiqueta_mando_preferido(idioma, &mando).to_owned();
+                let id = id.clone();
                 self.hacer(p, ("perfil-mando", i), texto, true, cx, move |este, cx| {
                     let cambio = Cambio::Mando(id.clone(), mando.clone());
                     este.con_perfiles(cx, |store| store.cambiar(cambio));
@@ -549,28 +599,45 @@ impl TesoView {
             .collect();
         let usar = {
             let id = id.clone();
-            self.hacer(p, "perfil-usar", if activo { "En uso" } else { "Usar" }, !activo, cx, move |este, cx| {
-                este.usar(&id, cx)
-            })
+            self.hacer(
+                p,
+                "perfil-usar",
+                if activo {
+                    i18n::EN_USO.get(idioma)
+                } else {
+                    i18n::USAR.get(idioma)
+                },
+                !activo,
+                cx,
+                move |este, cx| este.usar(&id, cx),
+            )
         };
         let exportar = {
             let (id, nombre) = (id.clone(), perfil.nickname.clone());
-            self.hacer(p, "perfil-exportar", "Exportar", libre, cx, move |este, cx| {
+            self.hacer(p, "perfil-exportar", i18n::EXPORTAR.get(idioma), libre, cx, move |este, cx| {
                 este.exportar(id.clone(), &nombre, cx)
             })
         };
         let respaldos = {
             let id = id.clone();
-            self.hacer(p, "perfil-respaldos", "Restaurar respaldo", libre, cx, move |este, cx| {
-                este.con_perfiles(cx, |store| store.ver_respaldos(&id));
-            })
+            self.hacer(
+                p,
+                "perfil-respaldos",
+                i18n::RESTAURAR_RESPALDO.get(idioma),
+                libre,
+                cx,
+                move |este, cx| {
+                    este.con_perfiles(cx, |store| store.ver_respaldos(&id));
+                },
+            )
         };
+        let min_perfil_tip = i18n::MINIMO_UN_PERFIL.get(idioma);
         let quitar = self
-            .hacer(p, "perfil-quitar", "Quitar", libre && !unico, cx, move |este, cx| {
+            .hacer(p, "perfil-quitar", i18n::QUITAR.get(idioma), libre && !unico, cx, move |este, cx| {
                 este.con_perfiles(cx, |store| store.preguntar_quitar(&id));
             })
             .when(unico, |el| {
-                el.tooltip(|_, cx| crate::views::theme::hint("Tiene que quedar al menos un perfil", cx))
+                el.tooltip(move |_, cx| crate::views::theme::hint(min_perfil_tip, cx))
             });
         Some(
             caja(p)
@@ -585,24 +652,20 @@ impl TesoView {
                         .child(columna().flex_1().gap(px(6.)).child(nombre).child(parrafo(
                             p,
                             if activo {
-                                "Es tu perfil: su Teso se cambia en la pestaña Teso."
+                                i18n::ES_TU_PERFIL_TESO.get(idioma)
                             } else {
-                                "Para cambiar su Teso, úsalo primero."
+                                i18n::USALO_PRIMERO_TESO.get(idioma)
                             },
                         ))),
                 )
-                .child(rotulo(p, "Mando preferido"))
+                .child(rotulo(p, i18n::MANDO_PREFERIDO.get(idioma)))
                 .child(rejilla().children(mandos))
-                .child(rotulo(p, "Mapeo"))
+                .child(rotulo(p, i18n::MAPEO.get(idioma)))
                 .child(parrafo(
                     p,
-                    format!("{}. Se cambia en Mandos, en el asiento que lo use.", mapeo_en_texto(&perfil)),
+                    i18n::mapeo_se_cambia_en_mandos(idioma, &mapeo_en_texto(&perfil, idioma)),
                 ))
-                .child(parrafo(
-                    p,
-                    "TesselGG aún no separa las partidas por perfil al abrir un juego: cada juego usa \
-                     las de siempre. El mando preferido solo queda anotado.",
-                ))
+                .child(parrafo(p, i18n::NOTA_PERFILES_MANDO.get(idioma)))
                 .child(
                     rejilla()
                         .child(usar)
@@ -614,11 +677,12 @@ impl TesoView {
     }
 
     fn campo_nombre(&self, p: ThemePalette, escrito: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let con_foco = self.foco_nombre.is_focused(window);
         let campo = div()
             .id("perfil-nombre")
             .role(Role::TextInput)
-            .aria_label("Nombre del perfil")
+            .aria_label(i18n::NOMBRE_DEL_PERFIL.get(idioma))
             .track_focus(&self.foco_nombre)
             .flex()
             .flex_1()
@@ -647,24 +711,46 @@ impl TesoView {
             .items_center()
             .gap(px(6.))
             .child(campo)
-            .child(self.hacer(p, "perfil-nombre-guardar", "Guardar", true, cx, Self::renombrar))
-            .child(self.hacer(p, "perfil-nombre-cancelar", "Cancelar", true, cx, |este, _| este.nombre = None))
+            .child(self.hacer(
+                p,
+                "perfil-nombre-guardar",
+                i18n::GUARDAR.get(idioma),
+                true,
+                cx,
+                Self::renombrar,
+            ))
+            .child(self.hacer(
+                p,
+                "perfil-nombre-cancelar",
+                i18n::CANCELAR.get(idioma),
+                true,
+                cx,
+                |este, _| este.nombre = None,
+            ))
     }
 
     // ---- Diálogos ----
 
     fn dialogo(&self, p: ThemePalette, dialogo: Dialogo, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let entidad = self.stores.perfiles.clone();
         let store = entidad.read(cx);
-        let libre = store.ocupado().is_none();
+        let libre = store.ocupado(idioma).is_none();
         let de_quien = match &dialogo {
             Dialogo::Quitar { id, .. } | Dialogo::Respaldos { id, .. } | Dialogo::Restaurar { id, .. } => {
                 store.perfil(id).cloned()
             }
             _ => None,
         };
-        let nombre = de_quien.as_ref().map_or("este perfil".to_owned(), |perfil| perfil.nickname.clone());
-        let carpeta = store.carpeta.clone().unwrap_or_else(|| PathBuf::from("muestra"));
+        let nombre = de_quien
+            .as_ref()
+            .map_or(i18n::ESTE_PERFIL.get(idioma).to_owned(), |perfil| {
+                perfil.nickname.clone()
+            });
+        let carpeta = store
+            .carpeta
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(i18n::PERFIL_MUESTRA_CARPETA.get(idioma)));
         let cancelar = |texto: &'static str, cx: &mut Context<Self>| {
             self.hacer(p, "dialogo-cancelar", texto, true, cx, |este, cx| {
                 este.con_perfiles(cx, PerfilesStore::cancelar);
@@ -690,55 +776,55 @@ impl TesoView {
             Dialogo::Quitar { id, cuenta } => {
                 let suya = carpeta.join(&id);
                 let texto = match &cuenta {
-                    None => "Comprobando si tiene partidas…".to_owned(),
-                    Some(cuenta) => {
-                        texto_de_partidas(cuenta, &ruta_simple(&suya.display().to_string()))
-                    }
+                    None => i18n::COMPROBANDO_PARTIDAS.get(idioma).to_owned(),
+                    Some(cuenta) => texto_de_partidas(
+                        cuenta,
+                        &ruta_simple(&suya.display().to_string()),
+                        idioma,
+                    ),
                 };
                 let con_carpeta = !matches!(cuenta, None | Some(Ok((0, 0))));
-                base(format!("¿Quitar a {nombre}?"))
+                base(i18n::quitar_a_perfil(idioma, &nombre))
                     .child(parrafo(p, texto))
-                    .child(parrafo(
-                        p,
-                        "Se quitan de la lista su nombre, su Teso y su mapeo. Si quieres conservarlos, \
-                         expórtalo antes.",
-                    ))
+                    .child(parrafo(p, i18n::QUITAR_PERFIL_DESC.get(idioma)))
                     .child(
                         botones()
-                            .child(cancelar("Cancelar", cx))
+                            .child(cancelar(i18n::CANCELAR.get(idioma), cx))
                             .when(con_carpeta, |el| {
                                 el.child(self.hacer(
                                     p,
                                     "dialogo-carpeta",
-                                    "Abrir carpeta",
+                                    i18n::ABRIR_CARPETA.get(idioma),
                                     true,
                                     cx,
                                     move |este, cx| este.abrir_carpeta(&suya, cx),
                                 ))
                             })
                             .child(destacado(
-                                aceptar("Quitar perfil".to_owned(), cuenta.is_some(), None, cx),
+                                aceptar(
+                                    i18n::QUITAR_PERFIL_BTN.get(idioma).to_owned(),
+                                    cuenta.is_some(),
+                                    None,
+                                    cx,
+                                ),
                                 ROJO,
                             )),
                     )
             }
-            Dialogo::Importar => base("Antes de importar".to_owned())
-                .child(parrafo(
-                    p,
-                    "Cierra el juego que usa ese perfil. Si sigue abierto podría guardar mientras se \
-                     importa, y la importación se detendría.",
-                ))
-                .child(parrafo(p, "Si el perfil ya existe, antes de cambiar nada te preguntaremos."))
-                .child(botones().child(cancelar("Cancelar", cx)).child(self.hacer(
+            Dialogo::Importar => base(i18n::ANTES_DE_IMPORTAR.get(idioma).to_owned())
+                .child(parrafo(p, i18n::ANTES_DE_IMPORTAR_DESC.get(idioma)))
+                .child(parrafo(p, i18n::ANTES_DE_IMPORTAR_CONFLICTO.get(idioma)))
+                .child(botones().child(cancelar(i18n::CANCELAR.get(idioma), cx)).child(self.hacer(
                     p,
                     "dialogo-elegir",
-                    "Ya lo cerré: elegir archivo",
+                    i18n::YA_LO_CERRE.get(idioma),
                     libre,
                     cx,
                     |este, cx| {
                         este.con_perfiles(cx, |store| store.dialogo = None);
                         if este.stores.perfiles.read(cx).es_muestra() {
-                            este.avisar("Es una muestra: no se importa nada.", false, cx);
+                            let idioma = este.stores.idioma(cx);
+                            este.avisar(i18n::MUESTRA_NO_IMPORTA.get(idioma), false, cx);
                         } else {
                             este.elegir_paquete(cx);
                         }
@@ -763,56 +849,71 @@ impl TesoView {
                                         .flex_1()
                                         .gap(px(3.))
                                         .child(div().font_weight(FontWeight::BOLD).child(
-                                            perfil.map_or("Fuera de la lista".to_owned(), |x| x.nickname.clone()),
+                                            perfil.map_or(
+                                                i18n::FUERA_DE_LA_LISTA.get(idioma).to_owned(),
+                                                |x| x.nickname.clone(),
+                                            ),
                                         ))
-                                        .children(perfil.map(|x| linea(x.preferred_controller.clone())))
+                                        .children(perfil.map(|x| {
+                                            linea(
+                                                i18n::etiqueta_mando_preferido(
+                                                    idioma,
+                                                    &x.preferred_controller,
+                                                )
+                                                .to_owned(),
+                                            )
+                                        }))
                                         .children(perfil.map(|x| {
                                             linea(if x.has_remaps() {
-                                                mapeo_en_texto(x)
+                                                mapeo_en_texto(x, idioma)
                                             } else {
-                                                "Sin mapeo guardado".to_owned()
+                                                i18n::SIN_MAPEO_GUARDADO.get(idioma).to_owned()
                                             })
                                         }))
                                         .child(linea(partidas)),
                                 ),
                         )
                 };
-                let partidas = |n| contar(n, "archivo de partida", "archivos de partida");
-                let aqui = locales
-                    .map_or_else(|error| format!("No se pudieron contar sus partidas: {error}"), partidas);
-                let nombre = conflicto.local_nickname.clone().unwrap_or_else(|| "lo de esta PC".to_owned());
-                base("Ese perfil ya está en esta PC".to_owned())
+                let partidas = |n| i18n::archivos_de_partida(idioma, n);
+                let aqui = locales.map_or_else(
+                    |error| i18n::no_contar_partidas(idioma, &error),
+                    partidas,
+                );
+                let nombre = conflicto
+                    .local_nickname
+                    .clone()
+                    .unwrap_or_else(|| i18n::LO_DE_ESTA_PC.get(idioma).to_owned());
+                base(i18n::PERFIL_YA_EN_PC.get(idioma).to_owned())
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(12.))
-                            .child(version("En esta PC", conflicto.local_profile.as_ref(), aqui))
                             .child(version(
-                                "En el archivo",
+                                i18n::EN_ESTA_PC.get(idioma),
+                                conflicto.local_profile.as_ref(),
+                                aqui,
+                            ))
+                            .child(version(
+                                i18n::EN_EL_ARCHIVO.get(idioma),
                                 Some(&conflicto.bundle_profile),
                                 partidas(conflicto.bundle_saves),
                             )),
                     )
-                    .child(parrafo(
-                        p,
-                        "«Reemplazar» pone la versión del archivo y antes guarda un respaldo de las \
-                         partidas de esta PC. Lo que el archivo no traiga se conserva. «Agregar como \
-                         nuevo» deja las dos.",
-                    ))
-                    .child(parrafo(p, "El juego que usa este perfil tiene que estar cerrado."))
+                    .child(parrafo(p, i18n::CONFLICTO_EXPLICACION.get(idioma)))
+                    .child(parrafo(p, i18n::CONFLICTO_CERRAR_JUEGO.get(idioma)))
                     .child(
                         botones()
-                            .child(cancelar("Cancelar", cx))
+                            .child(cancelar(i18n::CANCELAR.get(idioma), cx))
                             .child(aceptar(
-                                "Agregar como nuevo".to_owned(),
+                                i18n::AGREGAR_COMO_NUEVO.get(idioma).to_owned(),
                                 true,
                                 Some(ImportChoice::AddAsNew),
                                 cx,
                             ))
                             .child(destacado(
                                 aceptar(
-                                    format!("Reemplazar {nombre}"),
+                                    i18n::reemplazar_perfil(idioma, &nombre),
                                     true,
                                     Some(ImportChoice::Replace),
                                     cx,
@@ -823,15 +924,11 @@ impl TesoView {
             }
             Dialogo::Respaldos { id, lista } => {
                 let cuerpo = match lista {
-                    None => parrafo(p, "Buscando respaldos…"),
-                    Some(lista) if lista.is_empty() => parrafo(
-                        p,
-                        "Todavía no hay respaldos. TesselGG hace uno cada vez que reemplazas o restauras \
-                         las partidas de un perfil.",
-                    ),
+                    None => parrafo(p, i18n::BUSCANDO_RESPALDOS.get(idioma)),
+                    Some(lista) if lista.is_empty() => parrafo(p, i18n::SIN_RESPALDOS.get(idioma)),
                     Some(lista) => columna()
                         .gap(px(6.))
-                        .child(parrafo(p, "Elige a qué momento quieres volver. El más reciente va primero."))
+                        .child(parrafo(p, i18n::ELIGE_MOMENTO_VOLVER.get(idioma)))
                         .children(lista.into_iter().enumerate().map(|(i, respaldo)| {
                             let (id, fecha) = (id.clone(), respaldo.fecha.clone());
                             self.hacer(p, ("respaldo", i), fecha, libre, cx, move |este, cx| {
@@ -842,35 +939,26 @@ impl TesoView {
                             .child(line_icon(r#"<path d="M9 5l7 7-7 7"/>"#, p.ink_muted, 12))
                         })),
                 };
-                base(format!("Respaldos de {nombre}"))
+                base(i18n::respaldos_de(idioma, &nombre))
                     .child(cuerpo)
-                    .child(botones().child(cancelar("Volver", cx)))
+                    .child(botones().child(cancelar(i18n::VOLVER.get(idioma), cx)))
             }
             Dialogo::Restaurar { respaldo, .. } => {
-                base(format!("¿Volver al respaldo del {}?", respaldo.fecha))
-                    .child(parrafo(
-                        p,
-                        format!(
-                            "Las partidas de {nombre} quedarán como estaban ese día. Las de ahora se guardan \
-                             antes en un respaldo nuevo, así que podrás deshacerlo. Su nombre, su Teso y \
-                             su mapeo no cambian."
-                        ),
-                    ))
-                    .child(parrafo(p, "Cierra antes el juego que usa este perfil."))
+                base(i18n::volver_al_respaldo_del(idioma, &respaldo.fecha))
+                    .child(parrafo(p, i18n::restaurar_respaldo_desc(idioma, &nombre)))
+                    .child(parrafo(p, i18n::RESTAURAR_CERRAR_JUEGO.get(idioma)))
                     .child(
                         botones()
-                            .child(cancelar("Volver", cx))
-                            .child(destacado(aceptar("Restaurar".to_owned(), true, None, cx), ROJO)),
+                            .child(cancelar(i18n::VOLVER.get(idioma), cx))
+                            .child(destacado(
+                                aceptar(i18n::RESTAURAR.get(idioma).to_owned(), true, None, cx),
+                                ROJO,
+                            )),
                     )
             }
             Dialogo::Limpiar(copias) => {
-                let cuantas = contar(copias.len(), "copia conservada", "copias conservadas");
-                base(format!("¿Borrar {cuantas}?"))
-                    .child(parrafo(
-                        p,
-                        "Se borran para siempre. Los respaldos con fecha y las partidas actuales no se \
-                         tocan. Cierra antes todos los juegos.",
-                    ))
+                base(i18n::borrar_n_copias(idioma, copias.len()))
+                    .child(parrafo(p, i18n::BORRAR_COPIAS_DESC.get(idioma)))
                     .children(copias.iter().map(|copia| {
                         div()
                             .text_size(px(12.))
@@ -879,8 +967,16 @@ impl TesoView {
                     }))
                     .child(
                         botones()
-                            .child(cancelar("Cancelar", cx))
-                            .child(destacado(aceptar("Borrar copias".to_owned(), true, None, cx), ROJO)),
+                            .child(cancelar(i18n::CANCELAR.get(idioma), cx))
+                            .child(destacado(
+                                aceptar(
+                                    i18n::BORRAR_COPIAS_BTN.get(idioma).to_owned(),
+                                    true,
+                                    None,
+                                    cx,
+                                ),
+                                ROJO,
+                            )),
                     )
             }
         }
@@ -919,13 +1015,13 @@ mod tests {
             ("José ñ", "José ñ.tesselprofile"),
             ("???", "perfil.tesselprofile"),
         ] {
-            assert_eq!(nombre_de_archivo(nombre), archivo);
+            assert_eq!(nombre_de_archivo(nombre, Idioma::Es), archivo);
         }
     }
 
     #[::core::prelude::v1::test]
     fn removing_says_what_happens_with_the_saves() {
-        let texto = |cuenta| texto_de_partidas(&cuenta, "X");
+        let texto = |cuenta| texto_de_partidas(&cuenta, "X", Idioma::Es);
         assert_eq!(texto(Ok((0, 0))), "No tiene partidas guardadas.");
         assert!(texto(Ok((1, 0))).starts_with("Tiene 1 archivo de partida y 0 respaldos. No se borra nada"));
         // Solo respaldos también cuenta.

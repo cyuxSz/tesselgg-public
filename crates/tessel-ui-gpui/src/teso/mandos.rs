@@ -51,14 +51,14 @@ impl Mando {
         Self::Telefono,
     ];
 
-    pub fn nombre(self) -> &'static str {
+    pub fn nombre(self, idioma: crate::idioma::Idioma) -> &'static str {
         match self {
-            Self::Teclado => "Teclado",
+            Self::Teclado => crate::idioma::mandos::MANDO_TECLADO.get(idioma),
             Self::Xbox => "Xbox",
             Self::PlayStation => "PlayStation",
             Self::Nintendo => "Nintendo",
-            Self::Generico => "Genérico",
-            Self::Telefono => "Teléfono",
+            Self::Generico => crate::idioma::mandos::MANDO_GENERICO.get(idioma),
+            Self::Telefono => crate::idioma::mandos::MANDO_TELEFONO.get(idioma),
         }
     }
 
