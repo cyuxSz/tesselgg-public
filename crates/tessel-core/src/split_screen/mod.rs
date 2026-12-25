@@ -1,6 +1,6 @@
 //! Vista dividida: qué parte de cada pantalla usa cada jugador.
 //!
-//! Solo prepara el acomodo; no mueve ninguna ventana. No sabe de ningún sistema ni de la interfaz:
+//! Prepara el acomodo y [`placement`] decide cuándo llevar cada ventana a su zona. No sabe de ningún sistema ni de la interfaz:
 //! los monitores llegan por [`MonitorSource`].
 //!
 //! Para una interfaz:
@@ -21,6 +21,7 @@
 mod area;
 mod editor;
 mod layout;
+pub mod placement;
 mod store;
 
 pub use area::{Axis, Rect, Side};

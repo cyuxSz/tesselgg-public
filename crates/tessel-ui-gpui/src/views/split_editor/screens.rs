@@ -19,6 +19,11 @@ impl MonitorSource for Screens {
     }
 }
 
+/// Las pantallas de este equipo. `None` si no se pueden ver.
+pub(crate) fn connected_screens() -> Option<Vec<Monitor>> {
+    system()
+}
+
 #[cfg(windows)]
 fn system() -> Option<Vec<Monitor>> {
     known(tessel_win32_ffi::window_ops::enumerate_monitors())

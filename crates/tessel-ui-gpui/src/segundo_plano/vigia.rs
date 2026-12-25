@@ -27,7 +27,8 @@ const CADA_JUGANDO: Duration = Duration::from_secs(2);
 
 /// Cómo se sabe si un juego está abierto.
 pub struct Seguimiento {
-    hijo: Option<Child>,
+    /// Los programas que abrió la app y siguen abiertos: uno, o uno por jugador.
+    hijos: Vec<Child>,
     /// Sin programa propio ni carpeta no hay procesos que mirar.
     familia: Familia,
     tabla: ProcessTable,
@@ -46,15 +47,15 @@ impl Seguimiento {
         } else {
             Familia::default()
         };
-        Self { hijo: None, familia, tabla, steam }
+        Self { hijos: Vec::new(), familia, tabla, steam }
     }
 
-    pub fn con_hijo(mut self, hijo: Option<Child>) -> Self {
-        if let Some(hijo) = &hijo {
+    pub fn con_hijos(mut self, hijos: impl IntoIterator<Item = Child>) -> Self {
+        self.hijos.extend(hijos);
+        for hijo in &self.hijos {
             // Mientras se sujeta, su número no puede ser de otro, aunque ya se haya cerrado.
             self.familia.registrar(hijo.id(), process_list::started(hijo.id()));
         }
-        self.hijo = hijo;
         self
     }
 
@@ -67,11 +68,9 @@ impl Seguimiento {
             return steam.unwrap_or(Vista::NoSeSabe);
         }
         // Si no se puede preguntar por él, se suelta y queda lo que diga la lista de procesos.
-        if self.hijo.as_mut().is_some_and(|hijo| !matches!(hijo.try_wait(), Ok(None))) {
-            self.hijo = None;
-        }
-        let propio = self.hijo.as_ref().map(Child::id);
-        self.familia.mirar(propio, self.tabla.refresh(), process_list::now())
+        self.hijos.retain_mut(|hijo| matches!(hijo.try_wait(), Ok(None)));
+        let propios: Vec<u32> = self.hijos.iter().map(Child::id).collect();
+        self.familia.mirar(&propios, self.tabla.refresh(), process_list::now())
     }
 }
 
@@ -99,7 +98,7 @@ pub fn vigilar(
     vigente: Arc<AtomicU64>,
     avisar: impl Fn(Estado) -> bool + Send + 'static,
 ) {
-    let por_programa = seguimiento.hijo.is_some();
+    let por_programa = !seguimiento.hijos.is_empty();
     // Si no arranca, la app sigue como si no se supiera nada: la ventana no se esconde.
     let _ = thread::Builder::new().name("tessel-partida".to_owned()).spawn(move || {
         seguir(
@@ -200,9 +199,9 @@ mod tests {
             .spawn()
             .unwrap();
         hijo.wait().unwrap();
-        let mut seguimiento = seguimiento.con_hijo(Some(hijo));
+        let mut seguimiento = seguimiento.con_hijos([hijo]);
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
-        assert!(seguimiento.hijo.is_none());
+        assert!(seguimiento.hijos.is_empty());
     }
 
     /// Un programa propio que abre otro y se cierra: el segundo sigue siendo el juego.
@@ -219,16 +218,16 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        seguimiento = seguimiento.con_hijo(Some(hijo));
+        seguimiento = seguimiento.con_hijos([hijo]);
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
         let limite = Instant::now() + Duration::from_secs(60);
         // Windows apunta la hora del final un poco antes de darlo por terminado.
-        while !matches!(seguimiento.hijo.as_mut().unwrap().try_wait(), Ok(Some(_))) {
+        while !matches!(seguimiento.hijos[0].try_wait(), Ok(Some(_))) {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(seguimiento.mirar(true), Vista::Corre);
-        assert!(seguimiento.hijo.is_none());
+        assert!(seguimiento.hijos.is_empty());
         while seguimiento.mirar(true) == Vista::Corre {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(200));

@@ -40,6 +40,11 @@ impl Tray {
     }
 }
 
+#[cfg(not(windows))]
+impl Tray {
+    pub fn notify(&self, _title: &str, _text: &str) {}
+}
+
 /// Pide que se abra al programa escondido con esa clave. Verdadero si ya lo hizo.
 #[cfg(not(windows))]
 pub fn wake(_key: &str) -> bool {
@@ -53,8 +58,9 @@ mod native {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-        NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
+        Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{HSTRING, PCWSTR, w};
@@ -115,6 +121,29 @@ mod native {
                 .recv()
                 .unwrap_or_else(|_| Err(io::Error::other("el hilo del ícono se detuvo")))?;
             Ok(Self { window, closed })
+        }
+
+        /// Enseña un aviso junto al reloj, sin quitarle el foco a nadie. No espera al Explorador.
+        pub fn notify(&self, title: &str, text: &str) {
+            // Los datos no se pueden mandar a otro hilo: se arman allí.
+            let (window, title, text) = (self.window, title.to_owned(), text.to_owned());
+            let _ = thread::Builder::new().name("tessel-aviso".to_owned()).spawn(move || {
+                let mut data = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(window as _),
+                    uID: ICON_ID,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: NIIF_WARNING,
+                    ..Default::default()
+                };
+                copy_text(&mut data.szInfoTitle, &title);
+                copy_text(&mut data.szInfo, &text);
+                // SAFETY: `data` está completa y vive durante la llamada; si el ícono ya no está,
+                // Windows devuelve un error.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                }
+            });
         }
     }
 
@@ -185,11 +214,16 @@ mod native {
             Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
             ..Default::default()
         };
-        let room = data.szTip.len() - 1;
-        for (to, from) in data.szTip[..room].iter_mut().zip(state.texts.tip.encode_utf16()) {
+        copy_text(&mut data.szTip, state.texts.tip);
+        data
+    }
+
+    /// Copia lo que quepa y deja el cero del final.
+    fn copy_text(room: &mut [u16], text: &str) {
+        let last = room.len() - 1;
+        for (to, from) in room[..last].iter_mut().zip(text.encode_utf16()) {
             *to = from;
         }
-        data
     }
 
     fn add_icon(window: HWND, state: &State) -> bool {

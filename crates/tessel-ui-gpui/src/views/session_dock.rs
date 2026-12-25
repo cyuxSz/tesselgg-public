@@ -12,7 +12,7 @@ use std::{path::{Path, PathBuf}, time::Instant};
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
-    bridge::BackendCommand,
+    bridge::{BackendCommand, Reparto},
     state::{AppStores, DockState, DockStyle, GameCardModel, LaunchState},
     views::theme::ThemePalette,
 };
@@ -52,8 +52,11 @@ impl LaunchMode {
     }
 }
 
-const MULTI_UNAVAILABLE: &str =
-    "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
+const MULTI_UNAVAILABLE: &str = if cfg!(windows) {
+    "Ese tipo de lanzamiento aún no está disponible. Elige «Pantalla dividida» o juega en individual."
+} else {
+    "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual."
+};
 
 /// La tienda de la edición que se abre. La del juego puede ser otra, y de ella dependen las
 /// comprobaciones del programa.
@@ -62,7 +65,7 @@ fn edition_source(game: &GameCardModel) -> GameSource {
 }
 
 /// `turno` distingue los avisos de este lanzamiento de los de uno anterior.
-fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
+fn launch_command(game: &GameCardModel, turno: u64, reparto: Option<Reparto>) -> BackendCommand {
     let edition = game.editions.first();
     BackendCommand::LaunchGame {
         turno,
@@ -75,6 +78,7 @@ fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
         store_id: edition
             .map(|edition| edition.id.clone())
             .unwrap_or_else(|| game.canonical_id.clone()),
+        reparto,
     }
 }
 
@@ -119,15 +123,17 @@ fn install_command(game: &GameCardModel) -> BackendCommand {
 pub(super) enum PlayAction {
     Install,
     Play,
-    /// El lanzamiento multijugador todavía no existe.
+    /// Ese tipo de lanzamiento multijugador todavía no existe.
     Unavailable,
 }
 
 /// Para qué juego y para qué sirve ahora el botón principal del tablero.
 pub(super) type PlaySubject = (String, PlayAction);
 
-fn play_action(installed: bool, multi: bool) -> PlayAction {
-    match (installed, multi) {
+/// `split`: el tipo de lanzamiento elegido es «Pantalla dividida».
+fn play_action(installed: bool, multi: bool, split: bool) -> PlayAction {
+    // Mover ventanas de otro programa solo se puede en Windows.
+    match (installed, multi && !(split && cfg!(windows))) {
         (false, _) => PlayAction::Install,
         (true, true) => PlayAction::Unavailable,
         (true, false) => PlayAction::Play,
@@ -391,13 +397,24 @@ impl SessionDockView {
     pub(super) fn play_subject(&self, cx: &App) -> Option<PlaySubject> {
         let game = self.stores.selected_game(cx)?;
         let multi = self.stores.session.read(cx).group(game.max_players());
-        Some((game.canonical_id.clone(), play_action(game.installed, multi)))
+        Some((game.canonical_id.clone(), play_action(game.installed, multi, self.is_split())))
+    }
+
+    fn is_split(&self) -> bool {
+        self.launch_mode == LaunchMode::SplitScreen
+    }
+
+    /// Una copia por jugador, si se juega en grupo en pantalla dividida.
+    fn split_for(&self, game: &GameCardModel, cx: &App) -> Option<Reparto> {
+        let jugadores = self.stores.session.read(cx).players(game.max_players());
+        (jugadores > 1 && self.is_split())
+            .then(|| Reparto { jugadores, carpeta: self.stores.split_dir.clone() })
     }
 
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
         let multi = self.stores.session.read(cx).group(game.max_players());
-        match play_action(game.installed, multi) {
+        match play_action(game.installed, multi, self.is_split()) {
             PlayAction::Install => self.install_game(game, cx),
             PlayAction::Play => self.launch_game(game, cx),
             PlayAction::Unavailable => {}
@@ -429,7 +446,7 @@ impl SessionDockView {
             return;
         }
         let turno = crate::segundo_plano::nuevo_turno(cx);
-        let result = self.command_tx.try_send(launch_command(game, turno));
+        let result = self.command_tx.try_send(launch_command(game, turno, self.split_for(game, cx)));
 
         if result.is_ok() {
             // Desde aquí los mandos son del juego.
@@ -777,7 +794,7 @@ mod tests {
             multiplayer: None,
             hours_played: None,
         };
-        let sources = |game: &GameCardModel| match (launch_command(game, 1), install_command(game)) {
+        let sources = |game: &GameCardModel| match (launch_command(game, 1, None), install_command(game)) {
             (
                 BackendCommand::LaunchGame { source: launch, .. },
                 BackendCommand::InstallGame { source: install, .. },
@@ -839,10 +856,15 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn multiplayer_never_pretends_to_launch() {
-        assert_eq!(play_action(true, false), PlayAction::Play);
-        assert_eq!(play_action(true, true), PlayAction::Unavailable);
-        assert_eq!(play_action(false, false), PlayAction::Install);
-        assert_eq!(play_action(false, true), PlayAction::Install);
+        for split in [false, true] {
+            assert_eq!(play_action(true, false, split), PlayAction::Play);
+            assert_eq!(play_action(false, false, split), PlayAction::Install);
+            assert_eq!(play_action(false, true, split), PlayAction::Install);
+        }
+        assert_eq!(play_action(true, true, false), PlayAction::Unavailable);
+        // La pantalla dividida abre una copia por jugador, solo donde se pueden mover sus ventanas.
+        let split = if cfg!(windows) { PlayAction::Play } else { PlayAction::Unavailable };
+        assert_eq!(play_action(true, true, true), split);
     }
 
     #[::core::prelude::v1::test]

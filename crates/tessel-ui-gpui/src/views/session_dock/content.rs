@@ -305,7 +305,7 @@ impl SessionDockView {
         let action = scene
             .game
             .as_ref()
-            .map(|game| play_action(game.installed, scene.multi));
+            .map(|game| play_action(game.installed, scene.multi, self.is_split()));
         let install = action == Some(PlayAction::Install);
         let label = if install { "Instalar" } else { "Jugar" };
         let blocked = match action {
@@ -984,7 +984,7 @@ impl SessionDockView {
                 "Falta algo",
                 format!("No instalado en {}", game.source.label()),
             )
-        } else if scene.multi {
+        } else if play_action(game.installed, scene.multi, self.is_split()) == PlayAction::Unavailable {
             (p.warn, "No disponible", MULTI_UNAVAILABLE.to_owned())
         } else {
             (p.ok, "Listo", "Listo para jugar".to_owned())
@@ -1466,7 +1466,7 @@ impl SessionDockView {
                 );
             }
         }
-        let split = self.launch_mode == LaunchMode::SplitScreen;
+        let split = self.is_split();
         if split {
             let ready = scene.game.is_some();
             launch_type = launch_type.child(

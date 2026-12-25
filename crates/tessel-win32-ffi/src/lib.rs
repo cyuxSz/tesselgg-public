@@ -4,6 +4,7 @@ pub mod background_window;
 pub mod cpu_sets;
 pub mod dpi_geometry;
 pub mod exe_icon;
+pub mod game_window;
 pub mod hotkeys;
 pub mod job_guard;
 #[cfg(windows)]

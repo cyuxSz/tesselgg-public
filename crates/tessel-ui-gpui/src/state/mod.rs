@@ -486,6 +486,20 @@ impl SessionStore {
         }
     }
 
+    /// Cómo quedaron las ventanas. El juego ya está abierto: reintentar abriría más copias.
+    pub fn finish_arranging(
+        &mut self,
+        selected: Option<&str>,
+        game_id: &str,
+        ok: bool,
+        message: String,
+    ) {
+        if selected == Some(game_id) {
+            let state = if ok { LaunchState::Done } else { LaunchState::Failed };
+            self.set_launch(game_id, state, message, false);
+        }
+    }
+
     /// Una carátula buena borra el error de la anterior del mismo juego.
     pub fn finish_cover(&mut self, game_id: String, error: Option<String>) {
         match error {

@@ -614,6 +614,19 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
+                        // El de un lanzamiento anterior ya no dice nada del juego de ahora.
+                        bridge::BackendEvent::Acomodo { turno, .. }
+                            if turno != segundo_plano::turno(app) => {}
+                        bridge::BackendEvent::Acomodo { game_id, bien, mensaje, .. } => {
+                            if !bien {
+                                segundo_plano::avisar(&mensaje, app);
+                            }
+                            let selected = catalog.read(app).selected_game_id.clone();
+                            session.update(app, |session, cx| {
+                                session.finish_arranging(selected.as_deref(), &game_id, bien, mensaje);
+                                cx.notify();
+                            });
+                        }
                         bridge::BackendEvent::Partida { turno, estado } => {
                             let on_launch = theme_for_games.read(app).on_launch;
                             segundo_plano::aviso(turno, estado, on_launch, app);
