@@ -9760,6 +9760,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tessel-core",
+ "tessel-handlers",
  "tessel-input",
  "tessel-net",
  "tessel-platform",

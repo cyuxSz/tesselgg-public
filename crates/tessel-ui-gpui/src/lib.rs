@@ -4,6 +4,7 @@ pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+mod handlers;
 pub mod idioma;
 pub mod locales;
 mod mandos;
@@ -1000,7 +1001,6 @@ mod tests {
     #[::core::prelude::v1::test]
     fn startup_views_work_with_and_without_demo() {
         for (name, section) in [
-            ("handlers", NavSection::Handlers),
             ("mods", NavSection::Mods),
             ("amigos", NavSection::Amigos),
             ("doctor", NavSection::Doctor),
@@ -1009,6 +1009,9 @@ mod tests {
             assert_eq!(view.nav_section(true), section);
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
+        let handlers = StartupView::from_name("handlers");
+        assert_eq!(handlers.nav_section(false), NavSection::Handlers);
+        assert_eq!(handlers.nav_section(true), NavSection::Handlers);
         let pads = StartupView::from_name("mandos");
         assert_eq!(pads.nav_section(false), NavSection::Mandos);
         let add = StartupView::from_name("amigos-agregar");
