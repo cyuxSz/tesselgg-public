@@ -601,6 +601,14 @@ mod tests {
     }
 
     #[test]
+    fn how_the_handler_was_saved_does_not_change_the_result() {
+        let table = Table::new();
+        let unix = SETUP.replace("\r\n", "\n");
+        let result = |raw: &str| plan(&Handler::parse(raw).unwrap(), &table.game(), 4).unwrap();
+        assert_eq!(result(&unix), result(&unix.replace('\n', "\r\n")));
+    }
+
+    #[test]
     fn what_changed_afterwards_is_not_overwritten_without_asking() {
         let table = Table::new();
         apply(&table.plan().unwrap(), &table.store()).unwrap();
