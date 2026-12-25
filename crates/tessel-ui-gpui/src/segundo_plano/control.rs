@@ -41,6 +41,10 @@ impl Control {
         self.turno
     }
 
+    pub fn turno(&self) -> u64 {
+        self.turno
+    }
+
     pub fn aviso(&mut self, turno: u64, estado: Estado, ajuste: OnLaunch) -> Orden {
         if turno != self.turno {
             return Orden::Nada;

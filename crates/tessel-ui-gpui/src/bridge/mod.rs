@@ -5,6 +5,10 @@ pub mod raster_cache;
 pub mod store_icons;
 pub(crate) mod thumbnails;
 
+mod copias;
+
+pub use copias::Reparto;
+
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -35,6 +39,7 @@ use tessel_core::{
 
 use crate::{
     segundo_plano::{
+        acomodo,
         partida::Estado,
         pausa,
         vigia::{self, Seguimiento},
@@ -91,6 +96,8 @@ pub enum BackendCommand {
         exe_path: Option<PathBuf>,
         steam_app_id: Option<u32>,
         store_id: String,
+        /// Pantalla dividida: una copia por jugador. `None` abre una sola, como siempre.
+        reparto: Option<Reparto>,
     },
     InstallGame {
         game_id: String,
@@ -128,6 +135,13 @@ pub enum BackendEvent {
         game_id: String,
         ok: bool,
         message: String,
+    },
+    /// Cómo quedaron las ventanas de la pantalla dividida. Puede llegar más de una vez.
+    Acomodo {
+        turno: u64,
+        game_id: String,
+        bien: bool,
+        mensaje: String,
     },
     /// Cambió lo que se sabe del juego lanzado en ese turno.
     Partida {
@@ -371,6 +385,7 @@ fn run_launch_command(
 ) -> Option<BackendCommand> {
     let mut partida = None;
     let mut lanzamiento = None;
+    let mut ventanas = None;
     let (game_id, (ok, message)) = match command {
         BackendCommand::LaunchGame {
             turno,
@@ -381,6 +396,7 @@ fn run_launch_command(
             exe_path,
             steam_app_id,
             store_id,
+            reparto,
         } => {
             // Desde aquí el juego anterior ya no mueve la ventana.
             vigente.store(turno, Ordering::SeqCst);
@@ -401,17 +417,28 @@ fn run_launch_command(
                 steam,
                 exe.is_some_and(Path::exists),
             );
-            let opened = open_game(
-                &title,
-                &source,
-                install_dir.as_deref(),
-                exe,
-                steam_app_id,
-                &store_id,
-            );
+            let open = || {
+                open_game(&title, &source, install_dir.as_deref(), exe, steam_app_id, &store_id)
+            };
+            let opened = match &reparto {
+                None => open().map(|(hijo, message)| (hijo.into_iter().collect(), message)),
+                Some(reparto) => copias::sin_programa(&title, source.label(), exe)
+                    .and_then(|()| {
+                        let pantallas = crate::views::split_editor::connected_screens();
+                        copias::abrir_copias(&game_id, &title, reparto, pantallas, || match open()? {
+                            (Some(hijo), _) => Ok(hijo),
+                            // El programa desapareció entre una copia y otra.
+                            (None, _) => Err(format!("«{title}» ya no tiene un programa que abrir")),
+                        })
+                    })
+                    .map(|copias| {
+                        ventanas = Some((copias.acomodo, copias.aviso));
+                        (copias.hijos, copias.mensaje)
+                    }),
+            };
             let result = match opened {
-                Ok((hijo, message)) => {
-                    partida = Some((turno, seguimiento.con_hijo(hijo)));
+                Ok((hijos, message)) => {
+                    partida = Some((turno, seguimiento.con_hijos(hijos)));
                     (true, message)
                 }
                 Err(message) => (false, message),
@@ -432,12 +459,23 @@ fn run_launch_command(
     };
     let _ = evt_tx.send(BackendEvent::LaunchResult {
         turno: lanzamiento,
-        game_id,
+        game_id: game_id.clone(),
         ok,
         message,
     });
     // Después del resultado: los avisos del juego llegan siempre detrás.
     if let Some((turno, seguimiento)) = partida {
+        if let Some((ventanas, aviso)) = ventanas {
+            let evt_tx = evt_tx.clone();
+            acomodo::acomodar(ventanas, turno, Arc::clone(vigente), move |bien, texto| {
+                let mensaje = match &aviso {
+                    Some(aviso) => format!("{aviso} {texto}"),
+                    None => texto,
+                };
+                let game_id = game_id.clone();
+                evt_tx.send(BackendEvent::Acomodo { turno, game_id, bien, mensaje }).is_ok()
+            });
+        }
         let evt_tx = evt_tx.clone();
         vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado| {
             evt_tx.send(BackendEvent::Partida { turno, estado }).is_ok()
@@ -1209,6 +1247,7 @@ mod tests {
                 exe_path: None,
                 steam_app_id: None,
                 store_id: String::new(),
+                reparto: None,
             })
             .unwrap();
         bridge
@@ -1261,6 +1300,8 @@ mod tests {
                 exe_path,
                 steam_app_id: None,
                 store_id: String::new(),
+                // Tampoco en pantalla dividida.
+                reparto: (turno == 3).then_some(Reparto { jugadores: 2, carpeta: None }),
             };
             assert!(run_launch_command(launch, &tx, &vigente).is_none());
             // Dice cuál falló: el mismo juego se puede lanzar dos veces.

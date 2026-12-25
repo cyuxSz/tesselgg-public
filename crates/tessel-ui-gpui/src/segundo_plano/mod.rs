@@ -4,8 +4,10 @@
 //! - `partida`: si el juego empezó o terminó, según lo que se ve.
 //! - `vigia`: el hilo que mira.
 //! - `control`: qué hacer con la ventana ante cada aviso.
+//! - `acomodo`: lleva cada ventana del juego a la zona de su jugador.
 //! - `pausa`: detiene a los hilos de imágenes mientras no hay nada que enseñar.
 
+pub(crate) mod acomodo;
 mod control;
 pub(crate) mod partida;
 pub mod pausa;
@@ -111,6 +113,11 @@ pub fn nuevo_turno(cx: &mut App) -> u64 {
     cx.default_global::<SegundoPlano>().control.lanzar()
 }
 
+/// El del último lanzamiento.
+pub fn turno(cx: &mut App) -> u64 {
+    cx.default_global::<SegundoPlano>().control.turno()
+}
+
 /// Atiende un cambio del juego lanzado en `turno`.
 pub fn aviso(turno: u64, estado: Estado, ajuste: OnLaunch, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
@@ -119,6 +126,19 @@ pub fn aviso(turno: u64, estado: Estado, ajuste: OnLaunch, cx: &mut App) {
         Orden::PonerIcono => poner_icono(turno, cx),
         Orden::Minimizar => minimizar(cx),
         Orden::Volver => volver(false, cx),
+    }
+}
+
+/// Dice algo mientras se juega sin quitarle el foco al juego. A la vista no hace falta: ya se lee en el
+/// tablero.
+pub fn avisar(texto: &str, cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    if let Some(icono) = &plano.icono {
+        icono.notify(TEXTOS.tip, texto);
+    } else if plano.control.oculta()
+        && let Some(ventana) = plano.ventana
+    {
+        let _ = ventana.update(cx, |_, window, _| window.request_attention());
     }
 }
 

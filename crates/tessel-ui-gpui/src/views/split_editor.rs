@@ -1,7 +1,8 @@
 //! «Acomodar pantallas»: qué parte de cada pantalla usa cada jugador en Vista dividida.
 //!
 //! Aquí está lo que pasa al tocar algo; [`board`] hace las cuentas, [`screens`] trae las pantallas y
-//! [`draw`] lo pinta. Solo prepara y guarda el acomodo: no mueve ninguna ventana.
+//! [`draw`] lo pinta. Solo prepara y guarda el acomodo: las ventanas las mueve
+//! `segundo_plano::acomodo` al jugar.
 
 mod board;
 mod draw;
@@ -24,13 +25,16 @@ use crate::{StartupView, state::AppStores};
 use board::{Board, Command, Drop};
 use screens::Screens;
 
-pub(crate) use screens::SAMPLES;
+pub(crate) use screens::{SAMPLES, connected_screens};
 
 use super::sofa;
 
 pub(super) const TITLE: &str = "Acomodar pantallas";
-pub(super) const HONEST: &str =
-    "TesselGG todavía no mueve las ventanas del juego: por ahora solo guarda el acomodo.";
+pub(super) const HONEST: &str = if cfg!(windows) {
+    "Al jugar se abre una copia por jugador y cada ventana va a su zona. Algunos juegos no lo permiten."
+} else {
+    "Aquí TesselGG todavía no mueve las ventanas del juego: por ahora solo guarda el acomodo."
+};
 pub(super) const ICON: &str =
     r#"<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 4v13M12 10.5h10M8 21h8"/>"#;
 

@@ -1,0 +1,172 @@
+//! El hilo que lleva la ventana de cada jugador a su zona mientras el juego abre. Lo que decide está en
+//! `tessel_core::split_screen::placement`; aquí se mira y se mueve.
+
+use std::{
+    collections::HashMap,
+    process::Child,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tessel_core::split_screen::{
+    Rect,
+    placement::{LIMIT, Placement, Seen, Status, summary},
+};
+use tessel_win32_ffi::{
+    game_window::{self, GameWindow},
+    process_list::{self, ProcessInfo, ProcessTable},
+    window_ops::DisplayRect,
+};
+
+use super::partida::{Familia, Vista};
+
+const CADA: Duration = Duration::from_secs(1);
+
+/// Una copia del juego y la ventana de su jugador.
+struct Copia {
+    familia: Familia,
+    ventana: Placement,
+}
+
+/// Las ventanas de una partida, una por jugador y en su orden.
+#[derive(Default)]
+pub struct Acomodo {
+    copias: Vec<Copia>,
+    tabla: ProcessTable,
+}
+
+impl Acomodo {
+    /// Apunta la copia recién abierta del siguiente jugador. Sin carpeta: es la misma para todas y no
+    /// distingue a quién pertenece cada proceso.
+    pub fn agregar(&mut self, hijo: &Child, zona: Rect) {
+        let mut familia = Familia::new(None, None);
+        familia.registrar(hijo.id(), process_list::started(hijo.id()));
+        self.copias.push(Copia { familia, ventana: Placement::new(zona) });
+    }
+
+    /// Mira todas una vez, mueve las que haga falta y devuelve cómo va cada una.
+    fn mirar(&mut self, desde: Duration) -> Vec<Status> {
+        let procesos = self.tabla.refresh();
+        let copias = self.copias.iter_mut();
+        copias
+            .map(|copia| {
+                let ventana = copia.buscar(procesos);
+                let visto = match ventana {
+                    Ok(Some(ventana)) => Seen::Window { id: ventana.id, rect: de_windows(ventana.rect) },
+                    Ok(None) => Seen::NoWindow,
+                    Err(Cerrada) => Seen::Gone,
+                };
+                if copia.ventana.look(visto, desde)
+                    && let Ok(Some(ventana)) = ventana
+                {
+                    // Si no se pudo, se verá en la próxima mirada que sigue sin estar en su sitio.
+                    game_window::place(ventana, a_windows(copia.ventana.zone()));
+                }
+                copia.ventana.status()
+            })
+            .collect()
+    }
+}
+
+struct Cerrada;
+
+impl Copia {
+    fn buscar(
+        &mut self,
+        procesos: Option<&HashMap<u32, ProcessInfo>>,
+    ) -> Result<Option<GameWindow>, Cerrada> {
+        match self.familia.mirar(&[], procesos, process_list::now()) {
+            Vista::Corre => Ok(game_window::main_window(&self.familia.abiertos())),
+            Vista::NoSeSabe => Ok(None),
+            Vista::NoCorre => Err(Cerrada),
+        }
+    }
+}
+
+fn de_windows(rect: DisplayRect) -> Rect {
+    Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+}
+
+fn a_windows(rect: Rect) -> DisplayRect {
+    DisplayRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+}
+
+/// Acomoda las ventanas hasta [`LIMIT`], hasta que se cierren todas las copias o hasta que se lance otro
+/// juego. `avisar` recibe si todo está en su lugar y el texto, solo cuando cambia, y devuelve falso si
+/// ya nadie escucha.
+pub fn acomodar(
+    mut acomodo: Acomodo,
+    turno: u64,
+    vigente: Arc<AtomicU64>,
+    avisar: impl Fn(bool, String) -> bool + Send + 'static,
+) {
+    let _ = thread::Builder::new().name("tessel-acomodo".to_owned()).spawn(move || {
+        let inicio = Instant::now();
+        let mut dicho = None;
+        while vigente.load(Ordering::SeqCst) == turno {
+            let desde = inicio.elapsed();
+            let estados = acomodo.mirar(desde);
+            let ahora = summary(&estados);
+            if ahora.is_some() && ahora != dicho {
+                dicho.clone_from(&ahora);
+                if ahora.is_some_and(|(bien, texto)| !avisar(bien, texto)) {
+                    return;
+                }
+            }
+            if desde >= LIMIT || estados.iter().all(|estado| *estado == Status::Closed) {
+                return;
+            }
+            thread::sleep(CADA);
+        }
+    });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// Dos copias de un programa con ventana: cada una acaba en su zona. Una tercera se cierra sola.
+    #[test]
+    fn each_copy_ends_in_its_own_zone() {
+        let guion = "Add-Type -AssemblyName System.Windows.Forms; \
+                     $f = New-Object Windows.Forms.Form; $f.ShowInTaskbar = $false; \
+                     [Windows.Forms.Application]::Run($f)";
+        let abrir = |guion: &str| {
+            Command::new("powershell")
+                .args(["-NoProfile", "-Command", guion])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let zonas = [
+            Rect { x: 0, y: 0, w: 480, h: 500 },
+            Rect { x: 480, y: 0, w: 480, h: 500 },
+            Rect { x: 0, y: 500, w: 960, h: 200 },
+        ];
+        let mut hijos = [abrir(guion), abrir(guion), abrir("exit")];
+        let mut acomodo = Acomodo::default();
+        for (hijo, zona) in hijos.iter().zip(zonas) {
+            acomodo.agregar(hijo, zona);
+        }
+        let (tx, rx) = flume::unbounded();
+        acomodar(acomodo, 1, Arc::new(AtomicU64::new(1)), move |bien, texto| {
+            tx.send((bien, texto)).is_ok()
+        });
+        let dicho = rx.recv_timeout(LIMIT + Duration::from_secs(20));
+        let mut sitios = Vec::new();
+        for hijo in &mut hijos {
+            sitios.push(game_window::main_window(&[hijo.id()]).map(|ventana| de_windows(ventana.rect)));
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+        }
+        let (bien, texto) = dicho.unwrap();
+        assert!(!bien && texto.starts_with("Jugador 3: el juego se cerró"), "{texto}");
+        assert_eq!(sitios, [Some(zonas[0]), Some(zonas[1]), None]);
+    }
+}
