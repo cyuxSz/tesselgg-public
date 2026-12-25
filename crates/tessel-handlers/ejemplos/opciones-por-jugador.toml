@@ -1,0 +1,16 @@
+# Solo pasa opciones al abrir cada copia. No toca ningún archivo del juego.
+formato = 1
+id = "opciones-por-jugador"
+version = "1.0.0"
+autor = "TesselGG"
+licencia = "CC0-1.0"
+permisos = ["opciones"]
+argumentos = ["-windowed", "-w={ancho}", "-h={alto}", "-player={jugador}"]
+
+[nombre]
+en = "Options per player"
+es = "Opciones por jugador"
+
+[juego]
+programa = "juego.exe"
+jugadores = [2, 4]
