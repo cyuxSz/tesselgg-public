@@ -159,6 +159,8 @@ impl Handler {
         if raw.len() > MAX_BYTES {
             return Err(Rejected::TooBig);
         }
+        // Los textos no dependen de con qué saltos de línea se guardó el handler.
+        let raw = &raw.replace("\r\n", "\n");
         // Uno más nuevo puede traer campos que aquí parecerían errores.
         let version: Version = toml::from_str(raw).map_err(unreadable)?;
         match version.formato {
