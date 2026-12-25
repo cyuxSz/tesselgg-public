@@ -335,7 +335,7 @@ mod tests {
 
     fn sesion(mandos: usize) -> SessionStore {
         let mut sesion = SessionStore::default();
-        sesion.link_keyboard(0).unwrap();
+        sesion.link_keyboard(0, crate::idioma::Idioma::Es).unwrap();
         for mando in 0..mandos {
             sesion.pad_seen(mando, DeviceKind::Xbox);
             sesion.link_pad(mando);
