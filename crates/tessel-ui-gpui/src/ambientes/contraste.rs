@@ -1,5 +1,6 @@
 //! Contraste WCAG de una paleta y colores de adorno que nunca lo bajan.
 
+use crate::idioma::{self, Idioma};
 use crate::views::theme::{ThemePalette, mix};
 
 pub const TEXTO: f32 = 4.5;
@@ -44,7 +45,7 @@ pub struct Falla {
 }
 
 /// El peor par de cada color que no llega. Vacío si la paleta cumple.
-pub fn revisar(p: &ThemePalette) -> Vec<Falla> {
+pub fn revisar(p: &ThemePalette, idioma: Idioma) -> Vec<Falla> {
     let fondos = [
         ("bg", p.bg),
         ("surface", p.surface),
@@ -63,7 +64,7 @@ pub fn revisar(p: &ThemePalette) -> Vec<Falla> {
         ("accent", p.accent, CONTROL),
     ];
     let boton = Falla {
-        color: "el texto de los botones",
+        color: idioma::ajustes::AMB_TEXTO_BOTONES.get(idioma),
         sobre: "accent",
         medido: contraste(p.on_accent(), p.accent),
         minimo: TEXTO,
@@ -97,6 +98,9 @@ pub struct Tintas {
     /// Mínimo de la suma pesada de canales (textos oscuros). Como la luminancia es convexa,
     /// `luminancia(c) >= lineal(suma pesada de c)`.
     suelo: f32,
+    /// Falso si `base` queda fuera del conjunto: entonces no hay mezcla que se pueda asegurar y
+    /// solo se pinta `base`.
+    hay: bool,
 }
 
 impl Tintas {
@@ -116,7 +120,9 @@ impl Tintas {
         } else {
             1.055 * suelo.powf(1. / 2.4) - 0.055
         };
-        Self { base, techo, suelo }
+        let mut tintas = Self { base, techo, suelo, hay: false };
+        tintas.hay = tintas.segura(base);
+        tintas
     }
 
     fn segura(&self, color: u32) -> bool {
@@ -125,6 +131,9 @@ impl Tintas {
 
     /// `base` llevada hacia `color` en `t`, hasta donde el texto se siga leyendo.
     pub fn tinta(&self, color: u32, t: f32) -> u32 {
+        if !self.hay {
+            return self.base;
+        }
         (0..=32)
             .map(|paso| mix(self.base, color, t.clamp(0., 1.) * (1. - paso as f32 / 32.)))
             .find(|mezcla| self.segura(*mezcla))

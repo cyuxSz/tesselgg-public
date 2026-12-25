@@ -7,6 +7,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{self, BackendCommand};
+use crate::idioma::{Idioma, biblioteca as i18n, general};
 use crate::state::{AppStores, CatalogStore, GameCardModel, GameSource};
 use crate::views::artwork::line_icon;
 use crate::views::color_alpha;
@@ -76,9 +77,9 @@ impl StoreFilter {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::All => "Todas",
+            Self::All => i18n::TODAS.get(idioma),
             Self::Steam => "Steam",
             Self::Gog => "GOG",
             Self::Epic => "Epic",
@@ -109,9 +110,9 @@ pub enum PlayerFilter {
 }
 
 impl PlayerFilter {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::Any => "Cualquiera",
+            Self::Any => i18n::CUALQUIERA.get(idioma),
             Self::Solo => "1P",
             Self::Min(2) => "2P+",
             Self::Min(3) => "3P+",
@@ -145,11 +146,11 @@ pub enum DeviceFilter {
 }
 
 impl DeviceFilter {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::Any => "Cualquiera",
-            Self::KeyboardMouse => "Teclado y ratón",
-            Self::Gamepad => "Mando",
+            Self::Any => i18n::CUALQUIERA.get(idioma),
+            Self::KeyboardMouse => i18n::TECLADO_Y_RATON.get(idioma),
+            Self::Gamepad => i18n::MANDO.get(idioma),
         }
     }
 
@@ -172,12 +173,12 @@ pub enum CompatFilter {
 }
 
 impl CompatFilter {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::Any => "Cualquiera",
-            Self::Ready => "Jugable ahora",
-            Self::Missing => "Falta algo",
-            Self::Unknown => "Sin verificar",
+            Self::Any => i18n::CUALQUIERA.get(idioma),
+            Self::Ready => i18n::JUGABLE_AHORA.get(idioma),
+            Self::Missing => i18n::FALTA_ALGO.get(idioma),
+            Self::Unknown => general::SIN_VERIFICAR.get(idioma),
         }
     }
 
@@ -241,36 +242,36 @@ impl FilterCriteria {
         n
     }
 
-    pub fn suggested_collection_name(&self, existing_count: usize) -> String {
+    pub fn suggested_collection_name(&self, existing_count: usize, idioma: Idioma) -> String {
         let mut parts: Vec<&'static str> = Vec::new();
         if self.store != StoreFilter::All {
-            parts.push(self.store.label());
+            parts.push(self.store.label(idioma));
         }
         match self.install {
-            InstallFilter::Installed => parts.push("Instalados"),
-            InstallFilter::Available => parts.push("Sin instalar"),
+            InstallFilter::Installed => parts.push(i18n::INSTALADOS.get(idioma)),
+            InstallFilter::Available => parts.push(i18n::SIN_INSTALAR.get(idioma)),
             InstallFilter::Any => {}
         }
         if self.players != PlayerFilter::Any {
-            parts.push(self.players.label());
+            parts.push(self.players.label(idioma));
         }
         if self.multiplayer {
-            parts.push("Multijugador");
+            parts.push(general::MULTIJUGADOR.get(idioma));
         }
         if self.with_handler {
-            parts.push("Con handler");
+            parts.push(i18n::CON_HANDLER.get(idioma));
         }
         if self.with_mods {
-            parts.push("Con mods");
+            parts.push(i18n::CON_MODS.get(idioma));
         }
         if self.offline {
-            parts.push("Sin conexión");
+            parts.push(i18n::SIN_CONEXION.get(idioma));
         }
         if self.order == QuickOrder::MostHours {
-            parts.push("Más horas");
+            parts.push(i18n::MAS_HORAS.get(idioma));
         }
         if parts.is_empty() {
-            format!("Colección automática {}", existing_count + 1)
+            i18n::coleccion_auto_defecto(idioma, existing_count + 1)
         } else {
             parts.join(" · ")
         }
@@ -501,20 +502,22 @@ impl FiltersPopoverView {
     }
 
     fn open_save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         self.saving_collection = true;
         self.draft_name = self
             .criteria
-            .suggested_collection_name(self.saved_collections.len());
+            .suggested_collection_name(self.saved_collections.len(), idioma);
         self.feedback_notice = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
     pub fn commit_save_collection(&mut self, cx: &mut Context<Self>) -> Option<SmartCollection> {
+        let idioma = self.stores.idioma(cx);
         let trimmed = self.draft_name.trim();
         let name = if trimmed.is_empty() {
             self.criteria
-                .suggested_collection_name(self.saved_collections.len())
+                .suggested_collection_name(self.saved_collections.len(), idioma)
         } else {
             trimmed.to_owned()
         };
@@ -523,42 +526,54 @@ impl FiltersPopoverView {
             self.criteria.clone(),
             self.saved_collections.len() + 1,
         );
-        let mut next = self.saved_collections.clone();
-        next.push(created.clone());
         // Si no se guarda, el formulario sigue abierto con lo escrito.
-        if !self.store_collections(next, cx) {
+        let new = created.clone();
+        if !self.store_collections(|all| all.push(new), cx) {
             return None;
         }
         self.active_collection_id = Some(created.id.clone());
         self.saving_collection = false;
         self.draft_name.clear();
-        self.feedback_notice = Some(format!("Colección «{name}» guardada (AUTO)"));
+        self.feedback_notice = Some(i18n::coleccion_guardada(idioma, &name));
         cx.notify();
         Some(created)
     }
 
-    /// Escribe la lista y solo entonces la usa. Si falla, lo dice y deja la que había.
-    fn store_collections(&mut self, next: Vec<SmartCollection>, cx: &mut Context<Self>) -> bool {
+    /// Guarda un cambio y solo entonces usa la lista, que trae también lo que guardó otra ventana. Si
+    /// falla, lo dice y deja la que había.
+    fn store_collections(
+        &mut self,
+        change: impl FnOnce(&mut Vec<SmartCollection>),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let idioma = self.stores.idioma(cx);
         cx.notify();
-        if let Err(error) = self.stores.collections.save(&next) {
-            self.feedback_notice = None;
-            let notice = format!("No se pudieron guardar las colecciones: {error}");
-            self.stores.session.update(cx, |session, cx| {
-                session.notice = Some(notice);
-                cx.notify();
-            });
-            return false;
+        match self.stores.collections.update(&self.saved_collections, idioma, change) {
+            Ok(saved) => self.saved_collections = saved,
+            Err(error) => {
+                self.feedback_notice = None;
+                let notice = i18n::no_se_pudieron_guardar_colecciones(idioma, &error);
+                self.stores.session.update(cx, |session, cx| {
+                    session.notice = Some(notice);
+                    cx.notify();
+                });
+                return false;
+            }
         }
-        self.saved_collections = next;
+        let active = self.active_collection_id.as_ref();
+        if active.is_some_and(|id| self.saved_collections.iter().all(|c| c.id != *id)) {
+            self.active_collection_id = None;
+        }
         true
     }
 
     fn apply_saved_collection(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(col) = self.saved_collections.iter().find(|c| c.id == id).cloned() {
+            let idioma = self.stores.idioma(cx);
             self.criteria = col.filters;
             self.active_collection_id = Some(col.id);
             self.confirm_delete_id = None;
-            self.feedback_notice = Some(format!("Aplicada «{}» (AUTO)", col.name));
+            self.feedback_notice = Some(i18n::coleccion_aplicada(idioma, &col.name));
             self.sync_catalog(cx);
         }
     }
@@ -570,15 +585,11 @@ impl FiltersPopoverView {
             return;
         }
         self.confirm_delete_id = None;
-        let mut next = self.saved_collections.clone();
-        next.retain(|c| c.id != id);
-        if !self.store_collections(next, cx) {
+        if !self.store_collections(|all| all.retain(|c| c.id != id), cx) {
             return;
         }
-        if self.active_collection_id.as_deref() == Some(id) {
-            self.active_collection_id = None;
-        }
-        self.feedback_notice = Some("Colección automática eliminada".to_owned());
+        let idioma = self.stores.idioma(cx);
+        self.feedback_notice = Some(i18n::COLECCION_AUTO_ELIMINADA.get(idioma).to_owned());
         cx.notify();
     }
 
@@ -605,8 +616,14 @@ impl FiltersPopoverView {
     }
 
     /// Una tienda se reconoce por su logo; el nombre va en la ayuda emergente.
-    fn store_chip(p: ThemePalette, id: &'static str, store: StoreFilter, active: bool) -> Stateful<Div> {
-        let name = store.label();
+    fn store_chip(
+        p: ThemePalette,
+        id: &'static str,
+        store: StoreFilter,
+        active: bool,
+        idioma: Idioma,
+    ) -> Stateful<Div> {
+        let name = store.label(idioma);
         let chip = Self::chip_frame(p, id, active);
         let Some(code) = store.code() else {
             return chip.child(name);
@@ -622,7 +639,7 @@ impl FiltersPopoverView {
         div()
             .id(id)
             .sofa()
-            .h(px(32.0))
+            .h(px(sofa::zona(32.0)))
             .px(px(11.0))
             .flex()
             .items_center()
@@ -656,6 +673,7 @@ impl FiltersPopoverView {
     fn render_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let open = self.open;
         let theme = self.stores.theme_atmosphere.read(cx).clone();
+        let idioma = theme.idioma;
         let immediate = theme.reduce_motion || cx.reduce_motion();
         let p = self.palette(cx);
 
@@ -723,15 +741,10 @@ impl FiltersPopoverView {
         let max_height = (vh - 98.0).max(260.0);
         let slide_y = -6.0 * (1.0 - progress);
         let match_count = self.criteria.count_matching_games(&catalog, connected_pads);
-        let games_label = if match_count == 1 {
-            "1 juego".to_owned()
+        let summary = if demo {
+            i18n::juegos_y_mandos_detectados(idioma, match_count, connected_pads)
         } else {
-            format!("{match_count} juegos")
-        };
-        let summary = match connected_pads {
-            _ if !demo => games_label,
-            1 => format!("{games_label} · 1 mando detectado"),
-            n => format!("{games_label} · {n} mandos detectados"),
+            i18n::conteo_juegos(idioma, match_count)
         };
 
         // --- Orden ---
@@ -739,7 +752,7 @@ impl FiltersPopoverView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(Self::section_label(p, "Orden"))
+            .child(Self::section_label(p, i18n::ORDEN.get(idioma)))
             .child(
                 div()
                     .flex()
@@ -749,10 +762,14 @@ impl FiltersPopoverView {
                         (
                             QuickOrder::Recent,
                             "filter-order-recent",
-                            if demo { "Recientes" } else { "Predeterminado" },
+                            if demo {
+                                i18n::RECIENTES.get(idioma)
+                            } else {
+                                i18n::PREDETERMINADO.get(idioma)
+                            },
                         ),
-                        (QuickOrder::MostHours, "filter-order-hours", "Más horas"),
-                        (QuickOrder::All, "filter-order-all", "Nombre"),
+                        (QuickOrder::MostHours, "filter-order-hours", i18n::MAS_HORAS.get(idioma)),
+                        (QuickOrder::All, "filter-order-all", i18n::NOMBRE.get(idioma)),
                     ]
                     .into_iter()
                     .map(|(ord, id, label)| {
@@ -770,16 +787,16 @@ impl FiltersPopoverView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(Self::section_label(p, "Instalación"))
+            .child(Self::section_label(p, i18n::INSTALACION.get(idioma)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(6.0))
                     .children([
-                        (InstallFilter::Any, "filter-install-any", "Ver todos"),
-                        (InstallFilter::Installed, "filter-install-installed", "Instalados"),
-                        (InstallFilter::Available, "filter-install-available", "Sin instalar"),
+                        (InstallFilter::Any, "filter-install-any", i18n::VER_TODOS_FILTRO.get(idioma)),
+                        (InstallFilter::Installed, "filter-install-installed", i18n::INSTALADOS.get(idioma)),
+                        (InstallFilter::Available, "filter-install-available", i18n::SIN_INSTALAR.get(idioma)),
                     ]
                     .into_iter()
                     .map(|(inst, id, label)| {
@@ -797,7 +814,7 @@ impl FiltersPopoverView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(Self::section_label(p, "Tienda"))
+            .child(Self::section_label(p, i18n::TIENDA.get(idioma)))
             .child(
                 div()
                     .flex()
@@ -813,7 +830,7 @@ impl FiltersPopoverView {
                     ]
                     .into_iter()
                     .map(|(store, id)| {
-                        Self::store_chip(p, id, store, self.criteria.store == store)
+                        Self::store_chip(p, id, store, self.criteria.store == store, idioma)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.criteria.store = store;
                                 this.active_collection_id = None;
@@ -827,7 +844,7 @@ impl FiltersPopoverView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(Self::section_label(p, "Jugadores"))
+            .child(Self::section_label(p, i18n::JUGADORES.get(idioma)))
             .child(
                 div()
                     .flex()
@@ -846,7 +863,7 @@ impl FiltersPopoverView {
                     ]
                     .into_iter()
                     .map(|(pf, id)| {
-                        self.chip(p, id, pf.label(), self.criteria.players == pf)
+                        self.chip(p, id, pf.label(idioma), self.criteria.players == pf)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.criteria.players = pf;
                                 this.active_collection_id = None;
@@ -860,14 +877,19 @@ impl FiltersPopoverView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(Self::section_label(p, "Modo y extras"))
+            .child(Self::section_label(p, i18n::MODO_Y_EXTRAS.get(idioma)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(6.0))
                     .child(
-                        self.chip(p, "filter-extra-multi", "Multijugador", self.criteria.multiplayer)
+                        self.chip(
+                            p,
+                            "filter-extra-multi",
+                            general::MULTIJUGADOR.get(idioma),
+                            self.criteria.multiplayer,
+                        )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.multiplayer = !this.criteria.multiplayer;
                                 this.active_collection_id = None;
@@ -876,7 +898,12 @@ impl FiltersPopoverView {
                     )
                     .when(demo, |el| {
                         el.child(
-                            self.chip(p, "filter-extra-handler", "Con handler", self.criteria.with_handler)
+                            self.chip(
+                                p,
+                                "filter-extra-handler",
+                                i18n::CON_HANDLER.get(idioma),
+                                self.criteria.with_handler,
+                            )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.criteria.with_handler = !this.criteria.with_handler;
                                     this.active_collection_id = None;
@@ -884,7 +911,12 @@ impl FiltersPopoverView {
                                 })),
                         )
                         .child(
-                            self.chip(p, "filter-extra-mods", "Con mods", self.criteria.with_mods)
+                            self.chip(
+                                p,
+                                "filter-extra-mods",
+                                i18n::CON_MODS.get(idioma),
+                                self.criteria.with_mods,
+                            )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.criteria.with_mods = !this.criteria.with_mods;
                                     this.active_collection_id = None;
@@ -893,7 +925,12 @@ impl FiltersPopoverView {
                         )
                     })
                     .child(
-                        self.chip(p, "filter-extra-offline", "Sin conexión", self.criteria.offline)
+                        self.chip(
+                            p,
+                            "filter-extra-offline",
+                            i18n::SIN_CONEXION.get(idioma),
+                            self.criteria.offline,
+                        )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.offline = !this.criteria.offline;
                                 this.active_collection_id = None;
@@ -913,7 +950,7 @@ impl FiltersPopoverView {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .child(Self::section_label(p, "Dispositivo"))
+                    .child(Self::section_label(p, i18n::DISPOSITIVO.get(idioma)))
                     .child(
                         div()
                             .id("filter-device-select")
@@ -935,8 +972,8 @@ impl FiltersPopoverView {
                             .text_color(rgb(p.ink))
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
-                            .child(div().truncate().child(self.criteria.device.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(div().truncate().child(self.criteria.device.label(idioma)))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.device = this.criteria.device.next();
                                 this.active_collection_id = None;
@@ -951,7 +988,7 @@ impl FiltersPopoverView {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .child(Self::section_label(p, "Compatibilidad"))
+                    .child(Self::section_label(p, i18n::COMPATIBILIDAD.get(idioma)))
                     .child(
                         div()
                             .id("filter-compat-select")
@@ -973,8 +1010,8 @@ impl FiltersPopoverView {
                             .text_color(rgb(p.ink))
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
-                            .child(div().truncate().child(self.criteria.compat.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(div().truncate().child(self.criteria.compat.label(idioma)))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.compat = this.criteria.compat.next();
                                 this.active_collection_id = None;
@@ -986,7 +1023,7 @@ impl FiltersPopoverView {
         // --- Inline Save Smart Collection Form ---
         let save_form = self.saving_collection.then(|| {
             let preview_name = if self.draft_name.is_empty() {
-                "Nombre de la colección...".to_owned()
+                i18n::NOMBRE_COLECCION_PLACEHOLDER.get(idioma).to_owned()
             } else {
                 self.draft_name.clone()
             };
@@ -1009,7 +1046,7 @@ impl FiltersPopoverView {
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(p.ink))
-                                .child("Nueva colección automática"),
+                                .child(i18n::NUEVA_COLECCION_AUTO.get(idioma)),
                         )
                         .child(
                             div()
@@ -1053,7 +1090,7 @@ impl FiltersPopoverView {
                             div()
                                 .id("smart-save-cancel")
                                 .sofa()
-                                .h(px(30.0))
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(10.0))
                                 .flex()
                                 .items_center()
@@ -1065,7 +1102,7 @@ impl FiltersPopoverView {
                                 .text_color(rgb(p.ink_muted))
                                 .cursor_pointer()
                                 .hover(move |s| s.border_color(rgb(p.ink_muted)).text_color(rgb(p.ink)))
-                                .child("Cancelar")
+                                .child(i18n::CANCELAR.get(idioma))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.saving_collection = false;
                                     cx.notify();
@@ -1075,7 +1112,7 @@ impl FiltersPopoverView {
                             div()
                                 .id("smart-save-confirm")
                                 .sofa()
-                                .h(px(30.0))
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
@@ -1086,7 +1123,7 @@ impl FiltersPopoverView {
                                 .text_color(rgb(0xFFFFFF))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x2EAD6B)))
-                                .child("Guardar AUTO")
+                                .child(i18n::GUARDAR_AUTO.get(idioma))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this.commit_save_collection(cx);
                                 })),
@@ -1107,7 +1144,7 @@ impl FiltersPopoverView {
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .py(px(6.0))
+                    .py(px(2.0))
                     .rounded(px(p.radio(shape::CHIP)))
                     .bg(if active {
                         color_alpha(AUTO_COLLECTION_ACCENT, 42)
@@ -1126,6 +1163,7 @@ impl FiltersPopoverView {
                             .sofa()
                             .flex_1()
                             .min_w(px(0.0))
+                            .h(px(sofa::zona(32.0)))
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -1169,12 +1207,13 @@ impl FiltersPopoverView {
                         div()
                             .id(("delete-smart-col", idx))
                             .sofa()
-                            .h(px(24.0))
+                            .h(px(sofa::zona(32.0)))
+                            .min_w(px(sofa::zona(32.0)))
                             .px(px(if confirming { 7.0 } else { 5.0 }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.0))
+                            .rounded(px(p.radio(5.0)))
                             .bg(if confirming {
                                 color_alpha(p.danger, 48)
                             } else {
@@ -1191,9 +1230,9 @@ impl FiltersPopoverView {
                             .text_color(rgb(if confirming { p.danger } else { p.ink_muted }))
                             .cursor_pointer()
                             .hover(move |s| s.text_color(rgb(p.danger)))
-                            .when(confirming, |e| e.child("Confirmar"))
+                            .when(confirming, |e| e.child(i18n::CONFIRMAR.get(idioma)))
                             .when(!confirming, |e| {
-                                e.child(line_icon(TRASH_ICON, p.ink_muted, 13))
+                                e.child(line_icon(TRASH_ICON, p.ink_muted, 14))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_saved_collection(&del_id, cx);
@@ -1208,7 +1247,7 @@ impl FiltersPopoverView {
                 .pt(px(4.0))
                 .border_t_1()
                 .border_color(rgb(p.border))
-                .child(Self::section_label(p, "Colecciones automáticas (AUTO)"))
+                .child(Self::section_label(p, i18n::COLECCIONES_AUTO_TITULO.get(idioma)))
                 .child(div().flex().flex_col().gap(px(5.0)).children(rows))
         });
 
@@ -1222,7 +1261,7 @@ impl FiltersPopoverView {
                 .flex_col()
                 .gap(px(5.0))
                 .p(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(p.radio(7.0)))
                 .bg(color_alpha(p.accent, 26))
                 .border_1()
                 .border_color(color_alpha(p.accent, 110))
@@ -1234,8 +1273,8 @@ impl FiltersPopoverView {
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.accent_text))
-                        .child("Escaneando bibliotecas...")
-                        .child("En curso"),
+                        .child(i18n::ESCANEANDO_BIBLIOTECAS_PUNTOS.get(idioma))
+                        .child(i18n::EN_CURSO.get(idioma)),
                 )
                 .child(
                     div()
@@ -1296,7 +1335,7 @@ impl FiltersPopoverView {
                             .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(p.ink))
-                            .child("Filtros de biblioteca"),
+                            .child(i18n::FILTROS_DE_BIBLIOTECA.get(idioma)),
                     )
                     .child(
                         div()
@@ -1371,8 +1410,8 @@ impl FiltersPopoverView {
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .hover(move |s| s.border_color(rgb(p.ink_muted)))
-                                    .child(line_icon(BOOKMARK_ICON, p.ok, 13))
-                                    .child("Guardar como colección")
+                                    .child(line_icon(BOOKMARK_ICON, p.ok, 14))
+                                    .child(i18n::GUARDAR_COMO_COLECCION.get(idioma))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_save_form(window, cx);
                                     })),
@@ -1397,7 +1436,7 @@ impl FiltersPopoverView {
                                     .hover(move |s| {
                                         s.border_color(rgb(p.ink_muted)).text_color(rgb(p.ink))
                                     })
-                                    .child("Limpiar")
+                                    .child(i18n::LIMPIAR.get(idioma))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_filters(cx);
                                     })),
@@ -1422,9 +1461,9 @@ impl FiltersPopoverView {
                             .hover(move |s| s.bg(rgb(p.accent_hover())))
                             .child(line_icon(SCAN_ICON, p.on_accent(), 14))
                             .child(if is_scanning {
-                                "Escaneando..."
+                                i18n::ESCANEANDO_PUNTOS.get(idioma)
                             } else {
-                                "Escanear bibliotecas"
+                                i18n::ESCANEAR_BIBLIOTECAS.get(idioma)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.stores.catalog.read(cx).is_scanning {
@@ -1552,7 +1591,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn counter_matches_the_library_and_unknown_is_not_solo() {
-        let mut catalog = CatalogStore::with_samples();
+        let mut catalog = CatalogStore::with_samples(Idioma::Es);
         let mut real = catalog.games[0].clone();
         real.canonical_id = "real".into();
         real.title = "Juego real".into();
@@ -1593,7 +1632,7 @@ mod tests {
     fn unknown_compatibility_is_never_ready() {
         let ready = FilterCriteria { compat: CompatFilter::Ready, ..Default::default() };
         let unknown = FilterCriteria { compat: CompatFilter::Unknown, ..Default::default() };
-        let mut games = CatalogStore::with_samples().games;
+        let mut games = CatalogStore::with_samples(Idioma::Es).games;
         for multiplayer in [None, Some(true), Some(false)] {
             // Un juego real: instalado, pero sin nadie que lo haya comprobado.
             games.push(GameCardModel {
@@ -1620,7 +1659,7 @@ mod tests {
         let mut c = FilterCriteria::default();
         c.store = StoreFilter::Steam;
         c.players = PlayerFilter::Min(4);
-        let suggested = c.suggested_collection_name(0);
+        let suggested = c.suggested_collection_name(0, Idioma::Es);
         assert!(suggested.contains("Steam"));
         assert!(suggested.contains("4P+"));
 

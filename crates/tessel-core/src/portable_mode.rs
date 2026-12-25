@@ -1,9 +1,26 @@
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result};
+use std::fmt;
 use std::path::{Path, PathBuf};
 pub const PORTABLE_MARKER_FILE: &str = "tesselgg.portable";
 pub const USER_DATA_FOLDER: &str = "TesselGG";
 pub const PORTABLE_PREFIX: &str = "{USB_ROOT}/";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableModeError {
+    MissingUserDataDir,
+}
+
+impl fmt::Display for PortableModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingUserDataDir => f.write_str("No se encontró la carpeta de datos del usuario"),
+        }
+    }
+}
+
+impl std::error::Error for PortableModeError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoragePaths { pub is_portable: bool, pub root_dir: PathBuf, pub config_file: PathBuf, pub library_file: PathBuf, pub friends_file: PathBuf, pub profiles_dir: PathBuf, pub handlers_dir: PathBuf, pub mods_dir: PathBuf, pub cache_dir: PathBuf, pub backups_dir: PathBuf }
 impl StoragePaths {
@@ -11,7 +28,7 @@ impl StoragePaths {
     pub fn resolve(exe_dir: &Path, cli_portable: bool, user_data: Option<&Path>) -> Result<Self> {
         let is_portable = cli_portable || exe_dir.join(PORTABLE_MARKER_FILE).is_file();
         let root_dir = if is_portable { exe_dir.join("TesselGG_Data") } else {
-            user_data.filter(|d| d.is_absolute()).context("No se encontró la carpeta de datos del usuario")?.join(USER_DATA_FOLDER)
+            user_data.filter(|d| d.is_absolute()).context(PortableModeError::MissingUserDataDir)?.join(USER_DATA_FOLDER)
         };
         Ok(Self { is_portable, config_file: root_dir.join("tesselgg_config.toml"), library_file: root_dir.join("library.toml"), friends_file: root_dir.join("friends.toml"), profiles_dir: root_dir.join("profiles"), handlers_dir: root_dir.join("handlers"), mods_dir: root_dir.join("mods"), cache_dir: root_dir.join("cache"), backups_dir: root_dir.join("backups"), root_dir })
     }
