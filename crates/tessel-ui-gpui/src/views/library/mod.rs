@@ -13,7 +13,8 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
     bridge::{self, BackendCommand},
-    state::{AppStores, CardWidth, CollectionStyle, DockState, DockStyle, GameCardModel, GameSource, NO_RECORD},
+    idioma::{Idioma, Par, biblioteca as i18n, general},
+    state::{AppStores, CardWidth, CollectionStyle, DockState, DockStyle, GameCardModel, GameSource},
     views::{
         color_alpha, optica,
         session_dock::{DockSpace, dock_space},
@@ -151,9 +152,9 @@ impl CollectionKind {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::All => "Todos",
+            Self::All => i18n::TODOS.get(idioma),
             Self::Steam => "Steam",
             Self::Gog => "GOG",
             Self::Epic => "Epic",
@@ -232,8 +233,6 @@ fn collection_entries(
         .collect()
 }
 
-const NO_MATCHES: &str = "No hay juegos en esta colección con la búsqueda y los filtros actuales.";
-
 /// Qué enseña la portada.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeState {
@@ -256,8 +255,8 @@ fn home_state(total: usize, visible: usize, searching: bool, scanning: bool) -> 
     }
 }
 
-fn games_label(count: usize) -> String {
-    if count == 1 { "1 juego".to_owned() } else { format!("{count} juegos") }
+fn games_label(count: usize, idioma: Idioma) -> String {
+    i18n::conteo_juegos(idioma, count)
 }
 
 /// Anchos de los sobres de una fila, en píxeles enteros. Lo que sobra se reparte de a uno: el
@@ -268,10 +267,10 @@ fn envelope_widths(available: f32, columns: usize) -> impl Iterator<Item = f32> 
 }
 
 /// Suma de horas conocidas, o «Sin registro» si no se conoce ninguna.
-fn total_hours_label(entries: &[CollectionEntry]) -> String {
+fn total_hours_label(entries: &[CollectionEntry], idioma: Idioma) -> String {
     let hours: Vec<f32> = entries.iter().filter_map(|e| e.game.hours_played).collect();
     if hours.is_empty() {
-        NO_RECORD.to_owned()
+        general::SIN_REGISTRO.get(idioma).to_owned()
     } else {
         format!("{:.0} h", hours.iter().sum::<f32>())
     }
@@ -326,7 +325,7 @@ pub struct LibraryView {
     /// La tabla de una colección, hacia los lados.
     details_scroll: ScrollHandle,
     fan_center: std::cell::Cell<Option<(usize, i32)>>,
-    tarjeta_action_note: Option<&'static str>,
+    tarjeta_action_note: Option<Par>,
 }
 
 impl LibraryView {
@@ -527,8 +526,9 @@ impl LibraryView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         let count = games.len();
-        let (code, name, accent) = (collection.code(), collection.name(), collection.accent());
+        let (code, name, accent) = (collection.code(), collection.name(idioma), collection.accent());
         let key = format!("pack-{code}");
         let [_, edge, shade, _, press] = self.motion_for(&key);
         let paper = mix(p.surface, accent, 0.13);
@@ -707,7 +707,7 @@ impl LibraryView {
                         div()
                             .text_color(rgb(p.ink_muted))
                             .text_size(px(12.))
-                            .child(games_label(count)),
+                            .child(games_label(count, idioma)),
                     ),
             );
         let mut wrap = div()
@@ -853,6 +853,7 @@ impl LibraryView {
             }
             envelopes = envelopes.child(row);
         }
+        let idioma = self.stores.idioma(cx);
         let heading = |s: &'static str| {
             div()
                 .text_size(px(17.))
@@ -883,10 +884,10 @@ impl LibraryView {
                         .child(
                             div()
                                 .text_color(rgb(palette.accent_text))
-                                .child("Bibliotecas"),
+                                .child(i18n::BIBLIOTECAS.get(idioma)),
                         )
                         .child(note("/"))
-                        .child("Todas"),
+                        .child(i18n::TODAS.get(idioma)),
                 )
                 .child(
                     div()
@@ -894,7 +895,7 @@ impl LibraryView {
                         .text_size(px(26.))
                         .line_height(px(29.))
                         .font_weight(FontWeight::BOLD)
-                        .child("Bibliotecas"),
+                        .child(i18n::BIBLIOTECAS.get(idioma)),
                 )
                 .child(
                     div()
@@ -903,11 +904,11 @@ impl LibraryView {
                         .text_size(px(13.))
                         .line_height(px(18.))
                         .child(if scanning {
-                            "Escaneando bibliotecas…"
+                            i18n::ESCANEANDO_BIBLIOTECAS.get(idioma)
                         } else if demo {
-                            "Abre una colección o continúa tu última partida."
+                            i18n::SUBTITULO_DEMO.get(idioma)
                         } else {
-                            "Abre una colección o elige un juego."
+                            i18n::SUBTITULO_REAL.get(idioma)
                         }),
                 )
             })
@@ -916,11 +917,15 @@ impl LibraryView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading(if demo { "Recientes" } else { "Tus juegos" }))
-                    .child(note(if demo {
-                        "Tu última sesión, a un clic"
+                    .child(heading(if demo {
+                        i18n::RECIENTES.get(idioma)
                     } else {
-                        "Sin registro de partidas recientes"
+                        i18n::TUS_JUEGOS.get(idioma)
+                    }))
+                    .child(note(if demo {
+                        i18n::ULTIMA_SESION_UN_CLIC.get(idioma)
+                    } else {
+                        i18n::SIN_REGISTRO_RECIENTES.get(idioma)
                     })),
             )
             .child(row)
@@ -930,7 +935,7 @@ impl LibraryView {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(heading("Colecciones"))
+                    .child(heading(i18n::COLECCIONES.get(idioma)))
                     .when(demo, |el| el.child(
                         div()
                             .border_2()
@@ -941,7 +946,7 @@ impl LibraryView {
                             .py(px(8.))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("+ Nueva colección"),
+                            .child(i18n::NUEVA_COLECCION.get(idioma)),
                     )),
             )
             .child(envelopes)
@@ -956,6 +961,7 @@ impl LibraryView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         div()
             .w_full()
             .py(px(96.))
@@ -994,7 +1000,7 @@ impl LibraryView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             bridge::request_scan(&this.stores.catalog, &this.command_tx, cx);
                         }))
-                        .child("Escanear"),
+                        .child(i18n::ESCANEAR.get(idioma)),
                 )
             })
     }
@@ -1009,6 +1015,7 @@ impl LibraryView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let entries = collection_entries(games, CollectionKind::All);
         let count = entries.len();
         div()
@@ -1022,11 +1029,7 @@ impl LibraryView {
                     .line_height(px(29.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(p.ink))
-                    .child(if count == 1 {
-                        "1 resultado".to_owned()
-                    } else {
-                        format!("{count} resultados")
-                    }),
+                    .child(i18n::conteo_resultados(idioma, count)),
             )
             .child(self.render_games_grid(
                 &entries,
@@ -1045,6 +1048,7 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let mut tabs = div()
             .w_full()
             .flex()
@@ -1056,6 +1060,7 @@ impl LibraryView {
             let active = tab == active_collection;
             let accent = tab.accent();
             let muted = palette.ink_muted;
+            let tab_name = tab.name(idioma);
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("collection-tab-{}", tab.code())))
@@ -1085,9 +1090,9 @@ impl LibraryView {
                         this.focused_index = 0;
                         cx.notify();
                     }))
-                    .tooltip(move |_, cx| super::theme::hint(tab.name(), cx))
+                    .tooltip(move |_, cx| super::theme::hint(tab_name, cx))
                     .child(div().size(px(9.0)).rounded(px(3.0)).bg(rgb(accent)))
-                    .child(if self.narrow { tab.code() } else { tab.name() }),
+                    .child(if self.narrow { tab.code() } else { tab_name }),
             );
         }
         tabs
@@ -1175,10 +1180,11 @@ impl LibraryView {
         switch_to_all_on_click: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         self.tabs(
             [
-                ("collection-view-games", "Juegos"),
-                ("collection-view-details", "Detalles"),
+                ("collection-view-games", i18n::JUEGOS.get(idioma)),
+                ("collection-view-details", i18n::DETALLES.get(idioma)),
             ],
             self.details_mode,
             false,
@@ -1204,6 +1210,7 @@ impl LibraryView {
         self.fan_ids
             .replace(visible.iter().map(|entry| format!("fan-{}", entry.id)).collect());
         if n == 0 {
+            let idioma = self.stores.idioma(cx);
             return div()
                 .id("fan-stage-empty")
                 .w_full()
@@ -1212,7 +1219,7 @@ impl LibraryView {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(palette.ink_muted))
-                .child(NO_MATCHES);
+                .child(i18n::SIN_JUEGOS_COLECCION.get(idioma));
         }
 
         let focused = self.focused_index.min(n - 1);
@@ -1348,12 +1355,13 @@ impl LibraryView {
             .pb(px((rows - drawn.end) as f32 * step))
             .child(list.watch(drawn.clone()));
         if entries.is_empty() {
+            let idioma = self.stores.idioma(cx);
             grid = grid.child(
                 div()
                     .py(px(48.))
                     .text_center()
                     .text_color(rgb(palette.ink_muted))
-                    .child(NO_MATCHES),
+                    .child(i18n::SIN_JUEGOS_COLECCION.get(idioma)),
             );
         }
         for chunk in entries.chunks(cols).skip(drawn.start).take(drawn.len()) {
@@ -1386,15 +1394,16 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let skel_color = super::artwork::skeleton_color_for_palette(palette);
         let total = entries.len();
         let installed = entries.iter().filter(|e| e.installed).count();
-        let total_hours = total_hours_label(entries);
+        let total_hours = total_hours_label(entries, idioma);
         let max_players = entries
             .iter()
             .filter_map(|e| e.game.max_players())
             .max()
-            .map_or_else(|| "Sin verificar".to_owned(), |max| max.to_string());
+            .map_or_else(|| general::SIN_VERIFICAR.get(idioma).to_owned(), |max| max.to_string());
 
         let stat_chip = |value: String, label: &'static str| {
             div()
@@ -1451,10 +1460,10 @@ impl LibraryView {
                 .flex()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(stat_chip(total.to_string(), "juegos"))
-                .child(stat_chip(installed.to_string(), "instalados"))
-                .child(stat_chip(total_hours, "horas acumuladas"))
-                .child(stat_chip(max_players, "jugadores máx."))
+                .child(stat_chip(total.to_string(), i18n::STAT_JUEGOS.get(idioma)))
+                .child(stat_chip(installed.to_string(), i18n::STAT_INSTALADOS.get(idioma)))
+                .child(stat_chip(total_hours, i18n::HORAS_ACUMULADAS.get(idioma)))
+                .child(stat_chip(max_players, i18n::JUGADORES_MAX.get(idioma)))
         };
 
         let mut table = div()
@@ -1482,12 +1491,12 @@ impl LibraryView {
                 .text_color(rgb(palette.ink_muted))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(div().flex_1().min_w(px(180.0)).child("Juego"))
-                .child(div().w(px(110.0)).child("Tienda"))
-                .child(div().w(px(110.0)).child("Estado"))
-                .child(div().w(px(80.0)).child("Horas"))
-                .child(div().w(px(90.0)).child("Jugadores"))
-                .child(div().w(px(106.0)).child("Acción")),
+                .child(div().flex_1().min_w(px(180.0)).child(i18n::COL_JUEGO.get(idioma)))
+                .child(div().w(px(110.0)).child(i18n::COL_TIENDA.get(idioma)))
+                .child(div().w(px(110.0)).child(i18n::COL_ESTADO.get(idioma)))
+                .child(div().w(px(80.0)).child(i18n::COL_HORAS.get(idioma)))
+                .child(div().w(px(90.0)).child(i18n::COL_JUGADORES.get(idioma)))
+                .child(div().w(px(106.0)).child(i18n::COL_ACCION.get(idioma))),
         );
 
         if is_loading_list {
@@ -1624,8 +1633,8 @@ impl LibraryView {
             let id_btn = entry.id.clone();
             let title = entry.title.clone();
             let store = entry.store_label;
-            let hours = entry.game.hours_label();
-            let players = entry.game.players_label();
+            let hours = entry.game.hours_label(idioma);
+            let players = entry.game.players_label(idioma);
             let status_badge: Div = if entry.installed {
                 div()
                     .px(px(8.0))
@@ -1637,9 +1646,9 @@ impl LibraryView {
                     .text_color(rgb(palette.ok))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Instalado")
+                    .child(i18n::INSTALADO.get(idioma))
             } else {
-                super::artwork::cloud_chip()
+                super::artwork::cloud_chip(idioma)
             };
             let cover_path = entry.cover_path();
             let row_group = SharedString::from(format!("details-row-hover-{id}"));
@@ -1740,7 +1749,7 @@ impl LibraryView {
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.select_game(id_btn.clone(), cx);
                         }))
-                        .child("Al tablero"),
+                        .child(i18n::AL_TABLERO.get(idioma)),
                 );
 
             if idx < last_idx {
@@ -1774,6 +1783,7 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         div()
             .flex()
             .items_center()
@@ -1792,13 +1802,15 @@ impl LibraryView {
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.close_collection(cx);
                     }))
-                    .child("Bibliotecas"),
+                    .child(i18n::BIBLIOTECAS.get(idioma)),
             )
             .child(div().text_color(rgb(palette.ink_muted)).child("/"))
-            .child(div().text_color(rgb(palette.ink)).child(collection.name()))
+            .child(div().text_color(rgb(palette.ink)).child(collection.name(idioma)))
     }
 
     fn render_back_button(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
+        let back_label = i18n::VER_BIBLIOTECAS.get(idioma);
         let hover_border = palette.ink_muted;
         let hover_ink = palette.ink;
         div()
@@ -1828,8 +1840,8 @@ impl LibraryView {
             ))
             .justify_center()
             .flex_shrink_0()
-            .tooltip(|_, cx| super::theme::hint("Ver bibliotecas", cx))
-            .when(!self.narrow, |el| el.child("Ver bibliotecas"))
+            .tooltip(move |_, cx| super::theme::hint(back_label, cx))
+            .when(!self.narrow, |el| el.child(back_label))
     }
 
     fn render_fan_controls(
@@ -1838,6 +1850,8 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
+        let ver_todos = i18n::VER_TODOS.get(idioma);
         let instant = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
         let arrow_btn = |id: &'static str, path: &'static str| {
             div()
@@ -1882,13 +1896,13 @@ impl LibraryView {
                         this.show_all(cx);
                     }))
                     .when(!self.narrow, |el| {
-                        el.child("Arrastra el fondo hacia abajo para ver todos")
+                        el.child(i18n::ARRASTRA_PARA_VER_TODOS.get(idioma))
                     }),
             )
             .child(button(
                 "fan-down-btn",
                 arrow_btn("fan-down-btn", r#"<path d="M6 7l6 6 6-6M6 13l6 6 6-6"/>"#)
-                    .tooltip(|_, cx| super::theme::hint("Ver todos", cx))
+                    .tooltip(move |_, cx| super::theme::hint(ver_todos, cx))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.show_all(cx);
                     })),
@@ -1966,6 +1980,7 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let is_fan = self.view_mode == LibraryViewMode::Fan && !dock.grid_only;
         let hover_border = palette.ink_muted;
 
@@ -1993,14 +2008,14 @@ impl LibraryView {
                                     .line_height(px(28.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.ink))
-                                    .child(collection.name()),
+                                    .child(collection.name(idioma)),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .line_height(px(18.0))
                                     .text_color(rgb(palette.ink_muted))
-                                    .child("Elige un juego o arrástralo al tablero."),
+                                    .child(i18n::ELIGE_O_ARRASTRA_AL_TABLERO.get(idioma)),
                             ),
                     ),
             );
@@ -2027,7 +2042,7 @@ impl LibraryView {
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.show_all(cx);
                     }))
-                    .child("Ver todos"),
+                    .child(i18n::VER_TODOS.get(idioma)),
             );
         }
 
@@ -2114,14 +2129,15 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let game_count = entries.len();
         let accent = collection.accent();
         let is_fan = self.view_mode == LibraryViewMode::Fan && !dock.grid_only;
 
         let mode_toggle = self.tabs(
             [
-                ("collection-mode-fan", "Abanico"),
-                ("collection-mode-all", "Ver todos"),
+                ("collection-mode-fan", i18n::ABANICO.get(idioma)),
+                ("collection-mode-all", i18n::VER_TODOS.get(idioma)),
             ],
             !is_fan,
             true,
@@ -2184,7 +2200,7 @@ impl LibraryView {
                                     .text_size(px(if self.narrow { 15. } else { 20. }))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.ink))
-                                    .child(collection.name()),
+                                    .child(collection.name(idioma)),
                             )
                             .child(
                                 div()
@@ -2198,7 +2214,7 @@ impl LibraryView {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xE2E8F0))
-                                    .child("Sobre rasgado"),
+                                    .child(i18n::SOBRE_RASGADO.get(idioma)),
                             ),
                     )
                     .child(
@@ -2212,7 +2228,7 @@ impl LibraryView {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.ink_muted))
-                                    .child(games_label(game_count)),
+                                    .child(games_label(game_count, idioma)),
                             )
                             .child(mode_toggle),
                     ),
@@ -2250,7 +2266,7 @@ impl LibraryView {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(rgb(palette.ink_muted))
-                                .child("Elige un juego o arrástralo al tablero."),
+                                .child(i18n::ELIGE_O_ARRASTRA_AL_TABLERO.get(idioma)),
                         )
                         .child(self.render_fan_controls(game_count, palette, cx)),
                 )
@@ -2281,7 +2297,7 @@ impl LibraryView {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.show_all(cx);
                             }))
-                            .child(format!("Ver todos ({game_count})")),
+                            .child(i18n::ver_todos_con_conteo(idioma, game_count)),
                     ),
                 )
                 .children(self.missing_actions(palette, cx))
@@ -2334,31 +2350,33 @@ impl LibraryView {
         if !self.stores.catalog.read(cx).demo {
             return None;
         }
+        let idioma = self.stores.idioma(cx);
         let note = self
             .tarjeta_action_note
-            .unwrap_or("Revisa perfiles, asientos y disponibilidad antes de jugar.");
+            .unwrap_or(i18n::REVISA_ANTES_DE_JUGAR)
+            .get(idioma);
         let hover_ink = palette.ink;
 
         let actions = [
             (
                 "tarjeta-act-split",
-                "Vista dividida",
-                "Vista dividida lista para hasta 8 jugadores.",
+                i18n::VISTA_DIVIDIDA.get(idioma),
+                i18n::VISTA_DIVIDIDA_DESC,
             ),
             (
                 "tarjeta-act-profiles",
-                "Perfiles",
-                "Perfil activo: Predeterminado.",
+                i18n::PERFILES.get(idioma),
+                i18n::PERFIL_ACTIVO_PREDETERMINADO,
             ),
             (
                 "tarjeta-act-repeat",
-                "Repetir última",
-                "Preparado para repetir la última sesión.",
+                i18n::REPETIR_ULTIMA.get(idioma),
+                i18n::REPETIR_ULTIMA_DESC,
             ),
             (
                 "tarjeta-act-changes",
-                "¿Qué cambió?",
-                "Sin cambios pendientes en esta colección.",
+                i18n::QUE_CAMBIO.get(idioma),
+                i18n::SIN_CAMBIOS_COLECCION,
             ),
         ];
 
@@ -2390,7 +2408,7 @@ impl LibraryView {
                                     .text_color(rgb(palette.ink))
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Falta algo"),
+                                    .child(i18n::FALTA_ALGO.get(idioma)),
                             ),
                     )
                     .child(
@@ -2450,10 +2468,11 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, couch_mode, collection_style, static_mode) = {
+        let (palette, idioma, couch_mode, collection_style, static_mode) = {
             let theme = self.stores.theme_atmosphere.read(cx);
             (
                 theme.palette(),
+                theme.idioma,
                 theme.couch_mode,
                 theme.collection_style,
                 theme.reduce_motion || cx.reduce_motion(),
@@ -2558,29 +2577,29 @@ impl Render for LibraryView {
                     cx,
                 ),
                 HomeState::NoResults => self.home_message(
-                    "Sin resultados",
-                    "Ningún juego de tu biblioteca coincide con la búsqueda y los filtros.",
+                    i18n::SIN_RESULTADOS_TITULO.get(idioma),
+                    i18n::SIN_RESULTADOS_DESC.get(idioma),
                     false,
                     &palette,
                     cx,
                 ),
                 HomeState::Filtered => self.home_message(
-                    "Sin juegos con estos filtros",
-                    "Cambia o limpia los filtros para ver tu biblioteca.",
+                    i18n::SIN_JUEGOS_FILTROS_TITULO.get(idioma),
+                    i18n::SIN_JUEGOS_FILTROS_DESC.get(idioma),
                     false,
                     &palette,
                     cx,
                 ),
                 HomeState::Scanning => self.home_message(
-                    "Escaneando bibliotecas…",
-                    "Buscamos tus juegos instalados. Puede tardar un momento.",
+                    i18n::ESCANEANDO_BIBLIOTECAS.get(idioma),
+                    i18n::ESCANEANDO_DESC.get(idioma),
                     false,
                     &palette,
                     cx,
                 ),
                 HomeState::Empty => self.home_message(
-                    "Aún no hay juegos",
-                    "Escanea tus bibliotecas para verlos aquí.",
+                    i18n::AUN_NO_HAY_JUEGOS_TITULO.get(idioma),
+                    i18n::AUN_NO_HAY_JUEGOS_DESC.get(idioma),
                     true,
                     &palette,
                     cx,
@@ -2744,7 +2763,14 @@ mod tests {
         }
         // Con todas en una fila no queda ninguna columna vacía.
         assert_eq!(envelope_widths(1168., 6).count(), CollectionKind::all().len());
-        assert_eq!([games_label(0), games_label(1), games_label(9999)], ["0 juegos", "1 juego", "9999 juegos"]);
+        assert_eq!(
+            [
+                games_label(0, Idioma::Es),
+                games_label(1, Idioma::Es),
+                games_label(9999, Idioma::Es)
+            ],
+            ["0 juegos", "1 juego", "9999 juegos"]
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -2757,7 +2783,11 @@ mod tests {
                     let paper = mix(p.surface, collection.accent(), 0.13);
                     let tint = p.legible(mix(collection.accent(), p.ink, 0.42), paper);
                     let found = contraste(tint, paper);
-                    assert!(found >= TEXTO, "{} {dark} {collection:?}: {found}", atmosphere.nombre());
+                    assert!(
+                        found >= TEXTO,
+                        "{} {dark} {collection:?}: {found}",
+                        atmosphere.nombre(Idioma::Es)
+                    );
                 }
             }
         }
@@ -2775,7 +2805,7 @@ mod tests {
     fn collections_only_contain_catalog_games() {
         assert!(collection_entries(&[], CollectionKind::All).is_empty());
 
-        let mut games = crate::state::CatalogStore::with_samples().games;
+        let mut games = crate::state::CatalogStore::with_samples(Idioma::Es).games;
         let titles: Vec<_> = collection_entries(&games, CollectionKind::Gog)
             .into_iter()
             .map(|entry| entry.title)
@@ -2783,9 +2813,9 @@ mod tests {
         assert_eq!(titles, ["Cyberpunk 2077", "The Witcher 3"]);
 
         let entries = collection_entries(&games, CollectionKind::Gog);
-        assert_eq!(total_hours_label(&entries), "220 h");
+        assert_eq!(total_hours_label(&entries, Idioma::Es), "220 h");
         games.iter_mut().for_each(|game| game.hours_played = None);
         let entries = collection_entries(&games, CollectionKind::Gog);
-        assert_eq!(total_hours_label(&entries), "Sin registro");
+        assert_eq!(total_hours_label(&entries, Idioma::Es), "Sin registro");
     }
 }

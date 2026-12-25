@@ -28,8 +28,13 @@ use crate::state::OnLaunch;
 use control::{Control, Orden};
 pub(crate) use partida::Estado;
 
-const TEXTOS: TrayTexts =
-    TrayTexts { tip: "TesselGG", open: "Abrir TesselGG", quit: "Salir" };
+fn textos(idioma: crate::idioma::Idioma) -> TrayTexts {
+    TrayTexts {
+        tip: "TesselGG",
+        open: crate::idioma::tablero::BANDEJA_ABRIR.get(idioma),
+        quit: crate::idioma::tablero::BANDEJA_SALIR.get(idioma),
+    }
+}
 
 /// Cuánto se espera, ya escondida la ventana, para devolver la memoria que quedó libre.
 const RECORTAR_TRAS: Duration = Duration::from_secs(2);
@@ -126,8 +131,9 @@ pub fn aviso(turno: u64, estado: Estado, ajuste: OnLaunch, cx: &mut App) {
 fn poner_icono(turno: u64, cx: &mut App) {
     let clave = cx.default_global::<SegundoPlano>().clave.clone();
     let (tx, eventos) = flume::unbounded();
+    let textos = textos(crate::idioma::actual());
     let icono = cx.background_executor().spawn(async move {
-        Tray::show(&clave, TEXTOS, move |evento| {
+        Tray::show(&clave, textos, move |evento| {
             let _ = tx.send(evento);
         })
     });

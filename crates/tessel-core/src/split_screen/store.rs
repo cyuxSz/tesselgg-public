@@ -1,15 +1,44 @@
 //! Los acomodos guardados, por juego y número de jugadores.
 
 use std::{
+    fmt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{Layout, Monitor};
-use crate::safe_store::{Loaded, load_toml, lock_file, save_toml};
+use crate::reason::Because;
+use crate::safe_store::{DamagedFileNotice, Loaded, load_toml, lock_file, save_toml};
+
+/// Error tipado al leer o guardar acomodos de Vista dividida.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitStoreError {
+    TemporarySession,
+    NewerFormat,
+}
+
+impl fmt::Display for SplitStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TemporarySession => {
+                f.write_str("Esta sesión es temporal y se perdería al cerrar")
+            }
+            Self::NewerFormat => f.write_str("los guardó una versión más nueva de TesselGG"),
+        }
+    }
+}
+
+impl std::error::Error for SplitStoreError {}
+
+/// Aviso tipado al abrir los acomodos de Vista dividida.
+#[derive(Debug)]
+pub enum SplitOpenNotice {
+    Damaged(DamagedFileNotice),
+    ReadFailed(anyhow::Error),
+}
 
 const FILE: &str = "split_layouts.toml";
 const LOCK: &str = "split_layouts.lock";
@@ -64,16 +93,27 @@ impl SplitLayouts {
     /// Nunca falla: si no se puede leer empieza sin ninguno y devuelve el aviso. Un archivo dañado se
     /// aparta y se conserva. Sin carpeta de datos nada se guarda.
     pub fn open(data_dir: Option<&Path>) -> (Self, Option<String>) {
-        let file = data_dir.map(|dir| dir.join(FILE));
-        let (saved, warning) = match file.as_deref().filter(|file| file.exists()).map(read) {
-            None => (Saved::default(), None),
-            Some(Ok((loaded, _))) => (loaded.value, loaded.warning),
-            Some(Err(error)) => {
-                let warning = format!("No se pueden leer los acomodos de Vista dividida: {error:#}");
-                (Saved::default(), Some(warning))
+        let (store, notice) = Self::open_typed(data_dir);
+        let warning = notice.map(|notice| match notice {
+            SplitOpenNotice::Damaged(damaged) => damaged.to_string(),
+            SplitOpenNotice::ReadFailed(error) => {
+                format!("No se pueden leer los acomodos de Vista dividida: {error:#}")
             }
+        });
+        (store, warning)
+    }
+
+    /// Igual que [`Self::open`], pero devuelve un aviso tipado para traducirlo en la interfaz.
+    pub fn open_typed(data_dir: Option<&Path>) -> (Self, Option<SplitOpenNotice>) {
+        let file = data_dir.map(|dir| dir.join(FILE));
+        let (saved, notice) = match file.as_deref().filter(|file| file.exists()).map(read) {
+            None => (Saved::default(), None),
+            Some(Ok((loaded, _))) => {
+                (loaded.value, loaded.warning_notice.map(SplitOpenNotice::Damaged))
+            }
+            Some(Err(error)) => (Saved::default(), Some(SplitOpenNotice::ReadFailed(error))),
         };
-        (Self { file, saved }, warning)
+        (Self { file, saved }, notice)
     }
 
     /// El acomodo de ese juego para los monitores de ahora: el guardado con esos mismos, el último
@@ -94,8 +134,13 @@ impl SplitLayouts {
     /// otros monitores ni lo que haya guardado otra ventana. Devuelve un aviso si el archivo estaba
     /// dañado y se apartó.
     pub fn save(&mut self, game: &str, layout: &Layout) -> Result<Option<String>> {
-        let file = self.file.as_deref().context("Esta sesión es temporal y se perdería al cerrar")?;
-        let (Loaded { value: mut saved, warning }, _turn) = read(file)?;
+        Ok(self.save_typed(game, layout)?.map(|notice| notice.to_string()))
+    }
+
+    /// Igual que [`Self::save`], con el aviso tipado si se apartó un archivo dañado.
+    pub fn save_typed(&mut self, game: &str, layout: &Layout) -> Result<Option<DamagedFileNotice>> {
+        let file = self.file.as_deref().because(SplitStoreError::TemporarySession)?;
+        let (Loaded { value: mut saved, warning_notice, .. }, _turn) = read(file)?;
         let players = layout.players();
         let monitors: Vec<_> = layout.monitors().cloned().collect();
         saved.entries.retain(|entry| !(entry.is_of(game, players) && entry.layout.is_for(&monitors)));
@@ -110,7 +155,7 @@ impl SplitLayouts {
         saved.format = FORMAT;
         save_toml(file, &saved)?;
         self.saved = saved;
-        Ok(warning)
+        Ok(warning_notice)
     }
 }
 
@@ -127,6 +172,6 @@ fn read(file: &Path) -> Result<(Loaded<Saved>, std::fs::File)> {
     let turn = lock_file(&file.with_file_name(LOCK), LOCK_WAIT)?;
     let raw = std::fs::read_to_string(file).unwrap_or_default();
     let format = raw.parse::<toml::Table>().ok().and_then(|table| table.get("format")?.as_integer());
-    ensure!(format.is_none_or(|format| format <= FORMAT), "los guardó una versión más nueva de TesselGG");
+    ensure!(format.is_none_or(|format| format <= FORMAT), SplitStoreError::NewerFormat);
     Ok((load_toml(file)?, turn))
 }

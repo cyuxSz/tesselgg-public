@@ -702,7 +702,7 @@ mod tests {
                 assert_ne!(escena(&p, true), Escena::Animada);
                 let textura = p.estilo.textura_pct;
                 p.estilo.fondo_pct = 0;
-                assert_eq!(escena(&p, false), Escena::Nada, "{}", ambiente.nombre());
+                assert_eq!(escena(&p, false), Escena::Nada, "{}", ambiente.nombre(crate::idioma::Idioma::Es));
                 // La textura es aparte: sigue.
                 assert_eq!(p.estilo.textura_pct, textura);
                 p.estilo.fondo_pct = 1;

@@ -5,6 +5,7 @@ use tessel_core::split_screen::{Axis, Border, Layout, Monitor, Side, Template, Z
 
 use crate::{
     ambientes::contraste::{TEXTO, contraste},
+    idioma::{Idioma, dividida as i18n, tablero},
     teso::Teso,
     views::{
         artwork::line_icon,
@@ -19,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    BORDER, CHOICE, Choosing, HONEST, Held, Mouse, PLAYER, SplitEditorView, TITLE,
+    BORDER, CHOICE, Choosing, Held, Mouse, PLAYER, SplitEditorView,
     board::{self, Board, Drop, HEADING, INNER_GAP, TEXT_LINE, look},
     sides,
 };
@@ -51,38 +52,45 @@ fn zone_fill(p: &ThemePalette, player: usize) -> u32 {
     fills.into_iter().find(|fill| contraste(p.ink, *fill) >= TEXTO).unwrap_or(p.surface_2)
 }
 
-fn side_name(side: Side) -> &'static str {
+fn side_name(side: Side, idioma: Idioma) -> &'static str {
     match side {
-        Side::Left => "A la izquierda",
-        Side::Right => "A la derecha",
-        Side::Top => "Arriba",
-        Side::Bottom => "Abajo",
+        Side::Left => i18n::LADO_IZQUIERDA.get(idioma),
+        Side::Right => i18n::LADO_DERECHA.get(idioma),
+        Side::Top => i18n::LADO_ARRIBA.get(idioma),
+        Side::Bottom => i18n::LADO_ABAJO.get(idioma),
     }
 }
 
-fn template_look(template: Template) -> (&'static str, &'static str) {
+fn template_look(template: Template, idioma: Idioma) -> (&'static str, &'static str) {
     match template {
-        Template::Grid => ("Cuadrícula", r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M12 5v14M2 12h20"/>"#),
-        Template::Columns => ("Columnas", r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8.7 5v14M15.3 5v14"/>"#),
-        Template::Rows => ("Filas", r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 9.7h20M2 14.3h20"/>"#),
-        Template::OneBig => ("Uno grande", r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M15.3 5v14M15.3 12H22"/>"#),
-        Template::PerMonitor => ("Una pantalla por jugador", r#"<rect x="1" y="6" width="10" height="9" rx="1.5"/><rect x="13" y="6" width="10" height="9" rx="1.5"/><path d="M4 19h4M16 19h4"/>"#),
+        Template::Grid => (i18n::PLANTILLA_CUADRICULA.get(idioma), r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M12 5v14M2 12h20"/>"#),
+        Template::Columns => (i18n::PLANTILLA_COLUMNAS.get(idioma), r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8.7 5v14M15.3 5v14"/>"#),
+        Template::Rows => (i18n::PLANTILLA_FILAS.get(idioma), r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 9.7h20M2 14.3h20"/>"#),
+        Template::OneBig => (i18n::PLANTILLA_UNO_GRANDE.get(idioma), r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M15.3 5v14M15.3 12H22"/>"#),
+        Template::PerMonitor => (i18n::PLANTILLA_UNA_POR_JUGADOR.get(idioma), r#"<rect x="1" y="6" width="10" height="9" rx="1.5"/><rect x="13" y="6" width="10" height="9" rx="1.5"/><path d="M4 19h4M16 19h4"/>"#),
     }
 }
 
 /// El número de una pantalla y si es la principal, según el ancho que haya.
-fn screen_title(i: usize, monitor: &Monitor, w: f32) -> String {
+fn screen_title(i: usize, monitor: &Monitor, w: f32, idioma: Idioma) -> String {
     let number = i + 1;
-    match (monitor.primary, w >= 150.) {
-        (true, true) => format!("Pantalla {number} · Principal"),
-        (true, false) => format!("{number} · Principal"),
-        (false, _) if w >= 80. => format!("Pantalla {number}"),
-        (false, _) => number.to_string(),
+    if monitor.primary {
+        i18n::titulo_pantalla(idioma, number, true, w >= 150.)
+    } else if w >= 80. {
+        i18n::titulo_pantalla(idioma, number, false, true)
+    } else {
+        number.to_string()
     }
 }
 
 /// Las opciones para el jugador tomado. La última siempre es soltarlo.
-fn picks(layout: &Layout, player: u8, choosing: Choosing, names: &[String]) -> Vec<(String, Pick)> {
+fn picks(
+    layout: &Layout,
+    player: u8,
+    choosing: Choosing,
+    names: &[String],
+    idioma: Idioma,
+) -> Vec<(String, Pick)> {
     let others: Vec<u8> = (0..layout.players()).filter(|other| *other != player).collect();
     let neighbors: Vec<u8> =
         others.iter().copied().filter(|other| !sides(layout, player, *other).is_empty()).collect();
@@ -95,23 +103,38 @@ fn picks(layout: &Layout, player: u8, choosing: Choosing, names: &[String]) -> V
             // Con una sola opción no se pregunta cuál.
             match others[..] {
                 [] => {}
-                [only] => picks.push((format!("Cambiar con {}", name(only)), Pick::Do(Drop::Swap(only)))),
-                _ => picks.push(("Cambiar con…".to_owned(), Pick::Ask(Choosing::Swap))),
+                [only] => picks.push((
+                    i18n::cambiar_con(idioma, &name(only)),
+                    Pick::Do(Drop::Swap(only)),
+                )),
+                _ => picks.push((
+                    i18n::CAMBIAR_CON_PUNTOS.get(idioma).to_owned(),
+                    Pick::Ask(Choosing::Swap),
+                )),
             }
             match screens[..] {
                 [] => {}
                 [(only, _)] => {
-                    picks.push(("Pasar a otra pantalla".to_owned(), Pick::Do(Drop::Screen(only))));
+                    picks.push((
+                        i18n::PASAR_OTRA_PANTALLA.get(idioma).to_owned(),
+                        Pick::Do(Drop::Screen(only)),
+                    ));
                 }
-                _ => picks.push(("Pasar a otra pantalla…".to_owned(), Pick::Ask(Choosing::Screen))),
+                _ => picks.push((
+                    i18n::PASAR_OTRA_PANTALLA_PUNTOS.get(idioma).to_owned(),
+                    Pick::Ask(Choosing::Screen),
+                )),
             }
             match neighbors[..] {
                 [] => {}
                 [only] => picks.push((
-                    format!("Ponerlo al lado de {}…", name(only)),
+                    i18n::poner_al_lado_de(idioma, &name(only)),
                     Pick::Ask(Choosing::Side(only)),
                 )),
-                _ => picks.push(("Ponerlo al lado de…".to_owned(), Pick::Ask(Choosing::Neighbor))),
+                _ => picks.push((
+                    i18n::PONER_AL_LADO_PUNTOS.get(idioma).to_owned(),
+                    Pick::Ask(Choosing::Neighbor),
+                )),
             }
             picks
         }
@@ -121,7 +144,12 @@ fn picks(layout: &Layout, player: u8, choosing: Choosing, names: &[String]) -> V
         Choosing::Screen => screens
             .iter()
             .map(|(i, monitor)| {
-                let text = format!("Pantalla {} ({} × {})", i + 1, monitor.w, monitor.h);
+                let text = i18n::pantalla_con_tamano(
+                    idioma,
+                    i + 1,
+                    monitor.w.max(0) as u32,
+                    monitor.h.max(0) as u32,
+                );
                 (text, Pick::Do(Drop::Screen(*i)))
             })
             .collect(),
@@ -130,41 +158,35 @@ fn picks(layout: &Layout, player: u8, choosing: Choosing, names: &[String]) -> V
         }
         Choosing::Side(neighbor) => sides(layout, player, neighbor)
             .into_iter()
-            .map(|side| (side_name(side).to_owned(), Pick::Do(Drop::Beside(neighbor, side))))
+            .map(|side| (side_name(side, idioma).to_owned(), Pick::Do(Drop::Beside(neighbor, side))))
             .collect(),
     };
-    picks.push(("Soltar".to_owned(), Pick::Release));
+    picks.push((i18n::SOLTAR.get(idioma).to_owned(), Pick::Release));
     picks
 }
 
-fn pick_title(player: u8, choosing: Choosing, names: &[String]) -> String {
+fn pick_title(player: u8, choosing: Choosing, names: &[String], idioma: Idioma) -> String {
     let own = &names[usize::from(player)];
     match choosing {
-        Choosing::Action => format!("Tomaste a {own}:"),
-        Choosing::Swap => format!("Cambiar a {own} con:"),
-        Choosing::Screen => format!("Pasar a {own} a:"),
-        Choosing::Neighbor => format!("Poner a {own} al lado de:"),
-        Choosing::Side(neighbor) => format!("Poner a {own} al lado de {}:", names[usize::from(neighbor)]),
+        Choosing::Action => i18n::tomaste_a(idioma, own),
+        Choosing::Swap => i18n::cambiar_a_con(idioma, own),
+        Choosing::Screen => i18n::pasar_a_pantalla(idioma, own),
+        Choosing::Neighbor => i18n::poner_a_al_lado(idioma, own),
+        Choosing::Side(neighbor) => {
+            i18n::poner_a_al_lado_de(idioma, own, &names[usize::from(neighbor)])
+        }
     }
 }
 
 /// Qué pasará al soltar a quien se arrastra.
-fn drop_text(player: u8, drop: Option<Drop>, names: &[String]) -> String {
+fn drop_text(player: u8, drop: Option<Drop>, names: &[String], idioma: Idioma) -> String {
     let name = |player: u8| &names[usize::from(player)];
     let own = name(player);
     match drop {
-        None => format!("Lleva a {own} a otra zona, a un lado de ella o a otra pantalla."),
-        Some(Drop::Swap(other)) => format!("{own} cambia de sitio con {}.", name(other)),
-        Some(Drop::Screen(i)) => format!("{own} pasa a la pantalla {}.", i + 1),
-        Some(Drop::Beside(other, side)) => {
-            let place = match side {
-                Side::Left => "a la izquierda",
-                Side::Right => "a la derecha",
-                Side::Top => "arriba",
-                Side::Bottom => "abajo",
-            };
-            format!("{own} queda {place} de {}.", name(other))
-        }
+        None => i18n::lleva_a_otra_zona(idioma, own),
+        Some(Drop::Swap(other)) => i18n::cambia_de_sitio_con(idioma, own, name(other)),
+        Some(Drop::Screen(i)) => i18n::pasa_a_la_pantalla(idioma, own, i + 1),
+        Some(Drop::Beside(other, side)) => i18n::queda_al_lado_de(idioma, own, side, name(other)),
     }
 }
 
@@ -263,12 +285,9 @@ impl SplitEditorView {
             .collect()
     }
 
-    fn header(&self, p: ThemePalette) -> Div {
+    fn header(&self, p: ThemePalette, idioma: Idioma) -> Div {
         let about = self.subject.as_ref().map(|subject| {
-            let players = match subject.players {
-                1 => "1 jugador".to_owned(),
-                many => format!("{many} jugadores"),
-            };
+            let players = tablero::conteo_jugadores(idioma, subject.players);
             format!("{} · {players}", subject.title)
         });
         column()
@@ -283,21 +302,27 @@ impl SplitEditorView {
                             .flex_shrink_0()
                             .text_size(px(20.))
                             .font_weight(FontWeight::BOLD)
-                            .child(TITLE),
+                            .child(i18n::ACOMODAR_PANTALLAS.get(idioma)),
                     )
                     .children(about.map(|about| {
                         div().min_w(px(0.)).truncate().text_color(rgb(p.ink_muted)).child(about)
                     })),
             )
-            .child(div().text_size(px(12.)).text_color(rgb(p.ink_muted)).child(HONEST))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.ink_muted))
+                    .child(i18n::NOTA_SOLO_GUARDA.get(idioma)),
+            )
     }
 
     fn templates(&self, p: ThemePalette, layout: &Layout, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let current = board::current_template(layout, self.template);
         let offered: Vec<_> =
             Template::ALL.into_iter().filter(|template| layout.offers(*template)).collect();
         row().flex_shrink_0().flex_wrap().gap(px(6.)).children(offered.into_iter().map(|template| {
-            let (name, drawing) = template_look(template);
+            let (name, drawing) = template_look(template, idioma);
             let active = current == Some(template);
             let color = if active { p.accent_text } else { p.ink };
             let id = ("split-template", template as usize);
@@ -333,11 +358,12 @@ impl SplitEditorView {
             .min_h(px(MIN_BOARD))
             .w_full()
             .child(measure.absolute().inset_0());
+        let idioma = self.stores.idioma(cx);
         if self.blind {
             return el.child(message(
                 p,
-                "Sin pantallas a la vista",
-                "TesselGG todavía no puede ver las pantallas de este sistema, así que aquí no hay nada que acomodar.",
+                i18n::SIN_PANTALLAS_TITULO.get(idioma),
+                i18n::SIN_PANTALLAS_DESC.get(idioma),
             ));
         }
         let (Some(layout), Some(board)) = (self.shown(), self.board()) else {
@@ -367,17 +393,32 @@ impl SplitEditorView {
             cx.listener(|this, ev: &MouseDownEvent, _, cx| this.mouse_down(ev, cx)),
         )
         .children(layout.monitors().enumerate().map(|(i, monitor)| {
-            self.monitor(p, &board, i, monitor, layout.zones().iter().any(|zone| zone.monitor == i))
+            self.monitor(
+                p,
+                &board,
+                i,
+                monitor,
+                layout.zones().iter().any(|zone| zone.monitor == i),
+                idioma,
+            )
         }))
         .children(zones)
         .children(borders)
-        .children(self.guide(p, &board, layout))
+        .children(self.guide(p, &board, layout, idioma))
     }
 
-    fn monitor(&self, p: ThemePalette, board: &Board, i: usize, monitor: &Monitor, used: bool) -> Div {
+    fn monitor(
+        &self,
+        p: ThemePalette,
+        board: &Board,
+        i: usize,
+        monitor: &Monitor,
+        used: bool,
+        idioma: Idioma,
+    ) -> Div {
         let [x, y, w, h] = board.screens()[i];
         let target = matches!(&self.mouse, Some(Mouse::Player { drop: Some((Drop::Screen(to), _)), .. }) if *to == i);
-        let title = screen_title(i, monitor, w);
+        let title = screen_title(i, monitor, w, idioma);
         at([x, y - HEADING, w, h + HEADING])
             .child(
                 column()
@@ -410,7 +451,7 @@ impl SplitEditorView {
                     .bg(rgb(p.surface_2))
                     .text_size(px(12.))
                     .text_color(rgb(p.ink_muted))
-                    .when(!used, |el| el.child("Libre")),
+                    .when(!used, |el| el.child(i18n::LIBRE.get(idioma))),
             )
     }
 
@@ -452,7 +493,11 @@ impl SplitEditorView {
             .cursor_grab()
             .tab_index(0)
             .role(Role::Button)
-            .aria_label(format!("{name}, pantalla {}", zone.monitor + 1))
+            .aria_label(i18n::zona_en_pantalla_aria(
+                self.stores.idioma(cx),
+                name,
+                zone.monitor + 1,
+            ))
             .when(taken || dragged, |el| el.border_3().border_color(rgb(p.ink)))
             .when(dragged, |el| el.border_dashed())
             .focus_visible(move |s| s.border_color(rgb(p.warn)))
@@ -499,7 +544,7 @@ impl SplitEditorView {
             .hover(move |s| s.bg(color_alpha(p.ink, 50)))
             .tab_index(0)
             .role(Role::Button)
-            .aria_label("Borde entre zonas")
+            .aria_label(i18n::BORDE_ENTRE_ZONAS.get(self.stores.idioma(cx)))
             .focus_visible(move |s| s.bg(color_alpha(p.warn, 170)))
             .child(at(bar).rounded(px(thick / 2.)).bg(rgb(if moving { p.accent } else { p.ink })))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -512,9 +557,9 @@ impl SplitEditorView {
     }
 
     /// La guía donde está pegado el borde que se mueve, de lado a lado de su pantalla.
-    fn guide(&self, p: ThemePalette, board: &Board, layout: &Layout) -> Option<Div> {
+    fn guide(&self, p: ThemePalette, board: &Board, layout: &Layout, idioma: Idioma) -> Option<Div> {
         let id = self.moving_border()?;
-        board::guide_name(layout, id)?;
+        board::guide_name(layout, id, idioma)?;
         let border = layout.border(id)?;
         let [x, y, w, h] = board.screens()[id.monitor];
         let [line_x, line_y, ..] = board.line(&border);
@@ -527,39 +572,39 @@ impl SplitEditorView {
 
     /// Qué se puede hacer ahora: ayuda o las opciones de lo tomado.
     fn bar(&self, p: ThemePalette, layout: &Layout, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let bar = row().flex_shrink_0().flex_wrap().gap(px(6.)).min_h(px(sofa::zona(34.)));
         let names = self.names(cx);
         if let Some(Mouse::Player { player, drop, .. }) = &self.mouse {
             let drop = drop.as_ref().map(|(drop, _)| *drop);
-            return bar.child(hint_text(p, drop_text(*player, drop, &names)).text_color(rgb(p.ink)));
+            return bar
+                .child(hint_text(p, drop_text(*player, drop, &names, idioma)).text_color(rgb(p.ink)));
         }
         let sofa = self.stores.theme_atmosphere.read(cx).couch_mode;
         if let Some(id) = self.moving_border() {
-            let place = board::guide_name(layout, id).map_or(String::new(), |name| format!(" {name}"));
+            let title = i18n::borde_en_guia(idioma, board::guide_name(layout, id, idioma));
             let help = match (matches!(self.held, Held::Border(_)), sofa) {
-                (false, _) => "Suéltalo donde quieras. Esc lo devuelve a su sitio.".to_owned(),
-                (true, false) => {
-                    "Flechas: mover. Mayús + flecha: ir a la guía. Enter: soltar. Esc: devolverlo.".to_owned()
-                }
+                (false, _) => i18n::SOLTAR_DONDE_QUIERAS.get(idioma).to_owned(),
+                (true, false) => i18n::AYUDA_TECLADO_BORDE.get(idioma).to_owned(),
                 (true, true) => {
                     let [choose, back] = self.stores.session.read(cx).sofa_labels();
-                    format!("Muévelo con el mando. {choose}: soltar. {back}: devolverlo.")
+                    i18n::mover_borde_mando(idioma, choose, back)
                 }
             };
             return bar
-                .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).child(format!("Borde{place}")))
+                .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).child(title))
                 .child(hint_text(p, help));
         }
         let Held::Player(player, choosing) = self.held else {
             let help = if sofa {
-                "Elige un jugador o un borde para moverlo."
+                i18n::AYUDA_MANDO_INICIAL.get(idioma)
             } else {
-                "Arrastra un jugador o un borde. Con el teclado: Tab o flechas para llegar y Enter para tomarlo."
+                i18n::AYUDA_RATON_INICIAL.get(idioma)
             };
             return bar.child(hint_text(p, help));
         };
-        let title = pick_title(player, choosing, &names);
-        let options = picks(layout, player, choosing, &names);
+        let title = pick_title(player, choosing, &names, idioma);
+        let options = picks(layout, player, choosing, &names, idioma);
         bar.child(div().mr(px(4.)).font_weight(FontWeight::BOLD).child(title)).children(
             options.into_iter().enumerate().map(|(i, (text, pick))| {
                 self.button(p, (CHOICE, i), text, true, cx, move |this, _, cx| match pick {
@@ -575,6 +620,7 @@ impl SplitEditorView {
     }
 
     fn footer(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let editor = self.editor.as_ref().filter(|_| !self.blind);
         let undo = editor.is_some_and(|editor| editor.can_undo() || editor.is_dragging());
         let redo = editor.is_some_and(|editor| editor.can_redo());
@@ -584,24 +630,28 @@ impl SplitEditorView {
             .flex_shrink_0()
             .flex_wrap()
             .gap(px(6.))
-            .child(self.button(p, "split-undo", "Deshacer", undo, cx, |this, _, cx| {
+            .child(self.button(p, "split-undo", i18n::DESHACER.get(idioma), undo, cx, |this, _, cx| {
                 this.edit(cx, |editor| editor.undo());
             }))
-            .child(self.button(p, "split-redo", "Rehacer", redo, cx, |this, _, cx| {
+            .child(self.button(p, "split-redo", i18n::REHACER.get(idioma), redo, cx, |this, _, cx| {
                 this.edit(cx, |editor| editor.redo());
             }))
-            .child(self.button(p, "split-reset", "Restablecer", reset, cx, |this, _, cx| {
+            .child(self.button(p, "split-reset", i18n::RESTABLECER.get(idioma), reset, cx, |this, _, cx| {
                 this.edit(cx, |editor| editor.reset());
             }))
             .child(div().flex_1())
-            .child(self.button(p, "split-cancel", "Cancelar", true, cx, |this, window, cx| {
+            .child(self.button(p, "split-cancel", i18n::CANCELAR.get(idioma), true, cx, |this, window, cx| {
                 this.close(window, cx);
             }))
             .child(
                 self.button(
                     p,
                     "split-save",
-                    if self.saving { "Guardando…" } else { "Guardar" },
+                    if self.saving {
+                        i18n::GUARDANDO.get(idioma)
+                    } else {
+                        i18n::GUARDAR.get(idioma)
+                    },
                     save,
                     cx,
                     |this, window, cx| this.save(window, cx),
@@ -653,6 +703,7 @@ impl Render for SplitEditorView {
         }
         self.settle_focus(window, cx);
         let p = self.stores.theme_atmosphere.read(cx).palette();
+        let idioma = self.stores.idioma(cx);
         let layout = self.layout().filter(|_| !self.blind).cloned();
         let warn = p.warn;
         let body = column()
@@ -683,7 +734,7 @@ impl Render for SplitEditorView {
             .text_size(px(13.))
             .overflow_hidden()
             .child(super::super::ambiente::panel(p, p.surface, radius))
-            .child(self.header(p))
+            .child(self.header(p, idioma))
             .child(sofa::scroll_area(Some((self.scroll.clone(), px(0.)))))
             .child(
                 div()
@@ -746,9 +797,18 @@ mod tests {
                 let p = ambiente.paleta(dark);
                 for player in 0..8 {
                     let seen = contraste(p.ink, zone_fill(&p, player));
-                    assert!(seen >= TEXTO, "{} {dark} P{}: {seen}", ambiente.nombre(), player + 1);
+                    assert!(
+                        seen >= TEXTO,
+                        "{} {dark} P{}: {seen}",
+                        ambiente.nombre(Idioma::Es),
+                        player + 1
+                    );
                 }
-                assert!(contraste(p.on_accent(), p.accent) >= TEXTO, "{} {dark}", ambiente.nombre());
+                assert!(
+                    contraste(p.on_accent(), p.accent) >= TEXTO,
+                    "{} {dark}",
+                    ambiente.nombre(Idioma::Es)
+                );
             }
         }
     }
@@ -756,7 +816,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn a_taken_player_is_only_offered_what_can_be_done() {
         let texts = |layout: &Layout, choosing| {
-            let picks = picks(layout, 0, choosing, &names());
+            let picks = picks(layout, 0, choosing, &names(), Idioma::Es);
             picks.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
         };
         assert_eq!(texts(&layout(1, 1), Choosing::Action), ["Soltar"]);
@@ -772,7 +832,7 @@ mod tests {
         // Todo lo que se ofrece cambia algo.
         let layout = layout(3, 8);
         for choosing in [Choosing::Swap, Choosing::Screen, Choosing::Side(3)] {
-            for (text, pick) in picks(&layout, 0, choosing, &names()) {
+            for (text, pick) in picks(&layout, 0, choosing, &names(), Idioma::Es) {
                 let Pick::Do(drop) = pick else { continue };
                 assert!(drop.preview(&layout, 0).is_some(), "{text}");
             }
@@ -783,9 +843,9 @@ mod tests {
     fn a_screen_says_its_number_and_if_it_is_the_main_one() {
         let layout = layout(2, 2);
         let monitors: Vec<_> = layout.monitors().collect();
-        assert_eq!(screen_title(0, monitors[0], 400.), "Pantalla 1 · Principal");
-        assert_eq!(screen_title(0, monitors[0], 100.), "1 · Principal");
-        assert_eq!(screen_title(1, monitors[1], 100.), "Pantalla 2");
-        assert_eq!(screen_title(1, monitors[1], 50.), "2");
+        assert_eq!(screen_title(0, monitors[0], 400., Idioma::Es), "Pantalla 1 · Principal");
+        assert_eq!(screen_title(0, monitors[0], 100., Idioma::Es), "1 · Principal");
+        assert_eq!(screen_title(1, monitors[1], 100., Idioma::Es), "Pantalla 2");
+        assert_eq!(screen_title(1, monitors[1], 50., Idioma::Es), "2");
     }
 }

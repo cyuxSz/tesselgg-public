@@ -538,9 +538,9 @@ pub(super) fn badge_frame(id: &'static str, name: &'static str, color: u32) -> S
 }
 
 /// La nube de un juego sin instalar.
-pub fn cloud_badge() -> Stateful<Div> {
+pub fn cloud_badge(idioma: crate::idioma::Idioma) -> Stateful<Div> {
     let id = "badge-cloud";
-    badge_frame(id, "En la nube, sin instalar", 0x4A4270).child(
+    badge_frame(id, crate::idioma::general::EN_LA_NUBE_SIN_INSTALAR.get(idioma), 0x4A4270).child(
         div().size(px(SYMBOL_SIZE as f32)).children(
             shared_symbol(id, || CLOUD_ICON)
                 .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
@@ -549,7 +549,7 @@ pub fn cloud_badge() -> Stateful<Div> {
 }
 
 /// Chip "Nube" con ícono y texto, para la tabla de Detalles.
-pub fn cloud_chip() -> Div {
+pub fn cloud_chip(idioma: crate::idioma::Idioma) -> Div {
     div()
         .flex()
         .items_center()
@@ -564,7 +564,7 @@ pub fn cloud_chip() -> Div {
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .child(line_icon(CLOUD_ICON, 0xF0F4F8, 11))
-        .child("Nube")
+        .child(crate::idioma::general::NUBE.get(idioma))
 }
 
 #[derive(Clone, Debug)]
@@ -1097,7 +1097,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
                     .absolute()
                     .top(px(7.0))
                     .right(px(7.0))
-                    .child(cloud_badge()),
+                    .child(cloud_badge(crate::idioma::actual())),
             );
         }
     }

@@ -3,9 +3,9 @@
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
+    idioma::{Idioma, dividida, general, mandos, tablero as i18n},
     state::{
-        DeviceKind, DockState, DockStyle, GameCardModel, LINK_HINT, LaunchState, LaunchStatus,
-        SessionStore,
+        DeviceKind, DockState, DockStyle, GameCardModel, LaunchState, LaunchStatus, SessionStore,
     },
     perfiles::{ASIENTOS, Carga},
     teso::Teso,
@@ -22,19 +22,15 @@ use crate::{
 };
 
 use super::{
-    LaunchMode, MULTI_UNAVAILABLE, PlayAction, SessionDockView, dock_actions_need_compact,
+    LaunchMode, PlayAction, SessionDockView, dock_actions_need_compact,
     layout::{self, Arrangement, GAP, OPTIONS_WIDTH, Panel, SEAT_GAP},
     play_action,
     widgets::*,
 };
 
-const LINK_TIP: &str = "Pulsa un botón del mando, o haz clic para usar teclado y ratón";
-/// Lo que TesselGG hace, y lo que todavía no, con los perfiles.
-const PROFILES_NOTE: &str = "Cada perfil lleva su Teso y su mapeo. TesselGG aún no separa las partidas por perfil ni por juego: al abrirlo, el juego usa las de siempre.";
-const SOLO_ONLY: &str = "Este juego solo admite un jugador";
-
 /// Datos que comparten todas las piezas durante un dibujado.
 struct Scene {
+    idioma: Idioma,
     game: Option<GameCardModel>,
     session: SessionStore,
     multi: bool,
@@ -66,9 +62,9 @@ impl Scene {
 
     fn players_label(&self) -> String {
         if self.players == 1 {
-            "Solo tú".to_owned()
+            i18n::SOLO_TU.get(self.idioma).to_owned()
         } else {
-            format!("{} jugadores", self.players)
+            i18n::conteo_jugadores(self.idioma, self.players as u8)
         }
     }
 
@@ -87,9 +83,9 @@ impl Scene {
     }
 }
 
-fn launch_text(message: &str, failed: bool) -> String {
+fn launch_text(idioma: Idioma, message: &str, failed: bool) -> String {
     if failed {
-        format!("Error: {message}")
+        i18n::error_con_mensaje(idioma, message)
     } else {
         message.to_owned()
     }
@@ -102,7 +98,7 @@ fn sin_viudas(datos: &str) -> String {
 
 fn cover_status(scene: &Scene) -> Option<Div> {
     let error = scene.cover_error()?;
-    Some(status_row(scene.p, true).child(launch_text(error, true)))
+    Some(status_row(scene.p, true).child(launch_text(scene.idioma, error, true)))
 }
 
 /// Resultado de una acción; si falló, dentro de un recuadro de error.
@@ -168,7 +164,9 @@ impl SessionDockView {
     fn scene(&self, multi: bool, p: ThemePalette, cx: &mut Context<Self>) -> Scene {
         let perfiles = self.stores.perfiles.read(cx);
         let nombres = std::array::from_fn(|i| perfiles.en_asiento(i).map(|p| p.nickname.clone()));
+        let idioma = self.stores.idioma(cx);
         Scene {
+            idioma,
             game: self.stores.selected_game(cx).cloned(),
             session: self.stores.session.read(cx).clone(),
             multi,
@@ -191,6 +189,7 @@ impl SessionDockView {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         row()
             .id("dock-grip")
             .track_focus(&self.grip_focus)
@@ -208,9 +207,9 @@ impl SessionDockView {
             .group("dock-grip")
             .tooltip(dock_tooltip(
                 if full {
-                    "Arrastra para reducir el tablero"
+                    i18n::ARRASTRA_REDUCIR.get(idioma)
                 } else {
-                    "Arrastra para ver todas las opciones"
+                    i18n::ARRASTRA_EXPANDIR.get(idioma)
                 },
                 p,
             ))
@@ -272,7 +271,7 @@ impl SessionDockView {
                 .text_size(px(11.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(p.warn))
-                .when(w >= 70., |el| el.child("Elige un juego"));
+                .when(w >= 70., |el| el.child(i18n::ELIGE_UN_JUEGO.get(scene.idioma)));
         };
         let hover_group = SharedString::from(format!("dock-cover-hover-{}", game.canonical_id));
         div()
@@ -302,15 +301,20 @@ impl SessionDockView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = scene.p;
+        let idioma = scene.idioma;
         let action = scene
             .game
             .as_ref()
             .map(|game| play_action(game.installed, scene.multi));
         let install = action == Some(PlayAction::Install);
-        let label = if install { "Instalar" } else { "Jugar" };
+        let label = if install {
+            i18n::INSTALAR.get(idioma)
+        } else {
+            i18n::JUGAR.get(idioma)
+        };
         let blocked = match action {
-            None => Some("Elige un juego primero"),
-            Some(PlayAction::Unavailable) => Some(MULTI_UNAVAILABLE),
+            None => Some(i18n::ELIGE_JUEGO_PRIMERO.get(idioma)),
+            Some(PlayAction::Unavailable) => Some(i18n::MULTIJUGADOR_NO_DISPONIBLE.get(idioma)),
             Some(_) => None,
         };
         let game = scene.game.clone();
@@ -351,19 +355,20 @@ impl SessionDockView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = scene.p;
+        let idioma = scene.idioma;
         let (solo_only, multi) = (scene.solo_only(), scene.multi);
         let unverified = scene
             .game
             .as_ref()
             .is_some_and(|game| game.multiplayer.is_none());
         let tip = if solo_only {
-            SOLO_ONLY
+            i18n::SOLO_UN_JUGADOR.get(idioma)
         } else if multi {
-            "Volver a jugar solo"
+            i18n::VOLVER_A_JUGAR_SOLO.get(idioma)
         } else if unverified {
-            "Jugar con amigos (multijugador sin verificar)"
+            i18n::JUGAR_CON_AMIGOS_SIN_VERIFICAR.get(idioma)
         } else {
-            "Jugar con amigos"
+            i18n::JUGAR_CON_AMIGOS.get(idioma)
         };
         control(p, "dock-multi")
             .flex_shrink_0()
@@ -379,7 +384,11 @@ impl SessionDockView {
                 22,
             ))
             .when(!icon_only, |el| {
-                el.child(if multi { "Con amigos" } else { "Sumar amigos" })
+                el.child(if multi {
+                    i18n::CON_AMIGOS.get(idioma)
+                } else {
+                    i18n::SUMAR_AMIGOS.get(idioma)
+                })
             })
             .when(solo_only, |e| e.opacity(0.38).cursor_not_allowed())
             .when(!solo_only, |e| {
@@ -398,17 +407,20 @@ impl SessionDockView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let scene = self.scene(multi, p, cx);
+        let idioma = scene.idioma;
         let many = scene.players > 4;
         let title: SharedString = scene
             .game
             .as_ref()
-            .map_or("Sin juego".into(), |game| game.title.clone().into());
+            .map_or(general::SIN_JUEGO.get(idioma).into(), |game| {
+                game.title.clone().into()
+            });
         // Bajo el título van los jugadores o el resultado del lanzamiento.
         let (note, note_color) = match (scene.launch(), scene.cover_error()) {
             // Un lanzamiento que falló importa más; si no, se enseña el error de la carátula.
-            (None | Some((_, false)), Some(error)) => (launch_text(error, true), p.danger),
+            (None | Some((_, false)), Some(error)) => (launch_text(idioma, error, true), p.danger),
             (Some((status, failed)), _) => (
-                launch_text(&status.message, failed),
+                launch_text(idioma, &status.message, failed),
                 if failed { p.danger } else { p.ink_muted },
             ),
             (None, None) => (scene.players_label(), p.ink_muted),
@@ -441,7 +453,7 @@ impl SessionDockView {
             .flex_shrink_0()
             .size(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
-            .tooltip(dock_tooltip("Todas las opciones", p))
+            .tooltip(dock_tooltip(i18n::TODAS_LAS_OPCIONES.get(idioma), p))
             .child(line_icon(
                 if style == DockStyle::Lateral { LEFT } else { UP },
                 p.ink,
@@ -454,7 +466,7 @@ impl SessionDockView {
                 .flex_shrink_0()
                 .size(px(sofa::zona(size)))
                 .bg(rgb(p.surface))
-                .tooltip(dock_tooltip("Cerrar tablero", p))
+                .tooltip(dock_tooltip(i18n::CERRAR_TABLERO.get(idioma), p))
                 .child(line_icon(CLOSE, p.ink_muted, (size * 0.42) as u32))
                 .on_click(cx.listener(|this, _, _, cx| this.set_state(DockState::Cerrado, cx)))
         };
@@ -758,7 +770,7 @@ impl SessionDockView {
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(p.warn))
             .child(line_icon(INSTALL, p.warn, 30))
-            .child("Suelta una carta aquí");
+            .child(i18n::SUELTA_UNA_CARTA.get(scene.idioma));
         let words = column()
             .gap(px(10.))
             .max_w(px(360.))
@@ -768,14 +780,14 @@ impl SessionDockView {
                     .text_size(px(24.))
                     .line_height(px(28.))
                     .font_weight(FontWeight::BOLD)
-                    .child("Elige un juego"),
+                    .child(i18n::ELIGE_UN_JUEGO.get(scene.idioma)),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(rgb(p.ink_muted))
-                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en\u{a0}ella."),
+                    .child(i18n::ARRASTRA_O_CLIC_CARTA.get(scene.idioma)),
             )
             .child(
                 row()
@@ -793,7 +805,7 @@ impl SessionDockView {
                                 p.ink_muted,
                                 14,
                             ))
-                            .child("Reducir")
+                            .child(i18n::REDUCIR.get(scene.idioma))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_state(DockState::Pequeno, cx)
                             })),
@@ -804,7 +816,7 @@ impl SessionDockView {
                             .px(px(14.))
                             .bg(rgb(p.surface))
                             .child(line_icon(CLOSE, p.ink_muted, 14))
-                            .child("Cerrar")
+                            .child(i18n::CERRAR.get(scene.idioma))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_state(DockState::Cerrado, cx)
                             })),
@@ -860,6 +872,7 @@ impl SessionDockView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = scene.p;
+        let idioma = scene.idioma;
         // En el libro angosto no hay páginas: carátula y datos van a la par.
         let page = style == DockStyle::Libro && width < 400.;
         let cover_w = match style {
@@ -870,22 +883,27 @@ impl SessionDockView {
         let title: SharedString = scene
             .game
             .as_ref()
-            .map_or("Elige un juego".into(), |game| game.title.clone().into());
+            .map_or(i18n::ELIGE_UN_JUEGO.get(idioma).into(), |game| {
+                game.title.clone().into()
+            });
         let details = scene.game.as_ref().map_or_else(
-            || "Arrastra o haz clic en una carta de tu biblioteca.".to_owned(),
+            || i18n::ARRASTRA_O_CLIC_CORTO.get(idioma).to_owned(),
             |game| {
                 let status = if game.installed {
-                    "Instalado"
+                    i18n::INSTALADO.get(idioma)
                 } else {
-                    "Sin instalar"
+                    i18n::SIN_INSTALAR.get(idioma)
                 };
-                let mut text =
-                    format!("{} · {status} · {}", game.source.label(), game.hours_label());
+                let mut text = format!(
+                    "{} · {status} · {}",
+                    game.source.label(),
+                    game.hours_label(idioma)
+                );
                 if game.sample().is_some() {
-                    text.push_str(&format!(" · {}", game.last_played_label()));
+                    text.push_str(&format!(" · {}", game.last_played_label(idioma)));
                 }
                 if game.multiplayer.is_none() {
-                    text.push_str(" · Multijugador sin verificar");
+                    text.push_str(&format!(" · {}", i18n::MULTIJUGADOR_SIN_VERIFICAR.get(idioma)));
                 }
                 sin_viudas(&text)
             },
@@ -899,7 +917,7 @@ impl SessionDockView {
             .flex_shrink_0()
             .size(px(sofa::zona(30.)))
             .bg(rgb(p.surface_2))
-            .tooltip(dock_tooltip("Cambiar carátula", p))
+            .tooltip(dock_tooltip(i18n::CAMBIAR_CARATULA.get(idioma), p))
             .child(line_icon(
                 r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 5 6"/>"#,
                 p.ink,
@@ -964,8 +982,18 @@ impl SessionDockView {
         };
         let steps = row()
             .gap(px(8.))
-            .child(step("dock-lower", down, "Reducir", DockState::Pequeno))
-            .child(step("dock-close", CLOSE, "Cerrar", DockState::Cerrado));
+            .child(step(
+                "dock-lower",
+                down,
+                i18n::REDUCIR.get(idioma),
+                DockState::Pequeno,
+            ))
+            .child(step(
+                "dock-close",
+                CLOSE,
+                i18n::CERRAR.get(idioma),
+                DockState::Cerrado,
+            ));
         column()
             .gap(px(9.))
             .child(top)
@@ -977,17 +1005,26 @@ impl SessionDockView {
 
     fn readiness(&self, scene: &Scene) -> Option<Div> {
         let p = scene.p;
+        let idioma = scene.idioma;
         let game = scene.game.as_ref()?;
         let (color, title, message) = if !game.installed {
             (
                 p.danger,
-                "Falta algo",
-                format!("No instalado en {}", game.source.label()),
+                i18n::FALTA_ALGO.get(idioma),
+                i18n::no_instalado_en(idioma, game.source.label()),
             )
         } else if scene.multi {
-            (p.warn, "No disponible", MULTI_UNAVAILABLE.to_owned())
+            (
+                p.warn,
+                i18n::NO_DISPONIBLE.get(idioma),
+                i18n::MULTIJUGADOR_NO_DISPONIBLE.get(idioma).to_owned(),
+            )
         } else {
-            (p.ok, "Listo", "Listo para jugar".to_owned())
+            (
+                p.ok,
+                i18n::LISTO.get(idioma),
+                i18n::LISTO_PARA_JUGAR.get(idioma).to_owned(),
+            )
         };
         Some(
             row()
@@ -1026,6 +1063,7 @@ impl SessionDockView {
 
     fn launch_status(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
         let p = scene.p;
+        let idioma = scene.idioma;
         let game = scene.game.clone()?;
         let (status, failed) = scene.launch()?;
         Some(
@@ -1034,7 +1072,7 @@ impl SessionDockView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(launch_text(&status.message, failed)),
+                        .child(launch_text(idioma, &status.message, failed)),
                 )
                 .when(status.retry, |el| {
                     el.child(
@@ -1042,7 +1080,7 @@ impl SessionDockView {
                             .flex_shrink_0()
                             .px(px(12.))
                             .bg(rgb(p.surface))
-                            .child("Reintentar")
+                            .child(i18n::REINTENTAR.get(idioma))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 // Este botón desaparece al reintentar.
                                 this.play_focus.focus(window, cx);
@@ -1055,6 +1093,7 @@ impl SessionDockView {
 
     fn seats_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Div {
         let p = scene.p;
+        let idioma = scene.idioma;
         let max = usize::from(scene.max_players().unwrap_or(8));
         let count_button =
             |id: &'static str, label: &'static str, delta: i8, enabled: bool| {
@@ -1083,7 +1122,11 @@ impl SessionDockView {
                             .text_size(px(14.))
                             .line_height(px(17.))
                             .font_weight(FontWeight::BOLD)
-                            .child(if scene.multi { "Jugadores" } else { "Solo tú" }),
+                            .child(if scene.multi {
+                                i18n::JUGADORES.get(idioma)
+                            } else {
+                                i18n::SOLO_TU.get(idioma)
+                            }),
                     )
                     .when(scene.multi, |el| {
                         el.child(
@@ -1091,11 +1134,7 @@ impl SessionDockView {
                                 .text_size(px(11.))
                                 .line_height(px(14.))
                                 .text_color(rgb(p.ink_muted))
-                                .child(if pads == 1 {
-                                    "1 mando conectado".to_owned()
-                                } else {
-                                    format!("{pads} mandos conectados")
-                                }),
+                                .child(i18n::mandos_conectados(idioma, pads)),
                         )
                     }),
             )
@@ -1138,11 +1177,12 @@ impl SessionDockView {
     }
 
     fn profiles_button(&self, p: ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         action(
             p,
             "show-profiles",
             r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
-            "Perfiles",
+            i18n::PERFILES.get(idioma),
             self.show_profiles,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -1158,15 +1198,19 @@ impl SessionDockView {
             return None;
         }
         let p = scene.p;
+        let idioma = scene.idioma;
         let store = self.stores.perfiles.read(cx);
         let Some(active) = store.activo() else {
-            return Some(note(p, match &store.carga {
-                Carga::SinCarpeta => "Esta sesión no guarda perfiles.".to_owned(),
-                Carga::Cargando => "Abriendo tus perfiles…".to_owned(),
-                _ => "Tus perfiles no se pudieron abrir. Mira Tu Teso › Perfiles.".to_owned(),
-            }));
+            return Some(note(
+                p,
+                match &store.carga {
+                    Carga::SinCarpeta => i18n::SESION_SIN_PERFILES.get(idioma).to_owned(),
+                    Carga::Cargando => i18n::ABRIENDO_PERFILES.get(idioma).to_owned(),
+                    _ => i18n::PERFILES_NO_ABRIERON.get(idioma).to_owned(),
+                },
+            ));
         };
-        let active = format!("Perfil activo: {}", active.nickname);
+        let active = i18n::perfil_activo(idioma, &active.nickname);
         let options: Vec<_> = store
             .perfiles()
             .iter()
@@ -1175,14 +1219,16 @@ impl SessionDockView {
         let mut panel = column().gap(px(6.)).child(note(p, active));
         for seat in 0..scene.players {
             let open = self.choosing_seat == Some(seat);
-            let name = scene.nombres[seat].clone().unwrap_or_else(|| "Sin perfil".to_owned());
+            let name = scene.nombres[seat]
+                .clone()
+                .unwrap_or_else(|| i18n::SIN_PERFIL.get(idioma).to_owned());
             panel = panel.child(
                 control(p, ("seat-profile", seat))
                     .px(px(8.))
                     .justify_between()
                     .bg(rgb(p.surface))
                     .when(open, |el| el.border_color(rgb(p.accent)))
-                    .aria_label(format!("Perfil de P{}: {name}", seat + 1))
+                    .aria_label(i18n::perfil_de_asiento(idioma, seat + 1, &name))
                     .child(div().min_w(px(0.)).truncate().child(format!("P{} · {name}", seat + 1)))
                     .child(line_icon(if open { UP } else { DOWN }, p.ink_muted, 12))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1193,7 +1239,7 @@ impl SessionDockView {
             if !open {
                 continue;
             }
-            let none = std::iter::once((None, "Sin perfil".to_owned(), None));
+            let none = std::iter::once((None, i18n::SIN_PERFIL.get(idioma).to_owned(), None));
             let some = options.iter().map(|(id, name, at)| (Some(id.clone()), name.clone(), *at));
             let choices = none.chain(some).enumerate().map(|(i, (id, name, at))| {
                 let chosen = match &id {
@@ -1202,7 +1248,7 @@ impl SessionDockView {
                 };
                 let taken = at.filter(|&at| at != seat);
                 let label = match taken {
-                    Some(at) => format!("{name} (en P{})", at + 1),
+                    Some(at) => i18n::perfil_en_asiento(idioma, &name, at + 1),
                     None => name,
                 };
                 control(p, SharedString::from(format!("seat-{seat}-profile-{i}")))
@@ -1230,11 +1276,12 @@ impl SessionDockView {
             });
             panel = panel.child(row().flex_wrap().gap(px(5.)).children(choices));
         }
-        Some(panel.child(note(p, PROFILES_NOTE.to_owned())))
+        Some(panel.child(note(p, i18n::NOTA_PERFILES.get(idioma).to_owned())))
     }
 
     fn seat_card(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
         let p = scene.p;
+        let idioma = scene.idioma;
         let compact = scene.players > 4;
         let alone = scene.players == 1;
         let look = layout::seat_look(scene.players);
@@ -1244,6 +1291,7 @@ impl SessionDockView {
         let waiting = !device.connected;
         let teso = asiento(seat, look.avatar, &scene.tesos[seat], Some(device.kind.mando()));
         let color = PLAYER_COLORS[seat];
+        let device_label = device.kind.label(idioma);
         let unlink = control(p, ("seat-device", seat))
             .w_full()
             .min_w(px(0.))
@@ -1252,21 +1300,25 @@ impl SessionDockView {
             .gap(px(4.))
             .bg(rgb(p.surface))
             .text_size(px(if compact { 11. } else { 12. }))
-            .aria_label(format!("Desvincular {}", device.kind.label()))
+            .aria_label(i18n::desvincular_dispositivo(idioma, device_label))
             .tooltip(dock_tooltip(
-                format!("{} · Clic para desvincular", device.kind.label()),
+                i18n::clic_para_desvincular(idioma, device_label),
                 p,
             ))
             .when(!compact, |el| {
                 el.child(line_icon(device_icon(device.kind), p.ink_muted, 16))
             })
-            .child("Quitar")
+            .child(i18n::QUITAR.get(idioma))
             .on_click(cx.listener(move |this, _, _, cx| this.stores.unlink_seat(seat, cx)));
         let state = div()
             .text_size(px(if compact { 10. } else { 11. }))
             .line_height(px(if compact { 12. } else { 14. }))
             .text_color(rgb(if waiting { p.warn } else { p.ok }))
-            .child(if waiting { scene.session.waiting_hint(seat) } else { "Listo" });
+            .child(if waiting {
+                scene.session.waiting_hint(seat, idioma)
+            } else {
+                i18n::LISTO.get(idioma)
+            });
         let name = div()
             .text_size(px(if compact { 12. } else { 13. }))
             .line_height(px(16.))
@@ -1310,6 +1362,7 @@ impl SessionDockView {
     /// teclado y ratón, que es con lo que se hizo.
     fn free_seat(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
         let p = scene.p;
+        let idioma = scene.idioma;
         let compact = scene.players > 4;
         div().flex().min_w(px(0.)).child(
             control(p, ("seat-free", seat))
@@ -1324,8 +1377,8 @@ impl SessionDockView {
                 .bg(rgb(p.surface_2))
                 .text_color(rgb(p.ink_muted))
                 .text_center()
-                .aria_label(format!("P{}: {LINK_HINT}", seat + 1))
-                .tooltip(dock_tooltip(LINK_TIP, p))
+                .aria_label(i18n::asiento_pista_vincular(idioma, seat + 1))
+                .tooltip(dock_tooltip(i18n::PISTA_VINCULAR.get(idioma), p))
                 .child(
                     div()
                         .text_size(px(if compact { 12. } else { 13. }))
@@ -1339,7 +1392,7 @@ impl SessionDockView {
                         .w_full()
                         .text_size(px(if compact { 9.5 } else { 12. }))
                         .line_height(px(if compact { 12. } else { 15. }))
-                        .child(LINK_HINT),
+                        .child(mandos::PISTA_VINCULAR.get(idioma)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.stores.choose_keyboard(seat, cx))),
         )
@@ -1348,6 +1401,7 @@ impl SessionDockView {
     /// Dispositivo de quien juega solo, en el tablero pequeño.
     fn solo_device(&self, scene: &Scene, cx: &mut Context<Self>) -> AnyElement {
         let p = scene.p;
+        let idioma = scene.idioma;
         let Some(device) = scene.session.device(0) else {
             return control(p, "dock-link")
                 .w_full()
@@ -1359,8 +1413,8 @@ impl SessionDockView {
                 .text_size(px(10.5))
                 .line_height(px(13.))
                 .text_color(rgb(p.ink_muted))
-                .tooltip(dock_tooltip(LINK_TIP, p))
-                .child(div().w_full().child(LINK_HINT))
+                .tooltip(dock_tooltip(i18n::PISTA_VINCULAR.get(idioma), p))
+                .child(div().w_full().child(mandos::PISTA_VINCULAR.get(idioma)))
                 .on_click(cx.listener(|this, _, _, cx| this.stores.choose_keyboard(0, cx)))
                 .into_any_element();
         };
@@ -1373,20 +1427,24 @@ impl SessionDockView {
                     .text_size(px(10.5))
                     .line_height(px(13.))
                     .text_color(rgb(p.warn))
-                    .child(scene.session.waiting_hint(0))
+                    .child(scene.session.waiting_hint(0, idioma))
             })
             .into_any_element()
     }
 
     fn session_section(&self, scene: &Scene, cx: &mut Context<Self>) -> Div {
         let p = scene.p;
+        let idioma = scene.idioma;
         if !scene.multi {
             let (title, text) = if scene.solo_only() {
-                (SOLO_ONLY, "Elige otra carta para sumar gente.")
+                (
+                    i18n::SOLO_UN_JUGADOR.get(idioma),
+                    i18n::ELIGE_OTRA_CARTA.get(idioma),
+                )
             } else {
                 (
-                    "¿Juegas con amigos?",
-                    "Actívalo para sumar asientos, dividir la pantalla y repartir la memoria.",
+                    i18n::JUEGAS_CON_AMIGOS.get(idioma),
+                    i18n::JUEGAS_CON_AMIGOS_DESC.get(idioma),
                 )
             };
             return column()
@@ -1414,16 +1472,16 @@ impl SessionDockView {
             .bg(rgb(p.surface_2))
             .p(px(3.))
             .child(
-                segment(p, "role-host", "Anfitrión", is_host)
+                segment(p, "role-host", i18n::ANFITRION.get(idioma), is_host)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_host(true, cx))),
             )
             .child(
-                segment(p, "role-guest", "Invitado", !is_host)
+                segment(p, "role-guest", i18n::INVITADO.get(idioma), !is_host)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_host(false, cx))),
             );
         let mut launch_type = column()
             .gap(px(5.))
-            .child(field(p, "Tipo de lanzamiento"))
+            .child(field(p, i18n::TIPO_LANZAMIENTO.get(idioma)))
             .child(
                 control(p, "launch-mode")
                     .sofa_focus(&self.menu_focus)
@@ -1435,7 +1493,7 @@ impl SessionDockView {
                         div()
                             .min_w(px(0.))
                             .truncate()
-                            .child(self.launch_mode.label()),
+                            .child(self.launch_mode.label(idioma)),
                     )
                     .child(line_icon(if self.menu { UP } else { DOWN }, p.ink, 14))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1455,7 +1513,7 @@ impl SessionDockView {
                 launch_type = launch_type.child(
                     control(p, ("launch-option", i))
                         .bg(rgb(p.surface))
-                        .child(mode.label())
+                        .child(mode.label(idioma))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch_mode = mode;
                             this.menu = false;
@@ -1470,13 +1528,19 @@ impl SessionDockView {
         if split {
             let ready = scene.game.is_some();
             launch_type = launch_type.child(
-                action(p, "arrange-screens", split_editor::ICON, split_editor::TITLE, false)
+                action(
+                    p,
+                    "arrange-screens",
+                    split_editor::ICON,
+                    dividida::ACOMODAR_PANTALLAS.get(idioma),
+                    false,
+                )
                     .sofa_focus(&self.split_focus)
                     .h(px(sofa::zona(36.)))
                     .when(!ready, |el| {
                         el.opacity(0.45)
                             .cursor_not_allowed()
-                            .tooltip(dock_tooltip("Elige un juego primero", p))
+                            .tooltip(dock_tooltip(i18n::ELIGE_JUEGO_PRIMERO.get(idioma), p))
                     })
                     .when(ready, |el| {
                         el.on_click(cx.listener(|this, _, window, cx| this.arrange_screens(window, cx)))
@@ -1484,14 +1548,14 @@ impl SessionDockView {
             );
         }
         if split || self.menu {
-            launch_type = launch_type.child(note(p, split_editor::HONEST.to_owned()));
+            launch_type = launch_type.child(note(p, dividida::NOTA_SOLO_GUARDA.get(idioma).to_owned()));
         }
         column()
             .gap(px(11.))
             .child(
                 column()
                     .gap(px(5.))
-                    .child(field(p, "Rol de sesión"))
+                    .child(field(p, i18n::ROL_SESION.get(idioma)))
                     .child(role),
             )
             .child(launch_type)
@@ -1500,10 +1564,18 @@ impl SessionDockView {
     }
 
     fn resource_slider(&self, p: ThemePalette, ram: bool, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let (id, label, value, min, max, unit) = if ram {
-            ("ram-range", "Límite RAM", self.ram_gb, 4, 32, "GB")
+            ("ram-range", i18n::LIMITE_RAM.get(idioma), self.ram_gb, 4, 32, "GB")
         } else {
-            ("cpu-range", "Hilos CPU", self.cpu_threads, 2, 16, "hilos")
+            (
+                "cpu-range",
+                i18n::HILOS_CPU.get(idioma),
+                self.cpu_threads,
+                2,
+                16,
+                i18n::HILOS.get(idioma),
+            )
         };
         let entity = cx.entity();
         column()
@@ -1529,6 +1601,7 @@ impl SessionDockView {
     /// Vista dividida y utilidades. Vacío si no hay nada que enseñar.
     fn extras_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Option<Div> {
         let p = scene.p;
+        let idioma = scene.idioma;
         if !shows_extras(scene) {
             return None;
         }
@@ -1552,7 +1625,7 @@ impl SessionDockView {
             extras = extras.child(
                 column()
                     .gap(px(5.))
-                    .child(field(p, "Vista dividida"))
+                    .child(field(p, i18n::VISTA_DIVIDIDA.get(idioma)))
                     .child(
                         div()
                             .grid()
@@ -1573,13 +1646,13 @@ impl SessionDockView {
             p,
             "repeat-last",
             r#"<path d="M3 3v6h6M3 9a9 9 0 1 1 0 6"/>"#,
-            "Repetir última",
+            i18n::REPETIR_ULTIMA.get(idioma),
             false,
         )
         .when(!can_repeat, |el| {
             el.opacity(0.45)
                 .cursor_not_allowed()
-                .tooltip(dock_tooltip("Aún no hay una sesión que repetir", p))
+                .tooltip(dock_tooltip(i18n::SIN_SESION_QUE_REPETIR.get(idioma), p))
         })
         .when(can_repeat, |el| {
             el.on_click(cx.listener(|this, _, _, cx| this.repeat_last(cx)))
@@ -1588,7 +1661,7 @@ impl SessionDockView {
             p,
             "show-changes",
             r#"<path d="M3 3l18 18M3 21l18-18M15 3h6v6M15 21h6v-6"/>"#,
-            "¿Qué cambió?",
+            i18n::QUE_CAMBIO.get(idioma),
             self.show_changes,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -1610,24 +1683,28 @@ impl SessionDockView {
                 .child(changes)
                 .children(self.profiles_panel(scene, cx))
                 .when(self.show_changes, |el| {
-                    el.child(note(p, format!(
-                        "{} GB · {} hilos · {}",
-                        self.ram_gb,
-                        self.cpu_threads,
-                        self.launch_mode.label()
-                    )))
+                    el.child(note(
+                        p,
+                        i18n::resumen_recursos(
+                            idioma,
+                            u16::from(self.ram_gb),
+                            self.cpu_threads,
+                            self.launch_mode.label(idioma),
+                        ),
+                    ))
                 }),
         )
     }
 
     /// Dispositivo de salida y volumen.
     fn audio_row(&self, p: ThemePalette, pad: f32, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let audio = self.stores.audio_privacy.read(cx).clone();
         let store = self.stores.audio_privacy.clone();
         let devices = audio.available_outputs;
         let selected = audio
             .selected_output_device
-            .unwrap_or_else(|| "Salida predeterminada".to_owned());
+            .unwrap_or_else(|| i18n::SALIDA_PREDETERMINADA.get(idioma).to_owned());
         row()
             .flex_shrink_0()
             .gap(px(12.))

@@ -167,6 +167,7 @@ pub struct MainWindow {
     split_editor: Entity<SplitEditorView>,
     section: NavSection,
     palette: ThemePalette,
+    last_idioma: crate::idioma::Idioma,
     sofa: Transition,
     intensity: Transition,
     dragging_card: bool,
@@ -346,9 +347,13 @@ impl MainWindow {
         settings_popover.show_atmospheres(startup == StartupView::AjustesAmbientes);
         if startup == StartupView::AjustesAviso {
             settings_popover.show_atmospheres(true);
+            let idioma = stores.idioma(cx);
             stores.session.update(cx, |session, _| {
-                session.notice =
-                    Some("Se creó «RetroTv-copia.toml» en la carpeta de ambientes.".to_owned());
+                session.notice = Some(crate::idioma::ajustes::ambiente_copia_creada(
+                    idioma,
+                    "RetroTv-copia",
+                    true,
+                ));
             });
         }
         if startup == StartupView::AjustesLocales {
@@ -358,6 +363,7 @@ impl MainWindow {
         let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
 
         let theme = stores.theme_atmosphere.read(cx);
+        let initial_idioma = theme.idioma;
         let static_mode = theme.reduce_motion || cx.reduce_motion();
         let dark_mode = theme.dark_mode;
         super::artwork::set_static_mode_hint(static_mode);
@@ -383,6 +389,7 @@ impl MainWindow {
         let section = Self::secondary_section(stores.nav_section).unwrap_or_default();
         let sections = cx.new(|cx| {
             let mut view = SectionsView::new(section, palette);
+            view.idioma = initial_idioma;
             view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
             view.demo = demo;
@@ -403,6 +410,7 @@ impl MainWindow {
                     session.show_dock();
                 },
             );
+            modal.idioma = initial_idioma;
             modal.static_mode = static_mode;
             modal.use_verified_games();
             if !demo {
@@ -421,19 +429,40 @@ impl MainWindow {
         let theme_store = stores.theme_atmosphere.clone();
         cx.observe(&theme_store, |this, _, cx| {
             let theme = this.stores.theme_atmosphere.read(cx);
+            let idioma = theme.idioma;
             let static_mode = theme.reduce_motion || cx.reduce_motion();
+            let dark_mode = theme.dark_mode;
+            let palette = theme.palette();
             let teso = this.stores.mi_teso(cx);
+            if this.last_idioma != idioma {
+                let prev = this.last_idioma;
+                this.last_idioma = idioma;
+                crate::idioma::fijar_actual(idioma);
+                let _ = crate::ambientes::carga::recargar(idioma);
+                this.stores.catalog.update(cx, |catalog, cx| {
+                    catalog.refresh_idioma(prev, idioma);
+                    cx.notify();
+                });
+                this.stores.perfiles.update(cx, |perfiles, cx| {
+                    perfiles.set_idioma(idioma);
+                    cx.notify();
+                });
+            }
             super::artwork::set_static_mode_hint(static_mode);
-            super::artwork::set_dark_mode_hint(theme.dark_mode);
-            this.palette = theme.palette();
-            let palette = this.palette;
+            super::artwork::set_dark_mode_hint(dark_mode);
+            this.palette = palette;
             this.session_dock.update(cx, |_, cx| cx.notify());
+            this.filters_popover.update(cx, |_, cx| cx.notify());
+            this.teso.update(cx, |_, cx| cx.notify());
+            this.split_editor.update(cx, |_, cx| cx.notify());
             this.sections.update(cx, |view, cx| {
+                view.idioma = idioma;
                 view.teso = teso;
                 view.static_mode = static_mode;
                 view.set_palette(palette, cx);
             });
             this.modes_modal.update(cx, |view, cx| {
+                view.idioma = idioma;
                 view.static_mode = static_mode;
                 view.set_palette(palette, cx);
             });
@@ -501,6 +530,7 @@ impl MainWindow {
             teso,
             split_editor,
             palette,
+            last_idioma: initial_idioma,
             sofa: Transition::default(),
             intensity: Transition::default(),
             dragging_card: false,
@@ -559,6 +589,7 @@ impl MainWindow {
 
     fn section_button(
         &self,
+        id: &'static str,
         label: &'static str,
         section: NavSection,
         cx: &mut Context<Self>,
@@ -567,7 +598,7 @@ impl MainWindow {
         let palette = self.palette;
 
         let element = div()
-            .id(SharedString::from(format!("navrail-{label}")))
+            .id(SharedString::from(format!("navrail-{id}")))
             .sofa()
             .w(px(48.0))
             .h(px(48.0))
@@ -602,7 +633,7 @@ impl MainWindow {
             ));
         super::theme::buttons::Button {
             element,
-            id: label,
+            id,
             selected: active,
             instant: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
             height: 48.,
@@ -618,21 +649,32 @@ impl MainWindow {
         super::artwork::render_nav_icon(section, color)
     }
 
-    fn render_navrail(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.palette;
+    fn nav_items(&self, cx: &App) -> Vec<(&'static str, &'static str, NavSection)> {
+        let idioma = self.stores.idioma(cx);
         let demo = self.stores.catalog.read(cx).demo;
-        let sections: Vec<_> = [
-            ("Bibliotecas", NavSection::Bibliotecas),
-            ("Handlers", NavSection::Handlers),
-            ("Mods", NavSection::Mods),
-            ("Amigos", NavSection::Amigos),
-            ("Doctor", NavSection::Doctor),
-            ("Mandos", NavSection::Mandos),
+        [
+            ("Bibliotecas", crate::idioma::general::NAV_BIBLIOTECAS.get(idioma), NavSection::Bibliotecas),
+            ("Handlers", crate::idioma::general::NAV_HANDLERS.get(idioma), NavSection::Handlers),
+            ("Mods", crate::idioma::general::NAV_MODS.get(idioma), NavSection::Mods),
+            ("Amigos", crate::idioma::general::NAV_AMIGOS.get(idioma), NavSection::Amigos),
+            ("Doctor", crate::idioma::general::NAV_DOCTOR.get(idioma), NavSection::Doctor),
+            ("Mandos", crate::idioma::general::NAV_MANDOS.get(idioma), NavSection::Mandos),
         ]
         .into_iter()
-        .filter(|(_, section)| section.available(demo))
-        .map(|(label, section)| self.section_button(label, section, cx))
-        .collect();
+        .filter(|(_, _, section)| section.available(demo))
+        .collect()
+    }
+
+    fn render_navrail(&self, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
+        let demo = self.stores.catalog.read(cx).demo;
+        let palette = self.palette;
+        let settings_label = crate::idioma::general::AJUSTES.get(idioma);
+        let sections: Vec<_> = self
+            .nav_items(cx)
+            .into_iter()
+            .map(|(id, label, section)| self.section_button(id, label, section, cx))
+            .collect();
 
         div()
             .w(px(64.0))
@@ -695,8 +737,8 @@ impl MainWindow {
                     .rounded(px(palette.radio(14.0)))
                     .cursor_pointer()
                     .role(Role::Button)
-                    .aria_label("Ajustes")
-                    .tooltip(|_, cx| super::theme::hint("Ajustes", cx))
+                    .aria_label(settings_label)
+                    .tooltip(move |_, cx| super::theme::hint(settings_label, cx))
                     .bg(if self.settings_open {
                         palette.accent_color()
                     } else {
@@ -726,6 +768,7 @@ impl MainWindow {
     }
 
     fn render_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let palette = self.palette;
         let sofa_mode = self.stores.theme_atmosphere.read(cx).couch_mode;
         let immediate = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
@@ -770,7 +813,7 @@ impl MainWindow {
         let box_alpha = (progress * 255.0).round() as u8;
         let query_empty = self.query.is_empty();
         let query_text = if query_empty {
-            SharedString::from("Buscar juegos...")
+            SharedString::from(crate::idioma::general::BUSCAR_JUEGOS_PLACEHOLDER.get(idioma))
         } else {
             SharedString::from(self.query.clone())
         };
@@ -789,7 +832,7 @@ impl MainWindow {
             .overflow_hidden()
             .cursor_pointer()
             .role(Role::SearchInput)
-            .aria_label("Buscar juegos")
+            .aria_label(crate::idioma::general::BUSCAR_JUEGOS.get(idioma))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
@@ -943,7 +986,8 @@ impl MainWindow {
                     .items_center()
                     .justify_center()
                     .flex_shrink_0()
-                    .child(
+                    .child({
+                        let sofa_label = crate::idioma::general::MODO_SOFA.get(idioma);
                         div()
                             .id("sofa-toggle")
                             .sofa()
@@ -954,11 +998,11 @@ impl MainWindow {
                             .justify_center()
                             .cursor_pointer()
                             .role(Role::Button)
-                            .aria_label("Modo sofá")
+                            .aria_label(sofa_label)
                             .bg(rgb(mix(palette.surface, 0x39c87c, 0.2 * sofa)))
                             .border_2()
                             .border_color(rgb(sofa_color))
-                            .tooltip(|_, cx| super::theme::hint("Modo sofá", cx))
+                            .tooltip(move |_, cx| super::theme::hint(sofa_label, cx))
                             .on_click(move |_, _, cx| {
                                 store.update(cx, |theme, cx| {
                                     theme.couch_mode = !theme.couch_mode;
@@ -972,8 +1016,8 @@ impl MainWindow {
                             )
                             .child(
                                 super::artwork::line_icon(sofa_icon, 0x39c87c, 20).opacity(sofa),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .when(hints, |el| {
                 let [choose, back] = self.stores.session.read(cx).sofa_labels();
@@ -1004,9 +1048,9 @@ impl MainWindow {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.muted_color())
-                        .child(key(choose, 0x39c87c, "Elegir"))
+                        .child(key(choose, 0x39c87c, crate::idioma::general::SOFA_ELEGIR.get(idioma)))
                         .child(
-                            key(back, 0xff7c97, "Volver")
+                            key(back, 0xff7c97, crate::idioma::general::SOFA_VOLVER.get(idioma))
                                 .when(!can_go_back, |el| el.opacity(0.35)),
                         ),
                 )
@@ -1024,6 +1068,7 @@ impl MainWindow {
                         compact,
                         immediate,
                         "Modos",
+                        crate::idioma::general::MODOS.get(idioma),
                         false,
                         0,
                         cx.listener(|this, _, _, cx| {
@@ -1039,6 +1084,7 @@ impl MainWindow {
                         compact,
                         immediate,
                         "Filtros",
+                        crate::idioma::general::FILTROS.get(idioma),
                         self.filters_open,
                         self.filters_popover.read(cx).active_filter_count(),
                         cx.listener(|this, _event, _window, cx| {
@@ -1056,16 +1102,18 @@ impl MainWindow {
     /// Quién está en la mesa y con qué juego; abre el tablero. Con el tablero abierto sobra:
     /// ahí ya se ve lo mismo. Devuelve también su ancho.
     fn board_pill(&self, bar_w: f32, cx: &mut Context<Self>) -> Option<(Stateful<Div>, f32)> {
+        let idioma = self.stores.idioma(cx);
         let p = self.palette;
         if !shows_board_pill(self.stores.session.read(cx).dock) {
             return None;
         }
         let (shown, extra) = topbar_seats(self.stores.players(cx).into());
         let tesos = self.stores.tesos(cx);
-        let title = self
-            .stores
-            .selected_game(cx)
-            .map_or("Sin juego".to_owned(), |game| game.title.clone());
+        let title = self.stores.selected_game(cx).map_or_else(
+            || crate::idioma::general::SIN_JUEGO.get(idioma).to_owned(),
+            |game| game.title.clone(),
+        );
+        let show_board_label = crate::idioma::general::MOSTRAR_TABLERO.get(idioma);
         let with_title = bar_w >= 760.;
         let size = if with_title { 22. } else { 18. };
         let width = 34.
@@ -1093,8 +1141,8 @@ impl MainWindow {
             .hover(move |s| s.border_color(rgb(p.ink_muted)))
             .focus_visible(move |s| s.border_color(rgb(p.warn)))
             .role(Role::Button)
-            .aria_label("Mostrar tablero")
-            .tooltip(|_, cx| super::theme::hint("Mostrar tablero", cx))
+            .aria_label(show_board_label)
+            .tooltip(move |_, cx| super::theme::hint(show_board_label, cx))
             .children((0..shown).map(|seat| asiento(seat, size, &tesos[seat], None)))
             .when(extra > 0, |el| el.child(format!("+{extra}")))
             .when(with_title, |el| {
@@ -1118,6 +1166,7 @@ impl MainWindow {
         &self,
         compact: bool,
         instant: bool,
+        id: &'static str,
         label: &'static str,
         active: bool,
         badge_count: usize,
@@ -1129,7 +1178,7 @@ impl MainWindow {
         let palette = self.palette;
 
         let element=div()
-            .id(SharedString::from(format!("topbar-button-{label}")))
+            .id(SharedString::from(format!("topbar-button-{id}")))
             .sofa()
             .h(px(32.0))
             .px(px(12.0))
@@ -1158,7 +1207,7 @@ impl MainWindow {
             .gap(px(8.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(super::artwork::line_icon(
-                if label == "Modos" {
+                if id == "Modos" {
                     r#"<g transform="rotate(-15 12 12)"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7 7h1M12 12h1M16 17h1"/></g>"#
                 } else {
                     r#"<path d="M3 6h18M6 12h12M10 18h4"/>"#
@@ -1187,13 +1236,13 @@ impl MainWindow {
     ;
         super::theme::buttons::Button {
             element,
-            id: label,
+            id,
             selected: active,
             instant,
             height: 40.,
             colors: (
                 palette.border,
-                if label == "Filtros" {
+                if id == "Filtros" {
                     palette.accent
                 } else {
                     palette.ink_muted
@@ -1308,7 +1357,7 @@ impl MainWindow {
                     .text_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
-                    .child("Suelta aquí para jugar")
+                    .child(crate::idioma::general::SUELTA_AQUI_PARA_JUGAR.get(self.stores.idioma(cx)))
             })
             .on_drop(cx.listener(|this, card: &DraggedGame, _, cx| {
                 this.stores.choose_game(card.canonical_id.clone(), cx);
@@ -1506,8 +1555,9 @@ impl Render for MainWindow {
         let space = dock_space(&self.stores, window.viewport_size(), cx);
         let covered = space.bottom;
         // Lo que se le pregunta a un mando va antes que un aviso, que espera su turno.
+        let idioma = theme.idioma;
         let session = self.stores.session.read(cx);
-        let question = session.question();
+        let question = session.question(idioma);
         let asking = question.is_some();
         let notice = question.or_else(|| session.notice.clone());
         let flight = self.render_flight(immediate, window, cx);
@@ -1652,7 +1702,7 @@ impl Render for MainWindow {
                         .max_w(px(320.))
                         .truncate()
                         .text_size(px(13.))
-                        .child(format!("✓  {title} en el tablero")),
+                        .child(crate::idioma::general::juego_en_tablero(idioma, title)),
                 )
             })
             .child(self.filters_popover.clone())
@@ -1710,7 +1760,11 @@ impl Render for MainWindow {
                                 .focus_visible(move |s| s.text_color(rgb(warn)))
                                 .cursor_pointer()
                                 .font_weight(FontWeight::BOLD)
-                                .child(if asking { "Ahora no" } else { "Entendido" })
+                                .child(if asking {
+                                    crate::idioma::general::AHORA_NO.get(idioma)
+                                } else {
+                                    crate::idioma::general::ENTENDIDO.get(idioma)
+                                })
                                 .on_click(move |_, _, cx| {
                                     session.update(cx, |session, cx| {
                                         if session.asking.take().is_none() {
@@ -1825,5 +1879,86 @@ mod tests {
         let (instant_close, anim_close) = motion.sample(t2, true);
         assert!(!anim_close);
         assert_eq!(instant_close, 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_language_updates_already_drawn_views_live() {
+        use crate::idioma::{self, Idioma};
+        use crate::perfiles::PerfilesStore;
+        use crate::state::{
+            AudioPrivacyStore, CatalogStore, SessionStore, ThemeAtmosphereStore,
+        };
+        use crate::teso::Teso;
+
+        idioma::con_idioma_global(Idioma::En, || {
+            gpui_kit::platform::headless().run(|cx| {
+                let theme_atmosphere = cx.new(|_| ThemeAtmosphereStore::default());
+                let catalog = cx.new(|_| CatalogStore::with_samples(Idioma::En));
+                let session = cx.new(|_| SessionStore::default());
+                let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
+                let controller = cx.new(|_| ControllerStore::default());
+                let perfiles = cx.new(|_| PerfilesStore::de_muestra(&Teso::default(), Idioma::En));
+                let collections = std::rc::Rc::new(crate::collections::open(None, None, Idioma::En));
+                let stores = AppStores {
+                    catalog: catalog.clone(),
+                    session,
+                    audio_privacy,
+                    controller,
+                    theme_atmosphere: theme_atmosphere.clone(),
+                    perfiles,
+                    collections,
+                    split_dir: None,
+                    nav_section: NavSection::Bibliotecas,
+                };
+                let (tx, _rx) = flume::unbounded();
+                let shell = cx.new(|cx| {
+                    MainWindow::new_with_startup(stores.clone(), tx, StartupView::Biblioteca, cx)
+                });
+
+                // Vista ya construida y dibujada en inglés por defecto.
+                shell.update(cx, |view, cx| {
+                    let _ = view.render_navrail(cx);
+                    let labels: Vec<_> = view.nav_items(cx).into_iter().map(|(_, l, _)| l).collect();
+                    assert!(labels.contains(&"Libraries"));
+                    assert!(labels.contains(&"Controllers"));
+                });
+                assert_eq!(shell.read(cx).sections.read(cx).idioma, Idioma::En);
+                assert_eq!(shell.read(cx).modes_modal.read(cx).idioma, Idioma::En);
+                assert_eq!(catalog.read(cx).status_line, idioma::general::BIBLIOTECA_DEMO.en);
+                assert_eq!(idioma::actual(), Idioma::En);
+
+                // Cambiar de idioma en vivo sin reiniciar.
+                theme_atmosphere.update(cx, |theme, cx| {
+                    theme.idioma = Idioma::Es;
+                    cx.notify();
+                });
+                shell.update(cx, |view, cx| {
+                    let _ = view.render_navrail(cx);
+                    let labels: Vec<_> = view.nav_items(cx).into_iter().map(|(_, l, _)| l).collect();
+                    assert!(labels.contains(&"Bibliotecas"));
+                    assert!(labels.contains(&"Mandos"));
+                });
+                assert_eq!(shell.read(cx).last_idioma, Idioma::Es);
+                assert_eq!(shell.read(cx).sections.read(cx).idioma, Idioma::Es);
+                assert_eq!(shell.read(cx).modes_modal.read(cx).idioma, Idioma::Es);
+                assert_eq!(catalog.read(cx).status_line, idioma::general::BIBLIOTECA_DEMO.es);
+                assert_eq!(idioma::actual(), Idioma::Es);
+
+                // Volver a inglés en vivo.
+                theme_atmosphere.update(cx, |theme, cx| {
+                    theme.idioma = Idioma::En;
+                    cx.notify();
+                });
+                shell.update(cx, |view, cx| {
+                    let labels: Vec<_> = view.nav_items(cx).into_iter().map(|(_, l, _)| l).collect();
+                    assert!(labels.contains(&"Libraries"));
+                    assert!(labels.contains(&"Controllers"));
+                });
+                assert_eq!(shell.read(cx).sections.read(cx).idioma, Idioma::En);
+                assert_eq!(catalog.read(cx).status_line, idioma::general::BIBLIOTECA_DEMO.en);
+                assert_eq!(idioma::actual(), Idioma::En);
+                cx.quit();
+            });
+        });
     }
 }
