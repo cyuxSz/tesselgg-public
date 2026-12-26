@@ -823,7 +823,7 @@ mod tests {
                         assert!(
                             contraste(texto, fondo) >= TEXTO,
                             "{} {oscuro}: {texto:06x} sobre {fondo:06x}",
-                            ambiente.nombre()
+                            ambiente.nombre(crate::idioma::Idioma::Es)
                         );
                     }
                 }

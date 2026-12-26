@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use crate::idioma::{Par, secciones as i18n};
 use crate::teso::{Adorno, Teso};
 
 #[derive(Clone, Debug)]
@@ -27,11 +28,11 @@ pub struct Handler {
     pub id: &'static str,
     pub name: &'static str,
     pub version: &'static str,
-    pub kind: &'static str,
+    pub kind: Par,
     pub players: u8,
     pub status: &'static str,
-    pub status_label: &'static str,
-    pub description: &'static str,
+    pub status_label: Par,
+    pub description: Par,
     pub games: &'static [&'static str],
 }
 
@@ -44,7 +45,7 @@ pub struct ModEntry {
     pub version: &'static str,
     pub size_mb: u16,
     pub enabled: bool,
-    pub description: &'static str,
+    pub description: Par,
 }
 
 #[derive(Clone, Debug)]
@@ -53,17 +54,17 @@ pub struct Friend {
     pub name: &'static str,
     pub teso: Teso,
     pub status: &'static str,
-    pub status_label: &'static str,
-    pub activity: &'static str,
+    pub status_label: Par,
+    pub activity: Par,
 }
 
 #[derive(Clone, Debug)]
 pub struct DoctorFinding {
     pub id: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
+    pub title: Par,
+    pub description: Par,
     pub severity: &'static str,
-    pub severity_label: &'static str,
+    pub severity_label: Par,
     pub resolved: bool,
 }
 
@@ -85,20 +86,20 @@ pub const GAMES: &[Game] = &[
 ];
 
 pub const HANDLERS: &[Handler] = &[
-    Handler { id: "nucleus", name: "Nucleus Co-Op", version: "2.4.1", kind: "Multi-instancia", players: 8, status: "ready", status_label: "Listo", description: "Traduce el multijugador local del juego a instancias aisladas con mandos virtuales.", games: &["valheim", "minecraft-local", "deep-rock", "starcraft-2"] },
-    Handler { id: "hidmaestro", name: "HIDMaestro", version: "1.0.7", kind: "Driver UMDF2", players: 8, status: "ready", status_label: "Listo", description: "Crea hasta 8 mandos virtuales con perfiles por asiento y nombre propio en el juego.", games: &["valheim", "minecraft-local", "deadlock", "starcraft-2"] },
-    Handler { id: "viigem", name: "ViGEmBus", version: "1.22.0", kind: "Bus de mandos", players: 4, status: "warn", status_label: "Revisar", description: "Bus heredado de Xbox 360. Necesario para juegos que no aceptan HID genérico.", games: &["fortnite", "overcooked-2", "street-racer"] },
-    Handler { id: "viiper", name: "VIIPER", version: "0.9.3", kind: "Puente móvil", players: 4, status: "ready", status_label: "Listo", description: "Convierte un móvil en mando o pantalla de invitado sin instalar nada en el teléfono.", games: &["split-fiction", "fortnite", "overcooked-2", "diablo-4"] },
-    Handler { id: "protoinput", name: "ProtoInput", version: "1.4.0", kind: "Inyección de entrada", players: 2, status: "idle", status_label: "Inactivo", description: "Inyecta teclado y ratón en segundo plano para pantalla dividida sin foco compartido.", games: &["split-fiction", "deadlock"] },
+    Handler { id: "nucleus", name: "Nucleus Co-Op", version: "2.4.1", kind: i18n::HANDLER_TIPO_MULTI, players: 8, status: "ready", status_label: i18n::HANDLER_ESTADO_LISTO, description: i18n::HANDLER_NUCLEUS_DESC, games: &["valheim", "minecraft-local", "deep-rock", "starcraft-2"] },
+    Handler { id: "hidmaestro", name: "HIDMaestro", version: "1.0.7", kind: i18n::HANDLER_TIPO_DRIVER, players: 8, status: "ready", status_label: i18n::HANDLER_ESTADO_LISTO, description: i18n::HANDLER_HIDMAESTRO_DESC, games: &["valheim", "minecraft-local", "deadlock", "starcraft-2"] },
+    Handler { id: "viigem", name: "ViGEmBus", version: "1.22.0", kind: i18n::HANDLER_TIPO_BUS, players: 4, status: "warn", status_label: i18n::HANDLER_ESTADO_REVISAR, description: i18n::HANDLER_VIGEM_DESC, games: &["fortnite", "overcooked-2", "street-racer"] },
+    Handler { id: "viiper", name: "VIIPER", version: "0.9.3", kind: i18n::HANDLER_TIPO_MOVIL, players: 4, status: "ready", status_label: i18n::HANDLER_ESTADO_LISTO, description: i18n::HANDLER_VIIPER_DESC, games: &["split-fiction", "fortnite", "overcooked-2", "diablo-4"] },
+    Handler { id: "protoinput", name: "ProtoInput", version: "1.4.0", kind: i18n::HANDLER_TIPO_ENTRADA, players: 2, status: "idle", status_label: i18n::HANDLER_ESTADO_INACTIVO, description: i18n::HANDLER_PROTOINPUT_DESC, games: &["split-fiction", "deadlock"] },
 ];
 
 pub const MODS: &[ModEntry] = &[
-    ModEntry { id: "valheim-plus", game_id: "valheim", name: "Valheim Plus", author: "Grantapher", version: "0.9.13", size_mb: 38, enabled: true, description: "Ajustes de cámara, inventario y red sin perder progreso al migrar la partida." },
-    ModEntry { id: "bepinex", game_id: "valheim", name: "BepInEx + Harmony", author: "BepInEx Team", version: "5.4.22", size_mb: 12, enabled: true, description: "Cargador base para mods de Valheim. Necesario para el resto de la lista." },
-    ModEntry { id: "bdl", game_id: "minecraft-local", name: "BambooDL", author: "Community", version: "2.1.0", size_mb: 24, enabled: true, description: "Carga mods de cliente compatibles con la sesión LAN sin tocar el servidor." },
-    ModEntry { id: "valks-netics", game_id: "deep-rock", name: "Valve Netsync Fix", author: "GSG Modders", version: "1.3.4", size_mb: 6, enabled: false, description: "Corrige la sincronización de plataformas en sesiones de más de 4 jugadores." },
-    ModEntry { id: "cyber-lut", game_id: "cyberpunk-2077", name: "Neon LUT Pack", author: "VegaCL", version: "3.0.1", size_mb: 340, enabled: false, description: "Corrección de color estilo cine para el modo solitario." },
-    ModEntry { id: "drg-handler", game_id: "deep-rock", name: "Co-op Handler Tweak", author: "Tessel Community", version: "0.3.0", size_mb: 3, enabled: true, description: "Reduce la latencia de entrada del asiento P4 con mandos virtuales." },
+    ModEntry { id: "valheim-plus", game_id: "valheim", name: "Valheim Plus", author: "Grantapher", version: "0.9.13", size_mb: 38, enabled: true, description: i18n::MOD_VALHEIM_PLUS_DESC },
+    ModEntry { id: "bepinex", game_id: "valheim", name: "BepInEx + Harmony", author: "BepInEx Team", version: "5.4.22", size_mb: 12, enabled: true, description: i18n::MOD_BEPINEX_DESC },
+    ModEntry { id: "bdl", game_id: "minecraft-local", name: "BambooDL", author: "Community", version: "2.1.0", size_mb: 24, enabled: true, description: i18n::MOD_BAMBOODL_DESC },
+    ModEntry { id: "valks-netics", game_id: "deep-rock", name: "Valve Netsync Fix", author: "GSG Modders", version: "1.3.4", size_mb: 6, enabled: false, description: i18n::MOD_NETSYNC_DESC },
+    ModEntry { id: "cyber-lut", game_id: "cyberpunk-2077", name: "Neon LUT Pack", author: "VegaCL", version: "3.0.1", size_mb: 340, enabled: false, description: i18n::MOD_NEON_LUT_DESC },
+    ModEntry { id: "drg-handler", game_id: "deep-rock", name: "Co-op Handler Tweak", author: "Tessel Community", version: "0.3.0", size_mb: 3, enabled: true, description: i18n::MOD_COOP_TWEAK_DESC },
 ];
 
 /// El Teso va con cada amigo: cambiar el orden de la lista no se lo cambia.
@@ -109,18 +110,18 @@ pub static FRIENDS: LazyLock<[Friend; 4]> = LazyLock::new(|| {
     };
     // especie, pelaje, color, orejas, pelo, su color, manchas, su color, ojos, boca, mejillas, fondo, su color
     [
-        Friend { id: "f1", name: "Mateo Lara", teso: teso([0, 0, 7, 0, 3, 4, 2, 1, 1, 1, 5, 1, 4, 1], Some(4)), status: "playing", status_label: "Jugando", activity: "Deep Rock Galactic (2/4 en sala)" },
-        Friend { id: "f2", name: "Sofía Vega", teso: teso([0, 0, 1, 3, 1, 5, 5, 5, 2, 2, 1, 2, 1, 4], None), status: "online", status_label: "En línea", activity: "Disponible para cooperativo" },
-        Friend { id: "f3", name: "Diego Ríos", teso: teso([0, 3, 3, 2, 2, 4, 1, 4, 8, 8, 1, 0, 3, 2], Some(2)), status: "online", status_label: "En línea", activity: "En Biblioteca — Windows 11" },
-        Friend { id: "f4", name: "Camila Méndez", teso: teso([0, 3, 5, 4, 5, 7, 6, 0, 6, 6, 3, 3, 2, 3], None), status: "offline", status_label: "Desconectada", activity: "Última vez hace 3 h" },
+        Friend { id: "f1", name: "Mateo Lara", teso: teso([0, 0, 7, 0, 3, 4, 2, 1, 1, 1, 5, 1, 4, 1], Some(4)), status: "playing", status_label: i18n::AMIGO_JUGANDO, activity: i18n::AMIGO_ACT_DRG },
+        Friend { id: "f2", name: "Sofía Vega", teso: teso([0, 0, 1, 3, 1, 5, 5, 5, 2, 2, 1, 2, 1, 4], None), status: "online", status_label: i18n::EN_LINEA, activity: i18n::AMIGO_ACT_COOP },
+        Friend { id: "f3", name: "Diego Ríos", teso: teso([0, 3, 3, 2, 2, 4, 1, 4, 8, 8, 1, 0, 3, 2], Some(2)), status: "online", status_label: i18n::EN_LINEA, activity: i18n::AMIGO_ACT_BIBLIO },
+        Friend { id: "f4", name: "Camila Méndez", teso: teso([0, 3, 5, 4, 5, 7, 6, 0, 6, 6, 3, 3, 2, 3], None), status: "offline", status_label: i18n::AMIGO_DESCONECTADA, activity: i18n::AMIGO_ACT_ULTIMA },
     ]
 });
 
 pub const DOCTOR_FINDINGS: &[DoctorFinding] = &[
-    DoctorFinding { id: "doc-firewall", title: "Regla de Firewall de Windows incompleta", description: "El puerto UDP 41820 necesita permiso en redes privadas para descubrimiento LAN.", severity: "warn", severity_label: "Atención", resolved: false },
-    DoctorFinding { id: "doc-vigem", title: "Controlador de mandos virtuales sin inicializar", description: "Los asientos P2 a P8 requieren activar el servicio HIDMaestro/ViGEmBus.", severity: "error", severity_label: "Crítico", resolved: false },
-    DoctorFinding { id: "doc-overlay", title: "Conflicto de superposición en pantalla dividida", description: "La superposición de terceros puede bloquear el foco del ratón en multi-instancia.", severity: "warn", severity_label: "Atención", resolved: false },
-    DoctorFinding { id: "doc-dpapi", title: "Bóveda local y firmas SHA-256", description: "Integridad verificada en todos los perfiles locales.", severity: "ok", severity_label: "Correcto", resolved: true },
+    DoctorFinding { id: "doc-firewall", title: i18n::DOC_FIREWALL_TITULO, description: i18n::DOC_FIREWALL_DESC, severity: "warn", severity_label: i18n::DOC_SEV_ATENCION, resolved: false },
+    DoctorFinding { id: "doc-vigem", title: i18n::DOC_VIGEM_TITULO, description: i18n::DOC_VIGEM_DESC, severity: "error", severity_label: i18n::DOC_SEV_CRITICO, resolved: false },
+    DoctorFinding { id: "doc-overlay", title: i18n::DOC_OVERLAY_TITULO, description: i18n::DOC_OVERLAY_DESC, severity: "warn", severity_label: i18n::DOC_SEV_ATENCION, resolved: false },
+    DoctorFinding { id: "doc-dpapi", title: i18n::DOC_BOVEDA_TITULO, description: i18n::DOC_BOVEDA_DESC, severity: "ok", severity_label: i18n::DOC_SEV_CORRECTO, resolved: true },
 ];
 
 pub fn game_by_id(id: &str) -> Option<&'static Game> {

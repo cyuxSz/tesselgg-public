@@ -5,13 +5,14 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use tessel_core::store_paths::{self, Destination};
 use tessel_win32_ffi::{
     process_list::{self, ProcessTable},
@@ -23,15 +24,41 @@ use super::partida::{Estado, Familia, Partida, Vista, vista_de_steam};
 /// Nunca más de una mirada por segundo.
 const CADA: Duration = Duration::from_secs(1);
 /// Con el juego en marcha basta con menos.
-const CADA_JUGANDO: Duration = Duration::from_secs(2);
+pub(super) const CADA_JUGANDO: Duration = Duration::from_secs(2);
 
 /// Cómo se sabe si un juego está abierto.
 pub struct Seguimiento {
-    hijo: Option<Child>,
+    /// Los programas que abrió la app y siguen abiertos: uno, o uno por jugador.
+    hijos: Vec<Child>,
     /// Sin programa propio ni carpeta no hay procesos que mirar.
     familia: Familia,
     tabla: ProcessTable,
     steam: Option<u32>,
+    /// Se abrió un programa y no la tienda.
+    por_programa: bool,
+}
+
+/// Lo que necesita otro proceso para seguir mirando el mismo juego.
+#[derive(Serialize, Deserialize)]
+pub struct Cedido {
+    familia: Familia,
+    steam: Option<u32>,
+    por_programa: bool,
+}
+
+/// El seguimiento en curso, para poder cederlo desde otro hilo.
+#[derive(Clone)]
+pub struct Rastro(Arc<Mutex<Seguimiento>>);
+
+impl Rastro {
+    fn mirar(&self) -> Vista {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).mirar()
+    }
+
+    pub fn ceder(&self) -> Cedido {
+        let este = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Cedido { familia: este.familia.clone(), steam: este.steam, por_programa: este.por_programa }
+    }
 }
 
 impl Seguimiento {
@@ -46,28 +73,37 @@ impl Seguimiento {
         } else {
             Familia::default()
         };
-        Self { hijo: None, familia, tabla, steam }
+        Self { hijos: Vec::new(), familia, tabla, steam, por_programa: false }
     }
 
-    pub fn con_hijo(mut self, hijo: Option<Child>) -> Self {
-        self.hijo = hijo;
+    /// Sigue donde lo dejó otro proceso. Los programas abiertos se reconocen por su número y su hora.
+    pub(super) fn retomar(cedido: Cedido) -> Self {
+        let Cedido { familia, steam, por_programa } = cedido;
+        Self { hijos: Vec::new(), familia, tabla: ProcessTable::default(), steam, por_programa }
+    }
+
+    pub fn con_hijos(mut self, hijos: impl IntoIterator<Item = Child>) -> Self {
+        self.hijos.extend(hijos);
+        self.por_programa = !self.hijos.is_empty();
+        for hijo in &self.hijos {
+            // Mientras se sujeta, su número no puede ser de otro, aunque ya se haya cerrado.
+            self.familia.registrar(hijo.id(), process_list::started(hijo.id()));
+        }
         self
     }
 
-    fn mirar(&mut self, por_programa: bool) -> Vista {
+    pub(super) fn mirar(&mut self) -> Vista {
         let steam = self.steam.map(leer_steam);
         if steam == Some(Vista::Corre) {
             return Vista::Corre;
         }
-        if !por_programa && !self.familia.tiene_carpeta() {
+        if !self.por_programa && !self.familia.tiene_carpeta() {
             return steam.unwrap_or(Vista::NoSeSabe);
         }
         // Si no se puede preguntar por él, se suelta y queda lo que diga la lista de procesos.
-        if self.hijo.as_mut().is_some_and(|hijo| !matches!(hijo.try_wait(), Ok(None))) {
-            self.hijo = None;
-        }
-        let propio = self.hijo.as_ref().map(Child::id);
-        self.familia.mirar(propio, self.tabla.refresh(), process_list::now())
+        self.hijos.retain_mut(|hijo| matches!(hijo.try_wait(), Ok(None)));
+        let propios: Vec<u32> = self.hijos.iter().map(Child::id).collect();
+        self.familia.mirar(&propios, self.tabla.refresh(), process_list::now())
     }
 }
 
@@ -88,22 +124,22 @@ fn leer_steam(app_id: u32) -> Vista {
 }
 
 /// Mira hasta que el juego termina, no empieza, o se lanza otro (`vigente` deja de ser `turno`).
-/// `avisar` recibe solo los cambios y devuelve falso si ya nadie escucha.
+/// `avisar` recibe solo los cambios, con el seguimiento por si hay que cederlo, y devuelve falso si ya nadie escucha.
 pub fn vigilar(
-    mut seguimiento: Seguimiento,
+    seguimiento: Seguimiento,
     turno: u64,
     vigente: Arc<AtomicU64>,
-    avisar: impl Fn(Estado) -> bool + Send + 'static,
+    avisar: impl Fn(Estado, &Rastro) -> bool + Send + 'static,
 ) {
-    let por_programa = seguimiento.hijo.is_some();
+    let rastro = Rastro(Arc::new(Mutex::new(seguimiento)));
     // Si no arranca, la app sigue como si no se supiera nada: la ventana no se esconde.
     let _ = thread::Builder::new().name("tessel-partida".to_owned()).spawn(move || {
         seguir(
-            move || seguimiento.mirar(por_programa),
+            || rastro.mirar(),
             || vigente.load(Ordering::SeqCst) == turno,
             Instant::now,
             thread::sleep,
-            avisar,
+            |estado| avisar(estado, &rastro),
         );
     });
 }
@@ -175,12 +211,48 @@ mod tests {
     #[test]
     fn without_a_program_a_folder_or_steam_nothing_is_guessed() {
         let mut nada = Seguimiento::preparar(None, None, false);
-        assert_eq!(nada.mirar(false), Vista::NoSeSabe);
+        assert_eq!(nada.mirar(), Vista::NoSeSabe);
         let mut perdida = Seguimiento::preparar(Some(Path::new("no-existe")), None, false);
-        assert_eq!(perdida.mirar(false), Vista::NoSeSabe);
+        assert_eq!(perdida.mirar(), Vista::NoSeSabe);
         // Un juego que Steam no conoce.
         let mut steam = Seguimiento::preparar(None, Some(u32::MAX), false);
-        assert_ne!(steam.mirar(false), Vista::Corre);
+        assert_ne!(steam.mirar(), Vista::Corre);
+    }
+
+    /// Otro proceso, que no tiene el identificador del programa, ve lo mismo.
+    #[cfg(windows)]
+    #[test]
+    fn whoever_takes_over_sees_the_same_game() {
+        use std::process::{Command, Stdio};
+        let seguimiento = Seguimiento::preparar(None, None, true);
+        let hijo = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn();
+        let rastro = Rastro(Arc::new(Mutex::new(seguimiento.con_hijos([hijo.unwrap()]))));
+        assert_eq!(rastro.mirar(), Vista::Corre);
+        let texto = serde_json::to_string(&rastro.ceder()).unwrap();
+        let mut otro = Seguimiento::retomar(serde_json::from_str(&texto).unwrap());
+        assert_eq!(otro.mirar(), Vista::Corre);
+        let mut original = rastro.0.lock().unwrap();
+        original.hijos[0].kill().unwrap();
+        original.hijos[0].wait().unwrap();
+        assert_eq!(otro.mirar(), Vista::NoCorre);
+    }
+
+    /// El lanzador se cierra antes de la primera mirada y lo que abrió vive en otra carpeta.
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_that_closes_at_once_still_leads_to_its_game() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let seguimiento = Seguimiento::preparar(Some(dir.path()), None, true);
+        let mut hijo = Command::new("cmd")
+            .args(["/C", "start", "/B", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        hijo.wait().unwrap();
+        let mut seguimiento = seguimiento.con_hijos([hijo]);
+        assert_eq!(seguimiento.mirar(), Vista::Corre);
+        assert!(seguimiento.hijos.is_empty());
     }
 
     /// Un programa propio que abre otro y se cierra: el segundo sigue siendo el juego.
@@ -190,27 +262,27 @@ mod tests {
         use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
         let mut seguimiento = Seguimiento::preparar(Some(dir.path()), None, true);
-        assert_eq!(seguimiento.mirar(true), Vista::NoCorre);
+        assert_eq!(seguimiento.mirar(), Vista::NoCorre);
         // `ping` hace de juego y dura unos cinco segundos.
         let hijo = Command::new("cmd")
             .args(["/C", "start", "/B", "ping", "-n", "6", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = hijo.id();
-        seguimiento = seguimiento.con_hijo(Some(hijo));
-        assert_eq!(seguimiento.mirar(true), Vista::Corre);
+        seguimiento = seguimiento.con_hijos([hijo]);
+        assert_eq!(seguimiento.mirar(), Vista::Corre);
         let limite = Instant::now() + Duration::from_secs(60);
-        while process_list::is_running(pid) != Some(false) {
+        // Windows apunta la hora del final un poco antes de darlo por terminado.
+        while !matches!(seguimiento.hijos[0].try_wait(), Ok(Some(_))) {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(seguimiento.mirar(true), Vista::Corre);
-        assert!(seguimiento.hijo.is_none());
-        while seguimiento.mirar(true) == Vista::Corre {
+        assert_eq!(seguimiento.mirar(), Vista::Corre);
+        assert!(seguimiento.hijos.is_empty());
+        while seguimiento.mirar() == Vista::Corre {
             assert!(Instant::now() < limite);
             thread::sleep(Duration::from_millis(200));
         }
-        assert_eq!(seguimiento.mirar(true), Vista::NoCorre);
+        assert_eq!(seguimiento.mirar(), Vista::NoCorre);
     }
 }

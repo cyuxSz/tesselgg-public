@@ -11,6 +11,7 @@ use super::library::LongList;
 use super::sections::bezier;
 use super::sofa::{self, SofaTarget};
 use super::u7_data::{self, GAMES, Game};
+use crate::idioma::{Idioma, general, tablero as i18n};
 use crate::state::GameCardModel;
 use super::{
     color_alpha,
@@ -574,11 +575,34 @@ pub struct ModeGame {
     pub max_players: Option<u8>,
     pub players_label: &'static str,
     pub hours: String,
+    multiplayer: Option<bool>,
+    hours_played: Option<f32>,
+    sample_players_label: Option<&'static str>,
     sample: bool,
+}
+
+impl ModeGame {
+    fn display_players_label(&self, idioma: Idioma) -> &'static str {
+        if let Some(label) = self.sample_players_label {
+            label
+        } else if self.multiplayer == Some(true) {
+            general::MULTIJUGADOR.get(idioma)
+        } else {
+            general::SIN_VERIFICAR.get(idioma)
+        }
+    }
+
+    fn display_hours(&self, idioma: Idioma) -> String {
+        match self.hours_played {
+            Some(hours) => format!("{hours:.0} h"),
+            None => general::SIN_REGISTRO.get(idioma).to_owned(),
+        }
+    }
 }
 
 impl From<&GameCardModel> for ModeGame {
     fn from(game: &GameCardModel) -> Self {
+        let idioma = crate::idioma::actual();
         Self {
             id: game.canonical_id.clone(),
             title: game.title.clone(),
@@ -589,8 +613,11 @@ impl From<&GameCardModel> for ModeGame {
                 .map_or(0x5C6F82, |sample| sample.store_color),
             installed: game.installed,
             max_players: game.max_players(),
-            players_label: game.players_label(),
-            hours: game.hours_label(),
+            players_label: game.players_label(idioma),
+            hours: game.hours_label(idioma),
+            multiplayer: game.multiplayer,
+            hours_played: game.hours_played,
+            sample_players_label: game.sample().map(|sample| sample.max_players_label),
             sample: game.sample().is_some(),
         }
     }
@@ -607,6 +634,9 @@ impl From<&Game> for ModeGame {
             max_players: Some(game.max_players),
             players_label: game.max_players_label,
             hours: format!("{} h", game.hours),
+            multiplayer: Some(game.max_players > 1),
+            hours_played: Some(game.hours as f32),
+            sample_players_label: Some(game.max_players_label),
             sample: true,
         }
     }
@@ -622,6 +652,7 @@ type SelectionHandler = Box<dyn Fn(GameSelection, &mut App) + 'static>;
 
 pub struct ModesModalView {
     pub palette: Palette,
+    pub idioma: Idioma,
     pub open: bool,
     pub players: u8,
     pub mode: DecisionMode,
@@ -676,6 +707,7 @@ impl ModesModalView {
 
         let mut view = Self {
             palette,
+            idioma: Idioma::En,
             open: true,
             players: 2,
             mode: DecisionMode::Surprise,
@@ -1148,16 +1180,10 @@ impl ModesModalView {
         &self,
         id: impl Into<ElementId>,
         label: &'static str,
+        icon: &'static str,
         primary: bool,
     ) -> Stateful<Div> {
         let p = self.palette;
-        let icon = match label {
-            "Volver a lanzar" | "Nueva votación" => AGAIN,
-            "Elegir juego" | "Elegir ganador" => PLAY,
-            "Desempate" => DICE,
-            "Segunda vuelta" => VOTE,
-            _ => "",
-        };
         let color = if primary { p.on_accent() } else { p.ink };
         div()
             .id(id)
@@ -1277,12 +1303,13 @@ impl ModesModalView {
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
         div().flex().flex_shrink_0().items_center().gap(px(12.)).h(px(74.)).px(px(20.)).border_b_2().border_color(rgb(p.border))
             .child(div().flex().items_center().justify_center().size(px(44.)).rounded(px(p.radio(shape::CONTROL))).overflow_hidden()
                 .bg(rgb(p.accent))
                 .child(line_icon(r#"<rect x="3" y="3" width="11" height="11" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M14 8h5q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-5"/>"#,p.on_accent(),24)))
-            .child(div().flex_1().flex().flex_col().gap(px(3.)).child(div().text_size(px(22.)).line_height(px(25.)).font_weight(FontWeight::BOLD).child("¿Qué jugamos?"))
-                .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(rgb(p.ink_muted)).child("Elige cuántos van a jugar.")))
+            .child(div().flex_1().flex().flex_col().gap(px(3.)).child(div().text_size(px(22.)).line_height(px(25.)).font_weight(FontWeight::BOLD).child(i18n::QUE_JUGAMOS.get(idioma)))
+                .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(rgb(p.ink_muted)).child(i18n::ELIGE_CUANTOS.get(idioma))))
             .child(self.panel(p.surface_2).id("u7-modes-close").sofa().size(px(38.)).flex().items_center().justify_center().cursor_pointer()
                 .focusable().focus_visible(move |s|s.border_2().border_color(rgb(p.accent)))
                 .hover(move |s|s.border_color(rgb(p.accent))).child(line_icon(r#"<path d="M5 5l14 14M5 19L19 5"/>"#,p.ink_muted,16))
@@ -1291,13 +1318,19 @@ impl ModesModalView {
 
     fn mode_card(&self, mode: DecisionMode, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
+        let idioma = self.idioma;
         let active = self.mode == mode;
         let (id, title, desc, icon) = match mode {
-            DecisionMode::Surprise => ("u7-mode-surprise", "Sorpresa", "Lanzar el dado", DICE),
+            DecisionMode::Surprise => (
+                "u7-mode-surprise",
+                i18n::SORPRESA.get(idioma),
+                i18n::LANZAR_DADO.get(idioma),
+                DICE,
+            ),
             DecisionMode::Vote => (
                 "u7-mode-vote",
-                "Modo votación",
-                "Por turnos (2–8 jugadores)",
+                i18n::MODO_VOTACION.get(idioma),
+                i18n::POR_TURNOS.get(idioma),
                 VOTE,
             ),
         };
@@ -1454,7 +1487,7 @@ impl ModesModalView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(label("Jugadores"))
+                            .child(label(i18n::JUGADORES.get(self.idioma)))
                             .child(
                                 self.panel(p.surface)
                                     .rounded_full()
@@ -1464,7 +1497,7 @@ impl ModesModalView {
                                     .px(px(8.))
                                     .text_size(px(11.))
                                     .text_color(rgb(p.ink_muted))
-                                    .child(format!("{} compatibles", self.compatible.len())),
+                                    .child(i18n::compatibles_conteo(self.idioma, self.compatible.len())),
                             ),
                     )
                     .child(div().flex().gap(px(6.)).children(pills)),
@@ -1476,7 +1509,7 @@ impl ModesModalView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(label("Modo de decisión"))
+                    .child(label(i18n::MODO_DECISION.get(self.idioma)))
                     .child(
                         div()
                             .flex()
@@ -1565,7 +1598,7 @@ impl ModesModalView {
             .child(self.corner(false, false))
             .text_color(rgb(p.ink_muted))
             .text_size(px(12.))
-            .child(div().relative().font_weight(FontWeight::BOLD).text_size(px(14.)).text_color(rgb(p.ink)).child("Mesa de sorteo"))
+            .child(div().relative().font_weight(FontWeight::BOLD).text_size(px(14.)).text_color(rgb(p.ink)).child(i18n::MESA_SORTEO.get(self.idioma)))
             .child(
                 self.die()
                     .id("u7-die")
@@ -1579,16 +1612,13 @@ impl ModesModalView {
             .child(div().relative().h(px(18.)).child(if self.roll_motion.is_some() {
                 String::new()
             } else {
-                format!(
-                    "Cara {} · {} opciones compatibles",
-                    self.face,
-                    self.compatible.len()
-                )
+                i18n::cara_y_opciones(self.idioma, self.face, self.compatible.len())
             }))
     }
 
     fn empty_state(&self) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
 
         self.panel(p.mat_bg)
             .flex()
@@ -1604,18 +1634,19 @@ impl ModesModalView {
                     .text_size(px(16.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(p.ink))
-                    .child("Sin juegos compatibles"),
+                    .child(i18n::SIN_JUEGOS_COMPATIBLES.get(idioma)),
             )
             .child(
                 div()
                     .text_size(px(13.0))
                     .text_color(rgb(p.ink_muted))
-                    .child("Prueba con menos jugadores o cambia de colección."),
+                    .child(i18n::PRUEBA_MENOS_JUGADORES.get(idioma)),
             )
     }
 
     fn render_surprise(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
         let Some(index) = self.revealed else {
             return self.empty_state();
         };
@@ -1629,7 +1660,7 @@ impl ModesModalView {
             .border_t_2()
             .border_color(rgb(p.border));
         let mut choose = self
-            .button("u7-choose-game", "Elegir juego", true)
+            .button("u7-choose-game", i18n::ELEGIR_JUEGO.get(idioma), PLAY, true)
             .flex_1()
             .flex_grow(1.25)
             .when(self.dialog_width < 415., |e| e.flex_none());
@@ -1638,7 +1669,7 @@ impl ModesModalView {
         }
         buttons = buttons
             .child(
-                self.button("u7-roll-again", "Volver a lanzar", false)
+                self.button("u7-roll-again", i18n::VOLVER_A_LANZAR.get(idioma), AGAIN, false)
                     .flex_1()
                     .when(self.dialog_width < 415., |e| e.flex_none())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1671,7 +1702,7 @@ impl ModesModalView {
                     .flex_1()
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(17.))
-                    .child("Lanzando el dado..."),
+                    .child(i18n::LANZANDO_DADO.get(idioma)),
             )
         } else {
             info.child(self.cover(game, 128., 160.)).child(
@@ -1691,19 +1722,16 @@ impl ModesModalView {
                             .font_weight(FontWeight::BOLD)
                             .child(game.title.clone()),
                     )
-                    .child(format!(
-                        "{} · {} · Instalado",
-                        game.players_label, game.hours
+                    .child(i18n::detalle_juego_instalado(
+                        idioma,
+                        game.display_players_label(idioma),
+                        &game.display_hours(idioma),
                     ))
-                    .child(div().line_height(px(17.5)).child(format!(
-                        "Para {} {}. Revisa los dispositivos en el tablero.",
-                        self.players,
-                        if self.players == 1 {
-                            "jugador"
-                        } else {
-                            "jugadores"
-                        }
-                    ))),
+                    .child(
+                        div()
+                            .line_height(px(17.5))
+                            .child(i18n::para_jugadores_revisa(idioma, self.players)),
+                    ),
             )
         };
         div()
@@ -1782,7 +1810,11 @@ impl ModesModalView {
                     .line_height(px(15.))
                     .text_size(px(11.5))
                     .text_color(rgb(p.ink_muted))
-                    .child(format!("{} · {}", game.store_label, game.players_label)),
+                    .child(format!(
+                        "{} · {}",
+                        game.store_label,
+                        game.display_players_label(self.idioma)
+                    )),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.vote(index);
@@ -1837,18 +1869,14 @@ impl ModesModalView {
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(16.))
                             .line_height(px(20.))
-                            .child(format!("Turno de P{}", turn + 1)),
+                            .child(i18n::turno_de(self.idioma, (turn + 1) as u8)),
                     )
                     .child(
                         div()
                             .text_color(rgb(p.ink_muted))
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .child(format!(
-                                "Paso {} de {} · Elige una carátula para registrar tu voto.",
-                                turn + 1,
-                                self.players
-                            )),
+                            .child(i18n::paso_votacion(self.idioma, (turn + 1) as u8, self.players)),
                     ),
             )
             .when(self.dialog_width < 590., |e| e.flex_wrap())
@@ -1877,7 +1905,12 @@ impl ModesModalView {
         if turn > 0 || self.round > 1 {
             body = body.child(
                 div().flex().justify_end().child(
-                    self.button("u7-restart-voting", "Nueva votación", false)
+                    self.button(
+                        "u7-restart-voting",
+                        i18n::NUEVA_VOTACION.get(self.idioma),
+                        AGAIN,
+                        false,
+                    )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reset_vote();
                             cx.notify();
@@ -1889,6 +1922,7 @@ impl ModesModalView {
     }
     fn result_banner(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
         let tie = self.phase == VotePhase::Tie;
         let color = if tie { p.warn } else { p.ok };
         let leaders = self.leaders();
@@ -1899,48 +1933,35 @@ impl ModesModalView {
                 .map(|&index| self.vote_count(index))
                 .unwrap_or(0);
 
-            let votes = if count == 1 {
-                "1 voto".to_owned()
-            } else {
-                format!("{count} votos")
-            };
-
             (
-                "Empate en el recuento",
-                format!("Empate entre {} juegos", leaders.len()),
-                format!("{votes} cada uno · Elige cómo resolver el empate."),
+                i18n::EMPATE_RECUENTO.get(idioma),
+                i18n::empate_entre_juegos(idioma, leaders.len()),
+                i18n::empate_votos_cada_uno(idioma, count),
             )
         } else {
             let label = if self.phase == VotePhase::TieBreakerWinner {
-                "Ganador por desempate"
+                i18n::GANADOR_DESEMPATE.get(idioma)
             } else {
-                "Ganador"
+                i18n::GANADOR.get(idioma)
             };
 
             let title = self
                 .winning_game()
                 .map(|game| game.title.as_str())
-                .unwrap_or("Votación finalizada");
+                .unwrap_or(i18n::VOTACION_FINALIZADA.get(idioma));
 
             let count = self.winner.map(|index| self.vote_count(index)).unwrap_or(0);
 
             (
                 label,
                 title.to_owned(),
-                format!(
-                    "{} de {} votos · Prepara la sesión en el tablero.",
-                    count, self.players
-                ),
+                i18n::votos_de_total(idioma, count, usize::from(self.players)),
             )
         };
 
         let description = if self.phase == VotePhase::TieBreakerWinner {
             let n = self.winner.map_or(0, |i| self.vote_count(i));
-            format!(
-                "Resuelto por dado entre {} empatados ({n} {}).",
-                leaders.len(),
-                if n == 1 { "voto" } else { "votos" }
-            )
+            i18n::resuelto_por_dado(idioma, leaders.len(), n)
         } else {
             description
         };
@@ -1996,21 +2017,28 @@ impl ModesModalView {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .child(self.button("u7-break-tie", "Desempate", true).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.break_tie();
-                                if let Some(f) = &this.choose_focus {
-                                    f.focus(window, cx);
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.button("u7-runoff", "Segunda vuelta", false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        .child(
+                            self.button("u7-break-tie", i18n::DESEMPATE.get(idioma), DICE, true)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.break_tie();
+                                    if let Some(f) = &this.choose_focus {
+                                        f.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            self.button(
+                                "u7-runoff",
+                                i18n::SEGUNDA_VUELTA.get(idioma),
+                                VOTE,
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.runoff();
                                 cx.notify();
-                            }),
-                        )),
+                            })),
+                        ),
                 )
             })
     }
@@ -2055,10 +2083,11 @@ impl ModesModalView {
                             .items_center()
                             .font_weight(FontWeight::BOLD)
                             .child(div().text_size(px(13.5)).child(game.title.clone()))
-                            .child(div().text_size(px(12.)).child(format!(
-                                "{count} {}",
-                                if count == 1 { "voto" } else { "votos" }
-                            ))),
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(i18n::conteo_votos(self.idioma, count)),
+                            ),
                     )
                     .child(
                         div()
@@ -2086,7 +2115,12 @@ impl ModesModalView {
             )
             .when(tied, |e| {
                 e.child(
-                    self.button(("u7-pick-result", index), "Elegir este", false)
+                    self.button(
+                        ("u7-pick-result", index),
+                        i18n::ELEGIR_ESTE.get(self.idioma),
+                        "",
+                        false,
+                    )
                         .text_size(px(12.))
                         .h(px(34.))
                         .px(px(11.))
@@ -2097,6 +2131,7 @@ impl ModesModalView {
 
     fn render_results(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
         let mut ranking = self.ranking();
         if self.phase == VotePhase::TieBreakerWinner {
             ranking.sort_by_key(|i| {
@@ -2122,7 +2157,7 @@ impl ModesModalView {
             .border_t_2()
             .border_color(rgb(p.border))
             .child(
-                self.button("u7-new-vote", "Nueva votación", false)
+                self.button("u7-new-vote", i18n::NUEVA_VOTACION.get(idioma), AGAIN, false)
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.reset_vote();
                         cx.notify();
@@ -2131,7 +2166,12 @@ impl ModesModalView {
 
         if let Some(index) = self.winner {
             footer = footer.child(
-                self.button("u7-choose-winner", "Elegir ganador", true)
+                self.button(
+                    "u7-choose-winner",
+                    i18n::ELEGIR_GANADOR.get(idioma),
+                    PLAY,
+                    true,
+                )
                     .when_some(self.choose_focus.as_ref(), |e, f| e.sofa_focus(f))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.choose(index, cx);
@@ -2349,24 +2389,28 @@ mod tests {
 
     #[test]
     fn the_die_uses_the_real_library() {
-        let mut real = crate::state::CatalogStore::with_samples().games[0].clone();
-        real.canonical_id = "celeste".into();
-        real.title = "Celeste".into();
-        real.multiplayer = None;
-        real.hours_played = None;
-        let mut view = ModesModalView::default();
-        view.use_verified_games();
+        crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
+            let mut real =
+                crate::state::CatalogStore::with_samples(crate::idioma::Idioma::Es).games[0]
+                    .clone();
+            real.canonical_id = "celeste".into();
+            real.title = "Celeste".into();
+            real.multiplayer = None;
+            real.hours_played = None;
+            let mut view = ModesModalView::default();
+            view.use_verified_games();
 
-        view.set_games(vec![(&real).into()]);
-        view.roll();
-        let game = view.revealed_game().unwrap();
-        assert_eq!(game.title, "Celeste");
-        assert_eq!(game.players_label, "Sin verificar");
-        assert_eq!(game.hours, "Sin registro");
+            view.set_games(vec![(&real).into()]);
+            view.roll();
+            let game = view.revealed_game().unwrap();
+            assert_eq!(game.title, "Celeste");
+            assert_eq!(game.players_label, "Sin verificar");
+            assert_eq!(game.hours, "Sin registro");
 
-        view.set_games(Vec::new());
-        view.roll();
-        assert!(view.revealed_game().is_none());
+            view.set_games(Vec::new());
+            view.roll();
+            assert!(view.revealed_game().is_none());
+        });
     }
 
     #[test]

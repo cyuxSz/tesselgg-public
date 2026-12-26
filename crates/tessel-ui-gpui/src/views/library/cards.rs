@@ -317,11 +317,12 @@ impl LibraryView {
             sample: entry.game.sample().is_some(),
         };
         let chosen = dragged.clone();
-        let label = format!(
-            "{}, {}{}",
-            entry.title,
+        let idioma = self.stores.idioma(cx);
+        let label = crate::idioma::biblioteca::tarjeta_aria(
+            idioma,
+            &entry.title,
             entry.store_label,
-            if entry.installed { "" } else { ", en la nube" }
+            !entry.installed,
         );
         let muted = if entry.installed || selected {
             0.
@@ -354,13 +355,13 @@ impl LibraryView {
         );
         let dy = pad + ah / 2. - h / 2.;
         let origin = if recent { h / 2. } else { 0. };
-        let last_played = entry.game.last_played_label();
+        let last_played = entry.game.last_played_label(idioma);
         let meta = if !recent {
-            format!("{} · {last_played}", entry.game.players_label())
+            format!("{} · {last_played}", entry.game.players_label(idioma))
         } else if entry.game.hours_played.is_none() {
             last_played.to_owned()
         } else {
-            format!("{last_played} · {}", entry.game.hours_label())
+            format!("{last_played} · {}", entry.game.hours_label(idioma))
         };
         let (drop_x, drop_y) = drop_offset(shade);
         let (drop_color, drop_alpha) = p.drop_shade();
@@ -427,7 +428,7 @@ impl LibraryView {
                     .absolute()
                     .right(px(pad + 6. - (h / 2. - 20.) * sin))
                     .top(px(pad + 6. + aw * 0.4 * sin))
-                    .child(artwork::cloud_badge()),
+                    .child(artwork::cloud_badge(idioma)),
             );
         }
         let hit = div()

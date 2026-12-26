@@ -7,12 +7,14 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::{path::PathBuf, time::Instant};
+use std::{path::{Path, PathBuf}, time::Instant};
 
 use gpui_kit::{prelude::FluentBuilder, *};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    bridge::BackendCommand,
+    bridge::{BackendCommand, Reparto},
+    idioma::{Idioma, tablero as i18n},
     state::{AppStores, DockState, DockStyle, GameCardModel, LaunchState},
     views::theme::ThemePalette,
 };
@@ -21,6 +23,7 @@ use tessel_core::scanners::GameSource;
 
 use super::{
     color_alpha,
+    split_editor::SplitEditorView,
     u7_data::{steam_app_id_for_u7, store_id_for_u7},
 };
 pub use layout::{DockSpace, Panel, split_grid_for_players, topbar_seats};
@@ -29,7 +32,7 @@ pub use motion::{
     MultiExpandMotion, SeatsMotion,
 };
 pub(super) use layout::cover_spot;
-pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD};
+pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD, column, control, row};
 #[cfg(test)]
 pub(super) use widgets::PLAY as ICON_PLAY;
 use widgets::table_shape;
@@ -41,18 +44,15 @@ pub fn dock_actions_need_compact(right_col_width: f32, multi: bool) -> bool {
 }
 
 impl LaunchMode {
-    fn label(self) -> &'static str {
+    fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::MultiInstance => "Multi-instancia aislada",
-            Self::SplitScreen => "Pantalla dividida",
-            Self::CoopStream => "Streaming cooperativo P2P",
-            Self::SoloLocal => "Individual local",
+            Self::MultiInstance => i18n::MODO_MULTI_INSTANCIA.get(idioma),
+            Self::SplitScreen => i18n::MODO_PANTALLA_DIVIDIDA.get(idioma),
+            Self::CoopStream => i18n::MODO_STREAMING_P2P.get(idioma),
+            Self::SoloLocal => i18n::MODO_INDIVIDUAL.get(idioma),
         }
     }
 }
-
-const MULTI_UNAVAILABLE: &str =
-    "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
 
 /// La tienda de la edición que se abre. La del juego puede ser otra, y de ella dependen las
 /// comprobaciones del programa.
@@ -61,7 +61,7 @@ fn edition_source(game: &GameCardModel) -> GameSource {
 }
 
 /// `turno` distingue los avisos de este lanzamiento de los de uno anterior.
-fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
+fn launch_command(game: &GameCardModel, turno: u64, reparto: Option<Reparto>) -> BackendCommand {
     let edition = game.editions.first();
     BackendCommand::LaunchGame {
         turno,
@@ -74,6 +74,7 @@ fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
         store_id: edition
             .map(|edition| edition.id.clone())
             .unwrap_or_else(|| game.canonical_id.clone()),
+        reparto,
     }
 }
 
@@ -82,6 +83,16 @@ fn needs_program(game: &GameCardModel) -> Option<PathBuf> {
     let edition = game.editions.first()?;
     (edition.source == GameSource::BattleNet && edition.exe_path.is_none())
         .then(|| edition.install_dir.clone())
+}
+
+/// Apunta el programa elegido solo si se puede abrir: uno no válido haría que «Reintentar» lo
+/// repitiera sin volver a preguntar.
+fn remember_program(game: &mut GameCardModel, install_dir: &Path, exe: PathBuf) -> Result<(), String> {
+    crate::bridge::check_program(install_dir, &exe)?;
+    if let Some(edition) = game.editions.first_mut() {
+        edition.exe_path = Some(exe);
+    }
+    Ok(())
 }
 
 fn install_command(game: &GameCardModel) -> BackendCommand {
@@ -105,15 +116,20 @@ fn install_command(game: &GameCardModel) -> BackendCommand {
 
 /// Qué hace el botón principal del tablero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayAction {
+pub(super) enum PlayAction {
     Install,
     Play,
-    /// El lanzamiento multijugador todavía no existe.
+    /// Ese tipo de lanzamiento multijugador todavía no existe.
     Unavailable,
 }
 
-fn play_action(installed: bool, multi: bool) -> PlayAction {
-    match (installed, multi) {
+/// Para qué juego y para qué sirve ahora el botón principal del tablero.
+pub(super) type PlaySubject = (String, PlayAction);
+
+/// `split`: el tipo de lanzamiento elegido es «Pantalla dividida».
+fn play_action(installed: bool, multi: bool, split: bool) -> PlayAction {
+    // Mover ventanas de otro programa solo se puede en Windows.
+    match (installed, multi && !(split && cfg!(windows))) {
         (false, _) => PlayAction::Install,
         (true, true) => PlayAction::Unavailable,
         (true, false) => PlayAction::Play,
@@ -143,13 +159,13 @@ pub fn cpu_per_instance_percent(player_count: u8) -> u32 {
     resource_budget_for_players(player_count).cpu_percent
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionRole {
     Host,
     Guest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchMode {
     MultiInstance,
     SplitScreen,
@@ -189,6 +205,20 @@ pub(super) fn drop_panel(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -
 /// RAM, hilos, modo de lanzamiento, jugadores, si estaba en grupo y si era el anfitrión.
 type LastSession = (u8, u8, LaunchMode, u8, bool, bool);
 
+/// Lo que hay que recordar del tablero para volver a él.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct LugarTablero {
+    rol: SessionRole,
+    lanzamiento: LaunchMode,
+    ram_gb: u8,
+    hilos: u8,
+    /// Para «Repetir última».
+    anterior: Option<LastSession>,
+    perfiles: bool,
+    audio: bool,
+    desplazado: (f32, f32),
+}
+
 pub struct SessionDockView {
     stores: AppStores,
     command_tx: flume::Sender<BackendCommand>,
@@ -218,6 +248,9 @@ pub struct SessionDockView {
     grip_focus: FocusHandle,
     play_focus: FocusHandle,
     menu_focus: FocusHandle,
+    /// El botón «Acomodar pantallas»: a él vuelve el foco al cerrar el editor.
+    split_focus: FocusHandle,
+    split_editor: Option<Entity<SplitEditorView>>,
     /// Adonde vuelve el teclado al cerrar el tablero.
     home_focus: Option<FocusHandle>,
     previous: Option<LastSession>,
@@ -228,6 +261,44 @@ pub struct SessionDockView {
 }
 
 impl SessionDockView {
+    pub(super) fn lugar(&self) -> LugarTablero {
+        let desplazado = self.scroll.offset();
+        LugarTablero {
+            rol: self.role,
+            lanzamiento: self.launch_mode,
+            ram_gb: self.ram_gb,
+            hilos: self.cpu_threads,
+            anterior: self.previous,
+            perfiles: self.show_profiles,
+            audio: self.audio_expanded,
+            desplazado: (desplazado.x.into(), desplazado.y.into()),
+        }
+    }
+
+    /// Lo deja como estaba, ya abierto o cerrado, sin animarlo.
+    pub(super) fn volver_a(&mut self, lugar: LugarTablero, cx: &App) {
+        self.role = lugar.rol;
+        self.launch_mode = lugar.lanzamiento;
+        self.ram_gb = lugar.ram_gb;
+        self.cpu_threads = lugar.hilos;
+        self.previous = lugar.anterior;
+        self.show_profiles = lugar.perfiles;
+        self.audio_expanded = lugar.audio;
+        self.scroll.set_offset(point(px(lugar.desplazado.0), px(lugar.desplazado.1)));
+        let (dock, multi) = {
+            let session = self.stores.session.read(cx);
+            (session.dock, session.multi_mode)
+        };
+        let full = dock == DockState::Completo;
+        self.motion = DockWidthMotion::new(dock.is_open());
+        self.size_motion = DockWidthMotion::new(full);
+        self.multi_motion = MultiExpandMotion::new(multi);
+        self.seats_motion = SeatsMotion::new(self.stores.players(cx).into());
+        self.last_view = (dock, self.stores.theme_atmosphere.read(cx).dock_style);
+        self.shown_full = full;
+        self.last_selected_game_id = self.stores.catalog.read(cx).selected_game_id.clone();
+    }
+
     pub fn new(
         stores: AppStores,
         command_tx: flume::Sender<BackendCommand>,
@@ -271,6 +342,8 @@ impl SessionDockView {
             grip_focus: stop(cx),
             play_focus: stop(cx),
             menu_focus: stop(cx),
+            split_focus: stop(cx),
+            split_editor: None,
             home_focus: None,
             previous: None,
             role: SessionRole::Host,
@@ -282,6 +355,17 @@ impl SessionDockView {
 
     pub(super) fn set_home_focus(&mut self, focus: FocusHandle) {
         self.home_focus = Some(focus);
+    }
+
+    pub(super) fn set_split_editor(&mut self, editor: Entity<SplitEditorView>) {
+        self.split_editor = Some(editor);
+    }
+
+    fn arrange_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.split_editor {
+            let back = self.split_focus.clone();
+            editor.update(cx, |editor, cx| editor.open(back, window, cx));
+        }
     }
 
     /// Tras elegir una carta con el mando, lo siguiente es jugar.
@@ -358,10 +442,27 @@ impl SessionDockView {
         });
     }
 
+    pub(super) fn play_subject(&self, cx: &App) -> Option<PlaySubject> {
+        let game = self.stores.selected_game(cx)?;
+        let multi = self.stores.session.read(cx).group(game.max_players());
+        Some((game.canonical_id.clone(), play_action(game.installed, multi, self.is_split())))
+    }
+
+    fn is_split(&self) -> bool {
+        self.launch_mode == LaunchMode::SplitScreen
+    }
+
+    /// Una copia por jugador, si se juega en grupo en pantalla dividida.
+    fn split_for(&self, game: &GameCardModel, cx: &App) -> Option<Reparto> {
+        let jugadores = self.stores.session.read(cx).players(game.max_players());
+        (jugadores > 1 && self.is_split())
+            .then(|| Reparto { jugadores, carpeta: self.stores.split_dir.clone() })
+    }
+
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
         let multi = self.stores.session.read(cx).group(game.max_players());
-        match play_action(game.installed, multi) {
+        match play_action(game.installed, multi, self.is_split()) {
             PlayAction::Install => self.install_game(game, cx),
             PlayAction::Play => self.launch_game(game, cx),
             PlayAction::Unavailable => {}
@@ -383,8 +484,9 @@ impl SessionDockView {
     }
 
     fn launch_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         if game.sample().is_some() {
-            let message = "Juego de muestra: no se puede lanzar".to_owned();
+            let message = i18n::JUEGO_MUESTRA_NO_LANZA.get(idioma).to_owned();
             self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
             return;
         }
@@ -393,7 +495,7 @@ impl SessionDockView {
             return;
         }
         let turno = crate::segundo_plano::nuevo_turno(cx);
-        let result = self.command_tx.try_send(launch_command(game, turno));
+        let result = self.command_tx.try_send(launch_command(game, turno, self.split_for(game, cx)));
 
         if result.is_ok() {
             // Desde aquí los mandos son del juego.
@@ -411,23 +513,27 @@ impl SessionDockView {
             ));
         }
         let (state, message) = match result {
-            Ok(()) => (LaunchState::Pending, "Lanzando…".to_owned()),
-            Err(error) => (LaunchState::Failed, format!("No se pudo lanzar: {error}")),
+            Ok(()) => (LaunchState::Pending, i18n::LANZANDO.get(idioma).to_owned()),
+            Err(error) => (
+                LaunchState::Failed,
+                i18n::no_se_pudo_lanzar(idioma, &error.to_string()),
+            ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
     }
 
     fn install_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let result = self.command_tx.try_send(install_command(game));
 
         let (state, message) = match result {
             Ok(()) => (
                 LaunchState::Pending,
-                format!("Abriendo {} para instalar…", edition_source(game).label()),
+                i18n::abriendo_tienda_instalar(idioma, edition_source(game).label()),
             ),
             Err(error) => (
                 LaunchState::Failed,
-                format!("No se pudo abrir la tienda: {error}"),
+                i18n::no_se_pudo_abrir_tienda(idioma, &error.to_string()),
             ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
@@ -435,39 +541,44 @@ impl SessionDockView {
 
     /// Pregunta qué programa abre el juego y lo lanza. Solo vale uno de su carpeta.
     fn pick_program(&mut self, mut game: GameCardModel, install_dir: PathBuf, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Elegir programa".into()),
+            prompt: Some(i18n::ELEGIR_PROGRAMA.get(idioma).into()),
         });
         let id = game.canonical_id.clone();
-        let message = format!("Elige el programa de «{}» en {}", game.title, install_dir.display());
+        let message = i18n::elige_programa_de_juego(
+            idioma,
+            &game.title,
+            &install_dir.display().to_string(),
+        );
         self.set_launch(&id, LaunchState::Pending, message, false, cx);
         cx.spawn(async move |this, cx| {
             let result = picked.await;
             let _ = this.update(cx, |this, cx| {
+                let idioma = this.stores.idioma(cx);
                 let problem = match result {
                     Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                        Some(exe) if crate::bridge::is_inside(&install_dir, &exe) => {
-                            if let Some(edition) = game.editions.first_mut() {
-                                edition.exe_path = Some(exe);
+                        Some(exe) => match remember_program(&mut game, &install_dir, exe) {
+                            Ok(()) => {
+                                // Se recuerda hasta el próximo escaneo.
+                                this.stores.catalog.update(cx, |catalog, _| {
+                                    let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
+                                    if let Some(known) = known {
+                                        known.editions.clone_from(&game.editions);
+                                    }
+                                });
+                                this.launch_game(&game, cx);
+                                return;
                             }
-                            // Se recuerda hasta el próximo escaneo.
-                            this.stores.catalog.update(cx, |catalog, _| {
-                                let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
-                                if let Some(known) = known {
-                                    known.editions.clone_from(&game.editions);
-                                }
-                            });
-                            this.launch_game(&game, cx);
-                            return;
-                        }
-                        Some(_) => format!("Ese programa no está dentro de {}", install_dir.display()),
-                        None => "No se eligió ningún programa".to_owned(),
+                            Err(why) => why,
+                        },
+                        None => i18n::SIN_PROGRAMA_ELEGIDO.get(idioma).to_owned(),
                     },
-                    Ok(Err(error)) => format!("No se pudo abrir el selector de archivos: {error}"),
-                    _ => "No se eligió ningún programa".to_owned(),
+                    Ok(Err(error)) => i18n::selector_archivos_error(idioma, &error.to_string()),
+                    _ => i18n::SIN_PROGRAMA_ELEGIDO.get(idioma).to_owned(),
                 };
                 this.set_launch(&id, LaunchState::Failed, problem, true, cx);
             });
@@ -477,11 +588,12 @@ impl SessionDockView {
 
     /// Elige una imagen y la usa como carátula del juego.
     fn pick_cover(&mut self, game_id: String, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Elegir carátula".into()),
+            prompt: Some(i18n::ELEGIR_CARATULA.get(idioma).into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -495,7 +607,8 @@ impl SessionDockView {
                     }
                 }
                 Ok(Err(error)) => {
-                    let message = format!("No se pudo abrir el selector de archivos: {error}");
+                    let idioma = this.stores.idioma(cx);
+                    let message = i18n::selector_archivos_error(idioma, &error.to_string());
                     this.stores.session.update(cx, |session, cx| {
                         session.finish_cover(game_id, Some(message));
                         cx.notify();
@@ -742,7 +855,7 @@ mod tests {
             multiplayer: None,
             hours_played: None,
         };
-        let sources = |game: &GameCardModel| match (launch_command(game, 1), install_command(game)) {
+        let sources = |game: &GameCardModel| match (launch_command(game, 1, None), install_command(game)) {
             (
                 BackendCommand::LaunchGame { source: launch, .. },
                 BackendCommand::InstallGame { source: install, .. },
@@ -782,14 +895,37 @@ mod tests {
         assert_eq!(needs_program(&game(GameSource::BattleNet, Some("carpeta/a.exe"))), None);
         // Las demás tiendas abren el juego ellas mismas.
         assert_eq!(needs_program(&game(GameSource::EpicGames, None)), None);
+
+        // Uno que no se puede abrir no se recuerda: al reintentar se vuelve a preguntar.
+        let dir = tempfile::tempdir().unwrap();
+        let (install, outside) = (dir.path().join("Juego"), dir.path().join("otro.exe"));
+        std::fs::create_dir_all(install.join("carpeta.exe")).unwrap();
+        let (exe, text) = (install.join("juego.exe"), install.join("LEEME.txt"));
+        for file in [&exe, &text, &outside] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let mut chosen = game(GameSource::BattleNet, None);
+        for bad in [outside, install.join("no.exe"), install.join("carpeta.exe")] {
+            assert!(remember_program(&mut chosen, &install, bad).is_err());
+            assert!(needs_program(&chosen).is_some());
+        }
+        assert_eq!(remember_program(&mut chosen, &install, text).is_err(), cfg!(windows));
+        assert_eq!(needs_program(&chosen).is_some(), cfg!(windows));
+        remember_program(&mut chosen, &install, exe).unwrap();
+        assert_eq!(needs_program(&chosen), None);
     }
 
     #[::core::prelude::v1::test]
     fn multiplayer_never_pretends_to_launch() {
-        assert_eq!(play_action(true, false), PlayAction::Play);
-        assert_eq!(play_action(true, true), PlayAction::Unavailable);
-        assert_eq!(play_action(false, false), PlayAction::Install);
-        assert_eq!(play_action(false, true), PlayAction::Install);
+        for split in [false, true] {
+            assert_eq!(play_action(true, false, split), PlayAction::Play);
+            assert_eq!(play_action(false, false, split), PlayAction::Install);
+            assert_eq!(play_action(false, true, split), PlayAction::Install);
+        }
+        assert_eq!(play_action(true, true, false), PlayAction::Unavailable);
+        // La pantalla dividida abre una copia por jugador, solo donde se pueden mover sus ventanas.
+        let split = if cfg!(windows) { PlayAction::Play } else { PlayAction::Unavailable };
+        assert_eq!(play_action(true, true, true), split);
     }
 
     #[::core::prelude::v1::test]

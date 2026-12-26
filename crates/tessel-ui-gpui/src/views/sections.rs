@@ -3,6 +3,7 @@
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::time::Instant;
 
+use crate::idioma::{Idioma, secciones as i18n};
 use crate::teso::Teso;
 
 use super::sofa::{self, SofaTarget};
@@ -16,8 +17,6 @@ use super::{
 const NODE_CODE: &str = "tsg-7f9a-41c2";
 const SAMPLE_CODE: &str = "tsg-2b6d-90ae";
 const CODE_LIMIT: usize = 24;
-const NO_CONNECTION: &str =
-    "La conexión entre equipos todavía no está lista: aún no se puede agregar a nadie.";
 
 /// Qué pasa con el código escrito en «Agregar amigo».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,13 +49,13 @@ impl AddFriend {
         }
     }
 
-    fn message(self) -> &'static str {
+    fn message(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::Unavailable => NO_CONNECTION,
-            Self::Empty => "Pega aquí el código que te pasó tu amigo.",
-            Self::Invalid => "Ese código no es válido. Se ve así: tsg-1a2b-3c4d",
-            Self::Own => "Ese es tu propio código.",
-            Self::Ready => "Código listo para enviar.",
+            Self::Unavailable => i18n::AMIGOS_NO_LISTO.get(idioma),
+            Self::Empty => i18n::AMIGO_CODIGO_AYUDA.get(idioma),
+            Self::Invalid => i18n::AMIGO_CODIGO_INVALIDO.get(idioma),
+            Self::Own => i18n::AMIGO_CODIGO_PROPIO.get(idioma),
+            Self::Ready => i18n::AMIGO_CODIGO_LISTO.get(idioma),
         }
     }
 }
@@ -81,6 +80,7 @@ pub enum SectionEvent {
 pub struct SectionsView {
     pub section: Section,
     pub palette: Palette,
+    pub idioma: Idioma,
     /// El Teso guardado del usuario.
     pub(super) teso: Teso,
     enabled: Vec<bool>,
@@ -115,6 +115,7 @@ impl SectionsView {
         Self {
             section,
             palette,
+            idioma: Idioma::En,
             teso: Teso::default(),
             enabled: MODS.iter().map(|entry| entry.enabled).collect(),
             resolved: DOCTOR_FINDINGS.iter().map(|entry| entry.resolved).collect(),
@@ -195,15 +196,17 @@ impl SectionsView {
 
     fn render_add_friend(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        let idioma = self.idioma;
         let state = AddFriend::check(self.demo, &self.code);
+        let state_msg = state.message(idioma);
         let focused = self
             .code_focus
             .as_ref()
             .is_some_and(|f| f.is_focused(window));
         let (note, color) = match &self.added {
-            Some(code) => (format!("Solicitud de muestra enviada a {code}"), p.ok),
+            Some(code) => (i18n::solicitud_muestra_enviada(idioma, code), p.ok),
             None => (
-                state.message().to_owned(),
+                state_msg.to_owned(),
                 match state {
                     AddFriend::Invalid | AddFriend::Own => p.danger,
                     AddFriend::Unavailable => p.warn,
@@ -216,7 +219,7 @@ impl SectionsView {
         let field = div()
             .id("u7-friend-code")
             .role(Role::TextInput)
-            .aria_label("Código de tu amigo")
+            .aria_label(i18n::AMIGO_CODIGO_PLACEHOLDER.get(idioma))
             .when_some(self.code_focus.clone(), |el, focus| el.track_focus(&focus))
             .flex()
             .flex_1()
@@ -274,7 +277,7 @@ impl SectionsView {
                     .text_size(px(17.0))
                     .line_height(px(21.0))
                     .font_weight(FontWeight::BOLD)
-                    .child("Agregar amigo"),
+                    .child(i18n::AGREGAR_AMIGO.get(idioma)),
             )
             .child(
                 div()
@@ -284,15 +287,15 @@ impl SectionsView {
                     .gap(px(9.0))
                     .child(field)
                     .child(
-                        self.action("u7-paste-code", "Pegar", false)
+                        self.action("u7-paste-code", i18n::PEGAR.get(idioma), false)
                             .on_click(cx.listener(|this, _, _, cx| this.paste_code(cx))),
                     )
                     .child(
-                        self.action("u7-add-friend", "Agregar", true)
+                        self.action("u7-add-friend", i18n::AGREGAR.get(idioma), true)
                             .when(!ready, |el| {
                                 el.opacity(0.45)
                                     .cursor_not_allowed()
-                                    .tooltip(move |_, cx| super::theme::hint(state.message(), cx))
+                                    .tooltip(move |_, cx| super::theme::hint(state_msg, cx))
                             })
                             .when(ready, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| this.add_friend(cx)))
@@ -570,6 +573,7 @@ impl SectionsView {
 
     pub fn render_handlers(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let idioma = self.idioma;
         let ready = HANDLERS
             .iter()
             .filter(|handler| handler.status == "ready")
@@ -633,25 +637,29 @@ impl SectionsView {
                                         .text_size(px(11.0))
                                         .line_height(px(16.0))
                                         .text_color(rgb(p.ink_muted))
-                                        .child(format!("{} · v{}", handler.kind, handler.version)),
+                                        .child(format!(
+                                            "{} · v{}",
+                                            handler.kind.get(idioma),
+                                            handler.version
+                                        )),
                                 ),
                         )
-                        .child(self.pill(handler.status_label, status_color)),
+                        .child(self.pill(handler.status_label.get(idioma), status_color)),
                 )
                 .child(
                     div()
                         .text_size(px(12.5))
                         .line_height(px(18.75))
                         .text_color(rgb(p.ink))
-                        .child(handler.description),
+                        .child(handler.description.get(idioma)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(self.metric(handler.players as usize, "asientos"))
-                        .child(self.metric(handler.games.len(), "juegos")),
+                        .child(self.metric(handler.players as usize, i18n::METRICA_ASIENTOS.get(idioma)))
+                        .child(self.metric(handler.games.len(), i18n::METRICA_JUEGOS.get(idioma))),
                 )
                 .child(
                     div()
@@ -680,14 +688,10 @@ impl SectionsView {
                         .justify_between()
                         .gap(px(20.0))
                         .child(self.heading(
-                            "Handlers",
-                            "Motores que convierten un juego local en multijugador por asientos. Cada handler declara cuántos jugadores puede sentar y con qué entrada.",
+                            i18n::HANDLERS_TITULO.get(idioma),
+                            i18n::HANDLERS_SUBTITULO.get(idioma),
                         ))
-                        .child(self.counter(format!(
-                            "{} handlers · {} listos",
-                            HANDLERS.len(),
-                            ready
-                        ))),
+                        .child(self.counter(i18n::handlers_resumen(idioma, HANDLERS.len(), ready))),
                 )
                 .child(
                     div()
@@ -700,6 +704,7 @@ impl SectionsView {
 
     pub fn render_mods(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let idioma = self.idioma;
 
         let rows = MODS.iter().enumerate().map(|(index, entry)| {
             let enabled = self.enabled[index];
@@ -774,7 +779,7 @@ impl SectionsView {
                                         .text_size(px(12.0))
                                         .line_height(px(17.4))
                                         .text_color(rgb(p.ink))
-                                        .child(entry.description),
+                                        .child(entry.description.get(idioma)),
                                 ),
                         )
                         .child(switch),
@@ -794,13 +799,13 @@ impl SectionsView {
                         .justify_between()
                         .gap(px(20.0))
                         .child(self.heading(
-                            "Mods",
-                            "Mods detectados por juego. Se cargan al lanzar la partida; puedes desactivarlos sin desinstalarlos.",
+                            i18n::MODS_TITULO.get(idioma),
+                            i18n::MODS_SUBTITULO.get(idioma),
                         ))
-                        .child(self.counter(format!(
-                            "{} mods · {} activos",
+                        .child(self.counter(i18n::mods_resumen(
+                            idioma,
                             MODS.len(),
-                            self.active_mods()
+                            self.active_mods(),
                         ))),
                 )
                 .child(
@@ -820,6 +825,7 @@ impl SectionsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
+        let idioma = self.idioma;
         let effective_static = self.static_mode || cx.reduce_motion();
         let skel_color = super::artwork::skeleton_color_for_palette(&p);
 
@@ -849,9 +855,9 @@ impl SectionsView {
                                 div()
                                     .text_size(px(18.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Tú"),
+                                    .child(i18n::TU.get(idioma)),
                             )
-                            .child(self.pill("En línea", p.ok)),
+                            .child(self.pill(i18n::EN_LINEA.get(idioma), p.ok)),
                     )
                     .child(
                         div()
@@ -860,7 +866,7 @@ impl SectionsView {
                             .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(rgb(p.ink_muted))
-                            .child("Tu código para invitar:")
+                            .child(i18n::TU_CODIGO_INVITAR.get(idioma))
                             .child(
                                 div()
                                     .px(px(5.0))
@@ -876,9 +882,9 @@ impl SectionsView {
                 self.action(
                     "u7-copy-node",
                     if self.copied {
-                        "Copiado"
+                        i18n::COPIADO.get(idioma)
                     } else {
-                        "Copiar código"
+                        i18n::COPIAR_CODIGO.get(idioma)
                     },
                     false,
                 )
@@ -933,7 +939,7 @@ impl SectionsView {
                                         .font_weight(FontWeight::BOLD)
                                         .child(friend.name),
                                 )
-                                .child(self.pill(friend.status_label, color)),
+                                .child(self.pill(friend.status_label.get(idioma), color)),
                         )
                         .child(
                             div()
@@ -942,9 +948,9 @@ impl SectionsView {
                                 .truncate()
                                 .text_color(rgb(p.ink_muted))
                                 .child(if friend.status == "playing" {
-                                    format!("Juega {}", friend.activity)
+                                    i18n::juega_actividad(idioma, friend.activity.get(idioma))
                                 } else {
-                                    friend.activity.to_owned()
+                                    friend.activity.get(idioma).to_owned()
                                 }),
                         ),
                 )
@@ -952,9 +958,9 @@ impl SectionsView {
                     self.action(
                         ("u7-invite-friend", index),
                         if invited {
-                            "Enviada"
+                            i18n::ENVIADA.get(idioma)
                         } else {
-                            "Invitar"
+                            i18n::INVITAR.get(idioma)
                         },
                         !invited,
                     )
@@ -1038,8 +1044,8 @@ impl SectionsView {
                 .w_full()
                 .gap(px(18.0))
                 .child(self.heading(
-                    "Amigos",
-                    "Conexión directa sin cuentas externas. Invita a tu sesión con un clic.",
+                    i18n::AMIGOS_TITULO.get(idioma),
+                    i18n::AMIGOS_SUBTITULO.get(idioma),
                 ))
                 .child(profile)
                 .child(list_panel)
@@ -1049,6 +1055,7 @@ impl SectionsView {
 
     pub fn render_doctor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let idioma = self.idioma;
         let pending = self.pending_findings();
 
         let summary = self
@@ -1072,37 +1079,33 @@ impl SectionsView {
                         div()
                             .text_size(px(14.0))
                             .font_weight(FontWeight::BOLD)
-                            .child(match pending {
-                                0 => "Sin hallazgos pendientes".to_owned(),
-                                1 => "1 hallazgo pendiente".to_owned(),
-                                n => format!("{n} hallazgos pendientes"),
-                            }),
+                            .child(i18n::doctor_hallazgos_pendientes(idioma, pending)),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(p.ink_muted))
                             .child(if pending == 0 {
-                                "Todas las comprobaciones están resueltas."
+                                i18n::DOCTOR_TODO_RESUELTO.get(idioma)
                             } else {
-                                "Resuelve cada punto para evitar cortes en multijugador local."
+                                i18n::DOCTOR_RESUELVE_CADA_PUNTO.get(idioma)
                             }),
                     ),
             )
             .child(if pending == 0 {
-                self.pill("Todo listo", p.ok)
+                self.pill(i18n::DOCTOR_TODO_LISTO.get(idioma), p.ok)
             } else {
-                self.pill("Requiere atención", p.warn)
+                self.pill(i18n::DOCTOR_REQUIERE_ATENCION.get(idioma), p.warn)
             });
 
         let findings = DOCTOR_FINDINGS.iter().enumerate().map(|(index, finding)| {
             let resolved = self.resolved[index];
 
             let (label, color) = if resolved {
-                ("Resuelto", p.ok)
+                (i18n::DOCTOR_RESUELTO.get(idioma), p.ok)
             } else {
                 (
-                    finding.severity_label,
+                    finding.severity_label.get(idioma),
                     match finding.severity {
                         "error" => p.danger,
                         "warn" => p.warn,
@@ -1138,7 +1141,7 @@ impl SectionsView {
                                         .text_size(px(14.0))
                                         .line_height(px(20.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .child(finding.title),
+                                        .child(finding.title.get(idioma)),
                                 )
                                 .child(self.pill(label, color)),
                         )
@@ -1147,12 +1150,12 @@ impl SectionsView {
                                 .text_size(px(13.0))
                                 .line_height(px(19.0))
                                 .text_color(rgb(p.ink))
-                                .child(finding.description),
+                                .child(finding.description.get(idioma)),
                         ),
                 )
                 .when(!resolved, |element| {
                     element.child(
-                        self.action(("u7-resolve-finding", index), "Resolver", true)
+                        self.action(("u7-resolve-finding", index), i18n::DOCTOR_RESOLVER.get(idioma), true)
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.resolve_finding(index, cx);
                             })),
@@ -1173,13 +1176,13 @@ impl SectionsView {
                         .justify_between()
                         .gap(px(18.0))
                         .child(self.heading(
-                            "Tessel Doctor",
-                            "Revisa permisos, mandos virtuales y archivos antes de lanzar una partida.",
+                            i18n::DOCTOR_TITULO.get(idioma),
+                            i18n::DOCTOR_SUBTITULO.get(idioma),
                         ))
                         .child(
                             self.action(
                                 "u7-doctor-restore",
-                                "Restablecer ajustes predeterminados",
+                                i18n::DOCTOR_RESTABLECER.get(idioma),
                                 false,
                             )
                             .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -1333,7 +1336,7 @@ mod tests {
         for code in ["", SAMPLE_CODE, "cualquiera"] {
             assert_eq!(AddFriend::check(false, code), AddFriend::Unavailable, "{code}");
         }
-        assert!(AddFriend::Unavailable.message().contains("todavía no"));
+        assert!(AddFriend::Unavailable.message(crate::idioma::Idioma::Es).contains("todavía no"));
         for (code, expected) in [
             ("  ", AddFriend::Empty),
             ("hola", AddFriend::Invalid),

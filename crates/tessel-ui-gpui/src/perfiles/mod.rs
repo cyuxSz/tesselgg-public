@@ -8,12 +8,13 @@ pub mod estado;
 #[cfg(test)]
 mod pruebas;
 
-pub use disco::{Adopcion, Cambio, Carpetas, Respaldo, contar};
+pub use disco::{Adopcion, Cambio, Carpetas, Respaldo};
 pub use estado::{ASIENTOS, Carga, Dialogo, PerfilesStore};
 
 use tessel_core::profiles::PlayerProfile;
 
 use crate::{
+    idioma::{self, Idioma},
     state::{CambioBoton, SeatProfile},
     teso::Teso,
 };
@@ -35,8 +36,9 @@ pub fn mapeo_de(perfil: &PlayerProfile) -> SeatProfile {
 }
 
 /// «Mapeo propio · 2 cambios».
-pub fn mapeo_en_texto(perfil: &PlayerProfile) -> String {
-    mapeo_de(perfil).label().replacen("Perfil", "Mapeo", 1)
+pub fn mapeo_en_texto(perfil: &PlayerProfile, idioma: Idioma) -> String {
+    let mapeo = mapeo_de(perfil);
+    idioma::teso::mapeo_resumen(idioma, mapeo.pad.len() + mapeo.keyboard.len())
 }
 
 fn poner_mapeo(perfil: &mut PlayerProfile, mapeo: &SeatProfile) -> anyhow::Result<()> {

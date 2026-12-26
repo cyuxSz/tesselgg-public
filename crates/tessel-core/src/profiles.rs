@@ -1,16 +1,194 @@
 #![forbid(unsafe_code)]
 use crate::delta_sync::{list_saves, save_baseline_manifest, scan_saves_manifest, write_full_bundle, SaveManifest, EMPTY_SAVES};
+use crate::reason::Because;
 use crate::safe_store::{load_toml, save_toml, Loaded};
 use crate::zip_guard::{extract_archive_safely, ZipExtractPolicy};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zip::ZipArchive;
+
+/// Error tipado de las operaciones sobre perfiles, importaciones y respaldos.
+#[derive(Debug, Clone)]
+pub enum ProfileError {
+    NewerFieldWouldBeLost(String),
+    NewerRemaps,
+    IndexParseFailed,
+    IndexReadFailed,
+    PrepareProfilesDirFailed,
+    ProfilesDirNotFound,
+    IndexMissing,
+    AtLeastOneProfile,
+    DuplicateProfileId,
+    DeleteCopyFailed(PathBuf),
+    ProfileDataUnreadable,
+    ProfileDataTooLarge,
+    MissingProfileToml,
+    ProfileTomlSymlink,
+    ProfileTomlTooLarge,
+    ProfileTomlEmpty,
+    ResolveProfilesDirFailed,
+    BundleOrProfileChanged,
+    PrepareSavesBackupFailed,
+    CompleteSavesBackupFailed,
+    IncompleteBundleMissingSave(String),
+    OpenBundleFailed,
+    BundleNotFile,
+    BundleTooLarge,
+    ReadBackupsFailed,
+    InvalidBackupName,
+    ProfileNoLongerExists,
+    BackupNoLongerExists,
+    BackupDamaged,
+    BackupCurrentSavesFailed,
+    ReadBackupFailed,
+    BackupEmpty,
+    InvalidProfileId,
+    ReservedWindowsProfileId,
+    InvalidProfileName,
+    InvalidProfileController,
+    TargetNotLocalDir,
+    TargetOutsideProfilesDir,
+    CheckTargetFailed,
+    SavesDirNotLocal(PathBuf),
+    SaveNotOrdinary(PathBuf),
+    SaveNameUnsupported(PathBuf),
+    ProfileNoParentDir,
+    // Transacción de importación
+    NonLocalPath(PathBuf),
+    UnexpectedFileType(PathBuf),
+    MissingSave(PathBuf),
+    JournalInvalidBackupName,
+    ActiveImport,
+    ActiveImportOrLockUnavailable,
+    InvalidRecoveredNotice,
+    SaveNotInRecovered,
+    InvalidRecoveredPath,
+    MissingStageDirName,
+    InvalidProfileIndex,
+    IndexChangedReload,
+    IndexChangedDuringImport,
+    SavesChangedDuringImport,
+    MissingTempBackupName,
+    PendingImportExists,
+    MissingTempBackup,
+    BackupNameExists,
+    ImportStoppedPendingRecovery { cause: Arc<anyhow::Error>, undo: Arc<anyhow::Error> },
+    ImportRolledBackWithSave(PathBuf),
+    ImportRolledBack,
+    NoConflictSpace,
+    MissingRecoveryPlan,
+    MissingRecoveryData,
+    AmbiguousRestoreState(String),
+    AmbiguousRestoreCopy(String),
+    UnexpectedState(String),
+    MissingPendingBackup,
+    CommittedTargetIncomplete,
+    CommittedBackupIncomplete,
+    MissingCommitReceipt,
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NewerFieldWouldBeLost(key) => write!(
+                f,
+                "El perfil de esta PC tiene datos de una versión más nueva de TesselGG («{key}») y reemplazarlo los borraría. Puedes agregar el paquete como nuevo"
+            ),
+            Self::NewerRemaps => f.write_str("El mapeo de este perfil lo guardó una versión más nueva de TesselGG. No se cambió"),
+            Self::IndexParseFailed => f.write_str("El índice de perfiles no se puede interpretar"),
+            Self::IndexReadFailed => f.write_str("No se puede leer el índice de perfiles"),
+            Self::PrepareProfilesDirFailed => f.write_str("No se pudo preparar el directorio de perfiles"),
+            Self::ProfilesDirNotFound => f.write_str("No se encuentra la carpeta de perfiles"),
+            Self::IndexMissing => f.write_str("El índice de perfiles ya no está. Vuelve a abrir los perfiles"),
+            Self::AtLeastOneProfile => f.write_str("Tiene que quedar al menos un perfil"),
+            Self::DuplicateProfileId => f.write_str("Hay dos perfiles con el mismo identificador"),
+            Self::DeleteCopyFailed(path) => write!(f, "No se pudo borrar {}", path.display()),
+            Self::ProfileDataUnreadable => f.write_str("Los datos de un perfil no se podrían volver a leer. No se guardó nada"),
+            Self::ProfileDataTooLarge => f.write_str("Los datos del perfil son demasiado grandes"),
+            Self::MissingProfileToml => f.write_str("Falta profile.toml"),
+            Self::ProfileTomlSymlink => f.write_str("profile.toml no puede ser un enlace simbólico"),
+            Self::ProfileTomlTooLarge => f.write_str("profile.toml es demasiado grande"),
+            Self::ProfileTomlEmpty => f.write_str("profile.toml vacío"),
+            Self::ResolveProfilesDirFailed => f.write_str("No se pudo resolver el directorio de perfiles"),
+            Self::BundleOrProfileChanged => f.write_str("El paquete o el perfil de esta PC cambió desde que lo elegiste. No se importó nada; vuelve a abrirlo."),
+            Self::PrepareSavesBackupFailed => f.write_str("No se pudo preparar el respaldo de las partidas"),
+            Self::CompleteSavesBackupFailed => f.write_str("No se pudo completar el respaldo de las partidas. No se importó el perfil."),
+            Self::IncompleteBundleMissingSave(missing) => write!(
+                f,
+                "El paquete está incompleto: falta la partida «{missing}». Expórtalo otra vez o impórtalo sobre el perfil que la tiene."
+            ),
+            Self::OpenBundleFailed => f.write_str("No se pudo abrir el paquete"),
+            Self::BundleNotFile => f.write_str("El paquete no es un archivo"),
+            Self::BundleTooLarge => f.write_str("El paquete es demasiado grande para ser un perfil"),
+            Self::ReadBackupsFailed => f.write_str("No se pueden leer los respaldos"),
+            Self::InvalidBackupName => f.write_str("Nombre de respaldo inválido"),
+            Self::ProfileNoLongerExists => f.write_str("El perfil ya no existe"),
+            Self::BackupNoLongerExists => f.write_str("El respaldo ya no existe"),
+            Self::BackupDamaged => f.write_str("El respaldo está dañado"),
+            Self::BackupCurrentSavesFailed => f.write_str("No se pudieron respaldar las partidas actuales. No se restauró nada."),
+            Self::ReadBackupFailed => f.write_str("No se pudo leer el respaldo. No se restauró nada."),
+            Self::BackupEmpty => f.write_str("El respaldo no contiene partidas"),
+            Self::InvalidProfileId => f.write_str("Identificador de perfil inválido"),
+            Self::ReservedWindowsProfileId => f.write_str("Identificador de perfil reservado en Windows"),
+            Self::InvalidProfileName => f.write_str("Nombre de perfil inválido"),
+            Self::InvalidProfileController => f.write_str("Controlador de perfil inválido"),
+            Self::TargetNotLocalDir => f.write_str("El destino del perfil no es un directorio local"),
+            Self::TargetOutsideProfilesDir => f.write_str("El destino está fuera del directorio de perfiles"),
+            Self::SavesDirNotLocal(path) => write!(f, "La carpeta de partidas no es local: {}", path.display()),
+            Self::SaveNotOrdinary(path) => write!(f, "La partida no es un archivo local normal: {}", path.display()),
+            Self::SaveNameUnsupported(path) => write!(f, "Nombre de partida no compatible: {}", path.display()),
+            Self::ProfileNoParentDir => f.write_str("El perfil no tiene carpeta superior"),
+            Self::CheckTargetFailed => f.write_str("No se pudo comprobar el destino del perfil"),
+            Self::NonLocalPath(path) => write!(f, "Ruta no local: {}", path.display()),
+            Self::UnexpectedFileType(path) => write!(f, "Tipo de archivo inesperado: {}", path.display()),
+            Self::MissingSave(path) => write!(f, "Partida desaparecida: {}", path.display()),
+            Self::JournalInvalidBackupName => f.write_str("El diario contiene un nombre de respaldo inválido"),
+            Self::ActiveImport => f.write_str("Hay una importación activa"),
+            Self::ActiveImportOrLockUnavailable => f.write_str("Ya hay una importación activa o el sistema no permite bloquearla"),
+            Self::InvalidRecoveredNotice => f.write_str("Aviso de partidas recuperadas inválido"),
+            Self::SaveNotInRecovered => f.write_str("Esa partida no está entre las recuperadas"),
+            Self::InvalidRecoveredPath => f.write_str("Ruta de partida recuperada inválida"),
+            Self::MissingStageDirName => f.write_str("Falta el nombre del directorio de preparación"),
+            Self::InvalidProfileIndex => f.write_str("Índice de perfiles inválido"),
+            Self::IndexChangedReload => f.write_str("El índice de perfiles cambió; recarga antes de importar"),
+            Self::IndexChangedDuringImport => f.write_str("El índice de perfiles cambió durante la importación"),
+            Self::SavesChangedDuringImport => f.write_str("Las partidas cambiaron durante la importación: cierra el juego e inténtalo de nuevo"),
+            Self::MissingTempBackupName => f.write_str("Falta el nombre del respaldo provisional"),
+            Self::PendingImportExists => f.write_str("Hay otra importación pendiente"),
+            Self::MissingTempBackup => f.write_str("Falta el respaldo provisional"),
+            Self::BackupNameExists => f.write_str("Ya existe un respaldo con ese nombre"),
+            Self::ImportStoppedPendingRecovery { cause, undo } => {
+                write!(f, "Importación detenida ({cause:#}); recuperación pendiente ({undo:#})")
+            }
+            Self::ImportRolledBackWithSave(kept) => write!(
+                f,
+                "No se importó el perfil: se restauró el estado anterior. El juego guardó durante la importación y esa partida quedó en {}",
+                kept.display()
+            ),
+            Self::ImportRolledBack => f.write_str("No se importó el perfil: se restauró el estado anterior"),
+            Self::NoConflictSpace => f.write_str("No queda sitio para apartar los datos en conflicto"),
+            Self::MissingRecoveryPlan => f.write_str("Falta el plan de recuperación"),
+            Self::MissingRecoveryData => f.write_str("Faltan los datos de recuperación"),
+            Self::AmbiguousRestoreState(name) => write!(f, "Estado ambiguo al restaurar {name}"),
+            Self::AmbiguousRestoreCopy(name) => write!(f, "Copia ambigua al restaurar {name}"),
+            Self::UnexpectedState(name) => write!(f, "Estado inesperado de {name}"),
+            Self::MissingPendingBackup => f.write_str("Falta el respaldo pendiente de revertir"),
+            Self::CommittedTargetIncomplete => f.write_str("El destino confirmado está incompleto"),
+            Self::CommittedBackupIncomplete => f.write_str("El respaldo confirmado está incompleto"),
+            Self::MissingCommitReceipt => f.write_str("Falta el comprobante de la importación confirmada"),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
 
 #[path = "profile_import_tx.rs"]
 mod import_tx;
@@ -72,7 +250,7 @@ fn keep_local(new: &mut toml::Table, local: &toml::Table, path: &[&str]) -> Resu
             (Some(Table(new)), Table(old)) => keep_local(new, old, &[path, &[key.as_str()]].concat())?,
             (Some(new), _) => ensure!(
                 teso || same_value(new, old),
-                "El perfil de esta PC tiene datos de una versión más nueva de TesselGG («{key}») y reemplazarlo los borraría. Puedes agregar el paquete como nuevo"
+                ProfileError::NewerFieldWouldBeLost(key.clone())
             ),
         }
     }
@@ -129,12 +307,11 @@ impl PlayerProfile {
     /// Cambia solo lo que esta versión entiende. Falla si el mapeo guardado tiene otra forma o si
     /// uno de los botones de `remaps` guarda algo que no se entiende.
     pub fn set_remaps(&mut self, device: &str, remaps: &BTreeMap<String, String>) -> Result<()> {
-        const NEWER: &str = "El mapeo de este perfil lo guardó una versión más nueva de TesselGG. No se cambió";
         let table = || toml::Value::Table(toml::Table::new());
-        let all = self.extra.entry(REMAPS_KEY).or_insert_with(table).as_table_mut().context(NEWER)?;
-        let saved = all.entry(device).or_insert_with(table).as_table_mut().context(NEWER)?;
+        let all = self.extra.entry(REMAPS_KEY).or_insert_with(table).as_table_mut().because(ProfileError::NewerRemaps)?;
+        let saved = all.entry(device).or_insert_with(table).as_table_mut().because(ProfileError::NewerRemaps)?;
         let newer = |button: &str, action: &toml::Value| remap_action(button, action).is_none();
-        ensure!(!saved.iter().any(|(button, action)| newer(button, action) && remaps.contains_key(button)), NEWER);
+        ensure!(!saved.iter().any(|(button, action)| newer(button, action) && remaps.contains_key(button)), ProfileError::NewerRemaps);
         saved.retain(|button, action| newer(button, action) || remaps.contains_key(button));
         saved.extend(remaps.iter().map(|(button, action)| (button.clone(), action.as_str().into())));
         Ok(())
@@ -189,9 +366,9 @@ impl ProfileStore {
     /// Lectura estricta: un índice ilegible es un error y no se modifica nada.
     pub fn load(dir: &Path) -> Result<Self> {
         let saved: Self = match fs::read_to_string(dir.join(INDEX_FILE)) {
-            Ok(raw) => toml::from_str(&raw).context("El índice de perfiles no se puede interpretar")?,
+            Ok(raw) => toml::from_str(&raw).because(ProfileError::IndexParseFailed)?,
             Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e).context("No se puede leer el índice de perfiles"),
+            Err(e) => return Err(e).because(ProfileError::IndexReadFailed),
         };
         Ok(saved.with_initial_profiles())
     }
@@ -212,7 +389,7 @@ impl ProfileStore {
 
     /// Igual que `open`, con las partidas recuperadas aparte del aviso.
     pub fn open_with_recovered_saves(dir: &Path) -> Result<(Loaded<Self>, Vec<PathBuf>)> {
-        fs::create_dir_all(dir).context("No se pudo preparar el directorio de perfiles")?;
+        fs::create_dir_all(dir).because(ProfileError::PrepareProfilesDirFailed)?;
         let root = dir.canonicalize()?;
         let _guard = import_tx::lock_and_recover(&root)?;
         let kept = import_tx::recovered_saves(&root)?;
@@ -233,16 +410,16 @@ impl ProfileStore {
     /// Cambia el índice partiendo siempre de lo que hay en disco, para no pisar lo que haya
     /// guardado otra ventana. Si `change` falla o deja algo inválido, no se escribe nada.
     pub fn edit<R>(dir: &Path, change: impl FnOnce(&mut ProfileIndex) -> Result<R>) -> Result<(ProfileIndex, R)> {
-        let root = dir.canonicalize().context("No se encuentra la carpeta de perfiles")?;
+        let root = dir.canonicalize().because(ProfileError::ProfilesDirNotFound)?;
         let _guard = import_tx::lock_and_recover(&root)?;
-        ensure!(root.join(INDEX_FILE).is_file(), "El índice de perfiles ya no está. Vuelve a abrir los perfiles");
+        ensure!(root.join(INDEX_FILE).is_file(), ProfileError::IndexMissing);
         let before = Self::load_index(&root)?;
         let mut index = before.clone();
         let result = change(&mut index)?;
         let profiles = &index.store.profiles;
-        ensure!(!profiles.is_empty(), "Tiene que quedar al menos un perfil");
+        ensure!(!profiles.is_empty(), ProfileError::AtLeastOneProfile);
         for (i, profile) in profiles.iter().enumerate() {
-            ensure!(profiles[..i].iter().all(|p| p.id != profile.id), "Hay dos perfiles con el mismo identificador");
+            ensure!(profiles[..i].iter().all(|p| p.id != profile.id), ProfileError::DuplicateProfileId);
             if !before.store.profiles.contains(profile) {
                 validate_profile_metadata(profile)?;
                 profile_toml(profile)?;
@@ -275,7 +452,7 @@ impl ProfileStore {
         let _guard = import_tx::lock_and_recover(&root)?;
         let mut cleaned = 0;
         for copy in import_tx::kept_copies(&root)?.iter().filter(|copy| shown.contains(copy)) {
-            import_tx::delete_copy(copy).with_context(|| format!("No se pudo borrar {}", copy.display()))?;
+            import_tx::delete_copy(copy).because_with(|| ProfileError::DeleteCopyFailed(copy.to_path_buf()))?;
             cleaned += 1;
         }
         import_tx::sweep_deleted(&root)?;
@@ -332,7 +509,7 @@ impl ProfileStore {
         let read_back = toml::from_str::<Self>(&toml::to_string_pretty(&index)?);
         ensure!(
             read_back.is_ok_and(|saved| saved.profiles == self.profiles),
-            "Los datos de un perfil no se podrían volver a leer. No se guardó nada"
+            ProfileError::ProfileDataUnreadable
         );
         save_toml(&dir.join(INDEX_FILE), &index)
     }
@@ -344,9 +521,9 @@ fn index_extras(dir: &Path) -> Result<toml::Table> {
     let raw = match fs::read_to_string(dir.join(INDEX_FILE)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(toml::Table::new()),
-        Err(e) => return Err(e).context("No se puede leer el índice de perfiles"),
+        Err(e) => return Err(e).because(ProfileError::IndexReadFailed),
     };
-    let mut index: toml::Table = toml::from_str(&raw).context("El índice de perfiles no se puede interpretar")?;
+    let mut index: toml::Table = toml::from_str(&raw).because(ProfileError::IndexParseFailed)?;
     index.remove("profiles");
     Ok(index)
 }
@@ -354,7 +531,7 @@ fn index_extras(dir: &Path) -> Result<toml::Table> {
 /// El perfil como va en un paquete. Uno que no se podría volver a importar es un error.
 fn profile_toml(profile: &PlayerProfile) -> Result<String> {
     let raw = toml::to_string_pretty(profile)?;
-    ensure!(raw.len() as u64 <= MAX_PROFILE_TOML, "Los datos del perfil son demasiado grandes");
+    ensure!(raw.len() as u64 <= MAX_PROFILE_TOML, ProfileError::ProfileDataTooLarge);
     Ok(raw)
 }
 
@@ -463,21 +640,21 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut raw = String::new();
     {
-        let profile_entry = archive.by_name("profile.toml").context("Falta profile.toml")?;
+        let profile_entry = archive.by_name("profile.toml").because(ProfileError::MissingProfileToml)?;
         if profile_entry.is_symlink() {
-            bail!("profile.toml no puede ser un enlace simbólico");
+            bail!(ProfileError::ProfileTomlSymlink);
         }
         // Cortado por la mitad podría leerse como un perfil válido al que le faltan datos.
         profile_entry.take(MAX_PROFILE_TOML + 1).read_to_string(&mut raw)?;
-        ensure!(raw.len() as u64 <= MAX_PROFILE_TOML, "profile.toml es demasiado grande");
+        ensure!(raw.len() as u64 <= MAX_PROFILE_TOML, ProfileError::ProfileTomlTooLarge);
     }
-    if raw.is_empty() { bail!("profile.toml vacío"); }
+    if raw.is_empty() { bail!(ProfileError::ProfileTomlEmpty); }
     let mut profile: PlayerProfile = toml::from_str(&raw)?;
     validate_profile_metadata(&profile)?;
     // Storage may not exist on first import. Prepare only the caller's root;
     // check the particular profile and prepare staging after recovery locks it.
-    fs::create_dir_all(profiles_dir).context("No se pudo preparar el directorio de perfiles")?;
-    let root = profiles_dir.canonicalize().context("No se pudo resolver el directorio de perfiles")?;
+    fs::create_dir_all(profiles_dir).because(ProfileError::PrepareProfilesDirFailed)?;
+    let root = profiles_dir.canonicalize().because(ProfileError::ResolveProfilesDirFailed)?;
     let _guard = import_tx::lock_and_recover(&root)?;
     let taken = |id: &str| -> Result<bool> {
         Ok(profile_import_dir(&root, id)?.try_exists()? || store.profiles.iter().any(|p| p.id == id))
@@ -507,24 +684,22 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
             }
         }
     }
-    ensure!(!changed, "El paquete o el perfil de esta PC cambió desde que lo elegiste. No se importó nada; vuelve a abrirlo.");
+    ensure!(!changed, ProfileError::BundleOrProfileChanged);
     // Con lo que se conservó puede pasar del límite: luego no se podría cambiar ni exportar.
     profile_toml(&profile)?;
     let mut stage = import_tx::Stage::new(&root, &profile.id)?;
     stage.check_store(store)?;
     let mut next_store = store.clone();
     next_store.upsert(profile.clone());
-    stage.copy_existing_saves().context("No se pudo preparar el respaldo de las partidas")?;
-    stage.create_snapshot(false).context(
-        "No se pudo completar el respaldo de las partidas. No se importó el perfil.",
-    )?;
+    stage.copy_existing_saves().because(ProfileError::PrepareSavesBackupFailed)?;
+    stage.create_snapshot(false).because(ProfileError::CompleteSavesBackupFailed)?;
     extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::PROFILE_STRICT)?;
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
     if fresh {
         // Un paquete antiguo podía traer solo lo que cambió y contar con las partidas que ya había.
         let listed = bundle_save_list(&mut archive);
         if let Some(missing) = listed.iter().find(|rel| !manifest.files.contains_key(*rel)) {
-            bail!("El paquete está incompleto: falta la partida «{missing}». Expórtalo otra vez o impórtalo sobre el perfil que la tiene.");
+            bail!(ProfileError::IncompleteBundleMissingSave(missing.clone()));
         }
     }
     save_baseline_manifest(stage.next(), &manifest)?;
@@ -555,11 +730,11 @@ fn read_bundle(path: &Path) -> Result<Vec<u8>> {
         const O_NONBLOCK: i32 = if cfg!(any(target_os = "linux", target_os = "android")) { 0o4000 } else { 0x4 };
         options.custom_flags(O_NONBLOCK);
     }
-    let file = options.open(path).context("No se pudo abrir el paquete")?;
-    ensure!(file.metadata()?.is_file(), "El paquete no es un archivo");
+    let file = options.open(path).because(ProfileError::OpenBundleFailed)?;
+    ensure!(file.metadata()?.is_file(), ProfileError::BundleNotFile);
     let mut bytes = Vec::new();
     file.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_BUNDLE_BYTES, "El paquete es demasiado grande para ser un perfil");
+    ensure!(bytes.len() as u64 <= MAX_BUNDLE_BYTES, ProfileError::BundleTooLarge);
     Ok(bytes)
 }
 
@@ -570,7 +745,7 @@ pub fn list_rollbacks(profiles_dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(profile_import_dir(profiles_dir, id)?) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).context("No se pueden leer los respaldos"),
+        Err(e) => return Err(e).because(ProfileError::ReadBackupsFailed),
     };
     let mut found = Vec::new();
     for entry in entries {
@@ -588,7 +763,7 @@ pub fn list_rollbacks(profiles_dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
 /// respaldan antes, así que restaurar también se puede deshacer.
 pub fn restore_rollback(profiles_dir: &Path, id: &str, archive_name: &str, store: &ProfileStore) -> Result<usize> {
     validate_profile_id(id)?;
-    let root = profiles_dir.canonicalize().context("No se pudo resolver el directorio de perfiles")?;
+    let root = profiles_dir.canonicalize().because(ProfileError::ResolveProfilesDirFailed)?;
     let _guard = import_tx::lock_and_recover(&root)?;
     let (stage, count) = prepare_restore(&root, id, archive_name, store)?;
     stage.commit()?;
@@ -597,18 +772,18 @@ pub fn restore_rollback(profiles_dir: &Path, id: &str, archive_name: &str, store
 
 // El llamador mantiene el bloqueo de importación.
 fn prepare_restore(root: &Path, id: &str, archive_name: &str, store: &ProfileStore) -> Result<(import_tx::Stage, usize)> {
-    ensure!(import_tx::snapshot_time(archive_name).is_some(), "Nombre de respaldo inválido");
-    ensure!(store.profiles.iter().any(|p| p.id == id), "El perfil ya no existe");
+    ensure!(import_tx::snapshot_time(archive_name).is_some(), ProfileError::InvalidBackupName);
+    ensure!(store.profiles.iter().any(|p| p.id == id), ProfileError::ProfileNoLongerExists);
     let path = profile_import_dir(root, id)?.join(archive_name);
-    ensure!(import_tx::ordinary(&path, false)?, "El respaldo ya no existe");
-    let mut archive = ZipArchive::new(File::open(&path)?).context("El respaldo está dañado")?;
+    ensure!(import_tx::ordinary(&path, false)?, ProfileError::BackupNoLongerExists);
+    let mut archive = ZipArchive::new(File::open(&path)?).because(ProfileError::BackupDamaged)?;
     let was_empty = archive.len() == 1 && archive.by_name(EMPTY_SAVES).is_ok();
     let mut stage = import_tx::Stage::new(root, id)?;
     stage.check_store(store)?;
-    stage.create_snapshot(true).context("No se pudieron respaldar las partidas actuales. No se restauró nada.")?;
+    stage.create_snapshot(true).because(ProfileError::BackupCurrentSavesFailed)?;
     let count = extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::LOCAL_ROLLBACK)
-        .context("No se pudo leer el respaldo. No se restauró nada.")?;
-    ensure!(count > 0 || was_empty, "El respaldo no contiene partidas");
+        .because(ProfileError::ReadBackupFailed)?;
+    ensure!(count > 0 || was_empty, ProfileError::BackupEmpty);
     let manifest = scan_saves_manifest(id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
     store.write_index_with(stage.next(), index_extras(root)?)?;
@@ -618,7 +793,7 @@ fn prepare_restore(root: &Path, id: &str, archive_name: &str, store: &ProfileSto
 pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     // Accept random IDs and the older name-derived slugs, including repeated hyphens.
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        bail!("Identificador de perfil inválido");
+        bail!(ProfileError::InvalidProfileId);
     }
     #[cfg(windows)]
     if matches!(
@@ -627,7 +802,7 @@ pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
             | [b'c', b'o', b'm', b'1'..=b'9']
             | [b'l', b'p', b't', b'1'..=b'9']
     ) {
-        bail!("Identificador de perfil reservado en Windows");
+        bail!(ProfileError::ReservedWindowsProfileId);
     }
 
     Ok(())
@@ -638,11 +813,11 @@ fn validate_profile_metadata(profile: &PlayerProfile) -> Result<()> {
     // Check the stored strings themselves; trimming only decides whether they are blank.
     let nickname = &profile.nickname;
     if nickname.trim().is_empty() || nickname.len() > 96 || nickname.chars().any(|c| c.is_control()) {
-        bail!("Nombre de perfil inválido");
+        bail!(ProfileError::InvalidProfileName);
     }
     let controller = &profile.preferred_controller;
     if controller.trim().is_empty() || controller.len() > 64 || controller.chars().any(|c| c.is_control()) {
-        bail!("Controlador de perfil inválido");
+        bail!(ProfileError::InvalidProfileController);
     }
     Ok(())
 }
@@ -655,16 +830,16 @@ fn profile_import_dir(profiles_dir: &Path, id: &str) -> Result<PathBuf> {
     match fs::symlink_metadata(&target) {
         Ok(metadata) => {
             if !is_local_profile_directory(&metadata) {
-                bail!("El destino del perfil no es un directorio local");
+                bail!(ProfileError::TargetNotLocalDir);
             }
             let resolved = target.canonicalize()?;
             if resolved.parent() != Some(root.as_path()) {
-                bail!("El destino está fuera del directorio de perfiles");
+                bail!(ProfileError::TargetOutsideProfilesDir);
             }
             Ok(resolved)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(target),
-        Err(e) => Err(e).context("No se pudo comprobar el destino del perfil"),
+        Err(e) => Err(e).because(ProfileError::CheckTargetFailed),
     }
 }
 

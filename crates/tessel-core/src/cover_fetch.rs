@@ -151,9 +151,10 @@ impl CoverFetcher for ReqwestCoverFetcher {
         let url_owned = url.to_owned();
 
         self.runtime.block_on(async move {
-            let mut response = match client.get(&url_owned).send().await {
-                Ok(resp) => resp,
-                Err(err) => return FetchResponse::TransientError(err.to_string()),
+            let mut response = match while_live(&self.live, client.get(&url_owned).send()).await {
+                Some(Ok(resp)) => resp,
+                Some(Err(err)) => return FetchResponse::TransientError(err.to_string()),
+                None => return turned_off(),
             };
 
             let status = response.status();
@@ -170,25 +171,53 @@ impl CoverFetcher for ReqwestCoverFetcher {
                 }
             }
 
-            let mut buf = Vec::new();
-            loop {
-                if !self.live.load(Ordering::Relaxed) {
-                    return FetchResponse::TransientError("covers turned off".to_owned());
-                }
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if buf.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
-                            return FetchResponse::TooLarge;
-                        }
-                        buf.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(err) => return FetchResponse::TransientError(err.to_string()),
-                }
-            }
-
-            FetchResponse::Ok(buf)
+            read_chunks(&self.live, async || response.chunk().await).await
         })
+    }
+}
+
+/// Cada cuánto se mira, durante una espera, si las portadas siguen permitidas.
+const LIVE_CHECK: Duration = Duration::from_millis(100);
+
+fn turned_off() -> FetchResponse {
+    FetchResponse::TransientError("covers turned off".to_owned())
+}
+
+/// Espera a `wait` mientras se permitan las portadas. `None` si se apagan: la espera se abandona.
+async fn while_live<T>(live: &AtomicBool, wait: impl Future<Output = T>) -> Option<T> {
+    let mut wait = std::pin::pin!(wait);
+    loop {
+        if !live.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Ok(done) = tokio::time::timeout(LIVE_CHECK, wait.as_mut()).await {
+            return Some(done);
+        }
+    }
+}
+
+/// Junta los fragmentos de una portada. Antes de pedir cada uno, y mientras llega, mira si todavía se
+/// permite.
+async fn read_chunks<C: AsRef<[u8]>, E: std::fmt::Display>(
+    live: &AtomicBool,
+    mut next: impl AsyncFnMut() -> Result<Option<C>, E>,
+) -> FetchResponse {
+    let mut buf = Vec::new();
+    loop {
+        let Some(chunk) = while_live(live, next()).await else {
+            return turned_off();
+        };
+        match chunk {
+            Ok(Some(chunk)) => {
+                let chunk = chunk.as_ref();
+                if buf.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                    return FetchResponse::TooLarge;
+                }
+                buf.extend_from_slice(chunk);
+            }
+            Ok(None) => return FetchResponse::Ok(buf),
+            Err(err) => return FetchResponse::TransientError(err.to_string()),
+        }
     }
 }
 
@@ -943,6 +972,46 @@ mod tests {
         };
         assert_eq!(fetch(), CoverFetchOutcome::SkippedDisabled);
         assert!(find_permanent_cover(dir.path(), "g").is_none());
+    }
+
+    #[test]
+    fn turning_covers_off_stops_a_download_between_two_chunks() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        // Tres fragmentos; en `off` se apagan las portadas justo después de entregar ese.
+        let download = |off: Option<usize>| {
+            let (live, mut sent) = (AtomicBool::new(true), 0);
+            let result = runtime.block_on(read_chunks(&live, async || {
+                sent += 1;
+                if off == Some(sent) {
+                    live.store(false, Ordering::Relaxed);
+                }
+                Ok::<_, String>((sent <= 3).then_some([7_u8; 2]))
+            }));
+            (result, sent)
+        };
+        assert_eq!(download(None), (FetchResponse::Ok(vec![7; 6]), 4));
+        for off in [1, 2] {
+            let (result, sent) = download(Some(off));
+            assert!(matches!(result, FetchResponse::TransientError(_)), "{result:?}");
+            assert_eq!(sent, off, "se pidió otro fragmento");
+        }
+    }
+
+    #[test]
+    fn turning_covers_off_abandons_a_wait_that_never_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let live = AtomicBool::new(true);
+        let start = std::time::Instant::now();
+        let result = runtime.block_on(async {
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                live.store(false, Ordering::Relaxed);
+            };
+            let never = read_chunks(&live, async || std::future::pending::<Result<Option<Vec<u8>>, String>>().await);
+            tokio::join!(never, stop).0
+        });
+        assert!(matches!(result, FetchResponse::TransientError(_)), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     struct FakeFetcher {

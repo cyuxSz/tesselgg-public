@@ -56,10 +56,10 @@ pub(super) const CLOSE: &str = r#"<path d="M5 5l14 14M5 19L19 5"/>"#;
 pub(in crate::views) const KB: &str = r#"<rect x="1" y="7" width="14" height="10" rx="1"/><path d="M4 10h.1M7 10h.1M10 10h.1M13 10h.1M5 14h6M18 10a2.5 2.5 0 1 1 5 0v5a2.5 2.5 0 0 1-5 0z"/>"#;
 pub(in crate::views) const PAD: &str = r#"<rect x="3" y="8" width="18" height="9" rx="4.5"/><path d="M7 12.5h3M8.5 11v3M15 12h.1M17 14h.1"/>"#;
 
-pub(super) fn row() -> Div {
+pub(in crate::views) fn row() -> Div {
     div().flex().items_center()
 }
-pub(super) fn column() -> Div {
+pub(in crate::views) fn column() -> Div {
     div().flex().flex_col().min_w(px(0.))
 }
 pub(super) fn field(p: ThemePalette, label: &'static str) -> Div {
@@ -70,7 +70,7 @@ pub(super) fn field(p: ThemePalette, label: &'static str) -> Div {
         .text_color(rgb(p.ink_muted))
         .child(label)
 }
-pub(super) fn control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
+pub(in crate::views) fn control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
     base_control(p, id).hover(move |s| s.border_color(rgb(p.ink_muted)))
 }
 pub(super) fn base_control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {

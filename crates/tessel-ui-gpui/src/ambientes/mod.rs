@@ -11,13 +11,36 @@ mod pruebas;
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::BTreeMap,
     sync::{Arc, LazyLock, RwLock},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
+use crate::idioma::{self, Idioma};
 use crate::views::theme::ThemePalette;
+
+thread_local! {
+    static IDIOMA_LECTURA: Cell<Idioma> = const { Cell::new(Idioma::En) };
+}
+
+fn idioma_lectura() -> Idioma {
+    IDIOMA_LECTURA.with(Cell::get)
+}
+
+fn con_idioma_lectura<R>(idioma: Idioma, f: impl FnOnce() -> R) -> R {
+    struct Restaura(Idioma);
+    impl Drop for Restaura {
+        fn drop(&mut self) {
+            IDIOMA_LECTURA.with(|cell| cell.set(self.0));
+        }
+    }
+    let anterior = idioma_lectura();
+    IDIOMA_LECTURA.with(|cell| cell.set(idioma));
+    let _restaura = Restaura(anterior);
+    f()
+}
 
 const FORMATO: i64 = 1;
 const MAX_ID: usize = 40;
@@ -38,10 +61,7 @@ impl AmbienteId {
     pub fn new(id: &str) -> Result<Self, String> {
         let validos = id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         if id.is_empty() || id.len() > MAX_ID || !validos || id.starts_with('-') {
-            return Err(format!(
-                "id inválido: usa de 1 a {MAX_ID} letras sin acento, números o guiones, \
-                 sin empezar por guion"
-            ));
+            return Err(idioma::ajustes::amb_id_invalido(idioma_lectura(), MAX_ID));
         }
         Ok(Self(Cow::Owned(id.to_owned())))
     }
@@ -79,7 +99,7 @@ impl<'de> Deserialize<'de> for Color {
             .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             .map(Self)
-            .ok_or_else(|| D::Error::custom("color inválido: usa la forma \"#RRGGBB\""))
+            .ok_or_else(|| D::Error::custom(idioma::ajustes::AMB_COLOR_INVALIDO.get(idioma_lectura())))
     }
 }
 
@@ -122,8 +142,11 @@ where
 {
     let valor = i64::deserialize(d)?;
     if !(MIN..=MAX).contains(&valor) {
-        return Err(D::Error::custom(format!(
-            "{valor} está fuera de rango: usa de {MIN} a {MAX}"
+        return Err(D::Error::custom(idioma::ajustes::amb_entero_rango(
+            idioma_lectura(),
+            valor,
+            MIN,
+            MAX,
         )));
     }
     Ok(valor as u8)
@@ -132,8 +155,9 @@ where
 fn grosor<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     let valor = f64::deserialize(d)?;
     if !(1.0..=4.0).contains(&valor) {
-        return Err(D::Error::custom(format!(
-            "{valor} está fuera de rango: usa de 1.0 a 4.0"
+        return Err(D::Error::custom(idioma::ajustes::amb_grosor_rango(
+            idioma_lectura(),
+            valor,
         )));
     }
     Ok((valor * 10.).round() as u8)
@@ -215,9 +239,7 @@ fn revisar_texto(texto: &str, maximo: usize) -> Result<(), String> {
             || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
     };
     if texto.trim().is_empty() || texto.chars().count() > maximo || texto.chars().any(invisible) {
-        return Err(format!(
-            "texto inválido: usa de 1 a {maximo} caracteres visibles en una línea"
-        ));
+        return Err(idioma::ajustes::amb_texto_invalido(idioma_lectura(), maximo));
     }
     // «MIT/Apache-2.0» y «Ana / Luis» no son rutas.
     let ruta = |palabra: &str| {
@@ -231,7 +253,7 @@ fn revisar_texto(texto: &str, maximo: usize) -> Result<(), String> {
         || texto.to_lowercase().contains("www.")
         || texto.split_whitespace().any(ruta)
     {
-        return Err("aquí no se admiten direcciones ni rutas".to_owned());
+        return Err(idioma::ajustes::AMB_SIN_RUTAS.get(idioma_lectura()).to_owned());
     }
     Ok(())
 }
@@ -251,24 +273,21 @@ fn es_idioma(codigo: &str) -> bool {
 }
 
 fn nombres<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let lang = idioma_lectura();
     let nombres = BTreeMap::<String, String>::deserialize(d)?;
     if !nombres.contains_key("en") {
-        return Err(D::Error::custom(
-            "falta el nombre en inglés: añade en = \"...\" a [nombre]",
-        ));
+        return Err(D::Error::custom(idioma::ajustes::AMB_FALTA_EN.get(lang)));
     }
     if nombres.len() > MAX_IDIOMAS {
-        return Err(D::Error::custom(format!("hay más de {MAX_IDIOMAS} idiomas en [nombre]")));
+        return Err(D::Error::custom(idioma::ajustes::amb_muchos_idiomas(lang, MAX_IDIOMAS)));
     }
     for (idioma, nombre) in &nombres {
         let visible: String = idioma.chars().take(20).collect();
         if !es_idioma(idioma) {
-            return Err(D::Error::custom(format!(
-                "«{visible}» no es un idioma: usa códigos como en, es o pt-BR"
-            )));
+            return Err(D::Error::custom(idioma::ajustes::amb_idioma_invalido(lang, &visible)));
         }
         revisar_texto(nombre, MAX_NOMBRE)
-            .map_err(|error| D::Error::custom(format!("nombre «{visible}»: {error}")))?;
+            .map_err(|error| D::Error::custom(idioma::ajustes::amb_nombre_error(lang, &visible, &error)))?;
     }
     Ok(nombres)
 }
@@ -302,39 +321,41 @@ pub struct Ambiente {
 }
 
 impl Ambiente {
-    pub fn leer(toml: &str) -> Result<Self, String> {
+    pub fn leer(toml: &str, idioma: Idioma) -> Result<Self, String> {
+        con_idioma_lectura(idioma, || Self::leer_inner(toml, idioma))
+    }
+
+    fn leer_inner(toml: &str, idioma: Idioma) -> Result<Self, String> {
         let toml = toml.strip_prefix('\u{FEFF}').unwrap_or(toml);
         // Primero la versión: un formato futuro no debe fallar por sus campos nuevos.
         let suelto: toml::Table =
-            toml::from_str(toml).map_err(|error| explicar(toml, &error))?;
+            toml::from_str(toml).map_err(|error| explicar(toml, &error, idioma))?;
         match suelto.get("formato") {
             Some(toml::Value::Integer(FORMATO)) => {}
             Some(_) => {
-                return Err(format!(
-                    "campo «formato»: esta versión de la app solo entiende formato = {FORMATO}"
-                ));
+                return Err(idioma::ajustes::amb_formato_invalido(idioma, FORMATO));
             }
             None => {
-                return Err(format!(
-                    "falta el campo «formato»: añade formato = {FORMATO} al principio"
-                ));
+                return Err(idioma::ajustes::amb_falta_formato(idioma, FORMATO));
             }
         }
-        let datos: Archivo = toml::from_str(toml).map_err(|error| explicar(toml, &error))?;
+        let datos: Archivo =
+            toml::from_str(toml).map_err(|error| explicar(toml, &error, idioma))?;
         if datos.claro.is_none() && datos.oscuro.is_none() {
-            return Err("faltan los colores: añade [claro], [oscuro] o los dos".to_owned());
+            return Err(idioma::ajustes::AMB_FALTAN_COLORES.get(idioma).to_owned());
         }
         let mut avisos = Vec::new();
-        for (variante, colores) in [("claro", datos.claro), ("oscuro", datos.oscuro)] {
+        for (oscuro, colores) in [(false, datos.claro), (true, datos.oscuro)] {
             let Some(colores) = colores else { continue };
-            for falla in contraste::revisar(&colores.paleta(datos.estilo)) {
-                avisos.push(format!(
-                    "[{variante}] {} sobre {}: {:.1}:1, mínimo {:.1}:1",
+            for falla in contraste::revisar(&colores.paleta(datos.estilo), idioma) {
+                avisos.push(idioma::ajustes::amb_aviso_contraste(
+                    idioma,
+                    oscuro,
                     falla.color,
                     falla.sobre,
                     // Hacia abajo: 4.49 no debe leerse como si llegara.
                     (falla.medido * 10.).floor() / 10.,
-                    falla.minimo
+                    falla.minimo,
                 ));
             }
         }
@@ -354,11 +375,11 @@ impl Ambiente {
         &self.datos.autor
     }
 
-    /// La interfaz está en español; si falta ese nombre se usa el inglés, que es obligatorio.
-    pub fn nombre(&self) -> &str {
+    /// Nombre del ambiente en `idioma`; si falta ese idioma se usa el inglés, que es obligatorio.
+    pub fn nombre(&self, idioma: Idioma) -> &str {
         let nombres = &self.datos.nombre;
         nombres
-            .get("es")
+            .get(idioma.codigo())
             .or_else(|| nombres.get("en"))
             .map_or("", String::as_str)
     }
@@ -385,38 +406,36 @@ impl Ambiente {
     }
 
     /// El texto de una copia editable con otro id.
-    fn copia(&self, id: AmbienteId) -> Result<String, String> {
+    fn copia(&self, id: AmbienteId, idioma: Idioma) -> Result<String, String> {
         let mut datos = self.datos.clone();
         datos.id = id;
-        for (idioma, nombre) in &mut datos.nombre {
-            let marca = if idioma == "es" { " (copia)" } else { " (copy)" };
+        for (lang, nombre) in &mut datos.nombre {
+            let marca = if lang == "es" { " (copia)" } else { " (copy)" };
             if !nombre.ends_with(marca) {
                 let corto: String = nombre.chars().take(MAX_NOMBRE - marca.len()).collect();
                 *nombre = format!("{}{marca}", corto.trim_end());
             }
         }
         let cuerpo = toml::to_string(&datos).map_err(|error| error.to_string())?;
-        Ok(format!(
-            "# Edita este archivo y pulsa «Volver a cargar» en la app.\n\
-             # Valores posibles y límites: docs/ambientes.md en el repositorio de TesselGG.\n\n\
-             {cuerpo}"
-        ))
+        Ok(format!("{}{cuerpo}", idioma::ajustes::AMB_COPIA_CABECERA.get(idioma)))
     }
 }
 
 /// Un error de TOML con la línea, el campo y qué corregir.
-fn explicar(fuente: &str, error: &toml::de::Error) -> String {
+fn explicar(fuente: &str, error: &toml::de::Error, idioma: Idioma) -> String {
     let mut mensaje = error.message().trim().replace('\n', "; ");
-    for (ingles, espanol) in [
-        ("unknown field", "campo desconocido"),
-        ("missing field", "falta el campo"),
-        ("duplicate key", "campo repetido"),
-        ("unknown variant", "valor desconocido"),
-        ("expected one of", "usa uno de"),
-        ("invalid type", "tipo incorrecto"),
-        (", expected ", ", se esperaba "),
-    ] {
-        mensaje = mensaje.replace(ingles, espanol);
+    if idioma == Idioma::Es {
+        for (ingles, espanol) in [
+            ("unknown field", "campo desconocido"),
+            ("missing field", "falta el campo"),
+            ("duplicate key", "campo repetido"),
+            ("unknown variant", "valor desconocido"),
+            ("expected one of", "usa uno de"),
+            ("invalid type", "tipo incorrecto"),
+            (", expected ", ", se esperaba "),
+        ] {
+            mensaje = mensaje.replace(ingles, espanol);
+        }
     }
     if mensaje.chars().count() > 400 {
         mensaje = mensaje.chars().take(400).chain(['…']).collect();
@@ -432,10 +451,7 @@ fn explicar(fuente: &str, error: &toml::de::Error) -> String {
         .and_then(|linea| linea.split_once('='))
         .map(|(campo, _)| campo.trim())
         .filter(|campo| !campo.is_empty() && campo.len() <= 40);
-    match campo {
-        Some(campo) => format!("línea {numero}, «{campo}»: {mensaje}"),
-        None => format!("línea {numero}: {mensaje}"),
-    }
+    idioma::ajustes::amb_linea_campo(idioma, numero, campo, &mensaje)
 }
 
 /// Un archivo que no se pudo usar. Se muestra en el selector con su error.
@@ -457,7 +473,7 @@ impl Catalogo {
             .iter()
             .map(|toml| Ambiente {
                 de_fabrica: true,
-                ..Ambiente::leer(toml).expect("los ambientes de fábrica son válidos")
+                ..Ambiente::leer(toml, Idioma::En).expect("los ambientes de fábrica son válidos")
             })
             .collect();
         Self {
@@ -479,13 +495,10 @@ impl Catalogo {
 
     /// Qué decir si el ambiente guardado no está. El ajuste no se toca: si vuelve el archivo,
     /// vuelve el ambiente.
-    pub fn aviso_si_falta(&self, id: &AmbienteId) -> Option<String> {
-        self.buscar(id).is_none().then(|| {
-            format!(
-                "No se encontró el ambiente «{}» o su archivo está dañado. Se usa Estándar.",
-                id.as_str()
-            )
-        })
+    pub fn aviso_si_falta(&self, id: &AmbienteId, idioma: Idioma) -> Option<String> {
+        self.buscar(id)
+            .is_none()
+            .then(|| idioma::ajustes::amb_falta_elegido(idioma, id.as_str()))
     }
 
     /// Quien ya usa ese id, sin distinguir mayúsculas.

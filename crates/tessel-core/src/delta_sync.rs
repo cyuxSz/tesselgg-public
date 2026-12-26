@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 use crate::authorized_backup::ordinary;
+use crate::profiles::ProfileError;
+use crate::reason::Because;
 use crate::safe_store::{publish, save_toml};
 use crate::zip_guard::ZipExtractPolicy;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -34,7 +36,7 @@ impl Write for HashWriter {
 pub(crate) fn list_saves(saves_dir: &Path) -> Result<Vec<SaveFile>> {
     let mut files = Vec::new();
     if saves_dir.try_exists()? {
-        ordinary(saves_dir).with_context(|| format!("La carpeta de partidas no es local: {}", saves_dir.display()))?;
+        ordinary(saves_dir).because_with(|| ProfileError::SavesDirNotLocal(saves_dir.to_path_buf()))?;
         walk_saves(saves_dir, "", &mut files)?;
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -44,9 +46,9 @@ fn walk_saves(dir: &Path, prefix: &str, out: &mut Vec<SaveFile>) -> Result<()> {
     for ent in fs::read_dir(dir)? {
         let ent = ent?;
         let path = ent.path();
-        let meta = ordinary(&path).with_context(|| format!("La partida no es un archivo local normal: {}", path.display()))?;
+        let meta = ordinary(&path).because_with(|| ProfileError::SaveNotOrdinary(path.clone()))?;
         let name = ent.file_name();
-        let name = name.to_str().with_context(|| format!("Nombre de partida no compatible: {}", path.display()))?;
+        let name = name.to_str().because_with(|| ProfileError::SaveNameUnsupported(path.clone()))?;
         let rel = format!("{prefix}{name}");
         if meta.is_dir() { walk_saves(&path, &format!("{rel}/"), out)?; } else { out.push(SaveFile { rel, path, size: meta.len() }); }
     }
@@ -67,7 +69,10 @@ pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(
 pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
 /// Falla mientras hay una importación en curso: copiaría partidas a medio cambiar.
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
-    let root = pdir.parent().context("El perfil no tiene carpeta superior")?.canonicalize()?;
+    let parent = pdir.parent().because(ProfileError::ProfileNoParentDir)?;
+    // El de una ruta relativa de un solo nombre está vacío: es la carpeta actual.
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let root = parent.canonicalize()?;
     let _guard = crate::profiles::lock_and_recover(&root)?;
     create_rollback_snapshot_in(pdir, pdir, false)
 }

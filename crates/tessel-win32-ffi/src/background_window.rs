@@ -63,6 +63,8 @@ mod native {
 
     /// Muestra la ventana donde estaba. Con `activate` la pone delante aunque estuviera minimizada;
     /// sin él no toca el foco. Una que el usuario minimizó sigue minimizada, salvo con `unminimize`.
+    /// Windows no sabe maximizar sin dar el foco: sin `activate`, una que estaba maximizada se queda en
+    /// la barra de tareas y vuelve maximizada cuando el usuario la abra.
     pub fn show(window: isize, place: Option<Place>, activate: bool, unminimize: bool) -> bool {
         let Some(window) = handle(window) else { return false };
         // SAFETY: la ventana existe y es de este programa; las estructuras son locales.
@@ -70,20 +72,11 @@ mod native {
             let minimized = IsIconic(window).as_bool();
             let command = match (minimized, activate) {
                 (true, true) => SW_RESTORE,
-                (true, false) if unminimize => SW_SHOWNOACTIVATE,
+                (true, false) if unminimize && !restores_maximized(window) => SW_SHOWNOACTIVATE,
                 (false, true) => SW_SHOW,
                 (_, false) => SW_SHOWNA,
             };
-            let maximized = minimized && restores_maximized(window);
             let _ = ShowWindow(window, command);
-            if maximized && command == SW_SHOWNOACTIVATE && !IsZoomed(window).as_bool() {
-                // Windows no ofrece maximizar sin dar el foco: se devuelve a quien lo tenía.
-                let front = GetForegroundWindow();
-                let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
-                if !front.is_invalid() && front != window {
-                    let _ = SetForegroundWindow(front);
-                }
-            }
             if !IsIconic(window).as_bool() {
                 put_back(window, place);
             }
@@ -152,6 +145,26 @@ mod native {
         }
     }
 
+    /// Muestra maximizada, en la pantalla de `place`, una ventana que todavía no se ha visto. No pide
+    /// ponerse delante: si el usuario está en otro programa, Windows no se lo quita.
+    pub fn show_maximized(window: isize, place: Option<Place>) -> bool {
+        let Some(window) = handle(window) else { return false };
+        // SAFETY: la ventana existe y es de este programa.
+        unsafe {
+            put_back(window, place);
+            let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
+            IsWindowVisible(window).as_bool()
+        }
+    }
+
+    /// Le cede a ese programa el permiso de ponerse delante, si este lo tiene.
+    pub fn let_foreground(pid: u32) {
+        // SAFETY: solo recibe un número.
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+
     /// Lo mismo que pulsar la X.
     pub fn request_close(window: isize) -> bool {
         let Some(window) = handle(window) else { return false };
@@ -207,7 +220,7 @@ mod native {
         #[test]
         fn a_minimized_window_keeps_its_state() {
             unsafe {
-                let window = window();
+                let (window, other) = (window(), window());
                 let id = window.0 as isize;
                 for maximized in [false, true] {
                     let _ = ShowWindow(window, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
@@ -216,15 +229,24 @@ mod native {
                     // La minimizó el usuario: sigue minimizada, pero vuelve a la barra de tareas.
                     hide(id);
                     assert!(show(id, None, false, false) && is_minimized(id));
-                    // La minimizamos nosotros: vuelve como estaba.
-                    assert!(show(id, None, false, true) && !is_minimized(id));
-                    assert_eq!(IsZoomed(window).as_bool(), maximized);
+                    // La minimizamos nosotros: vuelve, salvo si para eso hay que quitarle el foco a otro.
+                    // Sin nadie delante Windows sí la activa, así que tiene que haber alguien.
+                    let _ = ShowWindow(other, SW_SHOW);
+                    let _ = SetForegroundWindow(other);
+                    let front = GetForegroundWindow();
+                    assert!(front == other || std::env::var_os("CI").is_none(), "{front:?}");
+                    assert!(show(id, None, false, true));
+                    assert_eq!(is_minimized(id), maximized);
+                    if front == other {
+                        assert_eq!(GetForegroundWindow(), other, "maximizada: {maximized}");
+                    }
                     // Sin ícono, una escondida pasa a estar minimizada y nunca se pierde.
                     hide(id);
                     assert!(show_minimized(id) && is_minimized(id));
                     assert!(show(id, None, true, false) && !is_minimized(id));
                     assert_eq!(IsZoomed(window).as_bool(), maximized);
                 }
+                DestroyWindow(other).unwrap();
                 DestroyWindow(window).unwrap();
             }
         }
@@ -232,7 +254,10 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{focus_is_free, hide, is_minimized, request_close, show, show_minimized};
+pub use native::{
+    focus_is_free, hide, is_minimized, let_foreground, request_close, show, show_maximized,
+    show_minimized,
+};
 
 #[cfg(not(windows))]
 mod other {
@@ -250,6 +275,10 @@ mod other {
     pub fn show(_window: isize, _place: Option<Place>, _activate: bool, _unminimize: bool) -> bool {
         false
     }
+    pub fn show_maximized(_window: isize, _place: Option<Place>) -> bool {
+        false
+    }
+    pub fn let_foreground(_pid: u32) {}
     pub fn focus_is_free() -> bool {
         false
     }

@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::idioma::{self, Idioma};
 use crate::state::ThemeAtmosphereStore;
 
 /// El mismo texto en el aviso, en «Acerca de» y en el README.
-pub const RESPONSABILIDAD: &str = "Tú eliges qué juegos agregas. Asegúrate de tener derecho a usarlos. \
-     TesselGG no incluye, descarga ni verifica juegos, y usarlos es bajo tu responsabilidad.";
+pub fn responsabilidad(idioma: Idioma) -> &'static str {
+    idioma::biblioteca::LOCAL_RESPONSABILIDAD.get(idioma)
+}
 
 /// Recuerda que el aviso se leyó. Sin la casilla marcada no hace nada.
 pub fn aceptar(ajustes: &mut ThemeAtmosphereStore, marcada: bool) -> bool {
@@ -17,18 +19,19 @@ pub fn aceptar(ajustes: &mut ThemeAtmosphereStore, marcada: bool) -> bool {
 
 /// Agrega una carpeta a la lista, o dice por qué no.
 pub fn agregar(ajustes: &mut ThemeAtmosphereStore, carpeta: &Path) -> Result<(), String> {
+    let idioma = ajustes.idioma;
     if !ajustes.local_notice_accepted {
-        return Err("Antes de agregar juegos hay que leer el aviso.".to_owned());
+        return Err(idioma::biblioteca::LOCAL_LEER_AVISO.get(idioma).to_owned());
     }
     // Los ajustes son texto: una ruta que no lo es no se podría guardar.
     let Some(texto) = carpeta.to_str() else {
-        return Err("El nombre de esa carpeta tiene letras que no se pueden guardar.".to_owned());
+        return Err(idioma::biblioteca::LOCAL_NOMBRE_NO_GUARDABLE.get(idioma).to_owned());
     };
     if !carpeta.is_absolute() || !carpeta.is_dir() {
-        return Err(format!("No se encuentra la carpeta {texto}"));
+        return Err(idioma::biblioteca::local_carpeta_no_encontrada(idioma, texto));
     }
     if ajustes.local_folders.iter().any(|ya| misma(Path::new(ya), carpeta)) {
-        return Err("Esa carpeta ya está en la lista.".to_owned());
+        return Err(idioma::biblioteca::LOCAL_YA_EN_LISTA.get(idioma).to_owned());
     }
     ajustes.local_folders.push(texto.to_owned());
     Ok(())
@@ -146,6 +149,6 @@ mod tests {
 
     #[test]
     fn el_texto_es_el_mismo_en_el_readme() {
-        assert!(include_str!("../../../README.md").contains(RESPONSABILIDAD));
+        assert!(include_str!("../../../README.md").contains(responsabilidad(Idioma::Es)));
     }
 }
