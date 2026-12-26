@@ -7,7 +7,7 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::{path::{Path, PathBuf}, time::Instant};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,14 @@ fn install_command(game: &GameCardModel) -> BackendCommand {
             }
         }),
     }
+}
+
+/// Dos pulsaciones más seguidas que esto son un doble clic.
+const DOUBLE_PRESS: Duration = Duration::from_secs(1);
+
+/// Si ese juego se acaba de pedir. Cada orden abre otra copia, o una más por jugador.
+fn just_pressed(last: Option<&(String, Instant)>, game: &str, now: Instant) -> bool {
+    last.is_some_and(|(id, at)| id == game && now.saturating_duration_since(*at) < DOUBLE_PRESS)
 }
 
 /// Qué hace el botón principal del tablero.
@@ -254,6 +262,8 @@ pub struct SessionDockView {
     /// Adonde vuelve el teclado al cerrar el tablero.
     home_focus: Option<FocusHandle>,
     previous: Option<LastSession>,
+    /// El último juego que se pidió abrir o instalar, y cuándo.
+    pressed: Option<(String, Instant)>,
     pub role: SessionRole,
     pub launch_mode: LaunchMode,
     pub ram_gb: u8,
@@ -346,6 +356,7 @@ impl SessionDockView {
             split_editor: None,
             home_focus: None,
             previous: None,
+            pressed: None,
             role: SessionRole::Host,
             launch_mode: LaunchMode::MultiInstance,
             ram_gb: 8,
@@ -461,6 +472,14 @@ impl SessionDockView {
 
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let launch = self.stores.session.read(cx).last_launch.as_ref();
+        // Uno que falló se puede reintentar enseguida.
+        let failed = launch.is_some_and(|launch| launch.state == LaunchState::Failed);
+        if !failed && just_pressed(self.pressed.as_ref(), &game.canonical_id, now) {
+            return;
+        }
+        self.pressed = Some((game.canonical_id.clone(), now));
         let multi = self.stores.session.read(cx).group(game.max_players());
         match play_action(game.installed, multi, self.is_split()) {
             PlayAction::Install => self.install_game(game, cx),
@@ -866,6 +885,16 @@ mod tests {
         // Sin ediciones solo queda la del juego.
         game.editions.clear();
         assert_eq!(sources(&game), [GameSource::Steam; 2]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_a_quick_second_press_is_ignored() {
+        let now = Instant::now();
+        let last = ("uno".to_owned(), now);
+        assert!(just_pressed(Some(&last), "uno", now + Duration::from_millis(300)));
+        assert!(!just_pressed(Some(&last), "dos", now) && !just_pressed(None, "uno", now));
+        // Volver a jugar después, aunque siga abierto, lo decide quien pulsa.
+        assert!(!just_pressed(Some(&last), "uno", now + DOUBLE_PRESS));
     }
 
     #[gpui_kit::test]
