@@ -148,9 +148,17 @@ fn waiting(away: &Away, store: &Path) -> Result<Journal> {
     load(&away.backup, &away.root)?.ok_or(ApplyError::NotApplied)
 }
 
-/// Cierto si `own` es este mismo respaldo, que se cortó al pasar a su carpeta nueva.
+/// Cierto si `own` es este mismo respaldo, que se cortó al pasar a su carpeta nueva. No basta con que
+/// venga de ahí: después pudo haber otra copia en esa carpeta, y unirla pisaría los originales de esta.
 fn resumes(own: &Journal, journal: &Journal) -> bool {
+    let same = |entry: &Entry| {
+        journal.files.iter().any(|other| {
+            (&other.path, &other.before, &other.after) == (&entry.path, &entry.before, &entry.after)
+        })
+    };
     own.moved_from.as_ref() == Some(&journal.root)
+        && own.handler == journal.handler
+        && own.files.iter().all(same)
 }
 
 /// Une el respaldo con la carpeta que se enseñó y se confirmó. No toca el juego: después se puede
@@ -495,6 +503,29 @@ mod tests {
         assert_eq!(damaged_backups(&table.store()), Ok(vec![]));
         assert_eq!(table.find(&[table.known("movido", None)]), found);
         table.reconnect_and_undo(&found[0], "movido");
+    }
+
+    #[test]
+    fn an_old_move_never_replaces_the_originals_of_another_copy() {
+        let table = Table::new(None);
+        let before = table.root("juego").to_string_lossy().into_owned();
+        table.rename("juego", "movido");
+        let found = table.find(&[table.known("movido", None)]);
+        reconnect(&table.away(), &found[0], &table.store()).unwrap();
+        // Se cortó justo antes de apuntar que ya había terminado.
+        let (root, dir) = (table.root("movido"), backup_dir(&table.store(), &table.root("movido")));
+        let mut journal = load(&dir, &root).unwrap().unwrap();
+        journal.moved_from = Some(before);
+        save(&dir, &journal).unwrap();
+
+        // Otra copia, con otros originales, pasa por la misma carpeta de antes y también se mueve.
+        table.game("juego");
+        table.put("juego", "config/red.cfg", "max_jugadores 1\notra copia\n");
+        table.apply("juego", None);
+        table.rename("juego", "otro sitio");
+        assert_eq!(table.find(&[table.known("movido", None)]), []);
+        assert_eq!(undo(&table.dir("movido"), &table.store(), false), Ok(vec![]));
+        table.is_original("movido");
     }
 
     #[test]
