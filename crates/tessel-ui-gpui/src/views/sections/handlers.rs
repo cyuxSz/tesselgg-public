@@ -8,12 +8,12 @@ use tessel_core::scanners::GameSource;
 use tessel_handlers::{
     apply::{Applied, Away, Plan, apply, plan, undo},
     format::Handler,
-    moved::{Candidate, FileState, Known, look, reconnect, store_id},
+    moved::{Candidate, FileState, Known, Leftover, forget, look, reconnect, store_id},
 };
 
 use super::{SectionsView, shape};
 use crate::{
-    handlers::{Carpetas, Diferencia, Fallo, Lejos, Lista, compatibles, diferencia, legible},
+    handlers::{Carpetas, Diferencia, Fallo, Lejos, Lista, compatibles, diferencia, legible, nombre_de_carpeta, tamano},
     idioma::{Idioma, handlers as i18n},
     state::CatalogStore,
 };
@@ -24,6 +24,7 @@ enum Nota {
     SinCambios,
     Deshecho,
     Reconectado,
+    RespaldoBorrado,
     Fallo(Fallo),
 }
 
@@ -35,6 +36,7 @@ impl Nota {
             Self::SinCambios => i18n::SIN_CAMBIOS.get(idioma).to_owned(),
             Self::Deshecho => i18n::DESHECHO.get(idioma).to_owned(),
             Self::Reconectado => i18n::RECONECTADO.get(idioma).to_owned(),
+            Self::RespaldoBorrado => i18n::RESPALDO_BORRADO.get(idioma).to_owned(),
             Self::Fallo(fallo) => i18n::fallo(idioma, fallo),
         }
     }
@@ -73,6 +75,8 @@ pub(in crate::views) struct Handlers {
     cambiados: Option<(PathBuf, Vec<String>)>,
     /// La carpeta que se eligió a mano para un respaldo sin su juego, ya comprobada.
     a_mano: Option<(PathBuf, Candidate)>,
+    /// El respaldo que se pidió quitar y lo que se enseñó que se borraría. Falta confirmarlo.
+    por_borrar: Option<(PathBuf, Leftover)>,
     /// Las carpetas de la biblioteca en la última lectura.
     conocidas: Vec<Known>,
     scroll: ScrollHandle,
@@ -107,6 +111,7 @@ impl Handlers {
         self.nota = None;
         self.elegido = None;
         self.a_mano = None;
+        self.por_borrar = None;
     }
 
     fn poner(&mut self, lista: Result<Lista, Fallo>) {
@@ -115,6 +120,12 @@ impl Handlers {
                 // Lo que ya no está aplicado tampoco tiene nada pendiente.
                 self.cambiados.take_if(|(root, _)| !lista.aplicados.iter().any(|(dir, _)| dir == root));
                 self.a_mano.take_if(|(backup, _)| !lista.lejos.iter().any(|lejos| lejos.respaldo.backup == *backup));
+                // Si ya no es lo que se enseñó, se vuelve a preguntar.
+                self.por_borrar.take_if(|(backup, sobrante)| {
+                    !lista.lejos.iter().any(|lejos| {
+                        lejos.respaldo.backup == *backup && lejos.sobrante.as_ref() == Some(sobrante)
+                    })
+                });
                 self.lista = lista;
             }
             Err(fallo) => self.nota = Some(Nota::Fallo(fallo)),
@@ -346,6 +357,7 @@ impl SectionsView {
         self.handlers.elegido = None;
         self.handlers.nota = None;
         self.handlers.a_mano = None;
+        self.handlers.por_borrar = None;
         let backup = respaldo.backup.clone();
         let tarea = move || look(&respaldo, &dir, &carpetas.conocidas, &carpetas.respaldos);
         self.en_fondo(cx, tarea, move |this, vista, _| match vista {
@@ -364,6 +376,27 @@ impl SectionsView {
             this.handlers.poner(lista);
             this.handlers.nota = Some(match hecho {
                 Ok(()) => Nota::Reconectado,
+                Err(error) => Nota::Fallo(Fallo::Juego(error)),
+            });
+        });
+    }
+
+    /// Borra lo que se acaba de confirmar. Sin haberlo enseñado antes no se borra nada.
+    fn borrar_respaldo(&mut self, respaldo: Away, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.carpetas(cx) else { return };
+        let Some((backup, sobrante)) = self.handlers.por_borrar.take() else { return };
+        if backup != respaldo.backup {
+            return;
+        }
+        self.handlers.elegido = None;
+        self.handlers.nota = None;
+        let tarea = move || {
+            (forget(&respaldo, sobrante, &carpetas.conocidas, &carpetas.respaldos), carpetas.leer())
+        };
+        self.en_fondo(cx, tarea, |this, (hecho, lista), _| {
+            this.handlers.poner(lista);
+            this.handlers.nota = Some(match hecho {
+                Ok(()) => Nota::RespaldoBorrado,
                 Err(error) => Nota::Fallo(Fallo::Juego(error)),
             });
         });
@@ -502,13 +535,18 @@ impl SectionsView {
         let (idioma, p) = (self.idioma, self.palette);
         let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
         let todo = pendientes.is_some();
-        let texto = if todo { i18n::DESHACER_TODO } else { i18n::DESHACER };
+        let texto = match (todo, aplicado.undoing) {
+            (true, _) => i18n::DESHACER_TODO,
+            (_, true) => i18n::TERMINAR_DE_DESHACER,
+            _ => i18n::DESHACER,
+        };
         let root = dir.to_path_buf();
         self.tarjeta()
             .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
             .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
             .when(aplicado.incomplete, |el| el.child(self.texto(i18n::INCOMPLETO.get(idioma), p.warn)))
+            .when(aplicado.undoing, |el| el.child(self.texto(i18n::DESHACER_A_MEDIAS.get(idioma), p.warn)))
             // Mientras esté a medias no se pasan.
             .when_some(aplicado.launch.as_ref().filter(|_| !aplicado.incomplete), |el, launch| {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
@@ -541,6 +579,7 @@ impl SectionsView {
             1 => None,
             _ => Some(i18n::VARIAS_CARPETAS),
         };
+        let sin_carpeta = todas.is_empty();
         let candidatas: Vec<_> = (todas.into_iter().enumerate())
             .map(|(j, candidata)| self.render_candidata((i, j), respaldo, candidata, cx))
             .collect();
@@ -558,6 +597,59 @@ impl SectionsView {
             .when_some(cuantas, |el, texto| el.child(self.texto(texto.get(idioma), p.ink)))
             .children(candidatas)
             .child(div().flex().child(elegir))
+            .when(sin_carpeta, |el| el.children(self.render_quitar_respaldo(i, lejos, cx)))
+    }
+
+    /// Quitar el respaldo de un juego desinstalado: primero se pide y después se confirma. Mientras se
+    /// lee la biblioteca no se ofrece, porque el juego puede salir en ella.
+    fn render_quitar_respaldo(&self, i: usize, lejos: &Lejos, cx: &mut Context<Self>) -> Option<Div> {
+        let (idioma, p) = (self.idioma, self.palette);
+        if self.handlers.catalogo.as_ref().is_some_and(|catalogo| catalogo.read(cx).is_scanning) {
+            return None;
+        }
+        let Some(sobrante) = lejos.sobrante else {
+            return Some(self.texto(i18n::NO_SE_PUEDE_QUITAR.get(idioma), p.ink_muted));
+        };
+        let respaldo = lejos.respaldo.clone();
+        let pedido = (respaldo.backup.clone(), sobrante);
+        if self.handlers.por_borrar.as_ref() != Some(&pedido) {
+            let pedir = self.boton(
+                ("handlers-forget", i),
+                i18n::QUITAR_RESPALDO.get(idioma),
+                false,
+                cx,
+                move |this, cx| {
+                    this.handlers.por_borrar = Some(pedido.clone());
+                    cx.notify();
+                },
+            );
+            return Some(div().flex().child(pedir));
+        }
+        let juego = nombre_de_carpeta(&respaldo.root);
+        let pregunta = i18n::borrar_respaldo(idioma, &juego, sobrante.files, &tamano(sobrante.bytes));
+        let borrar = self.boton(
+            ("handlers-forget-yes", i),
+            i18n::BORRAR.get(idioma),
+            false,
+            cx,
+            move |this, cx| this.borrar_respaldo(respaldo.clone(), cx),
+        );
+        let cancelar =
+            self.boton(("handlers-forget-no", i), i18n::CANCELAR.get(idioma), true, cx, |this, cx| {
+                this.handlers.por_borrar = None;
+                cx.notify();
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .p(px(11.))
+                .rounded(px(p.radio(shape::CONTROL)))
+                .bg(rgb(p.surface_2))
+                .child(self.texto(pregunta, p.danger))
+                .child(div().flex().flex_wrap().gap(px(9.)).child(cancelar).child(borrar)),
+        )
     }
 
     /// Las dos carpetas y cómo está cada archivo, antes de unir nada.
@@ -949,5 +1041,59 @@ mod tests {
         assert_eq!(fs::read_to_string(movido.join("config/red.cfg")).unwrap(), "max_jugadores 2\n");
         paso(cx, &|view, cx| view.deshacer_handler(root.clone(), false, cx));
         assert_eq!(fs::read_to_string(movido.join("config/red.cfg")).unwrap(), "max_jugadores 1\n");
+    }
+
+    /// El respaldo de un juego desinstalado: hay que pedirlo y confirmarlo.
+    #[gpui_kit::test]
+    async fn the_backup_of_an_uninstalled_game_needs_a_confirmation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let juego = dir.path().join("juegos/Uno");
+        for folder in ["bin", "config"] {
+            fs::create_dir_all(juego.join(folder)).unwrap();
+        }
+        fs::write(juego.join("bin/juego.exe"), "").unwrap();
+        fs::write(juego.join("config/video.ini"), "[Video]\nPantallaCompleta=1\n").unwrap();
+        fs::write(juego.join("config/red.cfg"), "max_jugadores 1\n").unwrap();
+        let datos = dir.path().join("datos");
+        let raw = include_str!("../../../../tessel-handlers/ejemplos/configuracion-local.toml");
+        let listo = plan(&Handler::parse(raw).unwrap(), &juego, 2).unwrap();
+        apply(&listo, &Carpetas::en(&datos).respaldos).unwrap();
+        fs::remove_dir_all(&juego).unwrap();
+
+        let catalogo = cx.new(|_| CatalogStore::default());
+        let view = cx.new(|_| {
+            let mut view = SectionsView::new(super::super::Section::Handlers, Palette::for_preset(&Default::default(), true));
+            view.handlers = Handlers::new(Some(&datos), catalogo);
+            view
+        });
+        let paso = |cx: &mut TestAppContext, f: &dyn Fn(&mut SectionsView, &mut Context<SectionsView>)| {
+            view.update(cx, |view, cx| f(view, cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.handlers.ocupado));
+        };
+        paso(cx, &|view, cx| view.leer_handlers(cx));
+        let (respaldo, sobrante) = view.read_with(cx, |view, _| {
+            let lejos = &view.handlers.lista.lejos[0];
+            (lejos.respaldo.clone(), lejos.sobrante.unwrap())
+        });
+        assert_eq!(sobrante.files, 2);
+        // Sin haberlo pedido no se borra nada.
+        paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
+        assert!(respaldo.backup.is_dir());
+        // El juego vuelve entre la pregunta y la respuesta: tampoco.
+        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.backup.clone(), sobrante)));
+        fs::create_dir(&juego).unwrap();
+        paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
+        assert!(respaldo.backup.is_dir());
+        view.read_with(cx, |view, _| assert!(matches!(view.handlers.nota, Some(Nota::Fallo(_)))));
+
+        fs::remove_dir(&juego).unwrap();
+        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.backup.clone(), sobrante)));
+        paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
+        assert!(!respaldo.backup.exists());
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.handlers.nota, Some(Nota::RespaldoBorrado)));
+            assert!(view.handlers.lista.lejos.is_empty());
+        });
     }
 }

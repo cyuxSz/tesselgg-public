@@ -51,6 +51,14 @@ pares! {
         "It has the game program. This handler changes no files, so nothing else can be checked",
         "Tiene el programa del juego. Este handler no cambia archivos, así que no se puede comprobar nada más"
     );
+    pub const QUITAR_RESPALDO = ("Remove this backup…", "Quitar este respaldo…");
+    pub const NO_SE_PUEDE_QUITAR = (
+        "It cannot be removed for now: the folder that held the game is not there either, or it was loose on a disk. The disk may be disconnected.",
+        "Por ahora no se puede quitar: tampoco está la carpeta donde estaba el juego, o estaba suelto en un disco. El disco puede estar desconectado."
+    );
+    pub const BORRAR = ("Delete forever", "Borrar para siempre");
+    pub const CANCELAR = ("Cancel", "Cancelar");
+    pub const RESPALDO_BORRADO = ("The backup was deleted.", "Se borró el respaldo.");
     pub const DESHACER = ("Undo", "Deshacer");
     pub const DESHACER_TODO = ("Restore the originals anyway", "Devolver los originales de todos modos");
     pub const USAR = ("Use in a game", "Usar en un juego");
@@ -81,6 +89,11 @@ pares! {
         "It was cut off before finishing: the game may have only some of the changes. Undo it, and apply it again if you want.",
         "Se cortó antes de terminar: el juego puede tener solo una parte de los cambios. Deshazlo y, si quieres, aplícalo otra vez."
     );
+    pub const DESHACER_A_MEDIAS = (
+        "Undoing was cut off before finishing: some files are back and others are not. You can finish it, and what changed since then will not be overwritten without asking.",
+        "Deshacer se cortó antes de terminar: unos archivos ya volvieron y otros no. Puedes terminarlo, y lo que haya cambiado desde entonces no se pisa sin preguntar."
+    );
+    pub const TERMINAR_DE_DESHACER = ("Finish undoing", "Terminar de deshacer");
     pub const APLICADO = (
         "Done. You can undo it whenever you want.",
         "Listo. Puedes deshacerlo cuando quieras."
@@ -127,6 +140,24 @@ pub fn agregado(idioma: Idioma, name: &str) -> String {
     match idioma {
         Idioma::En => format!("“{name}” was added. Nothing has been changed in your games."),
         Idioma::Es => format!("Se agregó «{name}». No se cambió nada en tus juegos."),
+    }
+}
+
+/// Lo que se pierde al borrar el respaldo de un juego desinstalado.
+pub fn borrar_respaldo(idioma: Idioma, game: &str, files: usize, size: &str) -> String {
+    match (idioma, files) {
+        (Idioma::En, 1) => format!(
+            "Delete the backup of “{game}”? 1 original file ({size}) will be deleted. It does not go to the recycle bin and cannot be recovered. If the game is still in another folder, the handler can no longer be undone there."
+        ),
+        (Idioma::En, _) => format!(
+            "Delete the backup of “{game}”? {files} original files ({size}) will be deleted. They do not go to the recycle bin and cannot be recovered. If the game is still in another folder, the handler can no longer be undone there."
+        ),
+        (Idioma::Es, 1) => format!(
+            "¿Borrar el respaldo de «{game}»? Se borrará 1 archivo original ({size}). No va a la papelera y no se puede recuperar. Si el juego sigue en otra carpeta, ahí ya no se podrá deshacer el handler."
+        ),
+        (Idioma::Es, _) => format!(
+            "¿Borrar el respaldo de «{game}»? Se borrarán {files} archivos originales ({size}). No van a la papelera y no se pueden recuperar. Si el juego sigue en otra carpeta, ahí ya no se podrá deshacer el handler."
+        ),
     }
 }
 

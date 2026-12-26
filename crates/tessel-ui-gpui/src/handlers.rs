@@ -11,7 +11,7 @@ use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
     apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
-    moved::{Candidate, Known, candidates},
+    moved::{Candidate, Known, Leftover, candidates, leftover},
 };
 
 /// Los que se leen, como mucho.
@@ -56,6 +56,8 @@ pub struct Lista {
 pub struct Lejos {
     pub respaldo: Away,
     pub candidatas: Vec<Candidate>,
+    /// Lo que se borraría si se quita. Ausente si el juego puede seguir en alguna parte.
+    pub sobrante: Option<Leftover>,
 }
 
 fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
@@ -84,6 +86,7 @@ impl Carpetas {
                 .into_iter()
                 .map(|respaldo| Lejos {
                     candidatas: candidates(&respaldo, &self.conocidas, &self.respaldos),
+                    sobrante: leftover(&respaldo, &self.conocidas, &self.respaldos).ok().flatten(),
                     respaldo,
                 })
                 .collect(),
@@ -143,6 +146,20 @@ pub fn compatibles(juegos: Vec<(String, PathBuf)>, program: &str) -> Vec<(String
 pub fn legible(path: &Path) -> String {
     let path = path.to_string_lossy();
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
+/// El nombre de la carpeta de un juego.
+pub fn nombre_de_carpeta(path: &Path) -> String {
+    path.file_name().map_or_else(|| legible(path), |name| name.to_string_lossy().into_owned())
+}
+
+/// Lo que miden unos archivos, para leerlo.
+pub fn tamano(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+    }
 }
 
 /// Las líneas que cambian en un archivo.
@@ -264,6 +281,12 @@ mod tests {
         let largo = "x\n".repeat(MAX_LINES + 3);
         let d = diferencia("", &largo);
         assert_eq!((d.despues.len(), d.mas), (MAX_LINES, 3));
+    }
+
+    #[test]
+    fn sizes_are_easy_to_read() {
+        assert_eq!([0, 1023, 1024, 1536, 1_048_576].map(tamano), ["0 B", "1023 B", "1.0 KB", "1.5 KB", "1.0 MB"]);
+        assert_eq!(nombre_de_carpeta(Path::new("juegos/Uno")), "Uno");
     }
 
     #[test]
