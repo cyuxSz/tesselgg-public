@@ -17,7 +17,7 @@ use tessel_core::{
     anticheat_guard::inspect_game_dir_for_anticheat,
     safe_store::{create_with, lock_file, save_toml, write_atomic_with},
     security::resolve_confined_path,
-    store_paths::is_network_path,
+    store_paths::{folder_id, is_network_path},
 };
 
 use crate::format::{FileChange, Handler, Seat, shared_text};
@@ -108,6 +108,8 @@ pub struct Applied {
     pub undoing: bool,
     /// Distingue este respaldo de otro del mismo handler en la misma carpeta.
     pub mark: String,
+    /// La carpeta ya no es la misma en que se aplicó: el juego se reinstaló o se cambió por otra copia.
+    pub replaced: bool,
 }
 
 /// Un respaldo entero de un juego que ya no está donde se aplicó el handler.
@@ -402,6 +404,8 @@ pub(crate) struct Journal {
     pub(crate) root: String,
     /// El id del juego en su tienda. Ausente en los juegos locales y en los respaldos de antes.
     pub(crate) game: Option<String>,
+    /// La carpeta en su disco. Ausente si no se pudo saber y en los respaldos de antes.
+    pub(crate) folder: Option<String>,
     /// De qué carpeta viene, solo mientras pasa a la nueva: la copia de antes todavía no se borró.
     pub(crate) moved_from: Option<String>,
     pub(crate) handler: String,
@@ -431,6 +435,16 @@ pub(crate) struct Entry {
 }
 
 impl Journal {
+    /// En su lugar hay ahora otra carpeta. Si no se puede saber, se toma por la misma.
+    fn is_replaced(&self, root: &Path) -> bool {
+        self.folder.is_some() && folder_id(root).is_some_and(|now| Some(now) != self.folder)
+    }
+
+    fn describe(self, root: &Path) -> Applied {
+        let replaced = self.is_replaced(root);
+        Applied { replaced, ..self.into() }
+    }
+
     /// Cambia si cambian los archivos, sus originales o lo que se dejó en ellos.
     fn mark(&self) -> String {
         let one = |entry: &Entry| format!("{:?}\n", (&entry.path, &entry.before, &entry.after));
@@ -476,13 +490,14 @@ fn parse(raw: &[u8]) -> Option<Journal> {
 /// Qué hay aplicado en un juego, también si se cortó a la mitad.
 pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
     let root = game_root(game_dir)?;
-    Ok(load(&backup_dir(store, &root), &root)?.map(Applied::from))
+    Ok(load(&backup_dir(store, &root), &root)?.map(|journal| journal.describe(&root)))
 }
 
 impl From<Journal> for Applied {
     fn from(journal: Journal) -> Self {
         Self {
             mark: journal.mark(),
+            replaced: false,
             handler: journal.handler,
             version: journal.version,
             paths: journal.files.into_iter().map(|entry| entry.path).collect(),
@@ -629,6 +644,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
         game: plan.game.clone(),
+        folder: folder_id(&plan.root),
         moved_from: None,
         handler: plan.handler.clone(),
         version: plan.version.clone(),
@@ -716,7 +732,8 @@ pub(crate) fn write(file: &Path, raw: &[u8]) -> Result<()> {
 
 /// Devuelve el juego a como estaba. Los archivos que cambiaron después de aplicar el handler se dejan
 /// como están y se devuelven aquí, con su original todavía guardado: con `overwrite` también se
-/// devuelven, y se pierde ese cambio.
+/// devuelven, y se pierde ese cambio. Si ahora hay otra carpeta en su lugar, tampoco se toca ninguno sin
+/// `overwrite`: que estén igual que como se dejaron no dice que los cambiara el handler.
 pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String>> {
     undo_with(game_dir, store, overwrite, |_| ())
 }
@@ -728,7 +745,7 @@ pub fn undo_shown(game_dir: &Path, store: &Path, shown: &Applied) -> Result<Vec<
     let dir = backup_dir(store, &root);
     let _lock = lock(store, &dir)?;
     let journal = load(&dir, &root)?.ok_or(ApplyError::NotApplied)?;
-    if Applied::from(journal.clone()) != *shown {
+    if journal.clone().describe(&root) != *shown {
         return Err(ApplyError::ChangedMeanwhile(root.display().to_string()));
     }
     undo_locked(&root, &dir, journal, true, |_| ())
@@ -761,13 +778,14 @@ fn undo_locked(
     let _ = save(dir, &journal);
     let originals = originals?;
 
+    let replaced = journal.is_replaced(root);
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
         before(entry);
         let (as_before, as_left) = match read(root, &entry.path) {
             Ok(now) => {
                 let now = now.map(|raw| hash(&raw));
-                (now == entry.before, now.as_ref() == Some(&entry.after))
+                (now == entry.before, now.as_ref() == Some(&entry.after) && !replaced)
             }
             // Creció o ya no es un archivo: tampoco es lo que se dejó.
             Err(ApplyError::NotText(_)) => (false, false),
@@ -1181,6 +1199,30 @@ mod tests {
         assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
         assert_eq!(applied(&table.game(), &table.store()), Ok(None));
         table.is_original();
+    }
+
+    #[test]
+    fn a_reinstalled_game_is_not_touched_without_asking() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        apply(&table.plan().unwrap(), &store).unwrap();
+        assert!(!applied(&game, &store).unwrap().unwrap().replaced);
+        // Otra instalación en el mismo sitio, que trae los mismos ajustes que dejaba el handler.
+        let old = table.dir.path().join("vieja");
+        fs::rename(&game, &old).unwrap();
+        fs::create_dir_all(game.join("config")).unwrap();
+        for path in ["config/video.ini", "config/red.cfg"] {
+            fs::copy(old.join(path), game.join(path)).unwrap();
+        }
+        let before = table.get("config/video.ini");
+
+        assert!(applied(&game, &store).unwrap().unwrap().replaced);
+        assert_eq!(undo(&game, &store, false), Ok(vec!["config/video.ini".into(), "config/red.cfg".into()]));
+        assert_eq!(table.get("config/video.ini"), before);
+        // Al aceptarlo con lo que se enseñó, sí.
+        let shown = applied(&game, &store).unwrap().unwrap();
+        assert_eq!(undo_shown(&game, &store, &shown), Ok(vec![]));
+        assert_eq!(table.get("config/video.ini").as_deref(), Some(VIDEO));
     }
 
     #[test]

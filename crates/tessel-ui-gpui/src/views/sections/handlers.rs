@@ -571,7 +571,8 @@ impl SectionsView {
             .when_some(aplicado.launch.as_ref().filter(|_| !aplicado.incomplete), |el, launch| {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
             })
-            .when_some(pendientes, |el, (_, paths)| {
+            .when(aplicado.replaced, |el| el.child(self.texto(i18n::OTRA_INSTALACION.get(idioma), p.warn)))
+            .when_some(pendientes.filter(|_| !aplicado.replaced), |el, (_, paths)| {
                 el.child(self.texto(i18n::cambiaron_despues(idioma, paths), p.warn))
             })
             .child(div().flex().child(self.boton(
@@ -681,7 +682,9 @@ impl SectionsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
-        let motivo = if candidata.by_store {
+        let motivo = if candidata.by_folder {
+            i18n::POR_CARPETA
+        } else if candidata.by_store {
             i18n::POR_TIENDA
         } else if candidata.files.is_empty() {
             i18n::POR_PROGRAMA
