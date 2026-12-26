@@ -9,7 +9,7 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
-    apply::{Applied, ApplyError, all_applied, damaged_backups},
+    apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
 };
 
@@ -44,6 +44,8 @@ pub struct Lista {
     pub rotos: Vec<(String, Fallo)>,
     /// Carpeta de cada juego y qué tiene aplicado.
     pub aplicados: Vec<(PathBuf, Applied)>,
+    /// Respaldos de juegos que ya no están en su carpeta.
+    pub lejos: Vec<Away>,
 }
 
 fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
@@ -67,6 +69,7 @@ impl Carpetas {
     pub fn leer(&self) -> Result<Lista, Fallo> {
         let mut lista = Lista {
             aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
+            lejos: away_backups(&self.respaldos).map_err(Fallo::Juego)?,
             // Se dice su carpeta: los originales pueden seguir dentro.
             rotos: damaged_backups(&self.respaldos)
                 .map_err(Fallo::Juego)?
@@ -203,6 +206,15 @@ mod tests {
         let listo = plan(&Handler::parse(EJEMPLO).unwrap(), &juego, 2).unwrap();
         apply(&listo, &carpetas.respaldos).unwrap();
         assert!(carpetas.leer().unwrap().rotos.is_empty());
+
+        // Movido no está dañado: sale aparte, con la carpeta para la que se hizo.
+        let root = juego.canonicalize().unwrap();
+        fs::rename(&juego, dir.path().join("otro sitio")).unwrap();
+        let lista = carpetas.leer().unwrap();
+        assert!(lista.aplicados.is_empty() && lista.rotos.is_empty());
+        assert_eq!((lista.lejos.len(), &lista.lejos[0].root), (1, &root));
+        fs::rename(dir.path().join("otro sitio"), &juego).unwrap();
+        assert!(carpetas.leer().unwrap().lejos.is_empty());
 
         let respaldo = fs::read_dir(&carpetas.respaldos)
             .unwrap()

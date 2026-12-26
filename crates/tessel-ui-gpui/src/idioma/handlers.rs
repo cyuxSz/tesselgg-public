@@ -26,6 +26,7 @@ pares! {
     );
     pub const TUS_HANDLERS = ("Your handlers", "Tus handlers");
     pub const APLICADOS = ("Applied to your games", "Aplicados en tus juegos");
+    pub const LEJOS = ("Backups of games that are no longer there", "Respaldos de juegos que ya no están ahí");
     pub const DESHACER = ("Undo", "Deshacer");
     pub const DESHACER_TODO = ("Restore the originals anyway", "Devolver los originales de todos modos");
     pub const USAR = ("Use in a game", "Usar en un juego");
@@ -102,6 +103,18 @@ pub fn agregado(idioma: Idioma, name: &str) -> String {
     match idioma {
         Idioma::En => format!("“{name}” was added. Nothing has been changed in your games."),
         Idioma::Es => format!("Se agregó «{name}». No se cambió nada en tus juegos."),
+    }
+}
+
+/// El juego se movió, cambió de nombre o su disco no está.
+pub fn lejos(idioma: Idioma, game: &str, backup: &str) -> String {
+    match idioma {
+        Idioma::En => format!(
+            "It was applied in {game}, and the game is no longer there under that name. The originals are still kept in {backup}. If you put the folder back with the same name, you can undo it here."
+        ),
+        Idioma::Es => format!(
+            "Se aplicó en {game}, y el juego ya no está ahí con ese nombre. Los originales siguen guardados en {backup}. Si devuelves la carpeta a su sitio con el mismo nombre, podrás deshacerlo aquí."
+        ),
     }
 }
 

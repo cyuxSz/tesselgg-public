@@ -440,13 +440,19 @@ fn parse(raw: &[u8]) -> Option<Journal> {
 /// Qué hay aplicado en un juego, también si se cortó a la mitad.
 pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
     let root = game_root(game_dir)?;
-    Ok(load(&backup_dir(store, &root), &root)?.map(|journal| Applied {
-        handler: journal.handler,
-        version: journal.version,
-        paths: journal.files.into_iter().map(|entry| entry.path).collect(),
-        launch: journal.launch,
-        incomplete: journal.incomplete,
-    }))
+    Ok(load(&backup_dir(store, &root), &root)?.map(Applied::from))
+}
+
+impl From<Journal> for Applied {
+    fn from(journal: Journal) -> Self {
+        Self {
+            handler: journal.handler,
+            version: journal.version,
+            paths: journal.files.into_iter().map(|entry| entry.path).collect(),
+            launch: journal.launch,
+            incomplete: journal.incomplete,
+        }
+    }
 }
 
 /// Las opciones aceptadas para abrir `exe` con esos jugadores. `None` si el juego no tiene ninguna. Se
@@ -518,9 +524,19 @@ pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     Ok(all)
 }
 
-/// Los respaldos de juegos que ya no están en su carpeta. No se busca adónde fueron.
-pub fn away_backups(_store: &Path) -> Result<Vec<Away>> {
-    Ok(Vec::new())
+/// Los respaldos de juegos que ya no están en su carpeta, porque se movieron, cambiaron de nombre o su
+/// disco no está. No se busca adónde fueron.
+pub fn away_backups(store: &Path) -> Result<Vec<Away>> {
+    let mut all = Vec::new();
+    for backup in backups(store)? {
+        let Some(journal) = read_journal(&backup) else { continue };
+        let root = PathBuf::from(&journal.root);
+        if backup_dir(store, &root) == backup && !matches!(applied(&root, store), Ok(Some(_))) {
+            all.push(Away { root, backup, applied: journal.into() });
+        }
+    }
+    all.sort_by(|a, b| a.root.cmp(&b.root));
+    Ok(all)
 }
 
 /// Carpetas que faltan para poder crear los archivos del plan.

@@ -1233,6 +1233,7 @@ fn handler_messages_are_told_in_both_languages() {
     comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
     comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
     comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
     comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
     let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
