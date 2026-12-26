@@ -407,6 +407,15 @@ impl Check {
         }
     }
 
+    /// Lo que se escribe en un archivo: varias líneas, sin nada que no se vea al enseñarlo.
+    fn written(&mut self, field: &str, text: &str) {
+        self.long(field, text);
+        let hidden = |c| hides(c) && !matches!(c, '\0' | '\n' | '\t');
+        if text.replace("\r\n", "\n").chars().any(hidden) {
+            self.add(field, Reason::ControlCharacters);
+        }
+    }
+
     fn placeholders(&mut self, field: &str, text: &str, allowed: &[&str]) {
         for (_, name) in placeholders(text) {
             if !allowed.contains(&name) {
@@ -427,7 +436,11 @@ impl Check {
 
 /// Controles y marcas de dirección, que harían leer otra cosa de la que hay.
 fn hides(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
 }
 
 /// Una ruta que significa lo mismo en todos los sistemas y no sale de su carpeta. Windows quita los
@@ -549,7 +562,7 @@ fn check_changes(raw: &Raw, check: &mut Check) {
         }
         match change {
             FileChange::Create { text, .. } => {
-                check.long(&at("texto"), text);
+                check.written(&at("texto"), text);
                 check.placeholders(&at("texto"), text, SHARED);
             }
             FileChange::Replace { find, put, .. } => {
@@ -557,7 +570,7 @@ fn check_changes(raw: &Raw, check: &mut Check) {
                     check.add(&at("buscar"), Reason::Empty);
                 }
                 check.long(&at("buscar"), find);
-                check.long(&at("poner"), put);
+                check.written(&at("poner"), put);
                 check.placeholders(&at("poner"), put, SHARED);
             }
             FileChange::Set { section, key, value, .. } => {
