@@ -127,7 +127,7 @@ mod native {
         Win32::{
             Media::MediaFoundation::*,
             System::{
-                Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+                Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
                 Variant::VARIANT,
             },
         },
@@ -135,31 +135,24 @@ mod native {
     };
 
     use super::{Encoded, Image, has_header, nv12_len};
+    use crate::com::Com;
 
     /// Media Foundation, mientras se use en este hilo.
-    struct Session;
+    struct Session(#[expect(dead_code, reason = "se cierra al soltarla")] Com);
 
     impl Session {
         fn start() -> windows::core::Result<Self> {
-            // SAFETY: cada arranque logrado se cierra en `drop`, en el mismo hilo: el códec no es `Send`.
-            unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
-                    CoUninitialize();
-                    return Err(error);
-                }
-            }
-            Ok(Self)
+            let com = Com::start()?;
+            // SAFETY: si se logra, se cierra en `drop`, en el mismo hilo: el códec no es `Send`.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }?;
+            Ok(Self(com))
         }
     }
 
     impl Drop for Session {
         fn drop(&mut self) {
             // SAFETY: cierra lo que abrió `start`.
-            unsafe {
-                let _ = MFShutdown();
-                CoUninitialize();
-            }
+            let _ = unsafe { MFShutdown() };
         }
     }
 

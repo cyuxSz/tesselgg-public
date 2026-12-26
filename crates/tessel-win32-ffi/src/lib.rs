@@ -2,6 +2,8 @@
 pub mod audio_mixer;
 pub mod background_window;
 pub mod capture;
+#[cfg(windows)]
+mod com;
 pub mod cpu_sets;
 pub mod dpi_geometry;
 pub mod exe_icon;

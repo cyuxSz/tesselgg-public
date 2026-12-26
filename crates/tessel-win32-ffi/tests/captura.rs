@@ -55,3 +55,23 @@ fn a_window_is_seen_with_its_own_color_and_its_end_is_noticed() {
     }
     assert!(Window::open(0).is_err());
 }
+
+/// Al cerrar una, los hilos de Windows que la servían pueden seguir un momento.
+#[test]
+fn many_captures_can_open_and_close() {
+    // SAFETY: la ventana es de esta prueba y de este hilo.
+    unsafe {
+        let window = CreateWindowExW(
+            WS_EX_APPWINDOW, w!("STATIC"), w!("Otra"), WS_POPUP, 500, 60, 200, 200, None, None, None, None,
+        ).unwrap();
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let mut image = Image::default();
+        for _ in 0..30 {
+            let mut capture = Window::open(window.0 as isize).unwrap();
+            let _ = InvalidateRect(Some(window), None, true);
+            std::thread::sleep(Duration::from_millis(20));
+            capture.grab((640, 480), &mut image).unwrap();
+        }
+        DestroyWindow(window).unwrap();
+    }
+}

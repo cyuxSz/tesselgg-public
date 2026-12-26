@@ -24,6 +24,7 @@ pub fn available() -> bool {
 #[cfg(windows)]
 mod native {
     use super::*;
+    use crate::com::Com;
     use windows::{
         Graphics::{
             Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
@@ -39,7 +40,6 @@ mod native {
                 Dxgi::IDXGIDevice,
             },
             System::{
-                Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
                 WinRT::{
                     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
                     Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -49,14 +49,6 @@ mod native {
         },
         core::{BOOL, Interface, factory},
     };
-
-    struct Com;
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: cierra lo que abrió `Window::open`, en el mismo hilo.
-            unsafe { CoUninitialize() };
-        }
-    }
 
     /// Se queda en el hilo que la abrió.
     pub struct Window {
@@ -97,10 +89,9 @@ mod native {
         }
 
         fn create(id: isize) -> windows::core::Result<Self> {
-            // SAFETY: cada arranque logrado se cierra al soltar `Com`; las interfaces se piden con su tipo.
+            // SAFETY: las interfaces se piden con su tipo.
             unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                let com = Com;
+                let com = Com::start()?;
                 let (device, context) = device()?;
                 let shared: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
                 let item: GraphicsCaptureItem =

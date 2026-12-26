@@ -19,7 +19,7 @@ mod native {
             Media::Audio::*,
             System::{
                 Com::{
-                    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+                    BLOB, CLSCTX_ALL, CoCreateInstance,
                     StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0},
                 },
                 Variant::VT_BLOB,
@@ -29,21 +29,7 @@ mod native {
     };
 
     use super::{FRAME, RATE};
-
-    struct Com;
-    impl Com {
-        fn start() -> windows::core::Result<Self> {
-            // SAFETY: si se logra, se cierra en `drop`, en el mismo hilo.
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-            Ok(Self)
-        }
-    }
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: cierra lo que abrió `start`.
-            unsafe { CoUninitialize() };
-        }
-    }
+    use crate::com::Com;
 
     fn format() -> WAVEFORMATEX {
         WAVEFORMATEX {
