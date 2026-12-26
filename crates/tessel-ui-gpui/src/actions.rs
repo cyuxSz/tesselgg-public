@@ -1,0 +1,13 @@
+gpui_kit::actions!(
+    tessel,
+    [
+        Quit,
+        OpenSearch,
+        ToggleSessionDock,
+        ToggleMultiMode,
+        ScanLibraries,
+        LaunchSelectedGame,
+        OpenAudioPopover,
+        OpenSettingsPopover
+    ]
+);

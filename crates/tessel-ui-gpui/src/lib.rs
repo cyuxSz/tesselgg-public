@@ -1,0 +1,721 @@
+#![forbid(unsafe_code)]
+
+pub mod actions;
+pub mod bridge;
+pub mod fonts;
+pub mod perf;
+pub mod settings;
+pub mod state;
+pub mod teso;
+pub mod views;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use state::{
+    AppStores, AudioPrivacyStore, CatalogStore, ControllerStore, DockState, DockStyle, GameSource,
+    LaunchState, SessionStore,
+};
+
+pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupView {
+    Biblioteca,
+    BibliotecaBusqueda,
+    BibliotecaCargando,
+    ColeccionSteam,
+    ColeccionSteamTarjeta,
+    ColeccionSteamTodos,
+    /// «Todos» con las tarjetas delgadas.
+    ColeccionSteamDelgado,
+    ColeccionSteamDock,
+    ColeccionSteamTarjetaDetalles,
+    AmbienteAurora,
+    AmbienteRetro,
+    AmbienteVaporwave,
+    Handlers,
+    Mods,
+    Amigos,
+    AmigosCargando,
+    AmigosAgregar,
+    Doctor,
+    Mandos,
+    ModosSorpresa,
+    ModosVotacion,
+    DockVacio,
+    DockLleno,
+    Audio,
+    Ajustes,
+    /// Ajustes con el selector de ambientes abierto.
+    AjustesAmbientes,
+    Filtros,
+    Sofa,
+    /// Editor de «Tu Teso» en una de sus pestañas: `teso` o `teso-<pestaña>`.
+    Teso(u8),
+    /// Todos los animales, mandos y tamaños.
+    TesoHoja,
+    /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
+    Tablero {
+        style: DockStyle,
+        dock: DockState,
+        players: u8,
+    },
+}
+
+impl StartupView {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "biblioteca-busqueda" => Self::BibliotecaBusqueda,
+            "biblioteca-cargando" => Self::BibliotecaCargando,
+            "coleccion-steam" => Self::ColeccionSteam,
+            "coleccion-steam-tarjeta" => Self::ColeccionSteamTarjeta,
+            "coleccion-steam-todos" => Self::ColeccionSteamTodos,
+            "coleccion-steam-delgado" => Self::ColeccionSteamDelgado,
+            "coleccion-steam-dock" => Self::ColeccionSteamDock,
+            "coleccion-steam-tarjeta-detalles" => Self::ColeccionSteamTarjetaDetalles,
+            "ambiente-aurora" => Self::AmbienteAurora,
+            "ambiente-retro" => Self::AmbienteRetro,
+            "ambiente-vaporwave" => Self::AmbienteVaporwave,
+            "handlers" => Self::Handlers,
+            "mods" => Self::Mods,
+            "amigos" => Self::Amigos,
+            "amigos-cargando" => Self::AmigosCargando,
+            "amigos-agregar" => Self::AmigosAgregar,
+            "doctor" => Self::Doctor,
+            "mandos" => Self::Mandos,
+            "modos-sorpresa" => Self::ModosSorpresa,
+            "modos-votacion" => Self::ModosVotacion,
+            "dock-vacio" => Self::DockVacio,
+            "dock-lleno" => Self::DockLleno,
+            "audio" => Self::Audio,
+            "ajustes" => Self::Ajustes,
+            "ajustes-ambientes" => Self::AjustesAmbientes,
+            "filtros" => Self::Filtros,
+            "sofa" => Self::Sofa,
+            "teso" => Self::Teso(0),
+            "teso-hoja" => Self::TesoHoja,
+            _ => Self::teso_from_name(name)
+                .or_else(|| Self::board_from_name(name))
+                .unwrap_or(Self::Biblioteca),
+        }
+    }
+
+    fn teso_from_name(name: &str) -> Option<Self> {
+        let pestana = name.strip_prefix("teso-")?;
+        let i = views::teso::PESTANAS.iter().position(|p| *p == pestana)?;
+        Some(Self::Teso(i as u8))
+    }
+
+    fn board_from_name(name: &str) -> Option<Self> {
+        let mut parts = name.strip_prefix("tablero-")?.split('-');
+        let style = match parts.next()? {
+            "mesa" => DockStyle::Mesa,
+            "bandeja" => DockStyle::Bandeja,
+            "lateral" => DockStyle::Lateral,
+            "libro" => DockStyle::Libro,
+            _ => return None,
+        };
+        let dock = match parts.next()? {
+            "pequeno" => DockState::Pequeno,
+            "completo" => DockState::Completo,
+            _ => return None,
+        };
+        let players = match parts.next()? {
+            "1" => 1,
+            "4" => 4,
+            "8" => 8,
+            _ => return None,
+        };
+        parts.next().is_none().then_some(Self::Tablero {
+            style,
+            dock,
+            players,
+        })
+    }
+
+    /// Las vistas del tablero traen su juego de muestra aunque falte `--demo`.
+    fn needs_samples(self) -> bool {
+        matches!(self, Self::Tablero { .. })
+    }
+
+    /// Vistas de captura que fuerzan un tema o sirven para probar: no deben pisar los ajustes guardados.
+    fn overrides_theme(self) -> bool {
+        matches!(
+            self,
+            Self::ColeccionSteamTarjeta
+                | Self::ColeccionSteamTarjetaDetalles
+                | Self::ColeccionSteamDelgado
+                | Self::AmbienteAurora
+                | Self::AmbienteRetro
+                | Self::AmbienteVaporwave
+                | Self::Sofa
+                | Self::Teso(_)
+                | Self::TesoHoja
+                | Self::Tablero { .. }
+        )
+    }
+
+    fn nav_section(self, demo: bool) -> state::NavSection {
+        let section = match self {
+            Self::Handlers => state::NavSection::Handlers,
+            Self::Mods => state::NavSection::Mods,
+            Self::Amigos | Self::AmigosCargando | Self::AmigosAgregar => state::NavSection::Amigos,
+            Self::Doctor => state::NavSection::Doctor,
+            Self::Mandos => state::NavSection::Mandos,
+            _ => state::NavSection::Bibliotecas,
+        };
+        if section.available(demo) {
+            section
+        } else {
+            state::NavSection::Bibliotecas
+        }
+    }
+}
+
+/// Carpetas de datos, portadas y rásteres.
+type StorageDirs = (PathBuf, PathBuf, PathBuf);
+
+const TEMPORARY_SESSION: &str = "No se encontró tu carpeta de usuario. Esta sesión es temporal: \
+     los ajustes y las portadas no se conservarán.";
+const TEMP_DIR_ATTEMPTS: usize = 16;
+
+fn resolve_user_storage_dirs() -> Option<StorageDirs> {
+    let exe = std::env::current_exe().ok();
+    storage_dirs(
+        exe.as_deref().and_then(Path::parent),
+        tessel_platform::user_dirs(),
+    )
+}
+
+/// Abre las carpetas estables y sus ajustes. Si no hay, la sesión es temporal: avisa y no guarda
+/// ajustes. Sin carpetas (`None`) no se lee ni escribe nada en disco.
+fn open_storage(
+    stable: Option<StorageDirs>,
+    temp_base: &Path,
+) -> (Option<StorageDirs>, settings::Loaded) {
+    if let Some(dirs) = stable {
+        let loaded = settings::load(&dirs.0);
+        return (Some(dirs), loaded);
+    }
+    let random_name = || format!("tesselgg-{:032x}", rand::random::<u128>());
+    let (dirs, notice) = match create_private_dir(temp_base, random_name) {
+        Ok(temp) => (
+            Some(with_cache(temp.join("data"), temp.join("cache"))),
+            TEMPORARY_SESSION.to_owned(),
+        ),
+        Err(error) => (
+            None,
+            format!("{TEMPORARY_SESSION} Tampoco se pudo crear una carpeta temporal: {error}"),
+        ),
+    };
+    let loaded = settings::Loaded {
+        theme: Default::default(),
+        notice: Some(notice),
+        writable: false,
+    };
+    (dirs, loaded)
+}
+
+/// Crea una carpeta nueva solo para este usuario. Nunca acepta una que ya exista (ni un enlace):
+/// en la carpeta temporal compartida la podría haber preparado otra persona.
+fn create_private_dir(base: &Path, mut name: impl FnMut() -> String) -> io::Result<PathBuf> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for _ in 0..TEMP_DIR_ATTEMPTS {
+        let dir = base.join(name());
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn with_cache(data: PathBuf, cache: PathBuf) -> StorageDirs {
+    (data, cache.join("cover-cache"), cache.join("raster"))
+}
+
+/// La carpeta portable si existe su marca o la del usuario. `None` si no hay ninguna.
+fn storage_dirs(
+    exe_dir: Option<&Path>,
+    user: Option<tessel_platform::UserDirs>,
+) -> Option<StorageDirs> {
+    use tessel_core::portable_mode::{StoragePaths, PORTABLE_MARKER_FILE};
+
+    match exe_dir.filter(|dir| dir.join(PORTABLE_MARKER_FILE).is_file()) {
+        Some(dir) => {
+            let portable = StoragePaths::resolve(dir, true, None).ok()?;
+            Some(with_cache(portable.root_dir, portable.cache_dir))
+        }
+        None => user.map(|dirs| with_cache(dirs.data, dirs.cache)),
+    }
+}
+
+fn startup_view_from_process() -> StartupView {
+    let name = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--vista=").map(str::to_owned))
+        .or_else(|| std::env::var("TESSEL_VISTA").ok())
+        .unwrap_or_else(|| "biblioteca".to_owned());
+    StartupView::from_name(&name)
+}
+
+/// Los juegos de muestra solo existen con `--demo`; sin él se anuncia el primer escaneo.
+fn catalog_for_startup(demo: bool) -> CatalogStore {
+    if demo {
+        return CatalogStore::with_samples();
+    }
+    let mut catalog = CatalogStore::default();
+    catalog.begin_scan();
+    catalog
+}
+
+pub fn run_app() {
+    perf::init_process_start();
+    let startup_view = startup_view_from_process();
+    let demo = startup_view.needs_samples() || std::env::args().any(|arg| arg == "--demo");
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::base::init(cx);
+            fonts::register(cx);
+
+            let (storage, settings) =
+                open_storage(resolve_user_storage_dirs(), &std::env::temp_dir());
+
+            let catalog = cx.new(|_| catalog_for_startup(demo));
+            let session = cx.new(|_| SessionStore {
+                notice: settings.notice,
+                ..Default::default()
+            });
+            let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
+            let controller = cx.new(|_| ControllerStore::default());
+            let theme_atmosphere = cx.new(|_| settings.theme);
+            if let Some((data_dir, ..)) = &storage
+                && settings.writable
+                && !startup_view.overrides_theme()
+            {
+                keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
+            }
+            let (bridge_dirs, raster_dir) = match storage {
+                Some((data, covers, raster)) => (Some((data, covers)), Some(raster)),
+                None => (None, None),
+            };
+
+            let stores = AppStores {
+                catalog: catalog.clone(),
+                session: session.clone(),
+                audio_privacy: audio_privacy.clone(),
+                controller,
+                theme_atmosphere,
+                nav_section: startup_view.nav_section(demo),
+            };
+
+            teso::imagenes::arrancar(cx);
+            let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);
+            views::artwork::attach_raster_dispatcher(raster_dispatcher);
+
+            let initial_theme = stores.theme_atmosphere.read(cx).clone();
+            views::artwork::set_static_mode_hint(initial_theme.reduce_motion);
+            views::artwork::set_dark_mode_hint(initial_theme.dark_mode);
+            let initial_palette = views::theme::ThemePalette::for_preset(
+                initial_theme.atmosphere.clone(),
+                initial_theme.dark_mode,
+            );
+
+            let bridge = bridge::BackendBridge::start(bridge_dirs);
+            let command_tx = bridge.cmd_tx.clone();
+            let event_rx = bridge.evt_rx.clone();
+
+            views::artwork::attach_cover_bridge(command_tx.clone());
+
+            let catalog_for_rasters = catalog.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(first) = raster_rx.recv_async().await {
+                    let mut batch = vec![first];
+                    while let Ok(more) = raster_rx.try_recv() {
+                        batch.push(more);
+                    }
+                    let _ = cx.update(|app| {
+                        for res in batch {
+                            views::artwork::insert_raster_result(res);
+                        }
+                        catalog_for_rasters.update(app, |_, cx| {
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+
+            let startup_tx = command_tx.clone();
+            let initial_fetch_covers = stores.theme_atmosphere.read(cx).fetch_store_covers;
+            let demo_cloud_targets: Vec<bridge::CloudCoverTarget> = views::u7_data::GAMES
+                .iter()
+                .filter(|g| demo && !g.installed && g.store == "steam")
+                .filter_map(|g| {
+                    let app_id = views::u7_data::steam_app_id_for_u7(g.id)?;
+                    Some(bridge::CloudCoverTarget {
+                        game_id: g.id.to_owned(),
+                        source: GameSource::Steam,
+                        store_id: app_id.to_string(),
+                        steam_app_id: Some(app_id),
+                        manifest_cover_url: None,
+                    })
+                })
+                .collect();
+
+            cx.spawn(async move |cx| {
+                while let Ok(event) = event_rx.recv_async().await {
+                    cx.update(|app| match event {
+                        bridge::BackendEvent::ScanCompleted { games, status } => {
+                            perf::mark_catalog_ready(games.len());
+                            catalog.update(app, |catalog, cx| {
+                                catalog.finish_scan(games, status);
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::ThumbnailReady {
+                            game_id,
+                            thumbnail_path,
+                        } => {
+                            views::artwork::register_game_thumbnail(
+                                &game_id,
+                                thumbnail_path.clone(),
+                            );
+                            catalog.update(app, |catalog, cx| {
+                                if let Some(game) = catalog
+                                    .games
+                                    .iter_mut()
+                                    .find(|game| game.canonical_id == game_id)
+                                {
+                                    game.thumbnail_path = Some(thumbnail_path);
+                                }
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::CoverDecoded {
+                            cache_key,
+                            game_id: _,
+                            image,
+                        } => {
+                            views::artwork::insert_decoded_cover(cache_key, image);
+                            catalog.update(app, |_, cx| {
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::CoverLoading { game_id, loading } => {
+                            views::artwork::set_cover_loading(&game_id, loading);
+                            catalog.update(app, |_, cx| {
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::AudioDevicesUpdated { devices } => {
+                            audio_privacy.update(app, |audio, cx| {
+                                audio.available_outputs = devices;
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::LaunchResult {
+                            game_id,
+                            ok,
+                            message,
+                        } => {
+                            let selected = catalog.read(app).selected_game_id.clone();
+                            session.update(app, |session, cx| {
+                                session.finish_launch(selected.as_deref(), &game_id, ok, message);
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::CoverImportFailed { game_id } => {
+                            session.update(app, |session, cx| {
+                                session.set_launch(
+                                    &game_id,
+                                    LaunchState::Failed,
+                                    "No se pudo usar esa imagen como carátula".to_owned(),
+                                    false,
+                                );
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(800.0)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("TesselGG".into()),
+                    // La app dibuja su propia barra; ver `render_window_controls`.
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Opaque,
+                show: false,
+                ..Default::default()
+            };
+
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                if let Some(hwnd) = window_hwnd(window) {
+                    tessel_win32_ffi::window_ops::apply_window_theme(
+                        hwnd,
+                        initial_palette.is_dark(),
+                        initial_palette.bg,
+                        initial_palette.ink,
+                    );
+                    tessel_win32_ffi::window_ops::set_window_cloaked(hwnd, true);
+                }
+
+                let view = cx.new(|cx| {
+                    views::MainWindow::new_with_startup(
+                        stores.clone(),
+                        command_tx.clone(),
+                        startup_view,
+                        cx,
+                    )
+                });
+                // Activa la ventana mientras está oculta por DWMWA_CLOAK para que GPUI dibuje y
+                // presente el primer frame opaco antes de mostrarla al usuario.
+                window.activate_window();
+                view
+            });
+
+            // Arranca el precalentamiento de portadas visibles y el escaneo de bibliotecas justo
+            // tras abrir la ventana para no competir con la inicialización D3D11 ni el primer frame.
+            cx.spawn(async move |cx| {
+                let _ = open_task.await;
+                let _ = cx.update(|_| {
+                    views::artwork::preheat_visible_startup_rasters(
+                        &initial_palette,
+                        &initial_theme,
+                        demo,
+                    );
+                });
+                let _ = startup_tx
+                    .send_async(bridge::BackendCommand::SetFetchStoreCovers(
+                        initial_fetch_covers,
+                    ))
+                    .await;
+                if !demo {
+                    let _ = startup_tx
+                        .send_async(bridge::BackendCommand::ScanLibraries)
+                        .await;
+                }
+                let _ = startup_tx
+                    .send_async(bridge::BackendCommand::RefreshAudioDevices)
+                    .await;
+                if !demo_cloud_targets.is_empty() {
+                    let _ = startup_tx
+                        .send_async(bridge::BackendCommand::FetchCloudCovers(demo_cloud_targets))
+                        .await;
+                }
+            })
+            .detach();
+        });
+}
+
+/// Guarda el tema al cambiar y al cerrar, y avisa si no se pudo.
+fn keep_settings(
+    theme: &Entity<state::ThemeAtmosphereStore>,
+    session: &Entity<SessionStore>,
+    dir: PathBuf,
+    cx: &mut App,
+) {
+    let (writer, errors) = settings::SettingsWriter::start(dir);
+    let on_change = writer.clone();
+    cx.observe(theme, move |theme, cx| on_change.save(theme.read(cx).clone()))
+        .detach();
+    let theme = theme.clone();
+    cx.on_app_quit(move |cx| {
+        writer.flush(theme.read(cx).clone());
+        async {}
+    })
+    .detach();
+    let session = session.clone();
+    cx.spawn(async move |cx| {
+        while let Ok(error) = errors.recv_async().await {
+            cx.update(|app| {
+                session.update(app, |session, cx| {
+                    session.notice = Some(error);
+                    cx.notify();
+                })
+            });
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state::NavSection;
+
+    #[::core::prelude::v1::test]
+    fn samples_need_the_demo_flag() {
+        let real = catalog_for_startup(false);
+        assert!(real.games.is_empty() && real.is_scanning && !real.demo);
+        let demo = catalog_for_startup(true);
+        assert_eq!(demo.games.len(), 14);
+        assert!(!demo.is_scanning && demo.demo);
+    }
+
+    #[::core::prelude::v1::test]
+    fn startup_views_work_with_and_without_demo() {
+        for (name, section) in [
+            ("handlers", NavSection::Handlers),
+            ("mods", NavSection::Mods),
+            ("amigos", NavSection::Amigos),
+            ("doctor", NavSection::Doctor),
+        ] {
+            let view = StartupView::from_name(name);
+            assert_eq!(view.nav_section(true), section);
+            assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
+        }
+        let pads = StartupView::from_name("mandos");
+        assert_eq!(pads.nav_section(false), NavSection::Mandos);
+        let add = StartupView::from_name("amigos-agregar");
+        assert_eq!(add, StartupView::AmigosAgregar);
+        assert_eq!(add.nav_section(true), NavSection::Amigos);
+        assert_eq!(add.nav_section(false), NavSection::Bibliotecas);
+        let picker = StartupView::from_name("ajustes-ambientes");
+        assert_eq!(picker, StartupView::AjustesAmbientes);
+        assert!(!picker.overrides_theme());
+        // Fuerza un ancho de tarjetas: no puede guardarse encima del elegido.
+        let slim = StartupView::from_name("coleccion-steam-delgado");
+        assert_eq!(slim, StartupView::ColeccionSteamDelgado);
+        assert!(slim.overrides_theme());
+    }
+
+    #[::core::prelude::v1::test]
+    fn board_views_cover_every_combination_without_saving() {
+        for (style_name, style) in [
+            ("mesa", DockStyle::Mesa),
+            ("bandeja", DockStyle::Bandeja),
+            ("lateral", DockStyle::Lateral),
+            ("libro", DockStyle::Libro),
+        ] {
+            for (size, dock) in [("pequeno", DockState::Pequeno), ("completo", DockState::Completo)] {
+                for players in [1, 4, 8] {
+                    let view = StartupView::from_name(&format!("tablero-{style_name}-{size}-{players}"));
+                    assert_eq!(view, StartupView::Tablero { style, dock, players });
+                    assert!(view.overrides_theme() && view.needs_samples());
+                }
+            }
+        }
+        for name in ["tablero-mesa", "tablero-mesa-pequeno-3", "tablero-otro-pequeno-1", "tablero-mesa-completo-8-x"] {
+            assert_eq!(StartupView::from_name(name), StartupView::Biblioteca, "{name}");
+        }
+        assert_eq!(StartupView::from_name("dock-lleno"), StartupView::DockLleno);
+        assert!(!StartupView::DockLleno.needs_samples());
+    }
+
+    #[::core::prelude::v1::test]
+    fn teso_views_work_without_demo_and_never_save() {
+        let pestanas = views::teso::PESTANAS;
+        let vistas = [("teso".to_owned(), StartupView::Teso(0)), ("teso-hoja".to_owned(), StartupView::TesoHoja)]
+            .into_iter()
+            .chain((0..pestanas.len()).map(|i| (format!("teso-{}", pestanas[i]), StartupView::Teso(i as u8))));
+        for (name, view) in vistas {
+            assert_eq!(StartupView::from_name(&name), view);
+            assert!(view.overrides_theme() && !view.needs_samples());
+            assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
+        }
+        assert_eq!(StartupView::from_name("teso-otro"), StartupView::Biblioteca);
+    }
+
+    #[::core::prelude::v1::test]
+    fn storage_prefers_the_portable_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = tessel_platform::UserDirs {
+            data: dir.path().join("usuario"),
+            cache: dir.path().join("cache"),
+        };
+        let (data, covers, _) = storage_dirs(Some(dir.path()), Some(user.clone())).unwrap();
+        assert_eq!(data, user.data);
+        assert_eq!(covers, user.cache.join("cover-cache"));
+
+        let marker = tessel_core::portable_mode::PORTABLE_MARKER_FILE;
+        std::fs::write(dir.path().join(marker), b"").unwrap();
+        let (data, covers, _) = storage_dirs(Some(dir.path()), Some(user)).unwrap();
+        assert_eq!(data, dir.path().join("TesselGG_Data"));
+        assert!(covers.starts_with(&data));
+    }
+
+    #[::core::prelude::v1::test]
+    fn without_a_stable_folder_the_session_is_temporary() {
+        let base = tempfile::tempdir().unwrap();
+        assert!(storage_dirs(Some(base.path()), None).is_none());
+
+        let (first, settings) = open_storage(None, base.path());
+        assert!(!settings.writable);
+        assert_eq!(settings.notice.unwrap(), TEMPORARY_SESSION);
+        let (second, _) = open_storage(None, base.path());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(first.0.starts_with(base.path()) && first.0.parent().unwrap().is_dir());
+        assert_ne!(first.0, second.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn without_a_temporary_folder_nothing_touches_the_disk() {
+        let base = tempfile::tempdir().unwrap();
+        let blocked = base.path().join("archivo");
+        std::fs::write(&blocked, b"").unwrap();
+        let (dirs, settings) = open_storage(None, &blocked);
+        assert!(dirs.is_none() && !settings.writable);
+        let notice = settings.notice.unwrap();
+        assert!(notice.starts_with(TEMPORARY_SESSION) && notice.len() > TEMPORARY_SESSION.len());
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_taken_name_is_never_reused() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("ajena")).unwrap();
+        std::fs::write(base.path().join("archivo"), b"").unwrap();
+        let mut names = ["ajena", "archivo", "libre"].into_iter().map(str::to_owned);
+        let dir = create_private_dir(base.path(), || names.next().unwrap()).unwrap();
+        assert_eq!(dir, base.path().join("libre"));
+
+        let mut attempts = 0;
+        let error = create_private_dir(base.path(), || {
+            attempts += 1;
+            "ajena".to_owned()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, TEMP_DIR_ATTEMPTS);
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn the_temporary_folder_is_private_and_ignores_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        symlink(target.path(), base.path().join("enlace")).unwrap();
+        symlink("no-existe", base.path().join("roto")).unwrap();
+        let mut names = ["enlace", "roto", "libre"].into_iter().map(str::to_owned);
+        let dir = create_private_dir(base.path(), || names.next().unwrap()).unwrap();
+        assert_eq!(dir, base.path().join("libre"));
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

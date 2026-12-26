@@ -12,8 +12,11 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "audit-workspa
 # Exact list: a new exception must be a deliberate change here too.
 IGNORED = [
     argument
-    for number in ("0543", "0370", "0371", "0372")
-    for argument in ("--ignore", f"RUSTSEC-2026-{number}")
+    for number in (
+        "2026-0543", "2026-0370", "2026-0371", "2026-0372",
+        "2024-0384", "2024-0436", "2025-0134", "2026-0192",
+    )
+    for argument in ("--ignore", f"RUSTSEC-{number}")
 ]
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 

@@ -9,6 +9,7 @@ members = [
     "crates/tessel-net",
     "crates/tessel-web-guest",
     "crates/tessel-ui",
+    "crates/tessel-ui-gpui",
     "crates/tessel-cli",
 ]
 default-members = ["crates/tessel-cli"]

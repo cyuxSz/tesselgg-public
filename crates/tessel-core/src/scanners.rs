@@ -27,6 +27,8 @@ pub struct DiscoveredGame {
     pub exe_path: Option<PathBuf>,
     pub steam_app_id: Option<u32>,
     pub cover_path: Option<PathBuf>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
 }
 
 /// Juego deduplicado por título normalizado conservando todas las tiendas/ediciones instaladas
@@ -174,6 +176,7 @@ pub fn scan_steam_games() -> Vec<DiscoveredGame> {
                                     install_dir: gdir,
                                     steam_app_id: Some(id),
                                     cover_path: cover,
+                                    cover_url: None,
                                 });
                             }
                         }
@@ -208,6 +211,8 @@ struct GogInfo {
     name: Option<String>,
     #[serde(rename = "playTasks")]
     tasks: Option<Vec<GogTask>>,
+    #[serde(rename = "coverUrl")]
+    cover_url: Option<String>,
 }
 #[derive(Deserialize)]
 struct GogTask {
@@ -240,6 +245,7 @@ pub fn scan_gog_games() -> Vec<DiscoveredGame> {
                                         install_dir: gd.clone(),
                                         steam_app_id: None,
                                         cover_path: cover,
+                                        cover_url: info.cover_url,
                                     });
                                     break;
                                 }
@@ -261,6 +267,8 @@ struct EpicItem {
     loc: Option<String>,
     #[serde(rename = "LaunchExecutable")]
     exe: Option<String>,
+    #[serde(rename = "CoverUrl")]
+    cover_url: Option<String>,
 }
 
 pub fn scan_epic_games() -> Vec<DiscoveredGame> {
@@ -281,6 +289,7 @@ pub fn scan_epic_games() -> Vec<DiscoveredGame> {
                             install_dir: d,
                             steam_app_id: None,
                             cover_path: cover,
+                            cover_url: m.cover_url,
                         });
                     }
                 }
@@ -307,6 +316,7 @@ pub fn scan_custom_folder(folder: &Path) -> Vec<DiscoveredGame> {
                     exe_path: Some(exe),
                     steam_app_id: None,
                     cover_path: cover,
+                    cover_url: None,
                 });
             }
         }
@@ -375,6 +385,7 @@ mod tests {
             exe_path: None,
             steam_app_id: None,
             cover_path: None,
+            cover_url: None,
         };
         let g2 = DiscoveredGame {
             id: "steam-728880".into(),
@@ -384,6 +395,7 @@ mod tests {
             exe_path: None,
             steam_app_id: Some(728880),
             cover_path: Some(PathBuf::from(r"C:\Steam\728880_library_600x900.jpg")),
+            cover_url: None,
         };
         let unified = unify_discovered_games(vec![g1, g2]);
         assert_eq!(unified.len(), 1);
@@ -400,6 +412,7 @@ mod tests {
             exe_path: None,
             steam_app_id: None,
             cover_path: None,
+            cover_url: None,
         }
     }
 

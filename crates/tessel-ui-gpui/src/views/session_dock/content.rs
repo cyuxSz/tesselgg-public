@@ -1,0 +1,1412 @@
+//! Contenido del tablero. Las piezas son las mismas en los cuatro estilos; aquí solo se acomodan.
+
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use crate::{
+    state::{DockState, DockStyle, GameCardModel, LaunchState, LaunchStatus, SessionStore},
+    teso::{Mando, Teso},
+    views::{
+        artwork::{cover_for_model, line_icon},
+        color_alpha,
+        modes_modal::PLAYER_COLORS,
+        teso::asiento,
+        theme::{ThemePalette, shape},
+        u7_data::art_for,
+    },
+};
+
+use super::{
+    LaunchMode, MULTI_UNAVAILABLE, PlayAction, SessionDockView, dock_actions_need_compact,
+    layout::{self, Arrangement, GAP, OPTIONS_WIDTH, Panel, SEAT_GAP},
+    play_action,
+    widgets::*,
+};
+
+const SOLO_ONLY: &str = "Este juego solo admite un jugador";
+
+/// Datos que comparten todas las piezas durante un dibujado.
+struct Scene {
+    game: Option<GameCardModel>,
+    session: SessionStore,
+    multi: bool,
+    players: usize,
+    demo: bool,
+    static_mode: bool,
+    teso: Teso,
+    p: ThemePalette,
+}
+
+impl Scene {
+    fn max_players(&self) -> Option<u8> {
+        self.game.as_ref().and_then(GameCardModel::max_players)
+    }
+
+    fn solo_only(&self) -> bool {
+        self.max_players() == Some(1)
+    }
+
+    fn players_label(&self) -> String {
+        if self.players == 1 {
+            "Solo tú".to_owned()
+        } else {
+            format!("{} jugadores", self.players)
+        }
+    }
+
+    /// Último lanzamiento de este juego y si falló.
+    fn launch(&self) -> Option<(&LaunchStatus, bool)> {
+        let game = self.game.as_ref()?;
+        let status = self.session.last_launch.as_ref()?;
+        (status.game_id == game.canonical_id)
+            .then_some((status, status.state == LaunchState::Failed))
+    }
+}
+
+fn launch_text(message: &str, failed: bool) -> String {
+    if failed {
+        format!("Error: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
+impl SessionDockView {
+    fn scene(&self, multi: bool, p: ThemePalette, cx: &mut Context<Self>) -> Scene {
+        Scene {
+            game: self.stores.selected_game(cx).cloned(),
+            session: self.stores.session.read(cx).clone(),
+            multi,
+            players: self.stores.players(cx).into(),
+            demo: self.stores.catalog.read(cx).demo,
+            static_mode: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
+            teso: self.stores.theme_atmosphere.read(cx).teso.clone(),
+            p,
+        }
+    }
+
+    // ---- Piezas comunes ----
+
+    /// Asa: se arrastra para cambiar de tamaño, y con clic o Intro alterna.
+    fn grip(
+        &self,
+        style: DockStyle,
+        full: bool,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        row()
+            .id("dock-grip")
+            .track_focus(&self.grip_focus)
+            .justify_center()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(22.))
+            .map(|el| {
+                if style == DockStyle::Lateral {
+                    el.cursor_ew_resize()
+                } else {
+                    el.cursor_ns_resize()
+                }
+            })
+            .group("dock-grip")
+            .tooltip(dock_tooltip(
+                if full {
+                    "Arrastra para reducir el tablero"
+                } else {
+                    "Arrastra para ver todas las opciones"
+                },
+                p,
+            ))
+            .child(
+                row()
+                    .id("dock-grip-bar")
+                    .justify_center()
+                    .w(px(64.))
+                    .h(px(13.))
+                    .rounded_full()
+                    .when(self.grip_shows_focus, |el| {
+                        el.border_2().border_color(rgb(p.warn))
+                    })
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(color_alpha(p.ink_muted, 150))
+                            .group_hover("dock-grip", move |s| s.bg(rgb(p.ink))),
+                    ),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, _| this.grip_from = Some(ev.position)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| this.release_grip(ev.position, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| this.release_grip(ev.position, cx)),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if matches!(ev, ClickEvent::Keyboard(_)) {
+                    this.set_state(layout::grip_target(this.last_view.0, style, 0., 0.), cx);
+                }
+            }))
+    }
+
+    fn cover(&self, scene: &Scene, w: f32) -> Div {
+        let h = (w * 1.25).round();
+        let p = scene.p;
+        let Some(game) = &scene.game else {
+            return column()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(w))
+                .h(px(h))
+                .p(px(4.))
+                .rounded(px(10.))
+                .border_2()
+                .border_dashed()
+                .border_color(rgb(p.warn))
+                .bg(color_alpha(p.warn, 24))
+                .text_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(p.warn))
+                .when(w >= 70., |el| el.child("Elige un juego"));
+        };
+        let hover_group = SharedString::from(format!("dock-cover-hover-{}", game.canonical_id));
+        div()
+            .group(hover_group.clone())
+            .flex_shrink_0()
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .shadow_md()
+            .child(cover_for_model(
+                game,
+                art_for(&game.canonical_id),
+                w,
+                h,
+                10.0,
+                scene.static_mode,
+                !game.installed && w >= 110.,
+                Some(hover_group),
+            ))
+    }
+
+    fn play_button(
+        &self,
+        scene: &Scene,
+        icon_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = scene.p;
+        let action = scene
+            .game
+            .as_ref()
+            .map(|game| play_action(game.installed, scene.multi));
+        let install = action == Some(PlayAction::Install);
+        let label = if install { "Instalar" } else { "Jugar" };
+        let blocked = match action {
+            None => Some("Elige un juego primero"),
+            Some(PlayAction::Unavailable) => Some(MULTI_UNAVAILABLE),
+            Some(_) => None,
+        };
+        let game = scene.game.clone();
+        base_control(p, "dock-play")
+            .track_focus(&self.play_focus)
+            .flex_shrink_0()
+            .h(px(40.))
+            .px(px(12.))
+            .bg(rgb(0xd92c54))
+            .border_2()
+            .border_color(color_alpha(0xffffff, 215))
+            .text_color(rgb(0xffffff))
+            .text_size(px(15.))
+            .whitespace_nowrap()
+            .focus_visible(move |s| s.border_color(rgb(p.warn)))
+            .child(line_icon(if install { INSTALL } else { PLAY }, 0xffffff, 16))
+            .when(!icon_only, |el| el.child(label))
+            .when_some(blocked, |el, why| {
+                el.opacity(0.45)
+                    .cursor_not_allowed()
+                    .tooltip(dock_tooltip(why, p))
+            })
+            .when(blocked.is_none(), |el| {
+                el.hover(|s| s.bg(rgb(0xc2244a)).border_color(rgb(0xffffff)))
+                    .when(icon_only, |el| el.tooltip(dock_tooltip(label, p)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(game) = &game {
+                            this.run_play_action(game, cx);
+                        }
+                    }))
+            })
+    }
+
+    fn friends_button(
+        &self,
+        scene: &Scene,
+        icon_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = scene.p;
+        let (solo_only, multi) = (scene.solo_only(), scene.multi);
+        let unverified = scene
+            .game
+            .as_ref()
+            .is_some_and(|game| game.multiplayer.is_none());
+        let tip = if solo_only {
+            SOLO_ONLY
+        } else if multi {
+            "Volver a jugar solo"
+        } else if unverified {
+            "Jugar con amigos (multijugador sin verificar)"
+        } else {
+            "Jugar con amigos"
+        };
+        control(p, "dock-multi")
+            .flex_shrink_0()
+            .h(px(40.))
+            .bg(rgb(p.surface))
+            .tooltip(dock_tooltip(tip, p))
+            .when(multi, |e| {
+                e.border_color(rgb(p.accent)).bg(color_alpha(p.accent, 46))
+            })
+            .child(line_icon(
+                PEOPLE,
+                if multi { p.accent_text } else { p.ink },
+                21,
+            ))
+            .when(!icon_only, |el| {
+                el.child(if multi { "Con amigos" } else { "Sumar amigos" })
+            })
+            .when(solo_only, |e| e.opacity(0.38).cursor_not_allowed())
+            .when(!solo_only, |e| {
+                e.on_click(cx.listener(|this, _, _, cx| this.toggle_multi(cx)))
+            })
+    }
+
+    // ---- Tablero pequeño ----
+
+    pub(super) fn render_small(
+        &self,
+        style: DockStyle,
+        panel: Panel,
+        multi: bool,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scene = self.scene(multi, p, cx);
+        let many = scene.players > 4;
+        let title: SharedString = scene
+            .game
+            .as_ref()
+            .map_or("Sin juego".into(), |game| game.title.clone().into());
+        // Bajo el título van los jugadores o el resultado del lanzamiento.
+        let (note, note_color) = match scene.launch() {
+            Some((status, failed)) => (
+                launch_text(&status.message, failed),
+                if failed { p.danger } else { p.ink_muted },
+            ),
+            None => (scene.players_label(), p.ink_muted),
+        };
+        let heading = |lines: usize| {
+            column()
+                .id("dock-small-title")
+                .tooltip(dock_tooltip(format!("{title} · {note}"), p))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(14.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::BOLD)
+                        .when(lines == 1, |el| el.truncate())
+                        .when(lines > 1, |el| el.overflow_hidden().line_clamp(lines))
+                        .child(title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .line_height(px(15.))
+                        .text_color(rgb(note_color))
+                        .child(note.clone()),
+                )
+        };
+        let raise = control(p, "dock-raise")
+            .flex_shrink_0()
+            .size(px(40.))
+            .bg(rgb(p.surface))
+            .tooltip(dock_tooltip("Todas las opciones", p))
+            .child(line_icon(
+                if style == DockStyle::Lateral { LEFT } else { UP },
+                p.ink,
+                18,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.set_state(DockState::Completo, cx)));
+        // La barra superior ya no muestra la partida con el tablero abierto: se cierra desde aquí.
+        let close = |size: f32, cx: &mut Context<Self>| {
+            control(p, "dock-small-close")
+                .flex_shrink_0()
+                .size(px(size))
+                .bg(rgb(p.surface))
+                .tooltip(dock_tooltip("Cerrar tablero", p))
+                .child(line_icon(CLOSE, p.ink_muted, (size * 0.42) as u32))
+                .on_click(cx.listener(|this, _, _, cx| this.set_state(DockState::Cerrado, cx)))
+        };
+        let group = |seats: &[usize], size: f32, across: f32| {
+            row()
+                .flex_wrap()
+                .justify_center()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .w(px(across * size + (across - 1.) * 6.))
+                .children(seats.iter().map(|&seat| asiento(seat, size, &scene.teso, None)))
+        };
+        let everyone: Vec<usize> = (0..scene.players).collect();
+        let grip = self.grip(style, false, p, cx);
+
+        match style {
+            DockStyle::Mesa => {
+                let [left, right] = layout::seat_groups(scene.players);
+                let (size, across) = if many { (32., 2.) } else { (46., 1.) };
+                let side = || row().justify_center().w(px(74.));
+                let device = if self.seat_uses_gamepad[0] { PAD } else { KB };
+                column()
+                    .size_full()
+                    .items_center()
+                    .child(grip)
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(side().child(group(&left, size, across)))
+                            .child(self.cover(&scene, 94.))
+                            .child(if right.is_empty() {
+                                side().child(line_icon(device, p.ink_muted, 34))
+                            } else {
+                                side().child(group(&right, size, across))
+                            }),
+                    )
+                    .child(
+                        heading(1)
+                            .mt(px(7.))
+                            .w(px(290.))
+                            .text_center(),
+                    )
+                    .child(
+                        row()
+                            .mt(px(9.))
+                            .gap(px(8.))
+                            .child(self.friends_button(&scene, true, cx).w(px(44.)))
+                            .child(self.play_button(&scene, false, cx).w(px(128.)))
+                            .child(raise)
+                            .child(close(40., cx)),
+                    )
+                    .into_any_element()
+            }
+            DockStyle::Bandeja => {
+                let narrow = panel.w < 760.;
+                let size = if many && narrow { 22. } else { 32. };
+                column()
+                    .size_full()
+                    .child(grip.h(px(16.)))
+                    .child(close(24., cx).absolute().top(px(3.)).right(px(8.)))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .px(px(14.))
+                            .pb(px(8.))
+                            .gap(px(if narrow { 8. } else { 12. }))
+                            .child(self.cover(&scene, 52.))
+                            .child(heading(1).flex_1())
+                            .child(group(&everyone, size, everyone.len() as f32))
+                            .child(self.friends_button(&scene, true, cx).w(px(44.)))
+                            .child(
+                                self.play_button(&scene, narrow, cx)
+                                    .w(px(if narrow { 44. } else { 130. })),
+                            )
+                            .child(raise),
+                    )
+                    .into_any_element()
+            }
+            DockStyle::Lateral => {
+                let across = if everyone.len() == 1 { 1. } else { 2. };
+                column()
+                    .size_full()
+                    .child(grip)
+                    .child(
+                        column()
+                            .id("dock-small-body")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .items_center()
+                            .px(px(8.))
+                            .pb(px(12.))
+                            .gap(px(10.))
+                            .child(self.cover(&scene, 84.))
+                            .child(
+                                heading(2)
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .text_center(),
+                            )
+                            .child(group(&everyone, if many { 32. } else { 38. }, across))
+                            .child(self.friends_button(&scene, true, cx).w(px(84.)))
+                            .child(
+                                self.play_button(&scene, false, cx)
+                                    .w(px(84.))
+                                    .px(px(2.))
+                                    .text_size(px(13.)),
+                            )
+                            .child(raise.w(px(84.)))
+                            .child(close(34., cx).w(px(84.))),
+                    )
+                    .into_any_element()
+            }
+            DockStyle::Libro => {
+                let (size, across) = if many {
+                    (27., 4.)
+                } else {
+                    (36., scene.players as f32)
+                };
+                let cover_h = layout::book_cover_from(panel, scene.players);
+                column()
+                    .size_full()
+                    .items_center()
+                    .child(grip)
+                    .child(close(26., cx).absolute().top(px(6.)).right(px(6.)))
+                    .child(self.cover(&scene, (cover_h / 1.25).floor()))
+                    .child(
+                        heading(1)
+                            .mt(px(8.))
+                            .w(px(204.))
+                            .text_center(),
+                    )
+                    .child(group(&everyone, size, across).mt(px(8.)))
+                    .child(
+                        row()
+                            .mt(px(10.))
+                            .gap(px(8.))
+                            .child(self.friends_button(&scene, true, cx).w(px(44.)))
+                            .child(self.play_button(&scene, false, cx).w(px(112.)))
+                            .child(raise),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    // ---- Tablero completo ----
+
+    pub(super) fn render_full(
+        &self,
+        style: DockStyle,
+        panel: Panel,
+        multi: bool,
+        multi_p: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scene = self.scene(multi, p, cx);
+        if scene.game.is_none() && !multi {
+            return self.render_empty(style, panel.h, &scene, cx);
+        }
+        let pad = layout::side_padding(style);
+        let layout::Sections {
+            arrangement,
+            inner,
+            game,
+            seats,
+        } = layout::sections(style, panel.w);
+        // Las opciones de grupo aparecen con un fundido corto.
+        let session =
+            self.session_section(&scene, cx)
+                .opacity(if multi { multi_p.max(0.05) } else { 1. });
+        let body = match arrangement {
+            Arrangement::Row => row()
+                .items_start()
+                .gap(px(GAP))
+                .child(
+                    self.game_section(&scene, style, game, cx)
+                        .w(px(game))
+                        .flex_shrink_0(),
+                )
+                .child(self.seats_section(&scene, seats, cx).flex_1())
+                .child(session.w(px(OPTIONS_WIDTH)).flex_shrink_0())
+                .children(
+                    self.extras_section(&scene, OPTIONS_WIDTH, cx)
+                        .map(|extras| extras.w(px(OPTIONS_WIDTH)).flex_shrink_0()),
+                ),
+            Arrangement::Pair => row()
+                .items_start()
+                .gap(px(GAP))
+                .child(
+                    column()
+                        .w(px(game))
+                        .gap(px(14.))
+                        .child(self.game_section(&scene, style, game, cx))
+                        .child(session),
+                )
+                .child(
+                    column()
+                        .w(px(seats))
+                        .gap(px(14.))
+                        .child(self.seats_section(&scene, seats, cx))
+                        .children(self.extras_section(&scene, seats, cx)),
+                ),
+            Arrangement::Stack => column()
+                .gap(px(16.))
+                .child(self.game_section(&scene, style, inner, cx))
+                .child(self.seats_section(&scene, seats, cx))
+                .child(self.options_row(session, &scene, inner, cx)),
+            Arrangement::Pages => row()
+                .items_start()
+                .child(
+                    self.game_section(&scene, style, game, cx)
+                        .w(px(game))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    // El lomo entre las dos páginas.
+                    div()
+                        .self_stretch()
+                        .mx(px(20.))
+                        .w(px(1.))
+                        .flex_shrink_0()
+                        .bg(rgb(p.border)),
+                )
+                .child(
+                    column()
+                        .w(px(seats))
+                        .gap(px(18.))
+                        .child(self.seats_section(&scene, seats, cx))
+                        .child(self.options_row(session, &scene, seats, cx)),
+                ),
+        };
+        column()
+            .size_full()
+            .child(self.grip(style, true, p, cx))
+            .when(self.audio_expanded, |e| e.child(self.audio_row(p, pad, cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(
+                        column()
+                            .id("dock-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .items_center()
+                            .px(px(pad))
+                            .pt(px(6.))
+                            .pb(px(16.))
+                            .child(div().w(px(inner)).flex_shrink_0().child(body)),
+                    )
+                    .child(crate::views::sections::scroll_indicator(
+                        &self.scroll,
+                        p.border,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Tablero completo sin juego y con una sola persona: solo invita a elegir una carta.
+    fn render_empty(
+        &self,
+        style: DockStyle,
+        height: f32,
+        scene: &Scene,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = scene.p;
+        let pad = layout::side_padding(style);
+        let tall = matches!(style, DockStyle::Lateral | DockStyle::Libro);
+        let zone = column()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .w(px(if tall { 200. } else { 144. }))
+            .h(px(if tall { (height - 260.).min(250.) } else { (height - 60.).min(180.) }.max(90.)))
+            .p(px(10.))
+            .rounded(px(shape::CARD))
+            .border_3()
+            .border_dashed()
+            .border_color(rgb(p.warn))
+            .bg(color_alpha(p.warn, 30))
+            .text_center()
+            .text_size(px(14.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(p.warn))
+            .child(line_icon(INSTALL, p.warn, 30))
+            .child("Suelta una carta aquí");
+        let words = column()
+            .gap(px(10.))
+            .max_w(px(360.))
+            .when(tall, |el| el.items_center().text_center())
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Elige un juego"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(rgb(p.ink_muted))
+                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en ella."),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .when(tall, |el| el.justify_center())
+                    .child(self.friends_button(scene, false, cx).px(px(14.)))
+                    .child(
+                        control(p, "dock-lower")
+                            .h(px(40.))
+                            .px(px(14.))
+                            .bg(rgb(p.surface))
+                            .child(line_icon(
+                                if style == DockStyle::Lateral { RIGHT } else { DOWN },
+                                p.ink_muted,
+                                14,
+                            ))
+                            .child("Reducir")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_state(DockState::Pequeno, cx)
+                            })),
+                    )
+                    .child(
+                        control(p, "dock-close")
+                            .h(px(40.))
+                            .px(px(14.))
+                            .bg(rgb(p.surface))
+                            .child(line_icon(CLOSE, p.ink_muted, 14))
+                            .child("Cerrar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_state(DockState::Cerrado, cx)
+                            })),
+                    ),
+            );
+        column()
+            .size_full()
+            .child(self.grip(style, true, p, cx))
+            .when(self.audio_expanded, |e| e.child(self.audio_row(p, pad, cx)))
+            .child(
+                div()
+                    .id("dock-empty")
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(28.))
+                    .px(px(pad))
+                    .pb(px(16.))
+                    .when(tall, |el| el.flex_col())
+                    .child(zone)
+                    .child(words.flex_shrink_0()),
+            )
+            .into_any_element()
+    }
+
+    /// Opciones de sesión y extras: a la par si caben, si no una debajo de otra.
+    fn options_row(&self, session: Div, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Div {
+        if width < 440. {
+            return column()
+                .gap(px(14.))
+                .child(session)
+                .children(self.extras_section(scene, width, cx));
+        }
+        let half = (width - GAP) / 2.;
+        row()
+            .items_start()
+            .gap(px(GAP))
+            .child(session.flex_1())
+            .children(
+                self.extras_section(scene, half, cx)
+                    .map(|extras| extras.w(px(half))),
+            )
+    }
+
+    fn game_section(
+        &self,
+        scene: &Scene,
+        style: DockStyle,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = scene.p;
+        // En el libro angosto no hay páginas: carátula y datos van a la par.
+        let page = style == DockStyle::Libro && width < 400.;
+        let cover_w = match style {
+            DockStyle::Libro if page => layout::book_page_cover(width),
+            DockStyle::Lateral | DockStyle::Libro => (width * 0.34).clamp(96., 176.),
+            DockStyle::Mesa | DockStyle::Bandeja => 124.,
+        };
+        let title: SharedString = scene
+            .game
+            .as_ref()
+            .map_or("Elige un juego".into(), |game| game.title.clone().into());
+        let details = scene.game.as_ref().map_or_else(
+            || "Arrastra o haz clic en una carta de tu biblioteca.".to_owned(),
+            |game| {
+                let status = if game.installed {
+                    "Instalado"
+                } else {
+                    "Sin instalar"
+                };
+                let mut text =
+                    format!("{} · {status} · {}", game.source.label(), game.hours_label());
+                if game.sample().is_some() {
+                    text.push_str(&format!(" · {}", game.last_played_label()));
+                }
+                if game.multiplayer.is_none() {
+                    text.push_str(" · Multijugador sin verificar");
+                }
+                text
+            },
+        );
+        let real_game = scene
+            .game
+            .as_ref()
+            .filter(|game| game.sample().is_none())
+            .map(|game| game.canonical_id.clone());
+        let edit_cover = control(p, "dock-edit-art")
+            .flex_shrink_0()
+            .size(px(30.))
+            .bg(rgb(p.surface_2))
+            .tooltip(dock_tooltip("Cambiar carátula", p))
+            .child(line_icon(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 5 6"/>"#,
+                p.ink,
+                17,
+            ))
+            .when_some(real_game, |el, id| {
+                el.on_click(cx.listener(move |this, _, _, cx| this.pick_cover(id.clone(), cx)))
+            });
+        let info = column()
+            .flex_1()
+            .gap(px(7.))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(19.))
+                            .line_height(px(23.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .when(scene.game.is_some(), |el| el.child(edit_cover)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(p.ink_muted))
+                    .child(details),
+            )
+            .child(self.play_button(scene, false, cx))
+            .child(self.friends_button(scene, false, cx).h(px(34.)));
+        let top = if page {
+            column()
+                .items_center()
+                .gap(px(14.))
+                .child(self.cover(scene, cover_w))
+                .child(info.flex_none().w_full())
+        } else {
+            row()
+                .items_start()
+                .gap(px(14.))
+                .child(self.cover(scene, cover_w))
+                .child(info)
+        };
+        let step = |id: &'static str, icon: &'static str, label: &'static str, to: DockState| {
+            control(p, id)
+                .flex_1()
+                .h(px(32.))
+                .bg(rgb(p.surface))
+                .child(line_icon(icon, p.ink_muted, 14))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_state(to, cx)))
+        };
+        let down = if style == DockStyle::Lateral {
+            RIGHT
+        } else {
+            DOWN
+        };
+        let steps = row()
+            .gap(px(8.))
+            .child(step("dock-lower", down, "Reducir", DockState::Pequeno))
+            .child(step("dock-close", CLOSE, "Cerrar", DockState::Cerrado));
+        column()
+            .gap(px(9.))
+            .child(top)
+            .children(self.readiness(scene))
+            .children(self.launch_status(scene, cx))
+            .child(steps)
+    }
+
+    fn readiness(&self, scene: &Scene) -> Option<Div> {
+        let p = scene.p;
+        let game = scene.game.as_ref()?;
+        let (color, title, message) = if !game.installed {
+            (
+                p.danger,
+                "Falta algo",
+                format!("No instalado en {}", game.source.label()),
+            )
+        } else if scene.multi {
+            (p.warn, "No disponible", MULTI_UNAVAILABLE.to_owned())
+        } else {
+            (p.ok, "Listo", "Listo para jugar".to_owned())
+        };
+        Some(
+            row()
+                .px(px(10.))
+                .py(px(5.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(color_alpha(color, 118))
+                .bg(color_alpha(color, 32))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(color)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .flex_shrink_0()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(rgb(p.ink_muted))
+                        .child(message),
+                ),
+        )
+    }
+
+    fn launch_status(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
+        let p = scene.p;
+        let game = scene.game.clone()?;
+        let (status, failed) = scene.launch()?;
+        Some(
+            row()
+                .gap(px(10.))
+                .text_size(px(12.))
+                .text_color(rgb(if failed { p.danger } else { p.ink_muted }))
+                .when(failed, |el| {
+                    el.px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(color_alpha(p.danger, 118))
+                        .bg(color_alpha(p.danger, 32))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(launch_text(&status.message, failed)),
+                )
+                .when(status.retry, |el| {
+                    el.child(
+                        control(p, "launch-retry")
+                            .flex_shrink_0()
+                            .px(px(12.))
+                            .bg(rgb(p.surface))
+                            .child("Reintentar")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // Este botón desaparece al reintentar.
+                                this.play_focus.focus(window, cx);
+                                this.run_play_action(&game, cx)
+                            })),
+                    )
+                }),
+        )
+    }
+
+    fn seats_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Div {
+        let p = scene.p;
+        let max = usize::from(scene.max_players().unwrap_or(8));
+        let count_button =
+            |id: &'static str, label: &'static str, delta: i8, enabled: bool| {
+                control(p, id)
+                    .size(px(28.))
+                    .bg(rgb(p.surface))
+                    .child(label)
+                    .when(!enabled, |el| el.opacity(0.4).cursor_not_allowed())
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_player_count(delta, cx)
+                        }))
+                    })
+            };
+        let fewer = count_button("players-dec", "−", -1, scene.players > 1);
+        let more = count_button("players-inc", "+", 1, scene.players < max);
+        let pads = scene.session.connected_pads();
+        let header = row()
+            .justify_between()
+            .gap(px(8.))
+            .min_h(px(30.))
+            .child(
+                column()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(if scene.multi { "Jugadores" } else { "Solo tú" }),
+                    )
+                    .when(scene.multi, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(14.))
+                                .text_color(rgb(p.ink_muted))
+                                .child(format!("{pads} mandos conectados")),
+                        )
+                    }),
+            )
+            .when(scene.multi, |el| {
+                el.child(
+                    row()
+                        .gap(px(10.))
+                        .child(fewer)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(scene.players.to_string()),
+                        )
+                        .child(more),
+                )
+            });
+        let columns = layout::seat_columns_in(width, scene.players);
+        let mut seats = column().gap(px(SEAT_GAP));
+        for start in (0..scene.players).step_by(columns) {
+            let mut line = row().items_stretch().gap(px(SEAT_GAP));
+            for seat in start..start + columns {
+                line = line.child(if seat < scene.players {
+                    let arrived = self.seats_in[seat];
+                    self.seat_card(scene, seat, cx)
+                        .flex_1()
+                        .relative()
+                        .top(px(12. * (1. - arrived)))
+                        .opacity(arrived)
+                } else {
+                    // Hueco para que la última fila conserve el ancho.
+                    div().flex_1()
+                });
+            }
+            seats = seats.child(line);
+        }
+        column().gap(px(8.)).child(header).child(seats)
+    }
+
+    fn seat_card(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
+        let p = scene.p;
+        let compact = scene.players > 4;
+        let alone = scene.players == 1;
+        let look = layout::seat_look(scene.players);
+        let pad = self.seat_uses_gamepad[seat];
+        let connected = scene.session.seats.get(seat).is_some_and(|s| s.occupied);
+        let pending = pad && !connected;
+        // Todavía no se detecta el modelo del mando.
+        let mando = if pad { Mando::Generico } else { Mando::Teclado };
+        let teso = asiento(seat, look.avatar, &scene.teso, Some(mando));
+        let color = PLAYER_COLORS[seat];
+        let device = control(p, ("seat-device", seat))
+            .w_full()
+            .min_w(px(0.))
+            .h(px(if compact { 24. } else { 28. }))
+            .px(px(3.))
+            .gap(px(4.))
+            .bg(rgb(p.surface))
+            .text_size(px(if compact { 11. } else { 12. }))
+            .tooltip(dock_tooltip("Cambiar entre teclado y mando", p))
+            .when(!compact, |el| {
+                el.child(line_icon(if pad { PAD } else { KB }, p.ink_muted, 16))
+            })
+            .child(if pad { "Mando" } else { "Teclado" })
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_seat_device(seat, cx)));
+        let state = div()
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(rgb(if pending { p.accent_text } else { p.ok }))
+            .child(if pending { "Revisar" } else { "Listo" });
+        let name = div()
+            .text_size(px(if compact { 12. } else { 13. }))
+            .line_height(px(16.))
+            .font_weight(FontWeight::BOLD)
+            .whitespace_nowrap()
+            .child(format!("P{}", seat + 1));
+        let card = div()
+            .flex()
+            .min_w(px(0.))
+            .items_center()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(color_alpha(color, 150))
+            .when(pending, |el| el.border_dashed())
+            .bg(rgb(p.surface_2))
+            .gap(px(look.gap))
+            .px(px(look.pad))
+            .py(px(if compact { 6. } else { 8. }));
+        if compact {
+            card.flex_col()
+                .child(teso)
+                .child(name)
+                .child(device)
+        } else {
+            card.when(alone, |el| el.py(px(18.)))
+                .child(teso)
+                .child(
+                    column()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(name)
+                        .child(state)
+                        .child(device),
+                )
+        }
+    }
+
+    fn session_section(&self, scene: &Scene, cx: &mut Context<Self>) -> Div {
+        let p = scene.p;
+        if !scene.multi {
+            let (title, text) = if scene.solo_only() {
+                (SOLO_ONLY, "Elige otra carta para sumar gente.")
+            } else {
+                (
+                    "¿Juegas con amigos?",
+                    "Actívalo para sumar asientos, dividir la pantalla y repartir la memoria.",
+                )
+            };
+            return column()
+                .gap(px(6.))
+                .p(px(14.))
+                .rounded(px(10.))
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(p.border))
+                .child(div().font_weight(FontWeight::BOLD).child(title))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(p.ink_muted))
+                        .child(text),
+                );
+        }
+        let is_host = scene.session.is_host;
+        let role = row()
+            .rounded(px(6.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface_2))
+            .p(px(3.))
+            .child(
+                segment(p, "role-host", "Anfitrión", is_host)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host(true, cx))),
+            )
+            .child(
+                segment(p, "role-guest", "Invitado", !is_host)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host(false, cx))),
+            );
+        let mut launch_type = column()
+            .gap(px(5.))
+            .child(field(p, "Tipo de lanzamiento"))
+            .child(
+                control(p, "launch-mode")
+                    .track_focus(&self.menu_focus)
+                    .justify_between()
+                    .px(px(10.))
+                    .h(px(36.))
+                    .bg(rgb(p.surface_2))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(self.launch_mode.label()),
+                    )
+                    .child(line_icon(if self.menu { UP } else { DOWN }, p.ink, 14))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = !this.menu;
+                        cx.notify();
+                    })),
+            );
+        if self.menu {
+            for (i, mode) in [
+                LaunchMode::SplitScreen,
+                LaunchMode::MultiInstance,
+                LaunchMode::CoopStream,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                launch_type = launch_type.child(
+                    control(p, ("launch-option", i))
+                        .bg(rgb(p.surface))
+                        .child(mode.label())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.launch_mode = mode;
+                            this.menu = false;
+                            // La opción elegida desaparece con el menú.
+                            this.menu_focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        column()
+            .gap(px(11.))
+            .child(
+                column()
+                    .gap(px(5.))
+                    .child(field(p, "Rol de sesión"))
+                    .child(role),
+            )
+            .child(launch_type)
+            .child(self.resource_slider(p, true, cx))
+            .child(self.resource_slider(p, false, cx))
+    }
+
+    fn resource_slider(&self, p: ThemePalette, ram: bool, cx: &mut Context<Self>) -> Div {
+        let (id, label, value, min, max, unit) = if ram {
+            ("ram-range", "Límite RAM", self.ram_gb, 4, 32, "GB")
+        } else {
+            ("cpu-range", "Hilos CPU", self.cpu_threads, 2, 16, "hilos")
+        };
+        let entity = cx.entity();
+        column()
+            .gap(px(4.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(field(p, label))
+                    .child(div().text_size(px(12.)).child(format!("{value} {unit}"))),
+            )
+            .child(track(p, id, value, min, max, 2, move |v, cx| {
+                entity.update(cx, |this, cx| {
+                    if ram {
+                        this.ram_gb = v;
+                    } else {
+                        this.cpu_threads = v;
+                    }
+                    cx.notify();
+                })
+            }))
+    }
+
+    /// Vista dividida y utilidades. Vacío si no hay nada que enseñar.
+    fn extras_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let p = scene.p;
+        if !scene.multi && !scene.demo {
+            return None;
+        }
+        let mut extras = column().gap(px(8.));
+        if scene.multi {
+            let (cols, rows) = layout::split_grid_for_players(scene.players);
+            let screens = layout::split_spans(scene.players)
+                .into_iter()
+                .enumerate()
+                .map(|(i, span)| {
+                    row()
+                        .col_span(span as u16)
+                        .justify_center()
+                        .rounded(px(5.))
+                        .bg(color_alpha(PLAYER_COLORS[i], 90))
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(12.))
+                        .text_color(rgb(0xffffff))
+                        .child(format!("P{}", i + 1))
+                });
+            extras = extras.child(
+                column()
+                    .gap(px(5.))
+                    .child(field(p, "Vista dividida"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(cols as u16)
+                            .grid_rows(rows as u16)
+                            .gap(px(3.))
+                            .h(px(92.))
+                            .p(px(5.))
+                            .rounded(px(8.))
+                            .bg(rgb(0x0d0a1a))
+                            .children(screens),
+                    ),
+            );
+        }
+        let action = |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
+            control(p, id)
+                .px(px(8.))
+                .bg(rgb(p.surface))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .when(active, |e| {
+                    e.border_color(rgb(p.accent))
+                        .bg(color_alpha(p.accent, 42))
+                        .text_color(rgb(p.accent_text))
+                })
+                .child(line_icon(
+                    icon,
+                    if active { p.accent_text } else { p.ink },
+                    14,
+                ))
+                .child(label)
+        };
+        let profiles = action(
+            "show-profiles",
+            r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
+            "Perfiles",
+            self.show_profiles,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_profiles = !this.show_profiles;
+            cx.notify();
+        }));
+        let can_repeat = self.previous.is_some();
+        let repeat = action(
+            "repeat-last",
+            r#"<path d="M3 3v6h6M3 9a9 9 0 1 1 0 6"/>"#,
+            "Repetir última",
+            false,
+        )
+        .when(!can_repeat, |el| {
+            el.opacity(0.45)
+                .cursor_not_allowed()
+                .tooltip(dock_tooltip("Aún no hay una sesión que repetir", p))
+        })
+        .when(can_repeat, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| this.repeat_last(cx)))
+        });
+        let changes = action(
+            "show-changes",
+            r#"<path d="M3 3l18 18M3 21l18-18M15 3h6v6M15 21h6v-6"/>"#,
+            "¿Qué cambió?",
+            self.show_changes,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_changes = !this.show_changes;
+            cx.notify();
+        }));
+        let note = |text: String| {
+            div()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(6.))
+                .bg(rgb(p.surface_2))
+                .border_1()
+                .border_color(rgb(p.border))
+                .text_size(px(12.))
+                .text_color(rgb(p.ink_muted))
+                .child(text)
+        };
+        extras = if dock_actions_need_compact(width, false) {
+            extras.child(profiles).child(repeat)
+        } else {
+            extras.child(
+                row()
+                    .gap(px(6.))
+                    .child(profiles.flex_1())
+                    .child(repeat.flex_1()),
+            )
+        };
+        Some(
+            extras
+                .child(changes)
+                .when(self.show_profiles, |el| {
+                    // Guardar perfiles aún no existe: fuera de la demostración se dice tal cual.
+                    el.child(note(if scene.demo {
+                        "Perfil activo · Predeterminado".to_owned()
+                    } else {
+                        "Aún no hay perfiles guardados para este juego".to_owned()
+                    }))
+                })
+                .when(self.show_changes, |el| {
+                    el.child(note(format!(
+                        "{} GB · {} hilos · {}",
+                        self.ram_gb,
+                        self.cpu_threads,
+                        self.launch_mode.label()
+                    )))
+                }),
+        )
+    }
+
+    /// Dispositivo de salida y volumen.
+    fn audio_row(&self, p: ThemePalette, pad: f32, cx: &mut Context<Self>) -> Div {
+        let audio = self.stores.audio_privacy.read(cx).clone();
+        let store = self.stores.audio_privacy.clone();
+        let devices = audio.available_outputs;
+        let selected = audio
+            .selected_output_device
+            .unwrap_or_else(|| "Salida predeterminada".to_owned());
+        row()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .px(px(pad))
+            .py(px(6.))
+            .child(
+                control(p, "dock-output")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(div().truncate().child(selected))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stores.audio_privacy.update(cx, |state, cx| {
+                            let idx = devices
+                                .iter()
+                                .position(|d| Some(d) == state.selected_output_device.as_ref())
+                                .map_or(0, |i| i + 1);
+                            state.selected_output_device = devices.get(idx).cloned();
+                            cx.notify();
+                        })
+                    })),
+            )
+            .child(div().w(px(160.)).child(track(
+                p,
+                "audio-level",
+                audio.volume_pct,
+                0,
+                100,
+                1,
+                move |v, cx| {
+                    store.update(cx, |a, cx| {
+                        a.volume_pct = v;
+                        cx.notify();
+                    })
+                },
+            )))
+            .child(format!("{}%", audio.volume_pct))
+    }
+}

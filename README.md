@@ -85,7 +85,7 @@ flowchart LR
 
 TesselGG does not include, download or check games. You choose what to add, and you need the right to use it.
 
-**Your data.** Profiles stay on your PC, in `%APPDATA%\TesselGG\profiles` on Windows and in `$XDG_DATA_HOME/TesselGG/profiles` on Linux. In portable mode they live in `TesselGG_Data`, next to the app; turn it on with a `tesselgg.portable` file or the `--portable` option. On Unix, profiles left in the temporary folder by older versions are copied once, if only your account could change them. On Windows the app tells you where they are. The originals are always kept.
+**Your data.** Profiles stay on your PC, in `%APPDATA%\TesselGG` on Windows. In portable mode they live in `TesselGG_Data`, next to the app; turn it on with a `tesselgg.portable` file or the `--portable` option. On Unix, profiles left in the temporary folder by older versions are copied once, if only your account could change them. On Windows the app tells you where they are. The originals are always kept.
 
 ## Try it
 
@@ -120,3 +120,5 @@ A selection of the source code, to read. **It does not build**, because some mod
 ## License
 
 There is no license file yet; it is being prepared.
+
+The app includes the Chakra Petch typeface, under the [SIL OFL 1.1 license](crates/tessel-ui-gpui/assets/fonts/ChakraPetch-OFL.txt).

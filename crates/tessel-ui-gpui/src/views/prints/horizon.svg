@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<path fill="#203348" d="M0 0H240V300H0Z"/>
+<circle cx="0" cy="0" r="1.2" fill="#ffebc5"/>
+<circle cx="89" cy="53" r="0.55" fill="#ffebc5"/>
+<circle cx="178" cy="106" r="0.55" fill="#ffebc5"/>
+<circle cx="28" cy="159" r="0.55" fill="#ffebc5"/>
+<circle cx="117" cy="42" r="0.55" fill="#ffebc5"/>
+<circle cx="206" cy="95" r="0.55" fill="#ffebc5"/>
+<circle cx="56" cy="148" r="0.55" fill="#ffebc5"/>
+<circle cx="145" cy="31" r="1.2" fill="#ffebc5"/>
+<circle cx="234" cy="84" r="0.55" fill="#ffebc5"/>
+<circle cx="84" cy="137" r="0.55" fill="#ffebc5"/>
+<circle cx="173" cy="20" r="0.55" fill="#ffebc5"/>
+<circle cx="23" cy="73" r="0.55" fill="#ffebc5"/>
+<circle cx="112" cy="126" r="0.55" fill="#ffebc5"/>
+<circle cx="201" cy="9" r="0.55" fill="#ffebc5"/>
+<circle cx="51" cy="62" r="1.2" fill="#ffebc5"/>
+<circle cx="140" cy="115" r="0.55" fill="#ffebc5"/>
+<circle cx="229" cy="168" r="0.55" fill="#ffebc5"/>
+<circle cx="79" cy="51" r="0.55" fill="#ffebc5"/>
+<circle cx="168" cy="104" r="0.55" fill="#ffebc5"/>
+<circle cx="18" cy="157" r="0.55" fill="#ffebc5"/>
+<circle cx="107" cy="40" r="0.55" fill="#ffebc5"/>
+<circle cx="196" cy="93" r="1.2" fill="#ffebc5"/>
+<circle cx="46" cy="146" r="0.55" fill="#ffebc5"/>
+<circle cx="135" cy="29" r="0.55" fill="#ffebc5"/>
+<circle cx="224" cy="82" r="0.55" fill="#ffebc5"/>
+<circle cx="74" cy="135" r="0.55" fill="#ffebc5"/>
+<circle cx="163" cy="18" r="0.55" fill="#ffebc5"/>
+<circle cx="13" cy="71" r="0.55" fill="#ffebc5"/>
+<circle cx="102" cy="124" r="1.2" fill="#ffebc5"/>
+<circle cx="191" cy="7" r="0.55" fill="#ffebc5"/>
+<circle cx="41" cy="60" r="0.55" fill="#ffebc5"/>
+<circle cx="130" cy="113" r="0.55" fill="#ffebc5"/>
+<circle cx="219" cy="166" r="0.55" fill="#ffebc5"/>
+<circle cx="69" cy="49" r="0.55" fill="#ffebc5"/>
+<circle cx="158" cy="102" r="0.55" fill="#ffebc5"/>
+<circle cx="8" cy="155" r="1.2" fill="#ffebc5"/>
+<circle cx="97" cy="38" r="0.55" fill="#ffebc5"/>
+<circle cx="186" cy="91" r="0.55" fill="#ffebc5"/>
+<circle cx="36" cy="144" r="0.55" fill="#ffebc5"/>
+<circle cx="125" cy="27" r="0.55" fill="#ffebc5"/>
+<circle cx="214" cy="80" r="0.55" fill="#ffebc5"/>
+<circle cx="64" cy="133" r="0.55" fill="#ffebc5"/>
+<circle cx="153" cy="16" r="1.2" fill="#ffebc5"/>
+<circle cx="3" cy="69" r="0.55" fill="#ffebc5"/>
+<circle cx="156" cy="111" r="76" fill="#ec5728"/>
+<circle cx="156" cy="111" r="62" fill="#ff8e43"/>
+<circle cx="156" cy="111" r="51" fill="#ffd677"/>
+<path fill="#bc4936" d="M0 88L40 126L71 98L123 149L166 120L199 137L240 91V300H0Z"/>
+<path fill="#712e3a" d="M0 96L31 148L56 135L102 172L125 165L172 183L240 126V300H0Z"/>
+<path fill="#ef6832" d="M0 180H240V300H0Z"/>
+<g opacity=".55">
+<path fill="#ffebc5" d="M0 161h4l-4 1h-32z"/>
+<path fill="#ffebc5" d="M59 166h17l-4 1h-32z"/>
+<path fill="#ffebc5" d="M118 171h30l-4 1h-32z"/>
+<path fill="#ffebc5" d="M177 176h43l-4 1h-32z"/>
+<path fill="#ffebc5" d="M26 181h12l-4 1h-32z"/>
+<path fill="#ffebc5" d="M85 186h25l-4 1h-32z"/>
+<path fill="#ffebc5" d="M144 191h38l-4 1h-32z"/>
+<path fill="#ffebc5" d="M203 196h7l-4 1h-32z"/>
+<path fill="#ffebc5" d="M52 201h20l-4 1h-32z"/>
+<path fill="#ffebc5" d="M111 206h33l-4 1h-32z"/>
+<path fill="#ffebc5" d="M170 211h46l-4 1h-32z"/>
+<path fill="#ffebc5" d="M19 216h15l-4 1h-32z"/>
+<path fill="#ffebc5" d="M78 221h28l-4 1h-32z"/>
+<path fill="#ffebc5" d="M137 226h41l-4 1h-32z"/>
+<path fill="#ffebc5" d="M196 231h10l-4 1h-32z"/>
+<path fill="#ffebc5" d="M45 236h23l-4 1h-32z"/>
+<path fill="#ffebc5" d="M104 241h36l-4 1h-32z"/>
+<path fill="#ffebc5" d="M163 246h5l-4 1h-32z"/>
+<path fill="#ffebc5" d="M12 251h18l-4 1h-32z"/>
+<path fill="#ffebc5" d="M71 256h31l-4 1h-32z"/>
+<path fill="#ffebc5" d="M130 261h44l-4 1h-32z"/>
+<path fill="#ffebc5" d="M189 266h13l-4 1h-32z"/>
+<path fill="#ffebc5" d="M38 271h26l-4 1h-32z"/>
+<path fill="#ffebc5" d="M97 276h39l-4 1h-32z"/>
+</g>
+<path fill="#111e2b" d="M0 120L49 162L40 173L99 196L67 203L132 221L84 240L137 266L240 232V300H0ZM240 140L182 184L157 193L240 187Z"/>
+<path fill="#ffebc5" d="M65 274L122 240L183 215L146 255L122 248L113 261ZM130 243L155 234L139 244Z"/>
+<path fill="#d84826" d="M86 267L162 229L119 256Z"/>
+<g opacity=".12">
+<path fill="#111e2b" d="M0 0h240v1H0Z"/>
+<path fill="#111e2b" d="M0 6h240v1H0Z"/>
+<path fill="#111e2b" d="M0 12h240v1H0Z"/>
+<path fill="#111e2b" d="M0 18h240v1H0Z"/>
+<path fill="#111e2b" d="M0 24h240v1H0Z"/>
+<path fill="#111e2b" d="M0 30h240v1H0Z"/>
+<path fill="#111e2b" d="M0 36h240v1H0Z"/>
+<path fill="#111e2b" d="M0 42h240v1H0Z"/>
+<path fill="#111e2b" d="M0 48h240v1H0Z"/>
+<path fill="#111e2b" d="M0 54h240v1H0Z"/>
+<path fill="#111e2b" d="M0 60h240v1H0Z"/>
+<path fill="#111e2b" d="M0 66h240v1H0Z"/>
+<path fill="#111e2b" d="M0 72h240v1H0Z"/>
+<path fill="#111e2b" d="M0 78h240v1H0Z"/>
+<path fill="#111e2b" d="M0 84h240v1H0Z"/>
+<path fill="#111e2b" d="M0 90h240v1H0Z"/>
+<path fill="#111e2b" d="M0 96h240v1H0Z"/>
+<path fill="#111e2b" d="M0 102h240v1H0Z"/>
+<path fill="#111e2b" d="M0 108h240v1H0Z"/>
+<path fill="#111e2b" d="M0 114h240v1H0Z"/>
+<path fill="#111e2b" d="M0 120h240v1H0Z"/>
+<path fill="#111e2b" d="M0 126h240v1H0Z"/>
+<path fill="#111e2b" d="M0 132h240v1H0Z"/>
+<path fill="#111e2b" d="M0 138h240v1H0Z"/>
+<path fill="#111e2b" d="M0 144h240v1H0Z"/>
+<path fill="#111e2b" d="M0 150h240v1H0Z"/>
+<path fill="#111e2b" d="M0 156h240v1H0Z"/>
+<path fill="#111e2b" d="M0 162h240v1H0Z"/>
+<path fill="#111e2b" d="M0 168h240v1H0Z"/>
+<path fill="#111e2b" d="M0 174h240v1H0Z"/>
+<path fill="#111e2b" d="M0 180h240v1H0Z"/>
+<path fill="#111e2b" d="M0 186h240v1H0Z"/>
+<path fill="#111e2b" d="M0 192h240v1H0Z"/>
+<path fill="#111e2b" d="M0 198h240v1H0Z"/>
+<path fill="#111e2b" d="M0 204h240v1H0Z"/>
+<path fill="#111e2b" d="M0 210h240v1H0Z"/>
+<path fill="#111e2b" d="M0 216h240v1H0Z"/>
+<path fill="#111e2b" d="M0 222h240v1H0Z"/>
+<path fill="#111e2b" d="M0 228h240v1H0Z"/>
+<path fill="#111e2b" d="M0 234h240v1H0Z"/>
+<path fill="#111e2b" d="M0 240h240v1H0Z"/>
+<path fill="#111e2b" d="M0 246h240v1H0Z"/>
+<path fill="#111e2b" d="M0 252h240v1H0Z"/>
+<path fill="#111e2b" d="M0 258h240v1H0Z"/>
+<path fill="#111e2b" d="M0 264h240v1H0Z"/>
+<path fill="#111e2b" d="M0 270h240v1H0Z"/>
+<path fill="#111e2b" d="M0 276h240v1H0Z"/>
+<path fill="#111e2b" d="M0 282h240v1H0Z"/>
+</g>
+</svg>

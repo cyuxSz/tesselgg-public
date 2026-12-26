@@ -1,0 +1,383 @@
+//! Ajustes de apariencia guardados en la carpeta de datos.
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use flume::{Receiver, Sender};
+
+use crate::state::ThemeAtmosphereStore;
+
+pub const SETTINGS_FILE: &str = "ajustes.json";
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct Loaded {
+    pub theme: ThemeAtmosphereStore,
+    pub notice: Option<String>,
+    /// Falso si guardar pisaría un archivo que no se pudo leer ni apartar.
+    pub writable: bool,
+}
+
+pub fn load(dir: &Path) -> Loaded {
+    let path = dir.join(SETTINGS_FILE);
+    let defaults = |notice, writable| Loaded {
+        theme: ThemeAtmosphereStore::default(),
+        notice,
+        writable,
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return defaults(None, true),
+        Err(error) => {
+            return defaults(
+                Some(format!("No se pudieron leer los ajustes: {error}")),
+                false,
+            )
+        }
+    };
+    if let Ok(mut theme) = serde_json::from_slice::<ThemeAtmosphereStore>(&bytes) {
+        theme.intensity_pct = theme.intensity_pct.min(100);
+        return Loaded {
+            theme,
+            notice: None,
+            writable: true,
+        };
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let aside = format!("ajustes.danado-{stamp}.json");
+    match fs::rename(&path, dir.join(&aside)) {
+        Ok(()) => defaults(
+            Some(format!(
+                "Los ajustes estaban dañados. Se apartaron en «{aside}» y se usan los de fábrica."
+            )),
+            true,
+        ),
+        Err(error) => defaults(
+            Some(format!(
+                "Los ajustes están dañados y no se pudieron apartar: {error}"
+            )),
+            false,
+        ),
+    }
+}
+
+/// Distinto en cada llamada, también entre procesos.
+fn unique_suffix() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{next}", std::process::id())
+}
+
+/// Escribe en un archivo temporal y lo renombra: nunca queda un archivo a medias.
+pub fn save(dir: &Path, theme: &ThemeAtmosphereStore) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let temp = dir.join(format!("{SETTINGS_FILE}.{}.tmp", unique_suffix()));
+    // `create_new` no sigue enlaces ni pisa un temporal ajeno.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec_pretty(theme)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, dir.join(SETTINGS_FILE))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Guarda en otro hilo y junta los cambios seguidos, como al arrastrar la intensidad.
+#[derive(Clone)]
+pub struct SettingsWriter {
+    tx: Sender<(ThemeAtmosphereStore, Option<Sender<()>>)>,
+}
+
+impl SettingsWriter {
+    /// Devuelve también el canal por el que llegan los errores al guardar.
+    pub fn start(dir: PathBuf) -> (Self, Receiver<String>) {
+        let (tx, rx) = flume::unbounded::<(ThemeAtmosphereStore, Option<Sender<()>>)>();
+        let (error_tx, error_rx) = flume::unbounded();
+        thread::Builder::new()
+            .name("tessel-settings".to_owned())
+            .spawn(move || {
+                let mut saved = None;
+                while let Ok((mut theme, ack)) = rx.recv() {
+                    let mut acks = Vec::from_iter(ack);
+                    for (newer, ack) in rx.try_iter() {
+                        theme = newer;
+                        acks.extend(ack);
+                    }
+                    if saved.as_ref() != Some(&theme) {
+                        match save(&dir, &theme) {
+                            Ok(()) => saved = Some(theme),
+                            Err(error) => {
+                                let _ = error_tx
+                                    .send(format!("No se pudieron guardar los ajustes: {error}"));
+                            }
+                        }
+                    }
+                    for ack in acks {
+                        let _ = ack.send(());
+                    }
+                }
+            })
+            .expect("settings writer must start");
+        (Self { tx }, error_rx)
+    }
+
+    pub fn save(&self, theme: ThemeAtmosphereStore) {
+        let _ = self.tx.send((theme, None));
+    }
+
+    /// Guarda y espera a que esté en disco. Se usa al cerrar.
+    pub fn flush(&self, theme: ThemeAtmosphereStore) {
+        let (ack, done) = flume::bounded(1);
+        if self.tx.send((theme, Some(ack))).is_ok() {
+            let _ = done.recv_timeout(FLUSH_TIMEOUT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AtmospherePreset, CardWidth, CollectionStyle, DockStyle};
+    use crate::teso::{modelo::ANIMALES, Teso};
+
+    fn custom() -> ThemeAtmosphereStore {
+        ThemeAtmosphereStore {
+            dark_mode: false,
+            couch_mode: true,
+            deck_view: false,
+            collection_style: CollectionStyle::Tarjeta,
+            dock_style: DockStyle::Libro,
+            card_width: CardWidth::Delgado,
+            atmosphere: AtmospherePreset::AuroraBoreal,
+            intensity_pct: 73,
+            retro_lines_pct: 36,
+            animated_background: true,
+            reduce_motion: true,
+            fetch_store_covers: false,
+            // Un animal que no se ofrece: lo guardado no se pierde.
+            teso: ANIMALES[3].clone(),
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("datos");
+        let first = load(&dir);
+        assert_eq!(first.theme, ThemeAtmosphereStore::default());
+        assert!(first.notice.is_none() && first.writable);
+
+        save(&dir, &ThemeAtmosphereStore::default()).unwrap();
+        save(&dir, &custom()).unwrap();
+        assert_eq!(load(&dir).theme, custom());
+        assert_eq!(files(&dir), [SETTINGS_FILE]);
+    }
+
+    #[test]
+    fn simultaneous_saves_leave_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    // Windows puede negar un renombrado que coincide con otro.
+                    let _ = save(dir.path(), &custom());
+                });
+            }
+        });
+        assert_eq!(load(dir.path()).theme, custom());
+        assert_eq!(files(dir.path()), [SETTINGS_FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &custom()).unwrap();
+        let mode = fs::metadata(dir.path().join(SETTINGS_FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn missing_fields_use_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"dark_mode":false,"intensity_pct":250}"#,
+        )
+        .unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.notice.is_none());
+        assert_eq!(
+            loaded.theme,
+            ThemeAtmosphereStore {
+                dark_mode: false,
+                intensity_pct: 100,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn settings_from_before_the_board_styles_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"dark_mode":false,"couch_mode":true,"deck_view":false,"collection_style":"Tarjeta",
+                "atmosphere":"Estandar","intensity_pct":73,"static_mode":true,"fetch_store_covers":false}"#,
+        )
+        .unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.notice.is_none() && loaded.writable);
+        assert_eq!(
+            loaded.theme,
+            ThemeAtmosphereStore {
+                dock_style: DockStyle::Mesa,
+                card_width: CardWidth::Ancho,
+                atmosphere: AtmospherePreset::Estandar,
+                retro_lines_pct: 15,
+                animated_background: false,
+                teso: Teso::default(),
+                ..custom()
+            }
+        );
+    }
+
+    #[test]
+    fn the_old_static_mode_becomes_reduced_motion() {
+        let dir = tempfile::tempdir().unwrap();
+        for was_static in [true, false] {
+            fs::write(
+                dir.path().join(SETTINGS_FILE),
+                format!(r#"{{"intensity_pct":73,"static_mode":{was_static}}}"#),
+            )
+            .unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable);
+            assert_eq!(loaded.theme.intensity_pct, 73);
+            assert_eq!(loaded.theme.reduce_motion, was_static);
+            assert!(!loaded.theme.animated_background);
+
+            // Al guardar queda solo el nombre nuevo y se vuelve a leer igual.
+            save(dir.path(), &loaded.theme).unwrap();
+            let json = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+            assert!(json.contains("reduce_motion") && !json.contains("static_mode"));
+            assert_eq!(load(dir.path()).theme, loaded.theme);
+        }
+    }
+
+    #[test]
+    fn a_damaged_teso_falls_back_without_losing_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = custom().teso.codigo();
+        let cut = format!("\"{}\"", &good[..good.len() - 1]);
+        for teso in [cut.as_str(), r#""TESO-""#, r#""<svg/>""#, "7", "null", "[1,2]"] {
+            let mut json = serde_json::to_value(custom()).unwrap();
+            assert_eq!(json["teso"], good.as_str());
+            json["teso"] = serde_json::from_str(teso).unwrap();
+            fs::write(dir.path().join(SETTINGS_FILE), json.to_string()).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none() && loaded.writable, "{teso}");
+            assert_eq!(
+                loaded.theme,
+                ThemeAtmosphereStore {
+                    teso: Teso::default(),
+                    ..custom()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_values_do_not_lose_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        for style in [r#""Hexagonal""#, "7", "null"] {
+            let mut json = serde_json::to_value(custom()).unwrap();
+            json["dock_style"] = serde_json::from_str(style).unwrap();
+            json["retro_lines_pct"] = 999.into();
+            fs::write(dir.path().join(SETTINGS_FILE), json.to_string()).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.notice.is_none());
+            assert_eq!(
+                loaded.theme,
+                ThemeAtmosphereStore {
+                    dock_style: DockStyle::Mesa,
+                    retro_lines_pct: 15,
+                    ..custom()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), b"{\"dark_mode\":").unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded.theme, ThemeAtmosphereStore::default());
+        assert!(loaded.writable);
+        let names = files(dir.path());
+        assert_eq!(names.len(), 1);
+        assert!(names[0].starts_with("ajustes.danado-"));
+        assert!(loaded.notice.unwrap().contains(&names[0]));
+        assert_eq!(
+            fs::read(dir.path().join(&names[0])).unwrap(),
+            b"{\"dark_mode\":"
+        );
+    }
+
+    #[test]
+    fn closing_waits_for_the_last_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, errors) = SettingsWriter::start(dir.path().to_path_buf());
+        for intensity_pct in 0..60 {
+            writer.save(ThemeAtmosphereStore {
+                intensity_pct,
+                ..Default::default()
+            });
+        }
+        writer.flush(custom());
+        assert_eq!(load(dir.path()).theme, custom());
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn save_errors_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("archivo");
+        fs::write(&blocked, b"").unwrap();
+        let (writer, errors) = SettingsWriter::start(blocked);
+        writer.flush(custom());
+        assert!(errors.try_recv().unwrap().contains("No se pudieron guardar"));
+    }
+}

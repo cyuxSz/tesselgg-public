@@ -1,0 +1,1379 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+use super::{
+    artwork::{line_icon, vector},
+    color_alpha,
+};
+use gpui_kit::{prelude::FluentBuilder, *};
+use std::{cell::Cell, fmt::Write as _, rc::Rc};
+
+use crate::state::{ControllerStore, GlyphScheme};
+use crate::views::theme::{ThemePalette, shape};
+
+const QUICK_ACTIONS: [&str; 7] = [
+    "Confirmar",
+    "Cancelar",
+    "Acción 1",
+    "Acción 2",
+    "Menú",
+    "Disparo",
+    "Pausa",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputLayout {
+    Controller,
+    KeyboardMouse,
+    Mobile,
+    Generic,
+}
+
+pub fn face_button_labels(scheme: GlyphScheme, swap_abxy: bool) -> Vec<String> {
+    let labels = match scheme {
+        GlyphScheme::Xbox => ["A", "B", "X", "Y"],
+        GlyphScheme::PlayStation => ["✕", "○", "□", "△"],
+        GlyphScheme::Nintendo if swap_abxy => ["B", "A", "Y", "X"],
+        GlyphScheme::Nintendo => ["A", "B", "X", "Y"],
+        GlyphScheme::Generic => ["1", "2", "3", "4"],
+    };
+
+    labels.iter().map(|label| (*label).to_owned()).collect()
+}
+
+pub fn remap_button(
+    remaps: &mut HashMap<String, String>,
+    button: impl Into<String>,
+    action: impl Into<String>,
+) {
+    let button = button.into();
+    let action = action.into();
+
+    remaps.retain(|mapped_button, mapped_action| {
+        mapped_button == &button || mapped_action != &action
+    });
+    remaps.insert(button, action);
+}
+
+pub fn reset_remaps(remaps: &mut HashMap<String, String>) {
+    remaps.clear();
+}
+
+fn default_remap(button: &str) -> &'static str {
+    match button {
+        "A" => "Confirmar",
+        "B" => "Cancelar",
+        "X" => "Acción 1",
+        "Y" => "Acción 2",
+        "DPad Up" => "Menú",
+        "DPad Down" => "Pausa",
+        "RT" | "L" => "Disparo",
+        "LT" | "R" => "Apuntar",
+        "View" | "Esc" => "Menú",
+        "Menu" => "Pausa",
+        "LS" => "Movimiento",
+        "RS" | "Touch" => "Cámara",
+        "DPad Left" | "KeyA" => "Izquierda",
+        "DPad Right" | "D" => "Derecha",
+        "W" => "Avanzar",
+        "S" => "Retroceder",
+        "Shift" => "Correr",
+        "Space" => "Saltar",
+        "E" => "Interactuar",
+        "Wheel" => "Desplazar",
+        "RB" => "Acción 2",
+        _ => "Acción 1",
+    }
+}
+
+fn button_title(button: &str) -> String {
+    match button {
+        "A" => "Botón A · Confirmar".to_owned(),
+        "B" => "Botón B · Cancelar".to_owned(),
+        "X" => "Botón X · Acción 1".to_owned(),
+        "Y" => "Botón Y · Acción 2".to_owned(),
+        "LS" => "Stick izquierdo · Movimiento".to_owned(),
+        "RS" => "Stick derecho · Cámara".to_owned(),
+        "DPad Up" => "Cruceta arriba · Menú".to_owned(),
+        "DPad Down" => "Cruceta abajo · Pausa".to_owned(),
+        "DPad Left" => "Cruceta izquierda".to_owned(),
+        "DPad Right" => "Cruceta derecha".to_owned(),
+        "LT" => "Gatillo izquierdo · Disparo".to_owned(),
+        "LB" => "Bumper izquierdo".to_owned(),
+        "RB" => "Bumper derecho".to_owned(),
+        "RT" => "Gatillo derecho · Disparo".to_owned(),
+        "View" => "View · Menú".to_owned(),
+        "Menu" => "Menu · Pausa".to_owned(),
+        "KeyA" => "Tecla A".into(),
+        "Shift" => "Mayúsculas".into(),
+        "Esc" => "Escape".into(),
+        "Touch" => "Panel táctil".into(),
+        "Wheel" => "Rueda".into(),
+        "L" => "Clic izquierdo".into(),
+        "R" => "Clic derecho".into(),
+        _ => format!("Botón {button}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadBody {
+    Standard,
+    Pair,
+    Handheld,
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    shell: &'static str,
+    left: (i32, i32),
+    cross: (i32, i32),
+    right: (i32, i32),
+    face: (i32, i32),
+    menu: (i32, i32),
+    shoulder: (i32, i32),
+    size: f32,
+}
+
+// Local 500 × 340 drawing space. All input targets and leaders use these
+// same anchors, including when the board rail changes the available width.
+fn geometry(body: PadBody, scheme: &GlyphScheme) -> Geometry {
+    match (body, scheme) {
+        (PadBody::Pair, _) => Geometry {
+            shell: r##"<g id="half"><path fill="#111a24" stroke-width="2.1" d="M205 23H151C106 23 81 53 81 98V246C81 292 110 316 151 316H205Q213 316 213 308V31Q213 23 205 23Z"/>
+            <path d="M198 24V315M205 41V295M81 98Q85 39 151 39H197M213 96h4v36h-4m0 48h4v36h-4"/>
+            <path stroke-width="2" d="M91 60Q105 15 153 15H190V23"/>
+            <rect x="148" y="254" width="19" height="19" rx="4"/><circle cx="157.5" cy="263.5" r="6"/></g>
+            <use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#half" transform="translate(500 0) scale(-1 1)"/>"##,
+            left: (144, 106),
+            cross: (145, 199),
+            right: (355, 199),
+            face: (356, 106),
+            menu: (182, 55),
+            shoulder: (139, 25),
+            size: 0.87,
+        },
+        (PadBody::Handheld, _) => Geometry {
+            shell: r##"<path fill="#111a24" stroke-width="2.1" d="M61 63H439Q492 63 492 116V224Q492 277 439 277H61Q8 277 8 224V116Q8 63 61 63Z"/>
+            <path d="M97 63V277M403 63V277M25 79Q39 55 64 55H91V63M475 79Q461 55 436 55H409V63M188 63v-5h23v5"/>
+            <rect x="106" y="73" width="288" height="194" rx="6" fill="#090e15"/>
+            <rect x="117" y="84" width="266" height="172" rx="2" stroke="#354557"/>
+            <path d="M33 237h34m-34 5h34m-34 5h34m366 -10h34m-34 5h34m-34 5h34"/>"##,
+            left: (52, 121),
+            cross: (52, 199),
+            right: (448, 199),
+            face: (448, 121),
+            menu: (77, 80),
+            shoulder: (61, 64),
+            size: 0.73,
+        },
+        (_, GlyphScheme::PlayStation) => Geometry {
+            shell: r##"<path fill="#111a24" stroke-width="2.1" d="M98 40Q250 12 402 40C444 47 457 92 468 136C486 204 502 300 469 318C429 340 401 258 365 231Q350 220 326 220H174Q150 220 135 231C99 258 71 340 31 318C-2 300 14 204 32 136C43 92 56 47 98 40Z"/>
+            <path d="M59 63Q68 23 133 21L148 33M441 63Q432 23 367 21L352 33M39 113Q22 183 93 196L124 204M461 113Q478 183 407 196L376 204"/>
+            <path d="M167 44Q250 35 333 44L322 111Q321 121 309 121H191Q179 121 178 111Z" fill="#19232e" stroke-width="1.6"/>
+            <path d="M177 49Q250 42 323 49M234 135h32m-28 5h24m-20 5h16M241 198h18" stroke-width="2"/>
+            <circle cx="250" cy="171" r="10"/>"##,
+            left: (165, 182),
+            cross: (99, 115),
+            right: (335, 182),
+            face: (401, 115),
+            menu: (149, 70),
+            shoulder: (106, 32),
+            size: 1.,
+        },
+        (_, GlyphScheme::Nintendo) => Geometry {
+            shell: r##"<path fill="#111a24" stroke-width="2.1" d="M48 85C56 49 117 31 169 31H331C383 31 444 49 452 85C472 160 490 251 485 283C478 332 423 341 399 303L365 242Q356 229 343 229H157Q144 229 135 242L101 303C77 341 22 332 15 283C10 251 28 160 48 85Z"/>
+            <path d="M60 65Q66 28 150 23L169 31M440 65Q434 28 350 23L331 31M48 85C77 18 423 18 452 85M37 130Q54 163 143 232M463 130Q446 163 357 232"/>
+            <rect x="213" y="115" width="15" height="15" rx="3"/><circle cx="220.5" cy="122.5" r="5"/><circle cx="280" cy="122" r="10"/><circle cx="280" cy="122" r="7"/>"##,
+            left: (113, 114),
+            cross: (174, 181),
+            right: (318, 181),
+            face: (387, 114),
+            menu: (191, 85),
+            shoulder: (108, 36),
+            size: 1.,
+        },
+        (_, GlyphScheme::Generic) => Geometry {
+            shell: r##"<path fill="#111a24" stroke-width="2.1" d="M106 51H394C457 51 491 97 475 163L445 273C436 305 397 307 379 280L350 240Q336 225 315 225H185Q164 225 150 240L121 280C103 307 64 305 55 273L25 163C9 97 43 51 106 51Z"/>
+            <path d="M56 67Q70 40 99 40H158L166 51M444 67Q430 40 401 40H342L334 51M41 173Q72 205 126 193M459 173Q428 205 374 193M222 146h56m-50 6h44"/>
+            <rect x="223" y="74" width="54" height="7" rx="3.5"/>"##,
+            left: (178, 183),
+            cross: (104, 125),
+            right: (322, 183),
+            face: (396, 125),
+            menu: (210, 111),
+            shoulder: (110, 49),
+            size: 1.,
+        },
+        (_, GlyphScheme::Xbox) => Geometry {
+            shell: r##"<path fill="#111a24" stroke-width="2.1" d="M78 53C101 40 128 30 151 36Q164 41 181 41H319Q336 41 349 36C372 30 399 40 422 53C450 70 474 172 485 231C495 287 483 318 442 322C412 326 401 304 381 275C355 238 342 232 310 232H190C158 232 145 238 119 275C99 304 88 326 58 322C17 318 5 287 15 231C26 172 50 70 78 53Z"/>
+            <path d="M78 53Q83 33 122 23Q149 15 165 26L181 32H319L335 26Q351 15 378 23Q417 33 422 53" stroke-width="1.9"/>
+            <path d="M82 51C177 3 151 88 220 88H280C349 88 323 3 418 51M22 207Q32 283 62 316M478 207Q468 283 438 316"/>
+            <circle cx="250" cy="63" r="14"/><circle cx="250" cy="63" r="10" stroke-width="1.6"/>
+            <rect x="237" y="140" width="26" height="13" rx="6.5"/><path d="M246 146h8m-4-4v8"/>"##,
+            left: (122, 111),
+            cross: (181, 186),
+            right: (314, 182),
+            face: (378, 111),
+            menu: (214, 112),
+            shoulder: (124, 32),
+            size: 1.,
+        },
+    }
+}
+
+const DIRECTIONS: [&str; 4] = ["DPad Up", "DPad Left", "DPad Right", "DPad Down"];
+const FACES: [&str; 4] = ["A", "B", "X", "Y"];
+const ARROWS: [&str; 4] = ["↑", "←", "→", "↓"];
+
+struct Diagram {
+    svg: String,
+    hits: Vec<(&'static str, f32, f32, f32, f32)>,
+}
+
+impl Diagram {
+    fn new(shell: &str) -> Self {
+        let svg = format!(
+            r##"<g transform="translate(250 0)" fill="none" stroke="#738398" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">{shell}"##
+        );
+        Self {
+            svg,
+            hits: Vec::new(),
+        }
+    }
+
+    fn stick(&mut self, id: &'static str, (x, y): (i32, i32), k: f32) {
+        let _ = write!(
+            self.svg,
+            r##"<g transform="translate({x} {y}) scale({k})">
+        <circle r="36" fill="#0d141d" stroke="#485568"/><circle r="29"/><circle r="21" stroke-width="1.8" fill="#16202c"/><circle r="16" stroke="#465569"/></g>"##
+        );
+        self.hits.push((id, x as f32, y as f32, 60. * k, 60. * k));
+    }
+
+    fn dpad(&mut self, (x, y): (i32, i32), k: f32) {
+        let _ = write!(
+            self.svg,
+            r##"<g transform="translate({x} {y}) scale({k})">
+        <circle r="38" stroke="#3d4c5d" fill="#0d141d"/>
+        <path d="M-8 -31H8Q11 -31 11 -28V-11H28Q31 -11 31 -8V8Q31 11 28 11H11V28Q11 31 8 31H-8Q-11 31 -11 28V11H-28Q-31 11 -31 8V-8Q-31 -11 -28 -11H-11V-28Q-11 -31 -8 -31Z" fill="#182330" stroke-width="1.4"/>
+        <path d="M0 -25l4 6h-8ZM-25 0l6 -4v8ZM25 0l-6 -4v8ZM0 25l-4 -6h8Z" fill="#aab7c8" stroke="none"/></g>"##
+        );
+        for (id, (dx, dy)) in
+            DIRECTIONS
+                .into_iter()
+                .zip([(0., -21.), (-21., 0.), (21., 0.), (0., 21.)])
+        {
+            self.hits
+                .push((id, x as f32 + dx * k, y as f32 + dy * k, 21. * k, 21. * k));
+        }
+    }
+
+    fn buttons(&mut self, (x, y): (i32, i32), k: f32, labels: &[String]) {
+        for (i, (dx, dy)) in [(0., 33.), (33., 0.), (-33., 0.), (0., -33.)]
+            .into_iter()
+            .enumerate()
+        {
+            let (x, y) = (x as f32 + dx * k, y as f32 + dy * k);
+            let label = &labels[i];
+            let _ = write!(
+                self.svg,
+                r##"<g transform="translate({x} {y}) scale({k})"><circle r="15" fill="#0c131d" stroke-width="1.4"/><g stroke="#bfccdd" stroke-width="1.9">"##
+            );
+            match label.as_str() {
+                "✕" => self.svg.push_str(r#"<path d="M-6 -6L6 6M6 -6L-6 6"/>"#),
+                "○" => self.svg.push_str(r#"<circle r="7"/>"#),
+                "□" => self
+                    .svg
+                    .push_str(r#"<rect x="-6" y="-6" width="12" height="12"/>"#),
+                "△" => self.svg.push_str(r#"<path d="M0 -8L8 6H-8Z"/>"#),
+                _ => {
+                    let _ = write!(
+                        self.svg,
+                        r##"<text y="6" text-anchor="middle" fill="#c1cddb" font-weight="bold" font-size="17" stroke="none">{label}</text>"##
+                    );
+                }
+            }
+            self.svg.push_str("</g></g>");
+            self.hits.push((FACES[i], x, y, 30. * k, 30. * k));
+        }
+    }
+}
+
+pub struct ControllerLabView {
+    pub controller: ControllerStore,
+    palette: ThemePalette,
+    remaps: HashMap<String, String>,
+    poll_task: Option<Task<()>>,
+    back_requested: bool,
+    haptic_feedback: bool,
+    layout: InputLayout,
+    no_gyro_layer: bool,
+    body: PadBody,
+    scale: f32,
+    available_width: Rc<Cell<Option<f32>>>,
+}
+
+impl ControllerLabView {
+    pub fn new(controller: ControllerStore) -> Self {
+        Self {
+            controller,
+            palette: ThemePalette::for_preset(Default::default(), true),
+            remaps: HashMap::new(),
+            poll_task: None,
+            back_requested: false,
+            haptic_feedback: false,
+            layout: InputLayout::Controller,
+            no_gyro_layer: false,
+            body: PadBody::Standard,
+            scale: 1.,
+            available_width: Rc::new(Cell::new(None)),
+        }
+    }
+
+    pub fn with_palette(mut self, palette: ThemePalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn set_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_polling_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.controller.active_polling = active;
+
+        if !active {
+            self.poll_task.take();
+        }
+
+        cx.notify();
+    }
+
+    pub fn take_back_request(&mut self) -> bool {
+        let requested = self.back_requested;
+        self.back_requested = false;
+        requested
+    }
+
+    pub fn remaps(&self) -> &HashMap<String, String> {
+        &self.remaps
+    }
+
+    fn select_button(&mut self, button: &str, cx: &mut Context<Self>) {
+        self.controller.selected_button = Some(button.to_owned());
+        cx.notify();
+    }
+
+    fn remap_selected(&mut self, action: &str, cx: &mut Context<Self>) {
+        let button = self.selected().to_owned();
+        remap_button(&mut self.remaps, button, action);
+        cx.notify();
+    }
+
+    fn reset_selected(&mut self, cx: &mut Context<Self>) {
+        let button = self.selected().to_owned();
+        self.remaps.remove(&button);
+        cx.notify();
+    }
+
+    fn selected(&self) -> &str {
+        self.controller.selected_button.as_deref().unwrap_or("A")
+    }
+
+    fn action(&self, key: &str) -> &str {
+        self.remaps
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or_else(|| default_remap(key))
+    }
+
+    fn control_button(
+        &self,
+        button: &str,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.selected() == button;
+        let name = button.to_owned();
+        let accent = p.accent_text;
+        div()
+            .id(SharedString::from(format!("controller-layer-{button}")))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .when(selected, |e| {
+                e.bg(color_alpha(p.accent, 100))
+                    .border_1()
+                    .border_color(rgb(accent))
+            })
+            .hover(move |s| s.bg(color_alpha(accent, 75)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_button(&name, cx)))
+    }
+
+    fn circle_control(
+        &self,
+        button: &str,
+        left: f32,
+        top: f32,
+        size: f32,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.control_button(button, left, top, size, size, p, cx)
+            .rounded_full()
+    }
+
+    fn pill(id: String, label: &str, active: bool, p: &ThemePalette) -> Stateful<Div> {
+        let border = p.ink_muted;
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(34.))
+            .px(px(12.))
+            .rounded(px(shape::CONTROL))
+            .bg(rgb(if active { p.accent } else { p.surface }))
+            .border_2()
+            .border_color(rgb(if active { p.accent } else { p.border }))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(border)))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if active { p.on_accent() } else { p.ink_muted }))
+            .child(label.to_owned())
+    }
+
+    fn scheme_button(
+        &self,
+        scheme: GlyphScheme,
+        body: PadBody,
+        label: &str,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.controller.glyph_scheme == scheme && self.body == body;
+        Self::pill(format!("glyph-scheme-{label}"), label, selected, p).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.controller.glyph_scheme = scheme.clone();
+                this.body = body;
+                cx.notify();
+            },
+        ))
+    }
+
+    fn layout_button(
+        &self,
+        layout: InputLayout,
+        label: &str,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        Self::pill(
+            format!("input-layout-{label}"),
+            label,
+            self.layout == layout,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.layout != layout {
+                this.layout = layout;
+                this.select_button(
+                    if layout == InputLayout::KeyboardMouse {
+                        "W"
+                    } else {
+                        "A"
+                    },
+                    cx,
+                );
+            }
+        }))
+    }
+
+    fn render_header(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let polling = self.controller.active_polling;
+        let row = || div().flex().items_center().flex_wrap().gap(px(7.));
+        let mut options = row();
+        if self.layout == InputLayout::Controller {
+            for (scheme, body, label) in [
+                (GlyphScheme::Xbox, PadBody::Standard, "Xbox"),
+                (GlyphScheme::PlayStation, PadBody::Standard, "PlayStation"),
+                (GlyphScheme::Nintendo, PadBody::Standard, "Nintendo Pro"),
+                (GlyphScheme::Nintendo, PadBody::Pair, "Joy-Con · Par"),
+                (GlyphScheme::Xbox, PadBody::Handheld, "Portátil"),
+                (GlyphScheme::Generic, PadBody::Standard, "Genérico"),
+            ] {
+                options = options.child(self.scheme_button(scheme, body, label, p, cx));
+            }
+            if self.controller.glyph_scheme == GlyphScheme::Nintendo {
+                options = options.child(
+                    Self::pill(
+                        "controller-lab-swap".into(),
+                        "Intercambiar ABXY",
+                        self.controller.swap_abxy,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.swap_abxy = !this.controller.swap_abxy;
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        let layer = if self.no_gyro_layer {
+            "Capa · Sin giroscopio"
+        } else {
+            "Capa · Predeterminada"
+        };
+        let layer_toggle = Self::pill(
+            "controller-layer-default".into(),
+            layer,
+            self.no_gyro_layer,
+            p,
+        )
+        .gap(px(8.))
+        .child(line_icon(
+            r#"<path d="M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/>"#,
+            p.ink_muted,
+            15,
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.no_gyro_layer = !this.no_gyro_layer;
+            cx.notify();
+        }));
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(13.))
+            .border_b_2()
+            .border_color(rgb(p.border))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(px(14.))
+                            .child(
+                                Self::pill(
+                                    "controller-lab-back".into(),
+                                    "←  Volver al tablero",
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.back_requested = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Controller Lab"),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .child(self.layout_button(InputLayout::Controller, "Mando", p, cx))
+                            .child(self.layout_button(
+                                InputLayout::KeyboardMouse,
+                                "Teclado + ratón",
+                                p,
+                                cx,
+                            ))
+                            .child(self.layout_button(InputLayout::Mobile, "Móvil", p, cx))
+                            .child(self.layout_button(InputLayout::Generic, "Genérico", p, cx)),
+                    )
+                    .child(
+                        Self::pill(
+                            "controller-lab-polling".into(),
+                            if polling {
+                                "Detener sondeo · 60 Hz"
+                            } else {
+                                "Activar sondeo · 60 Hz"
+                            },
+                            polling,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_polling_active(!this.controller.active_polling, cx)
+                        })),
+                    ),
+            )
+            .child(row().justify_center().child(options).child(layer_toggle))
+    }
+
+    fn key_cap(
+        &self,
+        label: &str,
+        action: &str,
+        selected: bool,
+        right: bool,
+        p: &ThemePalette,
+    ) -> Div {
+        let chip = div()
+            .min_w(px(22.))
+            .px(px(4.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .bg(rgb(if selected { p.accent } else { p.surface_2 }))
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(11.))
+            .text_color(rgb(if selected { p.on_accent() } else { p.ink }))
+            .child(label.to_owned());
+        let text = div()
+            .min_w(px(0.))
+            .truncate()
+            .text_size(px(12.5))
+            .text_color(rgb(p.ink))
+            .child(action.to_owned());
+        let row = div()
+            .flex()
+            .size_full()
+            .items_center()
+            .gap(px(8.))
+            .px(px(6.))
+            .when(selected, |e| e.bg(color_alpha(p.accent, 60)))
+            .rounded(px(5.));
+        if right {
+            row.child(chip).child(text)
+        } else {
+            row.justify_end().child(text).child(chip)
+        }
+    }
+
+    fn key_cap_interactive(
+        &self,
+        button: &str,
+        label: &str,
+        action: &str,
+        right: bool,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let name = button.to_owned();
+        let hover = p.surface_2;
+        div()
+            .id(SharedString::from(format!("layout-key-{button}")))
+            .h(px(27.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(hover)))
+            .child(self.key_cap(label, action, self.selected() == button, right, p))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_button(&name, cx)))
+    }
+
+    fn side_label(
+        &self,
+        button: &str,
+        label: &str,
+        x: f32,
+        y: f32,
+        right: bool,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let k = self.scale;
+        let action = self.remaps.get(button).cloned().unwrap_or_else(|| {
+            if self.layout != InputLayout::Controller {
+                return default_remap(button).to_owned();
+            }
+            button_title(button)
+                .split(" · ")
+                .next()
+                .unwrap_or(button)
+                .to_owned()
+        });
+        let compact = k < 0.70;
+        let action = if compact {
+            self.action(button)
+        } else {
+            &action
+        };
+        self.key_cap_interactive(button, label, action, right, p, cx)
+            .absolute()
+            .left(px(x * k))
+            .top(px(y * k - if compact { 12. } else { 17. }))
+            .w(px(202. * k))
+            .h(px(if compact { 24. } else { 34. }))
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let scheme = match self.layout {
+            InputLayout::Controller => self.controller.glyph_scheme.clone(),
+            InputLayout::Generic => GlyphScheme::Generic,
+            _ => GlyphScheme::Xbox,
+        };
+        face_button_labels(scheme, self.controller.swap_abxy)
+    }
+
+    fn diagram(
+        &self,
+        mut art: Diagram,
+        sides: [[(&'static str, &str); 3]; 2],
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let k = self.scale;
+        let w = (1000. * k).round() as u32;
+        let h = (340. * k).ceil() as u32;
+        let mut stage = div()
+            .id("diagram-labels")
+            .relative()
+            .flex_shrink_0()
+            .w(px(w as f32))
+            .h(px(h as f32));
+        for (i, side) in sides.into_iter().enumerate() {
+            for (j, (key, label)) in side.into_iter().enumerate() {
+                let Some(&(_, x, y, ww, hh)) = art.hits.iter().find(|hit| hit.0 == key) else {
+                    continue;
+                };
+                let right = i == 1;
+                let (start, sign) = if right { (534., -1.) } else { (-34., 1.) };
+                let pad = self.layout == InputLayout::Controller;
+                let row = if pad {
+                    52. + j as f32 * 53.
+                } else {
+                    88. + j as f32 * 66.
+                };
+                let end = if pad && j < 2 { x } else { x - sign * ww * 0.5 };
+                let edge = if right { 516. } else { -16. };
+                let tip = if !pad && j == 2 { y + hh * 0.35 } else { y };
+                // Route View/Menu above the stick and face buttons.
+                let via = if pad && j == 2 {
+                    let (bend, level) = match self.body {
+                        PadBody::Pair => (120., 55.),
+                        PadBody::Handheld => (49., 80.),
+                        PadBody::Standard
+                            if self.controller.glyph_scheme == GlyphScheme::Generic =>
+                        {
+                            (98., 68.)
+                        }
+                        _ => (103., 57.),
+                    };
+                    let bend = if right { 500. - bend } else { bend };
+                    let turn = end - 20. * sign;
+                    let approach = match self.body {
+                        PadBody::Pair => {
+                            if right {
+                                "L413 63"
+                            } else {
+                                "L87 63"
+                            }
+                        }
+                        PadBody::Handheld => {
+                            if right {
+                                "L472 85"
+                            } else {
+                                "L28 85"
+                            }
+                        }
+                        PadBody::Standard
+                            if self.controller.glyph_scheme == GlyphScheme::PlayStation =>
+                        {
+                            if right { "L443 72" } else { "L57 72" }
+                        }
+                        _ => "",
+                    };
+                    format!("{approach}L{bend} {level}H{turn}")
+                } else if key == "Touch" {
+                    "H138".to_owned()
+                } else {
+                    String::new()
+                };
+                let color = if key == self.selected() {
+                    p.accent_text
+                } else {
+                    0x64748a
+                };
+                let _ = write!(
+                    art.svg,
+                    r##"<path stroke="#{color:06x}" stroke-width="1" d="M{start} {row}H{edge}{via}L{end} {tip}"/><circle cx="{end}" cy="{tip}" r="2.4" stroke="none" fill="#{color:06x}"/>"##
+                );
+                stage = stage.child(self.side_label(
+                    key,
+                    label,
+                    if right { 792. } else { 6. },
+                    row,
+                    right,
+                    p,
+                    cx,
+                ));
+            }
+        }
+        let svg = format!(r#"<g transform="scale({k})">{}</g></g>"#, art.svg);
+        stage = stage.child(div().absolute().inset_0().child(vector(w, h, svg)));
+        for (id, x, y, width, height) in art.hits {
+            let (left, top) = ((250. + x - width * 0.5) * k, (y - height * 0.5) * k);
+            stage = stage.child(
+                if width == height
+                    && !id.starts_with("DPad")
+                    && self.layout != InputLayout::KeyboardMouse
+                {
+                    self.circle_control(id, left, top, width * k, p, cx)
+                } else {
+                    self.control_button(id, left, top, width * k, height * k, p, cx)
+                },
+            );
+        }
+        div().flex_shrink_0().child(stage)
+    }
+
+    fn render_controller(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let scheme = &self.controller.glyph_scheme;
+        let geo = geometry(self.body, scheme);
+        let mut art = Diagram::new(geo.shell);
+        art.stick("LS", geo.left, geo.size);
+        art.stick("RS", geo.right, geo.size);
+        art.dpad(geo.cross, geo.size);
+        art.buttons(geo.face, geo.size, &self.labels());
+        let (x, y) = geo.menu;
+        let (sx, sy) = geo.shoulder;
+        for (right, trigger, bumper, mid) in
+            [(false, "LT", "LB", "View"), (true, "RT", "RB", "Menu")]
+        {
+            let mirror = |x: i32| if right { 500 - x } else { x };
+            let x = mirror(x);
+            let sx = mirror(sx);
+            let mark = match (scheme, right) {
+                (GlyphScheme::Nintendo, true) => "M-5 0H5M0 -5V5",
+                (GlyphScheme::Nintendo, false) => "M-5 0H5",
+                (_, true) => "M-5 -4H5M-5 0H5M-5 4H5",
+                (_, false) => "M-5 -1V-5H3V-2M-2 -2H6V5H-2Z",
+            };
+            let _ = write!(
+                art.svg,
+                r##"<g transform="translate({x} {y})"><circle r="10" fill="#0b1119"/><path d="{mark}" stroke="#bdc8d5" stroke-width="1.5"/></g>"##
+            );
+            art.hits.push((mid, x as f32, y as f32, 22., 22.));
+            art.hits
+                .push((trigger, sx as f32, (sy - 9) as f32, 44., 18.));
+            art.hits
+                .push((bumper, sx as f32, (sy + 10) as f32, 58., 20.));
+        }
+        let chips = match scheme {
+            GlyphScheme::Nintendo => ["ZL", "L", "−", "ZR", "R", "+"],
+            GlyphScheme::PlayStation => ["L2", "L1", "Crear", "R2", "R1", "Opc."],
+            _ => ["LT", "LB", "View", "RT", "RB", "Menú"],
+        };
+        self.diagram(
+            art,
+            [
+                [("LT", chips[0]), ("LB", chips[1]), ("View", chips[2])],
+                [("RT", chips[3]), ("RB", chips[4]), ("Menu", chips[5])],
+            ],
+            p,
+            cx,
+        )
+    }
+
+    fn render_keyboard_mouse(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let mut art = Diagram::new(
+            r##"<rect x="-9" y="80" width="400" height="182" rx="14" fill="#111a24" stroke-width="2"/>
+            <rect x="-4" y="85" width="390" height="172" rx="10" stroke="#354657"/>
+            <path d="M450 94C408 94 408 132 408 183C408 243 492 243 492 183C492 132 492 94 450 94Z" stroke-width="2" fill="#111a24"/>
+            <path d="M450 94V151M408 155Q450 145 492 155M417 174Q420 213 450 214Q480 213 483 174"/>
+            <rect x="443" y="110" width="14" height="29" rx="7" fill="#263443"/><path d="M447 119h6m-6 5h6m-6 5h6"/>"##,
+        );
+        art.hits.extend([
+            ("L", 426., 125., 30., 49.),
+            ("R", 474., 125., 30., 49.),
+            ("Wheel", 450., 125., 15., 30.),
+        ]);
+        for (i, row) in [
+            "Esc 1 2 3 4 5 6 7 8 9 0 Del",
+            "Tab Q W E R T Y U I O P Enter",
+            "Caps A S D F G H J K L Ñ",
+            "Shift Z X C V B N M ↑ Shift",
+            "Ctrl Alt Space Alt ← ↓ →",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut x = 3;
+            let y = 93 + i as i32 * 32;
+            for key in row.split_whitespace() {
+                let width = match key {
+                    "Caps" => 60,
+                    "Shift" => 60,
+                    "Ctrl" => 44,
+                    "Alt" => 44,
+                    "Space" => 132,
+                    _ => 28,
+                };
+                let mid = x + width / 2;
+                let id = match key {
+                    "A" => "KeyA",
+                    "L" => "KeyL",
+                    "R" => "KeyR",
+                    _ => key,
+                };
+                let active = matches!(
+                    id,
+                    "W" | "KeyA" | "S" | "D" | "E" | "Shift" | "Esc" | "Space"
+                );
+                let (fill, color) = if active {
+                    ("#2d3847", "#d9e2ee")
+                } else {
+                    ("#131d28", "#8191a6")
+                };
+                let _ = write!(
+                    art.svg,
+                    r##"<rect x="{x}" y="{y}" width="{width}" height="27" rx="4" stroke="#465569" fill="{fill}"/><text x="{mid}" y="{}" font-size="11" text-anchor="middle" fill="{color}" stroke="none">{key}</text>"##,
+                    y + 18
+                );
+                if active && !art.hits.iter().any(|h| h.0 == id) {
+                    art.hits
+                        .push((id, mid as f32, y as f32 + 13.5, width as f32, 27.));
+                }
+                x += 32 + (width - 28);
+            }
+        }
+        self.diagram(
+            art,
+            [
+                [("Esc", "Esc"), ("KeyA", "A"), ("Shift", "Shift")],
+                [("R", "R"), ("Wheel", "↕"), ("L", "L")],
+            ],
+            p,
+            cx,
+        )
+    }
+
+    fn render_mobile(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let mut art = Diagram::new(
+            r##"<rect x="5" y="51" width="490" height="238" rx="41" fill="#111a24" stroke-width="2.5"/>
+            <rect x="13" y="59" width="474" height="222" rx="34" fill="#0b121b"/>
+            <path d="M95 51v-4h42v4m11 0v-4h42v4M219 271h62" stroke-width="3"/>
+            <circle cx="25" cy="170" r="5"/><rect x="177" y="104" width="146" height="102" rx="14" stroke-dasharray="5 5"/>
+            <path d="M227 160h46m-8-8 8 8-8 8m-30 0-8-8 8-8M250 137v46m-8-8 8 8 8-8m-16-30 8-8 8 8"/>
+            <rect x="60" y="76" width="67" height="22" rx="11"/><rect x="373" y="76" width="67" height="22" rx="11"/>
+            <g font-size="12" fill="#b6c4d4" text-anchor="middle" stroke="none"><text x="93" y="91">LT</text><text x="407" y="91">RT</text></g>
+            <path d="M156 81h16m-16 6h16m-16 6h16m156-6h16m-8-8v16"/>"##,
+        );
+        art.stick("LS", (105, 175), 1.25);
+        art.buttons((395, 175), 1.15, &self.labels());
+        art.hits.extend([
+            ("LT", 93., 87., 67., 22.),
+            ("RT", 407., 87., 67., 22.),
+            ("View", 164., 87., 24., 23.),
+            ("Menu", 336., 87., 24., 23.),
+            ("Touch", 250., 155., 146., 102.),
+        ]);
+        self.diagram(
+            art,
+            [
+                [("LT", "LT"), ("LS", "LS"), ("Touch", "↔")],
+                [("RT", "RT"), ("B", "B"), ("A", "A")],
+            ],
+            p,
+            cx,
+        )
+    }
+
+    fn render_generic_layout(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let mut art = Diagram::new(
+            r##"<rect x="36" y="64" width="428" height="212" rx="24" fill="#111a24" stroke-width="2"/>
+        <rect x="45" y="73" width="410" height="194" rx="17"/>
+        <path d="M46 120H454M203 158h94m-94 8h94m-94 8h94m-94 8h94m-94 8h94m-94 8h94" stroke="#405066"/>
+        <g fill="#0b131c"><rect x="73" y="87" width="64" height="20" rx="10"/><rect x="363" y="87" width="64" height="20" rx="10"/>
+        <rect x="162" y="87" width="40" height="20" rx="10"/><rect x="298" y="87" width="40" height="20" rx="10"/></g>
+        <g font-size="12" fill="#b6c4d4" text-anchor="middle" stroke="none"><text x="105" y="101">L</text><text x="395" y="101">R</text></g>
+        <path d="M175 97h14m122 0h14m-7-7v14"/><circle cx="250" cy="96" r="4" fill="#93a4b7"/>"##,
+        );
+        art.dpad((121, 190), 1.35);
+        art.buttons((379, 190), 1.23, &self.labels());
+        art.hits.extend([
+            ("LB", 105., 97., 64., 20.),
+            ("RB", 395., 97., 64., 20.),
+            ("View", 182., 97., 40., 20.),
+            ("Menu", 318., 97., 40., 20.),
+        ]);
+        self.diagram(
+            art,
+            [
+                [("LB", "L"), ("DPad Left", "←"), ("DPad Down", "↓")],
+                [("RB", "R"), ("B", "2"), ("A", "1")],
+            ],
+            p,
+            cx,
+        )
+    }
+
+    fn render_input_stage(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let layout = self.layout;
+        let drawing = match layout {
+            InputLayout::Controller => self.render_controller(p, cx),
+            InputLayout::KeyboardMouse => self.render_keyboard_mouse(p, cx),
+            InputLayout::Mobile => self.render_mobile(p, cx),
+            InputLayout::Generic => self.render_generic_layout(p, cx),
+        };
+        let labels = self.labels();
+        let mut columns = div()
+            .flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap(px(8.))
+            .flex_wrap();
+        let mut column = |title: &str, rows: &[(&str, &str)]| {
+            let mut group = div()
+                .flex_1()
+                .min_w(px(125.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .px(px(6.))
+                        .mb(px(5.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(11.))
+                        .text_color(rgb(p.ink_muted))
+                        .child(title.to_owned()),
+                );
+            for &(key, chip) in rows {
+                group =
+                    group.child(self.key_cap_interactive(key, chip, self.action(key), true, p, cx));
+            }
+            group
+        };
+        if layout == InputLayout::KeyboardMouse {
+            columns = columns
+                .child(column(
+                    "MOVIMIENTO",
+                    &[("W", "W"), ("KeyA", "A"), ("S", "S"), ("D", "D")],
+                ))
+                .child(column(
+                    "ACCIONES",
+                    &[("Shift", "Shift"), ("Space", "Espacio"), ("E", "E")],
+                ))
+                .child(column("SISTEMA", &[("Esc", "Esc")]))
+                .child(column("RATÓN", &[("L", "L"), ("R", "R"), ("Wheel", "↕")]));
+        } else {
+            if matches!(layout, InputLayout::Controller | InputLayout::Mobile) {
+                columns = columns.child(column("STICK IZQUIERDO", &[("LS", "LS")]));
+            }
+            if layout != InputLayout::Mobile {
+                let rows: Vec<_> = DIRECTIONS.into_iter().zip(ARROWS).collect();
+                columns = columns.child(column("CRUCETA", &rows));
+            }
+            if layout != InputLayout::Controller {
+                columns = columns.child(column("SISTEMA", &[("View", "−"), ("Menu", "+")]));
+            }
+            if layout != InputLayout::Generic {
+                let gyro = !self.no_gyro_layer
+                    && (layout == InputLayout::Mobile
+                        || matches!(
+                            self.controller.glyph_scheme,
+                            GlyphScheme::Nintendo | GlyphScheme::PlayStation
+                        )
+                        || self.body == PadBody::Handheld);
+                columns = columns.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(125.))
+                        .px(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(p.ink_muted))
+                                .child("GIROSCOPIO"),
+                        )
+                        .child(div().mt(px(9.)).child(if gyro {
+                            "Cámara"
+                        } else {
+                            "Sin giroscopio"
+                        })),
+                );
+            }
+            if layout == InputLayout::Controller {
+                columns = columns.child(column("STICK DERECHO", &[("RS", "RS")]));
+            } else if layout == InputLayout::Mobile {
+                columns = columns.child(column("PANEL TÁCTIL", &[("Touch", "↔")]));
+            }
+            let faces: Vec<_> = FACES
+                .into_iter()
+                .zip(labels.iter().map(String::as_str))
+                .collect();
+            columns = columns.child(column("BOTONES FRONTALES", &faces));
+        }
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .child(drawing)
+            .child(columns)
+    }
+
+    fn render_inspector(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let selected = self.selected();
+        let current = self.action(selected);
+        let mut actions = div().flex().flex_col().gap(px(3.));
+        for action in QUICK_ACTIONS {
+            let active = current == action;
+            let hover = p.surface_2;
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("remap-action-{action}")))
+                    .h(px(30.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(shape::CHIP))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(hover)))
+                    .when(active, |e| {
+                        e.bg(color_alpha(p.accent, 55))
+                            .text_color(rgb(p.accent_text))
+                            .font_weight(FontWeight::BOLD)
+                    })
+                    .child(action)
+                    .when(active, |e| {
+                        e.child(line_icon(
+                            r#"<path d="m5 12 5 5 9-10"/>"#,
+                            p.accent_text,
+                            14,
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.remap_selected(action, cx))),
+            );
+        }
+        let title = if let Some(i) = FACES.iter().position(|&key| key == selected) {
+            format!("Botón {}", self.labels()[i])
+        } else {
+            button_title(selected)
+                .split(" · ")
+                .next()
+                .unwrap_or(selected)
+                .to_owned()
+        };
+        let feedback = if self.haptic_feedback {
+            "Pulso enviado o simulado si no hay mando XInput."
+        } else {
+            "Comprueba la conexión del mando."
+        };
+        let label = |s: &'static str| {
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(11.))
+                .text_color(rgb(p.ink_muted))
+                .child(s)
+        };
+        div()
+            .w(px(248.))
+            .max_w(relative(1.))
+            .flex_shrink_0()
+            .p(px(15.))
+            .rounded(px(shape::CARD))
+            .bg(rgb(p.surface))
+            .border_2()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(16.))
+                    .child("Inspector y remapeo"),
+            )
+            .child(
+                div()
+                    .bg(rgb(p.surface_2))
+                    .rounded(px(shape::CONTROL))
+                    .p(px(10.))
+                    .child(div().text_color(rgb(p.ink_muted)).child(title))
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child(current.to_owned()),
+                    ),
+            )
+            .child(label("ACCIONES RÁPIDAS"))
+            .child(actions)
+            .child(
+                Self::pill(
+                    "controller-reset-remap".into(),
+                    "Restablecer predeterminado",
+                    false,
+                    p,
+                )
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.reset_selected(cx))),
+            )
+            .child(
+                Self::pill(
+                    "controller-test-haptics".into(),
+                    "Probar vibración",
+                    true,
+                    p,
+                )
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.haptic_feedback = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(rgb(p.ink_muted))
+                    .child(feedback),
+            )
+    }
+}
+
+impl Render for ControllerLabView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let measured = self.available_width.clone();
+        let width = measured
+            .get()
+            .unwrap_or_else(|| f32::from(window.viewport_size().width) - 176.);
+        let stacked = width < 1020.;
+        let available = width - 36. - if stacked { 0. } else { 266. };
+        self.scale = (available / 1000.).clamp(0.28, 1.1);
+        div().size_full().rounded(px(shape::PANEL)).bg(rgb(p.bg)).border_2().border_color(rgb(p.border)).overflow_hidden()
+            .font_family(crate::fonts::family()).text_size(px(13.)).text_color(rgb(p.ink))
+            .on_children_prepainted(move |bounds,window,_|{
+                if let Some(rect)=bounds.first() {
+                    let width=f32::from(rect.size.width).floor();
+                    if width>0. && measured.replace(Some(width))!=Some(width) {
+                        window.request_animation_frame();
+                    }
+                }
+            })
+            .child(div().id("controller-lab-scroll").size_full().overflow_y_scroll()
+                .child(self.render_header(&p,cx))
+                .child(div().flex().p(px(18.)).gap(px(18.)).items_center()
+                    .when(stacked,|e|e.flex_col().items_stretch())
+                    .child(self.render_input_stage(&p,cx).when(stacked,|e|e.flex_none().w_full()))
+                    .child(self.render_inspector(&p,cx).when(stacked,|e|e.w_full())))
+                .child(div().px(px(18.)).py(px(9.)).border_t_2().border_color(rgb(p.border))
+                    .text_size(px(12.)).text_color(rgb(p.ink_muted))
+                    .child("Selecciona un control en el diagrama o en la lista para cambiar su asignación.")))
+    }
+}
+
+impl Drop for ControllerLabView {
+    fn drop(&mut self) {
+        self.controller.active_polling = false;
+        self.poll_task.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn pad_art_is_valid_and_targets_fit_the_viewbox() {
+        for (body, scheme) in [
+            (PadBody::Standard, GlyphScheme::Xbox),
+            (PadBody::Standard, GlyphScheme::PlayStation),
+            (PadBody::Standard, GlyphScheme::Nintendo),
+            (PadBody::Standard, GlyphScheme::Generic),
+            (PadBody::Handheld, GlyphScheme::Xbox),
+            (PadBody::Pair, GlyphScheme::Nintendo),
+        ] {
+            let g = geometry(body, &scheme);
+            let mut art = Diagram::new(g.shell);
+            art.stick("LS", g.left, g.size);
+            art.stick("RS", g.right, g.size);
+            art.dpad(g.cross, g.size);
+            art.buttons(g.face, g.size, &face_button_labels(scheme, false));
+            assert_eq!(art.hits.len(), 10);
+            for (id, x, y, w, h) in art.hits {
+                assert!(
+                    x >= w / 2. && x + w / 2. <= 500. && y >= h / 2. && y + h / 2. <= 340.,
+                    "{body:?} {id}"
+                );
+            }
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="340">{}</g></svg>"#,
+                art.svg
+            );
+            assert!(resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).is_ok());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn face_labels_cover_all_schemes_and_nintendo_swap() {
+        assert_eq!(
+            face_button_labels(GlyphScheme::Xbox, false),
+            vec!["A", "B", "X", "Y"]
+        );
+        assert_eq!(
+            face_button_labels(GlyphScheme::PlayStation, false),
+            vec!["✕", "○", "□", "△"]
+        );
+        assert_eq!(
+            face_button_labels(GlyphScheme::Nintendo, false),
+            vec!["A", "B", "X", "Y"]
+        );
+        assert_eq!(
+            face_button_labels(GlyphScheme::Nintendo, true),
+            vec!["B", "A", "Y", "X"]
+        );
+        assert_eq!(
+            face_button_labels(GlyphScheme::Generic, false),
+            vec!["1", "2", "3", "4"]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn remap_button_replaces_duplicate_actions_without_panicking() {
+        let mut remaps = HashMap::new();
+
+        remap_button(&mut remaps, "A", "Confirmar");
+        remap_button(&mut remaps, "B", "Cancelar");
+        remap_button(&mut remaps, "X", "Confirmar");
+        remap_button(&mut remaps, "X", "Acción 1");
+
+        assert_eq!(remaps.get("A"), None);
+        assert_eq!(remaps.get("B").map(String::as_str), Some("Cancelar"));
+        assert_eq!(remaps.get("X").map(String::as_str), Some("Acción 1"));
+        assert_eq!(remaps.len(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_remaps_clears_every_assignment() {
+        let mut remaps = HashMap::from([
+            ("A".to_owned(), "Confirmar".to_owned()),
+            ("B".to_owned(), "Cancelar".to_owned()),
+        ]);
+
+        reset_remaps(&mut remaps);
+
+        assert!(remaps.is_empty());
+    }
+}
