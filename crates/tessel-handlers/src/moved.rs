@@ -215,7 +215,11 @@ pub struct Leftover {
 pub fn leftover(away: &Away, known: &[Known], store: &Path) -> Result<Option<Leftover>> {
     let journal = waiting(away, store)?;
     let same_game = |known: &Known| {
-        known.id.is_some() && known.id == journal.game && !is_gone(&known.dir)
+        // La biblioteca no guarda la ruta completa.
+        let full = |dir: &Path| Some(game_root(dir.parent()?).ok()?.join(dir.file_name()?));
+        known.id.is_some()
+            && known.id == journal.game
+            && !full(&known.dir).is_some_and(|dir| is_gone(&dir))
     };
     if !is_gone(&away.root) || known.iter().any(same_game) || !candidates(away, known, store).is_empty() {
         return Ok(None);
@@ -230,7 +234,7 @@ pub fn leftover(away: &Away, known: &[Known], store: &Path) -> Result<Option<Lef
 
 /// Cierto solo si se ve la carpeta donde estaba y el juego no está en ella. Si tampoco está esa, su disco
 /// puede estar desconectado, o ser otro con la misma letra. Por eso tampoco se sabe de un juego que estaba
-/// suelto en la raíz de un disco: esa carpeta está siempre.
+/// suelto en la raíz de un disco: esa carpeta está siempre. La ruta tiene que ser la completa.
 fn is_gone(root: &Path) -> bool {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return false };
     if parent.parent().is_none() {
@@ -558,7 +562,11 @@ mod tests {
         assert_eq!(leftover(&away, &store, &table.store()), Ok(None));
         // La tienda todavía lo nombra, pero su carpeta ya no está.
         fs::remove_dir_all(table.dir("movido")).unwrap();
-        assert!(leftover(&away, &store, &table.store()).unwrap().is_some());
+        // La biblioteca puede escribir la ruta de otra forma: en Windows, sin el prefijo de las completas.
+        for name in ["movido", "respaldos/../movido"] {
+            let store = [table.known(name, Some("steam-620"))];
+            assert!(leftover(&away, &store, &table.store()).unwrap().is_some(), "{name}");
+        }
 
         // En su sitio hay algo que no es una carpeta.
         fs::write(table.dir("juego"), "").unwrap();
