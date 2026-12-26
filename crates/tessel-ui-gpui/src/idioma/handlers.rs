@@ -1,0 +1,187 @@
+//! Textos de la pantalla de handlers y de sus errores.
+
+use tessel_handlers::{
+    apply::ApplyError,
+    format::{Permission, Reason, Rejected},
+};
+
+use super::Idioma;
+use crate::handlers::Fallo;
+
+pares! {
+    pub const SUBTITULO = (
+        "A handler prepares a game for several players on this PC. You see every change before accepting it, and you can undo it.",
+        "Un handler prepara un juego para varios jugadores en esta PC. Ves cada cambio antes de aceptarlo y lo puedes deshacer."
+    );
+    pub const AGREGAR = ("Add handler…", "Agregar handler…");
+    pub const SELECTOR = ("Choose a handler (.toml)", "Elige un handler (.toml)");
+    pub const SIN_CARPETA = (
+        "Handlers are not available in a temporary session: there would be nowhere to keep the backups.",
+        "Los handlers no están disponibles en una sesión temporal: no habría dónde guardar los respaldos."
+    );
+    pub const LEYENDO = ("Loading…", "Cargando…");
+    pub const VACIO = (
+        "You have no handlers yet. Add a .toml file you trust; nothing is downloaded.",
+        "Todavía no tienes handlers. Agrega un archivo .toml en el que confíes; no se descarga nada."
+    );
+    pub const TUS_HANDLERS = ("Your handlers", "Tus handlers");
+    pub const APLICADOS = ("Applied to your games", "Aplicados en tus juegos");
+    pub const DESHACER = ("Undo", "Deshacer");
+    pub const DESHACER_TODO = ("Restore the originals anyway", "Devolver los originales de todos modos");
+    pub const USAR = ("Use in a game", "Usar en un juego");
+    pub const CERRAR = ("Close", "Cerrar");
+    pub const QUITAR = ("Remove", "Quitar");
+    pub const PIDE = ("It asks to:", "Pide poder:");
+    pub const OPCIONES_AUN_NO = (
+        "The app does not pass these options when opening the game yet.",
+        "La app todavía no pasa estas opciones al abrir el juego."
+    );
+    pub const ELIGE_JUEGO = ("Game", "Juego");
+    pub const OTRA_CARPETA = ("Another folder…", "Otra carpeta…");
+    pub const SELECTOR_JUEGO = ("Choose the game folder", "Elige la carpeta del juego");
+    pub const JUGADORES = ("Players", "Jugadores");
+    pub const MENOS = ("One player fewer", "Un jugador menos");
+    pub const MAS = ("One player more", "Un jugador más");
+    pub const VER_CAMBIOS = ("See the changes", "Ver los cambios");
+    pub const CAMBIOS = ("This is what will change", "Esto es lo que va a cambiar");
+    pub const ARCHIVO_NUEVO = ("New file", "Archivo nuevo");
+    pub const ARCHIVO_CAMBIA = ("Changes", "Cambia");
+    pub const APLICAR = ("Apply", "Aplicar");
+    pub const SIN_CAMBIOS = (
+        "There is nothing to change in the files of this game.",
+        "No hay nada que cambiar en los archivos de este juego."
+    );
+    pub const APLICADO = (
+        "Done. The originals are saved: you can undo it whenever you want.",
+        "Listo. Los originales están guardados: puedes deshacerlo cuando quieras."
+    );
+    pub const DESHECHO = ("The game is back as it was.", "El juego volvió a como estaba.");
+}
+
+pub fn permiso(idioma: Idioma, permission: Permission) -> &'static str {
+    match (idioma, permission) {
+        (Idioma::En, Permission::Options) => "Pass options when opening the game",
+        (Idioma::Es, Permission::Options) => "Pasar opciones al abrir el juego",
+        (Idioma::En, Permission::ChangeFiles) => "Change settings files of the game",
+        (Idioma::Es, Permission::ChangeFiles) => "Cambiar archivos de configuración del juego",
+        (Idioma::En, Permission::CreateFiles) => "Create settings files in the game folder",
+        (Idioma::Es, Permission::CreateFiles) => "Crear archivos de configuración en la carpeta del juego",
+    }
+}
+
+pub fn ficha(idioma: Idioma, version: &str, author: &str, license: &str, [least, most]: [u8; 2]) -> String {
+    let players = if least == most { least.to_string() } else { format!("{least}–{most}") };
+    match idioma {
+        Idioma::En => format!("v{version} · by {author} · {license} · {players} players"),
+        Idioma::Es => format!("v{version} · de {author} · {license} · {players} jugadores"),
+    }
+}
+
+pub fn ningun_juego(idioma: Idioma, program: &str) -> String {
+    match idioma {
+        Idioma::En => format!("No game in your library has {program}. You can choose its folder."),
+        Idioma::Es => format!("Ningún juego de tu biblioteca tiene {program}. Puedes elegir su carpeta."),
+    }
+}
+
+pub fn mas_lineas(idioma: Idioma, count: usize) -> String {
+    match (idioma, count) {
+        (Idioma::En, 1) => "and 1 more line".to_owned(),
+        (Idioma::En, _) => format!("and {count} more lines"),
+        (Idioma::Es, 1) => "y 1 línea más".to_owned(),
+        (Idioma::Es, _) => format!("y {count} líneas más"),
+    }
+}
+
+pub fn agregado(idioma: Idioma, name: &str) -> String {
+    match idioma {
+        Idioma::En => format!("“{name}” was added. Nothing has been changed in your games."),
+        Idioma::Es => format!("Se agregó «{name}». No se cambió nada en tus juegos."),
+    }
+}
+
+/// Archivos que cambiaron después de aplicar el handler.
+pub fn cambiaron_despues(idioma: Idioma, paths: &[String]) -> String {
+    let paths = paths.join(", ");
+    match idioma {
+        Idioma::En => format!(
+            "The rest is back, but these files changed afterwards and were left alone: {paths}. If you restore the originals, those later changes are lost."
+        ),
+        Idioma::Es => format!(
+            "Lo demás ya volvió, pero estos archivos cambiaron después y no se tocaron: {paths}. Si devuelves los originales, se pierden esos cambios."
+        ),
+    }
+}
+
+pub fn fallo(idioma: Idioma, fallo: &Fallo) -> String {
+    match fallo {
+        Fallo::Rechazado(rejected) => rechazado(idioma, rejected),
+        Fallo::Juego(error) => error_de_juego(idioma, error),
+        Fallo::Disco(error) => match idioma {
+            Idioma::En => format!("Could not read or save: {error}"),
+            Idioma::Es => format!("No se pudo leer o guardar: {error}"),
+        },
+    }
+}
+
+fn error_de_juego(idioma: Idioma, error: &ApplyError) -> String {
+    use ApplyError::*;
+    let Idioma::En = idioma else { return error.to_string() };
+    match error {
+        Players(n) => format!("The handler does not work for {n} players"),
+        NoGameFolder => "The game folder was not found".to_owned(),
+        NetworkFolder => "The game folder is on the network".to_owned(),
+        NoProgram(path) => format!("The game does not have {path}"),
+        AntiCheat(name) => format!("The game uses {name}: it is left alone"),
+        MissingFile(path) => format!("{path} is missing. Open the game once so it creates it"),
+        NotText(path) => format!("{path} is not a text file that can be changed"),
+        TextNotFound(path) => format!("{path} does not have the text to change"),
+        TextRepeated(path) => format!("{path} has the text to change more than once"),
+        AlreadyExists(path) => format!("{path} already exists"),
+        UnsafePath(path) => format!("{path} goes through a link or leaves the game folder"),
+        AlreadyApplied(id) => format!("The game already has “{id}” applied. Undo it first"),
+        NotApplied => "The game has no handler applied".to_owned(),
+        ChangedMeanwhile(path) => format!("{path} changed in the meantime. Try again"),
+        DamagedBackup => "The backup of this game is damaged: nothing was touched with it".to_owned(),
+        Failed { path, error } => format!("{path} failed: {error}"),
+        NotRestored(error) => format!(
+            "{}. Not everything is back as it was: it still has to be undone",
+            error_de_juego(idioma, error)
+        ),
+    }
+}
+
+fn rechazado(idioma: Idioma, rejected: &Rejected) -> String {
+    let Idioma::En = idioma else { return rejected.to_string() };
+    match rejected {
+        Rejected::TooBig => "The handler is too big".to_owned(),
+        Rejected::Unreadable(error) => format!("The handler cannot be understood: {error}"),
+        Rejected::NoFormat => "“formato = 1” is missing".to_owned(),
+        Rejected::Newer(format) => format!("The handler uses format {format}, from a newer version"),
+        Rejected::Problems(problems) => problems
+            .iter()
+            .map(|problem| format!("{}: {}", problem.field, razon(&problem.reason)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// En inglés; en español ya la dice el formato.
+fn razon(reason: &Reason) -> String {
+    match reason {
+        Reason::Empty => "is empty".to_owned(),
+        Reason::TooLong => "is too long".to_owned(),
+        Reason::TooMany => "has too many items".to_owned(),
+        Reason::ControlCharacters => "has line breaks or characters that cannot be seen".to_owned(),
+        Reason::BadId => "can only have plain letters, numbers, “-” and “_”".to_owned(),
+        Reason::BadVersion => "must look like 1.0.0".to_owned(),
+        Reason::BadPlayers => "must go from fewer to more, between 1 and 8".to_owned(),
+        Reason::UnsafePath => "is not a path inside the game folder, separated with “/”".to_owned(),
+        Reason::NotAProgram => "must end in .exe".to_owned(),
+        Reason::NotEditable => "can only be a settings text file".to_owned(),
+        Reason::UnknownPlaceholder(name) => format!("“{{{name}}}” cannot be used here"),
+        Reason::Undeclared(permission) => format!("“{}” has to be declared", permission.key()),
+        Reason::Unused(permission) => format!("“{}” is not needed", permission.key()),
+        Reason::CreatedTwice => "creates a file that another step also changes or creates".to_owned(),
+    }
+}

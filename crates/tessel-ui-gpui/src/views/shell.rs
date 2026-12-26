@@ -24,7 +24,7 @@ use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
-use crate::views::sections::{bezier, Section, SectionsView};
+use crate::views::sections::{bezier, handlers::Handlers, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
@@ -424,6 +424,7 @@ impl MainWindow {
             view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
             view.demo = demo;
+            view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
             view.track_code_field(startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view

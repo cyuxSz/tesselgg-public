@@ -1,0 +1,677 @@
+//! La pantalla de handlers: qué permisos pide cada uno, qué cambiaría en un juego, aplicarlo y
+//! deshacerlo. Nada se aplica sin haber enseñado antes los cambios.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{prelude::FluentBuilder, *};
+use tessel_handlers::{
+    apply::{Applied, Plan, apply, plan, undo},
+    format::{Handler, Permission},
+};
+
+use super::{SectionsView, shape};
+use crate::{
+    handlers::{Carpetas, Diferencia, Fallo, Lista, compatibles, diferencia, legible},
+    idioma::{Idioma, handlers as i18n},
+    state::CatalogStore,
+};
+
+enum Nota {
+    Agregado(Handler),
+    Aplicado,
+    SinCambios,
+    Deshecho,
+    Fallo(Fallo),
+}
+
+impl Nota {
+    fn texto(&self, idioma: Idioma) -> String {
+        match self {
+            Self::Agregado(handler) => i18n::agregado(idioma, nombre(handler, idioma)),
+            Self::Aplicado => i18n::APLICADO.get(idioma).to_owned(),
+            Self::SinCambios => i18n::SIN_CAMBIOS.get(idioma).to_owned(),
+            Self::Deshecho => i18n::DESHECHO.get(idioma).to_owned(),
+            Self::Fallo(fallo) => i18n::fallo(idioma, fallo),
+        }
+    }
+}
+
+/// Lo que cambiaría en un archivo.
+struct Cambio {
+    path: String,
+    nuevo: bool,
+    lineas: Diferencia,
+}
+
+/// Un handler que se está preparando para un juego.
+struct Elegido {
+    handler: Handler,
+    /// Los de la biblioteca que tienen su programa.
+    juegos: Vec<(String, PathBuf)>,
+    juego: Option<PathBuf>,
+    jugadores: u8,
+    /// Lo que se enseña y se va a aplicar. Se borra si cambia el juego o los jugadores.
+    plan: Option<(Plan, Vec<Cambio>)>,
+}
+
+#[derive(Default)]
+pub(in crate::views) struct Handlers {
+    /// Ausentes en una sesión temporal.
+    carpetas: Option<Carpetas>,
+    catalogo: Option<Entity<CatalogStore>>,
+    lista: Lista,
+    leido: bool,
+    /// Se está leyendo o escribiendo: mientras, no se pulsa nada.
+    ocupado: bool,
+    elegido: Option<Elegido>,
+    nota: Option<Nota>,
+    /// Lo que no se devolvió al deshacer, porque cambió después.
+    cambiados: Option<(PathBuf, Vec<String>)>,
+    scroll: ScrollHandle,
+}
+
+fn nombre(handler: &Handler, idioma: Idioma) -> &str {
+    match idioma {
+        Idioma::En => &handler.name().en,
+        Idioma::Es => &handler.name().es,
+    }
+}
+
+fn cambios(plan: &Plan) -> Vec<Cambio> {
+    plan.steps()
+        .iter()
+        .map(|step| Cambio {
+            path: step.path.clone(),
+            nuevo: step.before.is_none(),
+            lineas: diferencia(step.before.as_deref().unwrap_or_default(), &step.after),
+        })
+        .collect()
+}
+
+impl Handlers {
+    pub(in crate::views) fn new(datos: Option<&Path>, catalogo: Entity<CatalogStore>) -> Self {
+        Self { carpetas: datos.map(Carpetas::en), catalogo: Some(catalogo), ..Self::default() }
+    }
+
+    /// Al volver a la pantalla se lee otra vez.
+    pub(super) fn stale(&mut self) {
+        self.leido = false;
+        self.nota = None;
+        self.elegido = None;
+    }
+
+    fn poner(&mut self, lista: Result<Lista, Fallo>) {
+        match lista {
+            Ok(lista) => {
+                // Lo que ya no está aplicado tampoco tiene nada pendiente.
+                self.cambiados.take_if(|(root, _)| !lista.aplicados.iter().any(|(dir, _)| dir == root));
+                self.lista = lista;
+            }
+            Err(fallo) => self.nota = Some(Nota::Fallo(fallo)),
+        }
+    }
+}
+
+impl SectionsView {
+    /// Hace algo con el disco fuera de la ventana y luego lo cuenta.
+    fn en_fondo<R: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        tarea: impl FnOnce() -> R + Send + 'static,
+        luego: impl FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
+    ) {
+        self.handlers.ocupado = true;
+        let hecho = cx.background_executor().spawn(async move { tarea() });
+        cx.spawn(async move |this, cx| {
+            let resultado = hecho.await;
+            let _ = this.update(cx, |this, cx| {
+                this.handlers.ocupado = false;
+                luego(this, resultado, cx);
+                // Sin un handler abierto, el aviso sale arriba.
+                if this.handlers.nota.is_some() && this.handlers.elegido.is_none() {
+                    this.handlers.scroll.set_offset(Point::default());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Pregunta por un archivo o una carpeta.
+    fn preguntar(
+        &mut self,
+        carpeta: bool,
+        texto: &'static str,
+        cx: &mut Context<Self>,
+        luego: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let elegida = cx.prompt_for_paths(PathPromptOptions {
+            files: !carpeta,
+            directories: carpeta,
+            multiple: false,
+            prompt: Some(texto.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let elegida = elegida.await;
+            let _ = this.update(cx, |this, cx| {
+                match elegida {
+                    Ok(Ok(Some(rutas))) => {
+                        if let Some(ruta) = rutas.into_iter().next() {
+                            luego(this, ruta, cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.handlers.nota = Some(Nota::Fallo(Fallo::Disco(error.to_string())));
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn leer_handlers(&mut self, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        self.en_fondo(cx, move || carpetas.leer(), |this, lista, _| this.handlers.poner(lista));
+    }
+
+    fn agregar_handler(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        self.handlers.elegido = None;
+        let tarea = move || carpetas.agregar(&file).map(|handler| (handler, carpetas.leer()));
+        self.en_fondo(cx, tarea, |this, hecho, _| {
+            this.handlers.nota = Some(match hecho {
+                Ok((handler, lista)) => {
+                    this.handlers.poner(lista);
+                    Nota::Agregado(handler)
+                }
+                Err(fallo) => Nota::Fallo(fallo),
+            });
+        });
+    }
+
+    fn quitar_handler(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        self.handlers.elegido = None;
+        self.handlers.nota = None;
+        let tarea = move || carpetas.quitar(&id).and_then(|()| carpetas.leer());
+        self.en_fondo(cx, tarea, |this, lista, _| this.handlers.poner(lista));
+    }
+
+    fn elegir_handler(&mut self, handler: Handler, cx: &mut Context<Self>) {
+        self.handlers.nota = None;
+        let juegos: Vec<(String, PathBuf)> = self.handlers.catalogo.as_ref().map_or_else(Vec::new, |catalogo| {
+            let games = &catalogo.read(cx).games;
+            games
+                .iter()
+                .flat_map(|game| {
+                    game.editions.iter().map(|edition| (game.title.clone(), edition.install_dir.clone()))
+                })
+                .collect()
+        });
+        let program = handler.program().to_owned();
+        self.en_fondo(cx, move || compatibles(juegos, &program), move |this, juegos, _| {
+            this.handlers.elegido = Some(Elegido {
+                juego: (juegos.len() == 1).then(|| juegos[0].1.clone()),
+                juegos,
+                jugadores: handler.players()[0],
+                handler,
+                plan: None,
+            });
+        });
+    }
+
+    fn elegir_juego(&mut self, juego: PathBuf, cx: &mut Context<Self>) {
+        if let Some(elegido) = &mut self.handlers.elegido {
+            elegido.juego = Some(juego);
+            elegido.plan = None;
+            self.handlers.nota = None;
+            cx.notify();
+        }
+    }
+
+    fn cambiar_jugadores(&mut self, mas: bool, cx: &mut Context<Self>) {
+        if let Some(elegido) = &mut self.handlers.elegido {
+            let n = if mas { elegido.jugadores + 1 } else { elegido.jugadores.saturating_sub(1) };
+            if elegido.handler.allows(n) {
+                elegido.jugadores = n;
+                elegido.plan = None;
+                self.handlers.nota = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn ver_cambios(&mut self, cx: &mut Context<Self>) {
+        let Some(elegido) = &mut self.handlers.elegido else { return };
+        let Some(juego) = elegido.juego.clone() else { return };
+        elegido.plan = None;
+        self.handlers.nota = None;
+        let (handler, jugadores) = (elegido.handler.clone(), elegido.jugadores);
+        let tarea = move || plan(&handler, &juego, jugadores).map(|plan| (cambios(&plan), plan));
+        self.en_fondo(cx, tarea, |this, hecho, _| match hecho {
+            Ok((cambios, _)) if cambios.is_empty() => this.handlers.nota = Some(Nota::SinCambios),
+            Ok((cambios, plan)) => {
+                if let Some(elegido) = &mut this.handlers.elegido {
+                    elegido.plan = Some((plan, cambios));
+                }
+            }
+            Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
+        });
+    }
+
+    fn aplicar_handler(&mut self, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some((plan, _)) = self.handlers.elegido.as_mut().and_then(|elegido| elegido.plan.take()) else {
+            return;
+        };
+        let tarea = move || (apply(&plan, &carpetas.respaldos), carpetas.leer());
+        self.en_fondo(cx, tarea, |this, (hecho, lista), _| {
+            this.handlers.poner(lista);
+            this.handlers.nota = Some(match hecho {
+                Ok(()) => {
+                    this.handlers.elegido = None;
+                    Nota::Aplicado
+                }
+                Err(error) => Nota::Fallo(Fallo::Juego(error)),
+            });
+        });
+    }
+
+    fn deshacer_handler(&mut self, juego: PathBuf, todo: bool, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        self.handlers.elegido = None;
+        self.handlers.nota = None;
+        let root = juego.clone();
+        let tarea = move || (undo(&juego, &carpetas.respaldos, todo), carpetas.leer());
+        self.en_fondo(cx, tarea, move |this, (hecho, lista), _| {
+            this.handlers.poner(lista);
+            match hecho {
+                Ok(paths) if paths.is_empty() => this.handlers.nota = Some(Nota::Deshecho),
+                Ok(paths) => this.handlers.cambiados = Some((root, paths)),
+                Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
+            }
+        });
+    }
+
+    /// Un botón que no responde mientras se lee o se escribe.
+    fn boton(
+        &self,
+        id: impl Into<ElementId>,
+        texto: impl Into<SharedString>,
+        principal: bool,
+        cx: &mut Context<Self>,
+        pulsar: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.boton_si(!self.handlers.ocupado, id, texto, principal, cx, pulsar)
+    }
+
+    fn boton_si(
+        &self,
+        listo: bool,
+        id: impl Into<ElementId>,
+        texto: impl Into<SharedString>,
+        principal: bool,
+        cx: &mut Context<Self>,
+        pulsar: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let texto = texto.into();
+        self.action(id, texto.clone(), principal)
+            .role(Role::Button)
+            .aria_label(texto)
+            .when(!listo, |el| el.opacity(0.45).cursor_not_allowed())
+            .when(listo, |el| el.on_click(cx.listener(move |this, _, _, cx| pulsar(this, cx))))
+    }
+
+    fn texto(&self, texto: impl Into<SharedString>, color: u32) -> Div {
+        div()
+            .min_w(px(0.))
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(rgb(color))
+            .child(texto.into())
+    }
+
+    fn titulo(&self, texto: impl Into<SharedString>, lado: f32) -> Div {
+        div()
+            .min_w(px(0.))
+            .text_size(px(lado))
+            .line_height(px(lado + 5.))
+            .font_weight(FontWeight::BOLD)
+            .child(texto.into())
+    }
+
+    fn tarjeta(&self) -> Div {
+        self.panel().relative().flex().flex_col().w_full().p(px(16.)).gap(px(10.))
+    }
+
+    pub(super) fn render_own_handlers(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let idioma = self.idioma;
+        let p = self.palette;
+        let disponible = self.handlers.carpetas.is_some();
+        if disponible && !self.handlers.leido && !self.handlers.ocupado {
+            self.handlers.leido = true;
+            self.leer_handlers(cx);
+        }
+        let cabecera = div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(16.))
+            .child(self.heading(
+                crate::idioma::secciones::HANDLERS_TITULO.get(idioma),
+                i18n::SUBTITULO.get(idioma),
+            ))
+            .when(disponible, |el| {
+                el.child(self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
+                    let texto = i18n::SELECTOR.get(this.idioma);
+                    this.preguntar(false, texto, cx, Self::agregar_handler);
+                }))
+            });
+        let page = div().flex().flex_col().w_full().max_w(px(900.)).gap(px(14.)).child(cabecera);
+        if !disponible {
+            let aviso = self.tarjeta().child(self.texto(i18n::SIN_CARPETA.get(idioma), p.ink));
+            return self.page("handlers-page").child(page.child(aviso));
+        }
+
+        let abierto = self.handlers.elegido.is_some();
+        let nota = self.render_nota().filter(|_| !abierto).map(|nota| self.tarjeta().child(nota));
+        let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
+            .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
+            .collect();
+        let rotos: Vec<_> = (self.handlers.lista.rotos.iter())
+            .map(|(file, fallo)| {
+                self.tarjeta()
+                    .child(self.titulo(file.clone(), 14.))
+                    .child(self.texto(i18n::fallo(idioma, fallo), p.danger))
+            })
+            .collect();
+        let handlers: Vec<_> =
+            self.handlers.lista.handlers.iter().map(|handler| self.render_handler(handler, cx)).collect();
+        let vacio = handlers.is_empty().then(|| {
+            let texto = if self.handlers.ocupado { i18n::LEYENDO } else { i18n::VACIO };
+            self.tarjeta().child(self.texto(texto.get(idioma), p.ink_muted))
+        });
+        self.page("handlers-page").track_scroll(&self.handlers.scroll).child(
+            page.children(nota)
+                .when(!aplicados.is_empty(), |el| {
+                    el.child(self.titulo(i18n::APLICADOS.get(idioma), 17.)).children(aplicados)
+                })
+                .child(self.titulo(i18n::TUS_HANDLERS.get(idioma), 17.))
+                .children(vacio)
+                .children(handlers)
+                .children(rotos),
+        )
+    }
+
+    fn render_nota(&self) -> Option<Div> {
+        let p = self.palette;
+        self.handlers.nota.as_ref().map(|nota| {
+            let color = match nota {
+                Nota::Fallo(_) => p.danger,
+                Nota::SinCambios => p.ink,
+                _ => p.ok,
+            };
+            self.texto(nota.texto(self.idioma), color)
+        })
+    }
+
+    fn render_aplicado(&self, i: usize, dir: &Path, aplicado: &Applied, cx: &mut Context<Self>) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
+        let todo = pendientes.is_some();
+        let texto = if todo { i18n::DESHACER_TODO } else { i18n::DESHACER };
+        let root = dir.to_path_buf();
+        self.tarjeta()
+            .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
+            .child(self.texto(legible(dir), p.ink_muted))
+            .child(self.texto(aplicado.paths.join(" · "), p.ink))
+            .when_some(pendientes, |el, (_, paths)| {
+                el.child(self.texto(i18n::cambiaron_despues(idioma, paths), p.warn))
+            })
+            .child(div().flex().child(self.boton(
+                ("handlers-undo", i),
+                texto.get(idioma),
+                false,
+                cx,
+                move |this, cx| this.deshacer_handler(root.clone(), todo, cx),
+            )))
+    }
+
+    fn render_handler(&self, handler: &Handler, cx: &mut Context<Self>) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let id = handler.id().to_owned();
+        let abierto = self.handlers.elegido.as_ref().filter(|elegido| elegido.handler.id() == id);
+        let permisos = handler.permissions();
+        let filas = permisos.iter().map(|&permiso| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(div().flex_shrink_0().mt(px(6.)).size(px(6.)).rounded_full().bg(rgb(p.warn)))
+                .child(self.texto(i18n::permiso(idioma, permiso), p.ink))
+        });
+        let usar = {
+            let (handler, abierto) = (handler.clone(), abierto.is_some());
+            let texto = if abierto { i18n::CERRAR } else { i18n::USAR };
+            let id = SharedString::from(format!("handlers-use-{id}"));
+            self.boton(id, texto.get(idioma), !abierto, cx, move |this, cx| {
+                if abierto {
+                    this.handlers.elegido = None;
+                    cx.notify();
+                } else {
+                    this.elegir_handler(handler.clone(), cx);
+                }
+            })
+        };
+        let quitar = {
+            let boton = SharedString::from(format!("handlers-remove-{id}"));
+            self.boton(boton, i18n::QUITAR.get(idioma), false, cx, move |this, cx| {
+                this.quitar_handler(id.clone(), cx)
+            })
+        };
+        let datos = i18n::ficha(
+            idioma,
+            handler.version(),
+            handler.author(),
+            handler.license(),
+            handler.players(),
+        );
+        self.tarjeta()
+            .child(self.titulo(nombre(handler, idioma).to_owned(), 17.))
+            .child(self.texto(datos, p.ink_muted))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(self.texto(i18n::PIDE.get(idioma), p.ink_muted))
+                    .children(filas),
+            )
+            .when(permisos.contains(&Permission::Options), |el| {
+                el.child(self.texto(i18n::OPCIONES_AUN_NO.get(idioma), p.warn))
+            })
+            .child(div().flex().flex_wrap().gap(px(9.)).child(usar).child(quitar))
+            .when_some(abierto, |el, elegido| el.child(self.render_elegido(elegido, cx)))
+    }
+
+    fn render_elegido(&self, elegido: &Elegido, cx: &mut Context<Self>) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let listo = !self.handlers.ocupado;
+        let de_la_lista = |dir: &PathBuf| elegido.juegos.iter().any(|(_, known)| known == dir);
+        let juegos: Vec<_> = elegido
+            .juegos
+            .iter()
+            .enumerate()
+            .map(|(i, (title, dir))| {
+                let (este, dir) = (elegido.juego.as_ref() == Some(dir), dir.clone());
+                self.boton(("handlers-game", i), title.clone(), este, cx, move |this, cx| {
+                    this.elegir_juego(dir.clone(), cx)
+                })
+            })
+            .collect();
+        let carpeta = self.boton("handlers-folder", i18n::OTRA_CARPETA.get(idioma), false, cx, |this, cx| {
+            let texto = i18n::SELECTOR_JUEGO.get(this.idioma);
+            this.preguntar(true, texto, cx, Self::elegir_juego);
+        });
+        let n = elegido.jugadores;
+        let [least, most] = elegido.handler.players();
+        let menos = self
+            .boton_si(listo && n > least, "handlers-fewer", "−", false, cx, |this, cx| {
+                this.cambiar_jugadores(false, cx)
+            })
+            .aria_label(i18n::MENOS.get(idioma));
+        let mas = self
+            .boton_si(listo && n < most, "handlers-more", "+", false, cx, |this, cx| {
+                this.cambiar_jugadores(true, cx)
+            })
+            .aria_label(i18n::MAS.get(idioma));
+        let ver = self.boton_si(
+            listo && elegido.juego.is_some(),
+            "handlers-plan",
+            i18n::VER_CAMBIOS.get(idioma),
+            elegido.plan.is_none(),
+            cx,
+            |this, cx| this.ver_cambios(cx),
+        );
+        let fila = || div().flex().flex_wrap().items_center().gap(px(9.));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .child(self.titulo(i18n::ELIGE_JUEGO.get(idioma), 14.))
+            .when(elegido.juegos.is_empty(), |el| {
+                el.child(self.texto(i18n::ningun_juego(idioma, elegido.handler.program()), p.ink_muted))
+            })
+            .child(fila().children(juegos).child(carpeta))
+            .when_some(elegido.juego.as_ref().filter(|dir| !de_la_lista(dir)), |el, dir| {
+                el.child(self.texto(legible(dir), p.ink))
+            })
+            .child(
+                fila()
+                    .child(self.titulo(i18n::JUGADORES.get(idioma), 14.))
+                    .child(menos)
+                    .child(self.titulo(n.to_string(), 16.))
+                    .child(mas),
+            )
+            .child(div().flex().child(ver))
+            .children(self.render_nota())
+            .when_some(elegido.plan.as_ref(), |el, (_, cambios)| {
+                let aplicar = self.boton("handlers-apply", i18n::APLICAR.get(idioma), true, cx, |this, cx| {
+                    this.aplicar_handler(cx)
+                });
+                el.child(self.titulo(i18n::CAMBIOS.get(idioma), 14.))
+                    .children(cambios.iter().map(|cambio| self.render_cambio(cambio)))
+                    .child(div().flex().child(aplicar))
+            })
+    }
+
+    fn render_cambio(&self, cambio: &Cambio) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let tipo = if cambio.nuevo { i18n::ARCHIVO_NUEVO } else { i18n::ARCHIVO_CAMBIA };
+        let lineas = |signo: &'static str, lineas: &[String], color: u32| {
+            lineas.iter().map(|linea| self.texto(format!("{signo} {linea}"), color)).collect::<Vec<_>>()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(11.))
+            .rounded(px(p.radio(shape::CONTROL)))
+            .bg(rgb(p.surface_2))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.pill(tipo.get(idioma), if cambio.nuevo { p.ok } else { p.warn }))
+                    .child(self.titulo(cambio.path.clone(), 13.)),
+            )
+            .children(lineas("−", &cambio.lineas.antes, p.danger))
+            .children(lineas("+", &cambio.lineas.despues, p.ok))
+            .when(cambio.lineas.mas > 0, |el| {
+                el.child(self.texto(i18n::mas_lineas(idioma, cambio.lineas.mas), p.ink_muted))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::Palette;
+    use ::core::prelude::v1::test;
+    use std::fs;
+
+    /// De principio a fin con un juego propio en una carpeta temporal.
+    #[gpui_kit::test]
+    async fn a_handler_is_reviewed_applied_and_undone_from_the_screen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let juego = dir.path().join("Mi juego");
+        for folder in ["bin", "config"] {
+            fs::create_dir_all(juego.join(folder)).unwrap();
+        }
+        let (video, red) = (juego.join("config/video.ini"), juego.join("config/red.cfg"));
+        fs::write(juego.join("bin/juego.exe"), "").unwrap();
+        fs::write(&video, "[Video]\nPantallaCompleta=1\n").unwrap();
+        fs::write(&red, "max_jugadores 1\n").unwrap();
+        let file = dir.path().join("nuevo.toml");
+        fs::write(&file, include_str!("../../../../tessel-handlers/ejemplos/configuracion-local.toml")).unwrap();
+
+        let datos = dir.path().join("datos");
+        let catalogo = cx.new(|_| CatalogStore::default());
+        let view = cx.new(|_| {
+            let mut view = SectionsView::new(super::super::Section::Handlers, Palette::for_preset(&Default::default(), true));
+            view.handlers = Handlers::new(Some(&datos), catalogo);
+            view
+        });
+        let paso = |cx: &mut TestAppContext, f: &dyn Fn(&mut SectionsView, &mut Context<SectionsView>)| {
+            view.update(cx, |view, cx| f(view, cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.handlers.ocupado));
+        };
+
+        paso(cx, &|view, cx| view.agregar_handler(file.clone(), cx));
+        let handler = view.read_with(cx, |view, _| view.handlers.lista.handlers[0].clone());
+        paso(cx, &|view, cx| view.elegir_handler(handler.clone(), cx));
+        // Sin haber enseñado los cambios no se aplica nada.
+        paso(cx, &|view, cx| view.elegir_juego(juego.clone(), cx));
+        paso(cx, &|view, cx| view.aplicar_handler(cx));
+        assert_eq!(fs::read_to_string(&red).unwrap(), "max_jugadores 1\n");
+        paso(cx, &|view, cx| view.ver_cambios(cx));
+        view.read_with(cx, |view, _| {
+            let (_, cambios) = view.handlers.elegido.as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(cambios.len(), 3);
+            assert!(cambios[2].nuevo);
+        });
+        // Con otro número de jugadores hay que volver a verlos.
+        paso(cx, &|view, cx| view.cambiar_jugadores(true, cx));
+        view.read_with(cx, |view, _| assert!(view.handlers.elegido.as_ref().unwrap().plan.is_none()));
+        paso(cx, &|view, cx| view.ver_cambios(cx));
+        paso(cx, &|view, cx| view.aplicar_handler(cx));
+        assert_eq!(fs::read_to_string(&red).unwrap(), "max_jugadores 3\n");
+
+        // El juego cambia uno después: no se pisa hasta que se pide.
+        let root = view.read_with(cx, |view, _| {
+            assert!(matches!(view.handlers.nota, Some(Nota::Aplicado)));
+            view.handlers.lista.aplicados[0].0.clone()
+        });
+        fs::write(&red, "del juego").unwrap();
+        paso(cx, &|view, cx| view.deshacer_handler(root.clone(), false, cx));
+        assert_eq!(fs::read_to_string(&red).unwrap(), "del juego");
+        assert_eq!(fs::read_to_string(&video).unwrap(), "[Video]\nPantallaCompleta=1\n");
+        view.read_with(cx, |view, _| assert!(view.handlers.cambiados.is_some()));
+        paso(cx, &|view, cx| view.deshacer_handler(root.clone(), true, cx));
+        assert_eq!(fs::read_to_string(&red).unwrap(), "max_jugadores 1\n");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.handlers.nota, Some(Nota::Deshecho)));
+            assert!(view.handlers.cambiados.is_none() && view.handlers.lista.aplicados.is_empty());
+        });
+    }
+}

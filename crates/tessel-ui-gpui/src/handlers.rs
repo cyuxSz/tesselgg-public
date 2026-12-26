@@ -1,0 +1,212 @@
+//! Los handlers que el usuario agregó y lo que hay aplicado en sus juegos. Aquí se lee y se escribe en
+//! disco; la pantalla lo llama siempre desde otro hilo.
+
+use std::{
+    fs,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use tessel_core::safe_store::write_atomic_with;
+use tessel_handlers::{
+    apply::{Applied, ApplyError, all_applied},
+    format::{Handler, MAX_BYTES, Rejected},
+};
+
+/// Los que se leen, como mucho.
+const MAX_HANDLERS: usize = 200;
+/// Lo que se enseña de cada cambio, por lado.
+const MAX_LINES: usize = 12;
+
+#[derive(Clone, Debug)]
+pub struct Carpetas {
+    guardados: PathBuf,
+    pub respaldos: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fallo {
+    Rechazado(Rejected),
+    Juego(ApplyError),
+    Disco(String),
+}
+
+impl From<std::io::Error> for Fallo {
+    fn from(error: std::io::Error) -> Self {
+        Self::Disco(error.to_string())
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Lista {
+    pub handlers: Vec<Handler>,
+    /// Archivos que ya no se aceptan y por qué.
+    pub rotos: Vec<(String, Fallo)>,
+    /// Carpeta de cada juego y qué tiene aplicado.
+    pub aplicados: Vec<(PathBuf, Applied)>,
+}
+
+fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
+    let mut raw = Vec::new();
+    fs::File::open(file)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut raw)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|error| Fallo::Rechazado(Rejected::Unreadable(error.to_string())))?;
+    let handler = Handler::parse(text).map_err(Fallo::Rechazado)?;
+    Ok((raw, handler))
+}
+
+impl Carpetas {
+    pub fn en(datos: &Path) -> Self {
+        Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers") }
+    }
+
+    fn archivo(&self, id: &str) -> PathBuf {
+        self.guardados.join(format!("{}.toml", id.to_lowercase()))
+    }
+
+    pub fn leer(&self) -> Result<Lista, Fallo> {
+        let mut lista = Lista {
+            aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
+            ..Lista::default()
+        };
+        let entradas = match fs::read_dir(&self.guardados) {
+            Ok(entradas) => entradas,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(lista),
+            Err(error) => return Err(error.into()),
+        };
+        let mut archivos: Vec<PathBuf> = entradas
+            .filter_map(|entrada| Some(entrada.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        archivos.sort();
+        for path in archivos.into_iter().take(MAX_HANDLERS) {
+            match leer_uno(&path) {
+                // Con otro nombre de archivo no se podría quitar ni reemplazar.
+                Ok((_, handler)) if self.archivo(handler.id()) == path => lista.handlers.push(handler),
+                Ok(_) => {}
+                Err(fallo) => {
+                    let nombre = path.file_name().unwrap_or_default().to_string_lossy();
+                    lista.rotos.push((nombre.into_owned(), fallo));
+                }
+            }
+        }
+        Ok(lista)
+    }
+
+    /// Comprueba un archivo y guarda una copia. Uno con el mismo id se reemplaza.
+    pub fn agregar(&self, file: &Path) -> Result<Handler, Fallo> {
+        let (raw, handler) = leer_uno(file)?;
+        fs::create_dir_all(&self.guardados)?;
+        write_atomic_with(&self.archivo(handler.id()), |out| Ok(out.write_all(&raw)?))
+            .map_err(|error| Fallo::Disco(error.root_cause().to_string()))?;
+        Ok(handler)
+    }
+
+    /// Lo aplicado en los juegos sigue ahí y se puede deshacer.
+    pub fn quitar(&self, id: &str) -> Result<(), Fallo> {
+        Ok(fs::remove_file(self.archivo(id))?)
+    }
+}
+
+/// Los juegos que tienen el programa de un handler.
+pub fn compatibles(juegos: Vec<(String, PathBuf)>, program: &str) -> Vec<(String, PathBuf)> {
+    juegos.into_iter().filter(|(_, dir)| dir.join(program).is_file()).collect()
+}
+
+/// Una ruta como la escribe Windows, sin el prefijo de las rutas completas.
+pub fn legible(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
+/// Las líneas que cambian en un archivo.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Diferencia {
+    pub antes: Vec<String>,
+    pub despues: Vec<String>,
+    /// Las que no caben, contando los dos lados.
+    pub mas: usize,
+}
+
+pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
+    let (a, b): (Vec<&str>, Vec<&str>) = (antes.lines().collect(), despues.lines().collect());
+    let (a, b): (Vec<&str>, Vec<&str>) = if a.len() == b.len() {
+        a.into_iter().zip(b).filter(|(a, b)| a != b).unzip()
+    } else {
+        let inicio = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+        let (a, b) = (&a[inicio..], &b[inicio..]);
+        let fin = a.iter().rev().zip(b.iter().rev()).take_while(|(a, b)| a == b).count();
+        (a[..a.len() - fin].to_vec(), b[..b.len() - fin].to_vec())
+    };
+    let mas = a.len().saturating_sub(MAX_LINES) + b.len().saturating_sub(MAX_LINES);
+    let corta = |lineas: Vec<&str>| lineas.into_iter().take(MAX_LINES).map(str::to_owned).collect();
+    Diferencia { antes: corta(a), despues: corta(b), mas }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EJEMPLO: &str = include_str!("../../tessel-handlers/ejemplos/configuracion-local.toml");
+
+    #[test]
+    fn a_handler_is_checked_copied_replaced_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let carpetas = Carpetas::en(&dir.path().join("datos"));
+        let vacia = carpetas.leer().unwrap();
+        assert!(vacia.handlers.is_empty() && vacia.rotos.is_empty() && vacia.aplicados.is_empty());
+
+        let file = dir.path().join("de fuera.toml");
+        fs::write(&file, EJEMPLO).unwrap();
+        carpetas.agregar(&file).unwrap();
+        fs::write(&file, EJEMPLO.replace("1.0.0", "1.1.0")).unwrap();
+        carpetas.agregar(&file).unwrap();
+        let lista = carpetas.leer().unwrap();
+        assert_eq!(lista.handlers.len(), 1);
+        assert_eq!(lista.handlers[0].version(), "1.1.0");
+
+        // Uno que no sirve no se guarda ni toca el que había.
+        fs::write(&file, EJEMPLO.replace("config/red.cfg", "../red.cfg")).unwrap();
+        assert!(matches!(carpetas.agregar(&file), Err(Fallo::Rechazado(Rejected::Problems(_)))));
+        fs::write(&file, vec![b'#'; MAX_BYTES + 1]).unwrap();
+        assert_eq!(carpetas.agregar(&file).unwrap_err(), Fallo::Rechazado(Rejected::TooBig));
+        assert_eq!(carpetas.leer().unwrap().handlers, lista.handlers);
+
+        // Uno dañado se dice y no tapa a los demás.
+        fs::write(carpetas.guardados.join("roto.toml"), "nada").unwrap();
+        let con_roto = carpetas.leer().unwrap();
+        assert_eq!((con_roto.handlers.len(), con_roto.rotos.len()), (1, 1));
+        assert_eq!(con_roto.rotos[0].0, "roto.toml");
+
+        carpetas.quitar(lista.handlers[0].id()).unwrap();
+        assert!(carpetas.leer().unwrap().handlers.is_empty());
+    }
+
+    #[test]
+    fn only_games_with_the_program_are_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bueno, otro) = (dir.path().join("bueno"), dir.path().join("otro"));
+        fs::create_dir_all(bueno.join("bin")).unwrap();
+        fs::create_dir_all(&otro).unwrap();
+        fs::write(bueno.join("bin/juego.exe"), "").unwrap();
+        let juegos = vec![("Bueno".to_owned(), bueno.clone()), ("Otro".to_owned(), otro)];
+        assert_eq!(compatibles(juegos, "bin/juego.exe"), [("Bueno".to_owned(), bueno)]);
+    }
+
+    #[test]
+    fn only_the_lines_that_change_are_shown() {
+        let d = diferencia("a\nb\nc\nd\n", "a\nB\nc\nD\n");
+        assert_eq!((d.antes, d.despues, d.mas), (vec!["b".into(), "d".into()], vec!["B".into(), "D".into()], 0));
+        let d = diferencia("a\nc\n", "a\nb\nc\n");
+        assert_eq!((d.antes, d.despues), (vec![], vec!["b".to_owned()]));
+        let largo = "x\n".repeat(MAX_LINES + 3);
+        let d = diferencia("", &largo);
+        assert_eq!((d.despues.len(), d.mas), (MAX_LINES, 3));
+    }
+
+    #[test]
+    fn paths_are_shown_without_the_long_prefix() {
+        assert_eq!(legible(Path::new(r"\\?\C:\Juegos\Uno")), r"C:\Juegos\Uno");
+        assert_eq!(legible(Path::new("juegos/uno")), "juegos/uno");
+    }
+}
