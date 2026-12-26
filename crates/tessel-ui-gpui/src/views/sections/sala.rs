@@ -1,10 +1,12 @@
-//! La sala en la misma red: abrir una y compartir su código, o entrar con el de otro, ver quién está y
+//! Los amigos, y la sala: abrir una y compartir su código, o entrar con el de otro, ver quién está y
 //! salir. La ventana nunca espera a la red: todo lo que puede tardar pasa en segundo plano.
 
+mod amigos;
 mod partida;
 
 use std::{
     net::Ipv4Addr,
+    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -68,6 +70,8 @@ enum Estado {
 
 enum Nota {
     SinRed,
+    /// La sala de un amigo que invitó.
+    SinLlegar,
     Fallo(RoomError),
     Fin(End),
 }
@@ -76,6 +80,7 @@ impl Nota {
     fn texto(&self, idioma: Idioma) -> String {
         match self {
             Self::SinRed => i18n::SIN_RED.get(idioma).to_owned(),
+            Self::SinLlegar => crate::idioma::amigos::SIN_LLEGAR.get(idioma).to_owned(),
             Self::Fallo(error) => i18n::fallo(idioma, error),
             Self::Fin(fin) => i18n::fin(idioma, *fin).to_owned(),
         }
@@ -86,6 +91,8 @@ impl Nota {
 enum Campo {
     Nombre,
     Codigo,
+    /// El código de un amigo.
+    Amigo,
 }
 
 pub(in crate::views) struct Sala {
@@ -97,9 +104,10 @@ pub(in crate::views) struct Sala {
     nota: Option<Nota>,
     copiado: bool,
     partida: partida::Partida,
+    amigos: amigos::Amigos,
     perfiles: Option<Entity<PerfilesStore>>,
-    /// El del nombre y el del código.
-    focos: Option<[FocusHandle; 2]>,
+    /// Uno por [`Campo`].
+    focos: Option<[FocusHandle; 3]>,
     direccion: fn() -> Option<Ipv4Addr>,
 }
 
@@ -113,6 +121,7 @@ impl Default for Sala {
             nota: None,
             copiado: false,
             partida: Default::default(),
+            amigos: Default::default(),
             perfiles: None,
             focos: None,
             direccion: local_address,
@@ -121,9 +130,14 @@ impl Default for Sala {
 }
 
 impl Sala {
-    pub(in crate::views) fn new(perfiles: Entity<PerfilesStore>, cx: &mut Context<SectionsView>) -> Self {
-        let focos = [cx.focus_handle(), cx.focus_handle()].map(|foco| foco.tab_index(0).tab_stop(true));
-        Self { perfiles: Some(perfiles), focos: Some(focos), ..Self::default() }
+    /// Sin carpeta no hay dónde guardar a los amigos.
+    pub(in crate::views) fn new(
+        perfiles: Entity<PerfilesStore>,
+        carpeta: Option<&Path>,
+        cx: &mut Context<SectionsView>,
+    ) -> Self {
+        let focos = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()].map(|foco| foco.tab_index(0).tab_stop(true));
+        Self { perfiles: Some(perfiles), focos: Some(focos), amigos: amigos::Amigos::new(carpeta), ..Self::default() }
     }
 
     fn foco(&self, campo: Campo) -> Option<&FocusHandle> {
@@ -142,6 +156,7 @@ impl Sala {
                 let letras = texto.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-');
                 self.codigo.extend(letras.map(|c| c.to_ascii_uppercase()).take(libre));
             }
+            Campo::Amigo => self.amigos.escribir(texto),
         }
     }
 }
@@ -172,14 +187,16 @@ impl SectionsView {
         if self.en_sala() {
             return;
         }
-        let Some(direccion) = (self.sala.direccion)() else {
+        // Un amigo llega por internet aunque no haya una red de casa.
+        let sin_red = self.sala.amigos.conectado().then_some(Ipv4Addr::LOCALHOST);
+        let Some(direccion) = (self.sala.direccion)().or(sin_red) else {
             self.sala.nota = Some(Nota::SinRed);
             cx.notify();
             return;
         };
         let nombre = self.nombre_en_sala(cx);
         self.conectar(Estado::Abriendo, cx, move || {
-            Room::open(direccion, &nombre, MAX_PLAYERS).map(Conexion::Anfitrion)
+            Room::open(direccion, &nombre, MAX_PLAYERS).map(Conexion::Anfitrion).map_err(Nota::Fallo)
         });
     }
 
@@ -188,14 +205,16 @@ impl SectionsView {
             return;
         }
         let (codigo, nombre) = (self.sala.codigo.clone(), self.nombre_en_sala(cx));
-        self.conectar(Estado::Entrando, cx, move || Guest::join(&codigo, &nombre).map(Conexion::Invitado));
+        self.conectar(Estado::Entrando, cx, move || {
+            Guest::join(&codigo, &nombre).map(Conexion::Invitado).map_err(Nota::Fallo)
+        });
     }
 
     fn conectar(
         &mut self,
         estado: Estado,
         cx: &mut Context<Self>,
-        tarea: impl FnOnce() -> Result<Conexion, RoomError> + Send + 'static,
+        tarea: impl FnOnce() -> Result<Conexion, Nota> + Send + 'static,
     ) {
         self.sala.turno += 1;
         self.sala.estado = estado;
@@ -211,9 +230,10 @@ impl SectionsView {
                 if vigente {
                     match hecho {
                         Ok(conexion) => this.dentro(conexion, cx),
-                        Err(error) => {
+                        Err(nota) => {
                             this.sala.estado = Estado::Fuera;
-                            this.sala.nota = Some(Nota::Fallo(error));
+                            this.sala.amigos.olvidar_invitacion();
+                            this.sala.nota = Some(nota);
                         }
                     }
                     cx.notify();
@@ -233,6 +253,7 @@ impl SectionsView {
         self.sala.codigo.clear();
         self.seguir_sala(Arc::downgrade(&conexion), cx);
         self.sala.estado = Estado::Dentro { conexion, jugadores: Vec::new() };
+        self.sala_con_amigos();
         self.buscar_mando(cx);
     }
 
@@ -287,6 +308,8 @@ impl SectionsView {
             // Primero la partida: usa la conexión.
             cx.background_executor().spawn(async move { drop((partida, conexion)) }).detach();
         }
+        self.sala.amigos.olvidar_invitacion();
+        self.sala_con_amigos();
         cx.notify();
     }
 
@@ -302,8 +325,10 @@ impl SectionsView {
 
     fn pegar_en(&mut self, campo: Campo, cx: &mut Context<Self>) {
         if let Some(texto) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            if campo == Campo::Codigo {
-                self.sala.codigo.clear();
+            match campo {
+                Campo::Nombre => {}
+                Campo::Codigo => self.sala.codigo.clear(),
+                Campo::Amigo => self.sala.amigos.codigo.clear(),
             }
             self.sala.escribir(campo, &texto);
             cx.notify();
@@ -321,11 +346,14 @@ impl SectionsView {
             match campo {
                 Campo::Nombre => self.sala.nombre.pop(),
                 Campo::Codigo => self.sala.codigo.pop(),
+                Campo::Amigo => self.sala.amigos.codigo.pop(),
             };
             self.sala.nota = None;
             cx.notify();
         } else if ks.key == "enter" && campo == Campo::Codigo {
             self.entrar_en_sala(cx);
+        } else if ks.key == "enter" && campo == Campo::Amigo {
+            self.agregar_amigo(cx);
         } else if let Some(texto) =
             ks.key_char.as_deref().filter(|texto| ks.key != "tab" && !texto.chars().any(char::is_control))
         {
@@ -348,6 +376,7 @@ impl SectionsView {
         let (id, etiqueta, valor) = match campo {
             Campo::Nombre => ("sala-nombre", i18n::NOMBRE, &self.sala.nombre),
             Campo::Codigo => ("sala-codigo", i18n::CODIGO, &self.sala.codigo),
+            Campo::Amigo => ("amigo-codigo", crate::idioma::amigos::CODIGO, &self.sala.amigos.codigo),
         };
         let foco = self.sala.foco(campo).cloned();
         let activo = foco.as_ref().is_some_and(|foco| foco.is_focused(window));
@@ -547,6 +576,9 @@ impl SectionsView {
             Estado::Dentro { conexion, jugadores } => self.render_dentro(conexion, jugadores, cx),
             _ => self.render_fuera(window, cx),
         };
+        let amigos = self.render_amigos(window, cx);
+        // Con una sala abierta, primero la sala.
+        let (antes, despues) = if self.en_sala() { (None, amigos) } else { (amigos, None) };
         self.page("sala-page").child(
             div()
                 .flex()
@@ -556,7 +588,9 @@ impl SectionsView {
                 .gap(px(14.))
                 .child(self.heading(i18n::TITULO.get(idioma), i18n::SUBTITULO.get(idioma)))
                 .children(nota)
-                .child(cuerpo),
+                .children(antes)
+                .child(cuerpo)
+                .children(despues),
         )
     }
 }

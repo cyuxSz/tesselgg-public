@@ -19,8 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use iroh::EndpointId;
 use iroh::{
-    Endpoint, EndpointId, SecretKey,
+    Endpoint, SecretKey,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, QuicTransportConfig, RecvStream, RelayMode, SendStream, VarInt, presets},
 };
@@ -46,6 +47,8 @@ const ANSWER: Duration = Duration::from_secs(10);
 /// Encontrar a alguien al otro lado de internet tarda más que hablarle.
 const REACH: Duration = Duration::from_secs(20);
 const GOODBYE: Duration = Duration::from_secs(2);
+/// Si se acaba de desconectar, puede seguir despidiéndose.
+const LEAVING: Duration = Duration::from_secs(4);
 const MAX_CARD: usize = 1024;
 const MAX_FRIENDS: usize = 200;
 /// Solicitudes sin contestar que se guardan. Son de cualquiera que tenga el código.
@@ -361,7 +364,7 @@ pub struct Online {
 impl Online {
     /// Puede tardar: no se llama desde el hilo de la ventana.
     pub fn start(folder: &Path, name: &str, reach: Reach) -> Result<Self> {
-        let only_one = lock_file(&folder.join("conectado.lock"), Duration::from_millis(200))
+        let only_one = lock_file(&folder.join("conectado.lock"), LEAVING)
             .map_err(|error| if error.kind() == std::io::ErrorKind::TimedOut { OnlineError::InUse } else { failed(error) })?;
         let key = identity(folder)?;
         let file = friends_file(folder);

@@ -28,6 +28,7 @@ pub mod handlers;
 pub mod mandos;
 pub mod mods;
 pub mod partida;
+pub mod amigos;
 pub mod sala;
 pub mod secciones;
 pub mod tablero;

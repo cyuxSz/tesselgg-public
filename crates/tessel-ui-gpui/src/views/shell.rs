@@ -431,7 +431,8 @@ impl MainWindow {
             view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
             cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
             view.mods = Mods::new(stores.catalog.clone());
-            view.sala = Sala::new(stores.perfiles.clone(), cx);
+            view.sala = Sala::new(stores.perfiles.clone(), stores.split_dir.as_deref(), cx);
+            view.amigos_al_abrir(cx);
             view.track_code_field(demo && startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view

@@ -38,6 +38,7 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
     let grupos: &[(&str, &[(&str, Par)])] = &[
         ("general", general::TODOS_PARES),
         ("ajustes", ajustes::TODOS_PARES),
+        ("amigos", amigos::TODOS_PARES),
         ("biblioteca", biblioteca::TODOS_PARES),
         ("dividida", dividida::TODOS_PARES),
         ("crear", crear::TODOS_PARES),
@@ -1326,6 +1327,19 @@ fn los_textos_de_la_partida_estan_en_los_dos_idiomas() {
     let error = StreamError::AntiCheat(Some("BattlEye"));
     comprobar_ambos("partida::fallo", |i| partida::fallo(i, &error), &["BattlEye"]);
     comprobar_ambos("partida::fallo", |i| partida::fallo(i, &StreamError::Failed(a.into())), &[a]);
+}
+
+#[test]
+fn los_textos_de_amigos_estan_en_los_dos_idiomas() {
+    use tessel_net::online::OnlineError;
+    let a = "__PARAM_A__";
+    for error in [OnlineError::BadCode, OnlineError::Yourself, OnlineError::TooMany, OnlineError::InUse] {
+        comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &error), &[]);
+        assert_ne!(amigos::fallo(Idioma::En, &error), amigos::fallo(Idioma::Es, &error));
+    }
+    comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &OnlineError::Failed(a.into())), &[a]);
+    comprobar_ambos("amigos::sin_nombre", |i| amigos::sin_nombre(i, a), &[a]);
+    comprobar_ambos("amigos::cuantos", |i| amigos::cuantos(i, 3, 8), &["3", "8"]);
 }
 
 #[test]
