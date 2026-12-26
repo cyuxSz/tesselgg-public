@@ -11,6 +11,7 @@ use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
     apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
+    moved::{Candidate, Known, candidates},
 };
 
 /// Los que se leen, como mucho.
@@ -22,6 +23,8 @@ const MAX_LINES: usize = 12;
 pub struct Carpetas {
     guardados: PathBuf,
     pub respaldos: PathBuf,
+    /// Las carpetas de la biblioteca, donde buscar un juego que se movió.
+    pub conocidas: Vec<Known>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +48,14 @@ pub struct Lista {
     /// Carpeta de cada juego y qué tiene aplicado.
     pub aplicados: Vec<(PathBuf, Applied)>,
     /// Respaldos de juegos que ya no están en su carpeta.
-    pub lejos: Vec<Away>,
+    pub lejos: Vec<Lejos>,
+}
+
+/// Un respaldo sin su juego y dónde puede estar ahora.
+#[derive(Debug)]
+pub struct Lejos {
+    pub respaldo: Away,
+    pub candidatas: Vec<Candidate>,
 }
 
 fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
@@ -59,7 +69,7 @@ fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
 
 impl Carpetas {
     pub fn en(datos: &Path) -> Self {
-        Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers") }
+        Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers"), conocidas: Vec::new() }
     }
 
     fn archivo(&self, id: &str) -> PathBuf {
@@ -69,7 +79,14 @@ impl Carpetas {
     pub fn leer(&self) -> Result<Lista, Fallo> {
         let mut lista = Lista {
             aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
-            lejos: away_backups(&self.respaldos).map_err(Fallo::Juego)?,
+            lejos: away_backups(&self.respaldos)
+                .map_err(Fallo::Juego)?
+                .into_iter()
+                .map(|respaldo| Lejos {
+                    candidatas: candidates(&respaldo, &self.conocidas, &self.respaldos),
+                    respaldo,
+                })
+                .collect(),
             // Se dice su carpeta: los originales pueden seguir dentro.
             rotos: damaged_backups(&self.respaldos)
                 .map_err(Fallo::Juego)?
@@ -212,7 +229,7 @@ mod tests {
         fs::rename(&juego, dir.path().join("otro sitio")).unwrap();
         let lista = carpetas.leer().unwrap();
         assert!(lista.aplicados.is_empty() && lista.rotos.is_empty());
-        assert_eq!((lista.lejos.len(), &lista.lejos[0].root), (1, &root));
+        assert_eq!((lista.lejos.len(), &lista.lejos[0].respaldo.root), (1, &root));
         fs::rename(dir.path().join("otro sitio"), &juego).unwrap();
         assert!(carpetas.leer().unwrap().lejos.is_empty());
 

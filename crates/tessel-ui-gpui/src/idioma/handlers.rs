@@ -3,6 +3,7 @@
 use tessel_handlers::{
     apply::ApplyError,
     format::{Permission, Reason, Rejected},
+    moved::FileState,
 };
 
 use super::Idioma;
@@ -27,6 +28,29 @@ pares! {
     pub const TUS_HANDLERS = ("Your handlers", "Tus handlers");
     pub const APLICADOS = ("Applied to your games", "Aplicados en tus juegos");
     pub const LEJOS = ("Backups of games that are no longer there", "Respaldos de juegos que ya no están ahí");
+    pub const RECONECTAR = ("Reconnect", "Reconectar");
+    pub const RECONECTAR_QUE = (
+        "Reconnecting does not change the game: it joins the backup to this folder, so you can undo it there.",
+        "Reconectar no cambia el juego: une el respaldo con esta carpeta, para que puedas deshacerlo ahí."
+    );
+    pub const RECONECTADO = (
+        "The backup is joined to the new folder. You can undo it whenever you want.",
+        "El respaldo ya está unido a la carpeta nueva. Puedes deshacerlo cuando quieras."
+    );
+    pub const VARIAS_CARPETAS = (
+        "More than one folder may be the game. Reconnect the one you moved.",
+        "Más de una carpeta puede ser el juego. Reconecta la que moviste."
+    );
+    pub const NINGUNA_CARPETA = (
+        "It was not found in your library. You can choose its folder.",
+        "No se encontró en tu biblioteca. Puedes elegir su carpeta."
+    );
+    pub const POR_TIENDA = ("Its store says the game is here", "Su tienda dice que el juego está aquí");
+    pub const POR_ARCHIVOS = ("Recognized by its files", "Reconocido por sus archivos");
+    pub const POR_PROGRAMA = (
+        "It has the game program. This handler changes no files, so nothing else can be checked",
+        "Tiene el programa del juego. Este handler no cambia archivos, así que no se puede comprobar nada más"
+    );
     pub const DESHACER = ("Undo", "Deshacer");
     pub const DESHACER_TODO = ("Restore the originals anyway", "Devolver los originales de todos modos");
     pub const USAR = ("Use in a game", "Usar en un juego");
@@ -104,6 +128,29 @@ pub fn agregado(idioma: Idioma, name: &str) -> String {
         Idioma::En => format!("“{name}” was added. Nothing has been changed in your games."),
         Idioma::Es => format!("Se agregó «{name}». No se cambió nada en tus juegos."),
     }
+}
+
+/// La carpeta de antes y la de ahora.
+pub fn de_una_a_otra(idioma: Idioma, before: &str, now: &str) -> String {
+    match idioma {
+        Idioma::En => format!("Before: {before}\nNow: {now}"),
+        Idioma::Es => format!("Antes: {before}\nAhora: {now}"),
+    }
+}
+
+/// Un archivo de esa carpeta comparado con el respaldo.
+pub fn estado(idioma: Idioma, path: &str, state: FileState) -> String {
+    let state = match (idioma, state) {
+        (Idioma::En, FileState::AsLeft) => "as the handler left it",
+        (Idioma::Es, FileState::AsLeft) => "como lo dejó el handler",
+        (Idioma::En, FileState::Original) => "already as the original",
+        (Idioma::Es, FileState::Original) => "ya está como el original",
+        (Idioma::En, FileState::Changed) => "changed afterwards",
+        (Idioma::Es, FileState::Changed) => "cambió después",
+        (Idioma::En, FileState::Missing) => "is missing",
+        (Idioma::Es, FileState::Missing) => "falta",
+    };
+    format!("{path}: {state}")
 }
 
 /// El juego se movió, cambió de nombre o su disco no está.

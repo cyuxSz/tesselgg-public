@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{prelude::FluentBuilder, *};
+use tessel_core::scanners::GameSource;
 use tessel_handlers::{
     apply::{Applied, Away, Plan, apply, plan, undo},
     format::Handler,
+    moved::{Candidate, FileState, Known, look, reconnect, store_id},
 };
 
 use super::{SectionsView, shape};
 use crate::{
-    handlers::{Carpetas, Diferencia, Fallo, Lista, compatibles, diferencia, legible},
+    handlers::{Carpetas, Diferencia, Fallo, Lejos, Lista, compatibles, diferencia, legible},
     idioma::{Idioma, handlers as i18n},
     state::CatalogStore,
 };
@@ -21,6 +23,7 @@ enum Nota {
     Aplicado,
     SinCambios,
     Deshecho,
+    Reconectado,
     Fallo(Fallo),
 }
 
@@ -31,6 +34,7 @@ impl Nota {
             Self::Aplicado => i18n::APLICADO.get(idioma).to_owned(),
             Self::SinCambios => i18n::SIN_CAMBIOS.get(idioma).to_owned(),
             Self::Deshecho => i18n::DESHECHO.get(idioma).to_owned(),
+            Self::Reconectado => i18n::RECONECTADO.get(idioma).to_owned(),
             Self::Fallo(fallo) => i18n::fallo(idioma, fallo),
         }
     }
@@ -67,6 +71,10 @@ pub(in crate::views) struct Handlers {
     nota: Option<Nota>,
     /// Lo que no se devolvió al deshacer, porque cambió después.
     cambiados: Option<(PathBuf, Vec<String>)>,
+    /// La carpeta que se eligió a mano para un respaldo sin su juego, ya comprobada.
+    a_mano: Option<(PathBuf, Candidate)>,
+    /// Las carpetas de la biblioteca en la última lectura.
+    conocidas: Vec<Known>,
     scroll: ScrollHandle,
 }
 
@@ -98,6 +106,7 @@ impl Handlers {
         self.leido = false;
         self.nota = None;
         self.elegido = None;
+        self.a_mano = None;
     }
 
     fn poner(&mut self, lista: Result<Lista, Fallo>) {
@@ -105,6 +114,7 @@ impl Handlers {
             Ok(lista) => {
                 // Lo que ya no está aplicado tampoco tiene nada pendiente.
                 self.cambiados.take_if(|(root, _)| !lista.aplicados.iter().any(|(dir, _)| dir == root));
+                self.a_mano.take_if(|(backup, _)| !lista.lejos.iter().any(|lejos| lejos.respaldo.backup == *backup));
                 self.lista = lista;
             }
             Err(fallo) => self.nota = Some(Nota::Fallo(fallo)),
@@ -113,6 +123,34 @@ impl Handlers {
 }
 
 impl SectionsView {
+    /// Las carpetas de los handlers, con las de la biblioteca de este momento.
+    fn carpetas(&mut self, cx: &Context<Self>) -> Option<Carpetas> {
+        let mut carpetas = self.handlers.carpetas.clone()?;
+        self.handlers.conocidas = self.conocidas(cx);
+        carpetas.conocidas = self.handlers.conocidas.clone();
+        Some(carpetas)
+    }
+
+    fn conocidas(&self, cx: &Context<Self>) -> Vec<Known> {
+        let Some(catalogo) = &self.handlers.catalogo else { return Vec::new() };
+        let editions = catalogo.read(cx).games.iter().flat_map(|game| &game.editions);
+        editions
+            .map(|edition| Known {
+                // El de un juego local sale del nombre de su carpeta: no dice qué juego es.
+                id: (edition.source != GameSource::LocalCustom).then(|| edition.id.clone()),
+                dir: edition.install_dir.clone(),
+            })
+            .collect()
+    }
+
+    /// La biblioteca terminó de leerse o cambió: un juego que se movió puede salir ahora.
+    pub fn biblioteca_cambio(&mut self, cx: &mut Context<Self>) {
+        if !self.handlers.lista.lejos.is_empty() && self.conocidas(cx) != self.handlers.conocidas {
+            self.handlers.leido = false;
+            cx.notify();
+        }
+    }
+
     /// Hace algo con el disco fuera de la ventana y luego lo cuenta.
     fn en_fondo<R: Send + 'static>(
         &mut self,
@@ -173,12 +211,12 @@ impl SectionsView {
     }
 
     fn leer_handlers(&mut self, cx: &mut Context<Self>) {
-        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some(carpetas) = self.carpetas(cx) else { return };
         self.en_fondo(cx, move || carpetas.leer(), |this, lista, _| this.handlers.poner(lista));
     }
 
     fn agregar_handler(&mut self, file: PathBuf, cx: &mut Context<Self>) {
-        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
         let tarea = move || carpetas.agregar(&file).map(|handler| (handler, carpetas.leer()));
         self.en_fondo(cx, tarea, |this, hecho, _| {
@@ -193,7 +231,7 @@ impl SectionsView {
     }
 
     fn quitar_handler(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
         self.handlers.nota = None;
         let tarea = move || carpetas.quitar(&id).and_then(|()| carpetas.leer());
@@ -250,7 +288,12 @@ impl SectionsView {
         elegido.plan = None;
         self.handlers.nota = None;
         let (handler, jugadores) = (elegido.handler.clone(), elegido.jugadores);
-        let tarea = move || plan(&handler, &juego, jugadores).map(|plan| (cambios(&plan), plan));
+        let conocidas = self.conocidas(cx);
+        let tarea = move || {
+            // Con su id se le reconoce si después se mueve.
+            plan(&handler, &juego, jugadores)
+                .map(|plan| (cambios(&plan), plan.of_game(store_id(&juego, &conocidas))))
+        };
         self.en_fondo(cx, tarea, |this, hecho, _| match hecho {
             Ok((_, plan)) if plan.is_empty() => this.handlers.nota = Some(Nota::SinCambios),
             Ok((cambios, plan)) => {
@@ -263,7 +306,7 @@ impl SectionsView {
     }
 
     fn aplicar_handler(&mut self, cx: &mut Context<Self>) {
-        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some(carpetas) = self.carpetas(cx) else { return };
         let Some((plan, _)) = self.handlers.elegido.as_mut().and_then(|elegido| elegido.plan.take()) else {
             return;
         };
@@ -281,7 +324,7 @@ impl SectionsView {
     }
 
     fn deshacer_handler(&mut self, juego: PathBuf, todo: bool, cx: &mut Context<Self>) {
-        let Some(carpetas) = self.handlers.carpetas.clone() else { return };
+        let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
         self.handlers.nota = None;
         let root = juego.clone();
@@ -293,6 +336,36 @@ impl SectionsView {
                 Ok(paths) => this.handlers.cambiados = Some((root, paths)),
                 Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
             }
+        });
+    }
+
+    /// Comprueba la carpeta que se eligió a mano. Unirla se pide después, con lo que se encontró a la
+    /// vista.
+    fn mirar_carpeta(&mut self, respaldo: Away, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.carpetas(cx) else { return };
+        self.handlers.elegido = None;
+        self.handlers.nota = None;
+        self.handlers.a_mano = None;
+        let backup = respaldo.backup.clone();
+        let tarea = move || look(&respaldo, &dir, &carpetas.conocidas, &carpetas.respaldos);
+        self.en_fondo(cx, tarea, move |this, vista, _| match vista {
+            Ok(candidata) => this.handlers.a_mano = Some((backup, candidata)),
+            Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
+        });
+    }
+
+    fn reconectar(&mut self, respaldo: Away, candidata: Candidate, cx: &mut Context<Self>) {
+        let Some(carpetas) = self.carpetas(cx) else { return };
+        self.handlers.elegido = None;
+        self.handlers.nota = None;
+        let tarea = move || (reconnect(&respaldo, &candidata, &carpetas.respaldos), carpetas.leer());
+        self.en_fondo(cx, tarea, |this, (hecho, lista), _| {
+            this.handlers.a_mano = None;
+            this.handlers.poner(lista);
+            this.handlers.nota = Some(match hecho {
+                Ok(()) => Nota::Reconectado,
+                Err(error) => Nota::Fallo(Fallo::Juego(error)),
+            });
         });
     }
 
@@ -382,7 +455,9 @@ impl SectionsView {
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
             .collect();
-        let lejos: Vec<_> = self.handlers.lista.lejos.iter().map(|lejos| self.render_lejos(lejos)).collect();
+        let lejos: Vec<_> = (self.handlers.lista.lejos.iter().enumerate())
+            .map(|(i, lejos)| self.render_lejos(i, lejos, cx))
+            .collect();
         let rotos: Vec<_> = (self.handlers.lista.rotos.iter())
             .map(|(file, fallo)| {
                 self.tarjeta()
@@ -450,14 +525,90 @@ impl SectionsView {
             )))
     }
 
-    /// Solo se cuenta: sin saber dónde está el juego no hay nada que pulsar.
-    fn render_lejos(&self, lejos: &Away) -> Div {
+    /// Un respaldo sin su juego y las carpetas donde puede estar. No se une nada sin pulsarlo.
+    fn render_lejos(&self, i: usize, lejos: &Lejos, cx: &mut Context<Self>) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
-        let Applied { handler, version, paths, .. } = &lejos.applied;
+        let respaldo = &lejos.respaldo;
+        let Applied { handler, version, paths, .. } = &respaldo.applied;
+        let a_mano = (self.handlers.a_mano.as_ref())
+            .filter(|(backup, candidata)| {
+                *backup == respaldo.backup && !lejos.candidatas.iter().any(|otra| otra.root == candidata.root)
+            })
+            .map(|(_, candidata)| candidata);
+        let todas: Vec<_> = lejos.candidatas.iter().chain(a_mano).collect();
+        let cuantas = match todas.len() {
+            0 => Some(i18n::NINGUNA_CARPETA),
+            1 => None,
+            _ => Some(i18n::VARIAS_CARPETAS),
+        };
+        let candidatas: Vec<_> = (todas.into_iter().enumerate())
+            .map(|(j, candidata)| self.render_candidata((i, j), respaldo, candidata, cx))
+            .collect();
+        let elegir = {
+            let respaldo = respaldo.clone();
+            self.boton(("handlers-moved", i), i18n::OTRA_CARPETA.get(idioma), false, cx, move |this, cx| {
+                let (texto, respaldo) = (i18n::SELECTOR_JUEGO.get(this.idioma), respaldo.clone());
+                this.preguntar(true, texto, cx, move |this, dir, cx| this.mirar_carpeta(respaldo, dir, cx));
+            })
+        };
         self.tarjeta()
             .child(self.titulo(format!("{handler} · v{version}"), 15.))
-            .child(self.texto(i18n::lejos(idioma, &legible(&lejos.root), &legible(&lejos.backup)), p.warn))
+            .child(self.texto(i18n::lejos(idioma, &legible(&respaldo.root), &legible(&respaldo.backup)), p.warn))
             .when(!paths.is_empty(), |el| el.child(self.texto(paths.join(" · "), p.ink)))
+            .when_some(cuantas, |el, texto| el.child(self.texto(texto.get(idioma), p.ink)))
+            .children(candidatas)
+            .child(div().flex().child(elegir))
+    }
+
+    /// Las dos carpetas y cómo está cada archivo, antes de unir nada.
+    fn render_candidata(
+        &self,
+        (i, j): (usize, usize),
+        respaldo: &Away,
+        candidata: &Candidate,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let motivo = if candidata.by_store {
+            i18n::POR_TIENDA
+        } else if candidata.files.is_empty() {
+            i18n::POR_PROGRAMA
+        } else {
+            i18n::POR_ARCHIVOS
+        };
+        let archivos: Vec<_> = (candidata.files.iter())
+            .map(|(path, state)| {
+                let color = match state {
+                    FileState::AsLeft | FileState::Original => p.ok,
+                    FileState::Changed | FileState::Missing => p.warn,
+                };
+                self.texto(i18n::estado(idioma, path, *state), color)
+            })
+            .collect();
+        let unir = {
+            let (respaldo, candidata) = (respaldo.clone(), candidata.clone());
+            let id = SharedString::from(format!("handlers-reconnect-{i}-{j}"));
+            self.boton(id, i18n::RECONECTAR.get(idioma), true, cx, move |this, cx| {
+                this.reconectar(respaldo.clone(), candidata.clone(), cx)
+            })
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(11.))
+            .rounded(px(p.radio(shape::CONTROL)))
+            .bg(rgb(p.surface_2))
+            .child(self.titulo(motivo.get(idioma), 13.))
+            .children(
+                i18n::de_una_a_otra(idioma, &legible(&respaldo.root), &legible(&candidata.root))
+                    .lines()
+                    .map(|linea| self.texto(linea.to_owned(), p.ink))
+                    .collect::<Vec<_>>(),
+            )
+            .children(archivos)
+            .child(self.texto(i18n::RECONECTAR_QUE.get(idioma), p.ink_muted))
+            .child(div().flex().child(unir))
     }
 
     fn render_handler(&self, handler: &Handler, cx: &mut Context<Self>) -> Div {
@@ -709,5 +860,94 @@ mod tests {
             assert!(matches!(view.handlers.nota, Some(Nota::Deshecho)));
             assert!(view.handlers.cambiados.is_none() && view.handlers.lista.aplicados.is_empty());
         });
+    }
+
+    /// Un juego que cambió de carpeta: se enseña dónde está y solo se une al pedirlo.
+    #[gpui_kit::test]
+    async fn a_moved_game_is_reconnected_from_the_screen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (juego, movido) = (dir.path().join("Mi juego"), dir.path().join("Otro nombre"));
+        for folder in ["bin", "config"] {
+            fs::create_dir_all(juego.join(folder)).unwrap();
+        }
+        fs::write(juego.join("bin/juego.exe"), "").unwrap();
+        fs::write(juego.join("config/video.ini"), "[Video]\nPantallaCompleta=1\n").unwrap();
+        fs::write(juego.join("config/red.cfg"), "max_jugadores 1\n").unwrap();
+        let datos = dir.path().join("datos");
+        let raw = include_str!("../../../../tessel-handlers/ejemplos/configuracion-local.toml");
+        let listo = plan(&Handler::parse(raw).unwrap(), &juego, 2).unwrap();
+        apply(&listo, &Carpetas::en(&datos).respaldos).unwrap();
+        fs::rename(&juego, &movido).unwrap();
+
+        let catalogo = cx.new(|_| CatalogStore::default());
+        let view = cx.new(|_| {
+            let mut view = SectionsView::new(super::super::Section::Handlers, Palette::for_preset(&Default::default(), true));
+            view.handlers = Handlers::new(Some(&datos), catalogo.clone());
+            view
+        });
+        let paso = |cx: &mut TestAppContext, f: &dyn Fn(&mut SectionsView, &mut Context<SectionsView>)| {
+            view.update(cx, |view, cx| f(view, cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.handlers.ocupado));
+        };
+        paso(cx, &|view, cx| view.leer_handlers(cx));
+        // La biblioteca todavía no lo tiene: solo queda elegir la carpeta.
+        let respaldo = view.read_with(cx, |view, _| {
+            assert!(view.handlers.lista.lejos[0].candidatas.is_empty());
+            view.handlers.lista.lejos[0].respaldo.clone()
+        });
+        paso(cx, &|view, cx| view.mirar_carpeta(respaldo.clone(), datos.clone(), cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.handlers.nota, Some(Nota::Fallo(_))) && view.handlers.a_mano.is_none());
+        });
+        paso(cx, &|view, cx| view.mirar_carpeta(respaldo.clone(), movido.clone(), cx));
+        let a_mano = view.read_with(cx, |view, _| {
+            assert!(view.handlers.nota.is_none() && view.handlers.lista.aplicados.is_empty());
+            view.handlers.a_mano.clone().unwrap().1
+        });
+
+        // Cuando la biblioteca lo encuentra, se vuelve a leer sola.
+        let edition = tessel_core::scanners::DiscoveredGame {
+            id: "local-otro nombre".into(),
+            title: "Otro nombre".into(),
+            source: GameSource::LocalCustom,
+            install_dir: movido.clone(),
+            exe_path: None,
+            steam_app_id: None,
+            cover_path: None,
+            cover_url: None,
+        };
+        catalogo.update(cx, |catalogo, _| {
+            catalogo.games = vec![crate::state::GameCardModel {
+                canonical_id: "otronombre".into(),
+                title: "Otro nombre".into(),
+                source: GameSource::LocalCustom,
+                editions: vec![edition],
+                preferred_cover: None,
+                thumbnail_path: None,
+                hours_played: None,
+                installed: true,
+                multiplayer: None,
+            }];
+        });
+        paso(cx, &|view, cx| {
+            view.handlers.leido = true;
+            view.biblioteca_cambio(cx);
+            assert!(!view.handlers.leido);
+            view.leer_handlers(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.handlers.lista.lejos[0].candidatas, [a_mano.clone()]);
+            assert!(view.handlers.lista.aplicados.is_empty());
+        });
+        paso(cx, &|view, cx| view.reconectar(respaldo.clone(), a_mano.clone(), cx));
+        let root = view.read_with(cx, |view, _| {
+            assert!(matches!(view.handlers.nota, Some(Nota::Reconectado)));
+            assert!(view.handlers.lista.lejos.is_empty() && view.handlers.a_mano.is_none());
+            view.handlers.lista.aplicados[0].0.clone()
+        });
+        assert_eq!(fs::read_to_string(movido.join("config/red.cfg")).unwrap(), "max_jugadores 2\n");
+        paso(cx, &|view, cx| view.deshacer_handler(root.clone(), false, cx));
+        assert_eq!(fs::read_to_string(movido.join("config/red.cfg")).unwrap(), "max_jugadores 1\n");
     }
 }
