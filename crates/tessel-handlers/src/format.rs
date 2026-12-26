@@ -431,7 +431,8 @@ fn hides(c: char) -> bool {
 }
 
 /// Una ruta que significa lo mismo en todos los sistemas y no sale de su carpeta. Windows quita los
-/// puntos y espacios del final, reserva nombres como `CON` y abre otra parte del archivo con `:`.
+/// puntos y espacios del final, reserva nombres como `CON`, abre otra parte del archivo con `:` y da a los
+/// nombres largos otro corto, como `PARTID~1.TXT`, que esconde su nombre y su extensión.
 fn is_portable_path(path: &str) -> bool {
     let reserved = |stem: &str| {
         let stem = stem.trim_end().to_ascii_uppercase();
@@ -443,6 +444,12 @@ fn is_portable_path(path: &str) -> bool {
                 })
             })
     };
+    let short = |part: &str| {
+        let (stem, ext) = part.rsplit_once('.').unwrap_or((part, ""));
+        stem.len() <= 8
+            && ext.len() <= 3
+            && stem.rsplit_once('~').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
     path.len() <= MAX_SHORT
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -450,6 +457,7 @@ fn is_portable_path(path: &str) -> bool {
                 && !part.ends_with(['.', ' '])
                 && !part.chars().any(|c| hides(c) || r#"<>:"\|?*"#.contains(c))
                 && !reserved(part.split('.').next().unwrap_or(part))
+                && !short(part)
         })
 }
 
