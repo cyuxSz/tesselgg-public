@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::delta_sync::{save_baseline_manifest, scan_saves_manifest, write_full_bundle};
+use crate::delta_sync::{save_baseline_manifest, scan_saves_manifest, write_full_bundle, SaveManifest, EMPTY_SAVES};
 use crate::safe_store::{load_toml, save_toml, Loaded};
 use crate::zip_guard::{extract_archive_safely, ZipExtractPolicy};
 use anyhow::{bail, ensure, Context, Result};
@@ -41,18 +41,29 @@ impl PlayerProfile {
 pub struct ProfileStore { #[serde(default)] pub profiles: Vec<PlayerProfile> }
 impl ProfileStore {
     /// The desktop must finish a prior interrupted import before exposing the store.
+    /// Saves set aside meanwhile stay available through `load_with_recovered_saves`.
     pub fn load_after_import_recovery(dir: &Path) -> Result<Self> {
         Ok(Self::load_with_recovered_saves(dir)?.0)
     }
-    /// Also returns where recovery kept a save that the game wrote during the interrupted
+    /// Also returns where recovery kept the saves that the game wrote during an interrupted
     /// import: the desktop must tell the user, because the profile goes back to the older one.
-    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Option<PathBuf>)> {
+    /// Every load returns them until `dismiss_recovered_save` or until they are deleted.
+    pub fn load_with_recovered_saves(dir: &Path) -> Result<(Self, Vec<PathBuf>)> {
         // Reading an installation with no import state must not create a lock or a directory.
         let (_guard, kept) = if import_tx::has_state(dir)? {
-            let (guard, kept) = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+            let root = dir.canonicalize()?;
+            let guard = import_tx::lock_and_recover(&root)?;
+            let kept = import_tx::recovered_saves(&root)?;
             (Some(guard), kept)
-        } else { (None, None) };
+        } else { (None, Vec::new()) };
         Ok((Self::load(dir)?, kept))
+    }
+
+    /// Call once the user knows where `saves` is. It is no longer reported, but never deleted.
+    pub fn dismiss_recovered_save(dir: &Path, saves: &Path) -> Result<()> {
+        let root = dir.canonicalize()?;
+        let _guard = import_tx::lock_and_recover(&root)?;
+        import_tx::dismiss_recovered(&root, saves)
     }
 
     /// Lectura estricta: un índice ilegible es un error y no se modifica nada.
@@ -70,9 +81,10 @@ impl ProfileStore {
     pub fn open(dir: &Path) -> Result<Loaded<Self>> {
         fs::create_dir_all(dir).context("No se pudo preparar el directorio de perfiles")?;
         let root = dir.canonicalize()?;
-        let (_guard, kept) = import_tx::lock_and_recover(&root)?;
+        let _guard = import_tx::lock_and_recover(&root)?;
+        let kept = import_tx::recovered_saves(&root)?;
         let mut loaded: Loaded<Self> = load_toml(&root.join(INDEX_FILE))?;
-        if let Some(kept) = kept {
+        if !kept.is_empty() {
             let aviso = recovered_saves_notice(&kept);
             loaded.warning = Some(match loaded.warning {
                 Some(otro) => format!("{otro} {aviso}"),
@@ -81,7 +93,7 @@ impl ProfileStore {
         }
         if loaded.value.profiles.is_empty() {
             loaded.value = Self::rebuild_from_directories(&root)?;
-            loaded.value.save(&root)?;
+            loaded.value.write_index(&root)?;
         }
         Ok(loaded)
     }
@@ -121,13 +133,20 @@ impl ProfileStore {
         }
         self
     }
-    pub fn save(&self, dir: &Path) -> Result<()> { save_toml(&dir.join(INDEX_FILE), self) }
+    /// Falla mientras hay una importación en curso: su índice preparado reemplazaría este cambio.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let _guard = import_tx::lock_and_recover(&dir.canonicalize()?)?;
+        self.write_index(dir)
+    }
+    fn write_index(&self, dir: &Path) -> Result<()> { save_toml(&dir.join(INDEX_FILE), self) }
     pub fn upsert(&mut self, p: PlayerProfile) { if let Some(e) = self.profiles.iter_mut().find(|x| x.id == p.id) { *e = p; } else { self.profiles.push(p); } }
 }
 
 /// Aviso cuando el juego guardó durante una importación que no terminó.
-pub fn recovered_saves_notice(kept: &Path) -> String {
-    format!("Una importación no terminó y se restauró el perfil anterior. El juego guardó mientras tanto y esa partida quedó en {}.", kept.display())
+pub fn recovered_saves_notice(kept: &[PathBuf]) -> String {
+    let paths: Vec<_> = kept.iter().map(|path| path.display().to_string()).collect();
+    format!("Una importación no terminó y se restauró el perfil anterior. El juego guardó mientras tanto y esa partida quedó en {}. Este aviso seguirá hasta que copies lo que necesites y borres esa carpeta.", paths.join(", "))
 }
 
 pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
@@ -136,6 +155,7 @@ pub fn decode_safe_profile_image_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)
     let rgba = r.decode()?.to_rgba8(); let (w, h) = rgba.dimensions(); Ok((w, h, rgba.into_raw()))
 }
 
+pub(crate) use import_tx::create_private_dir;
 pub(crate) fn lock_without_recovery(root: &Path) -> Result<Option<File>> { import_tx::lock_existing(root) }
 
 /// Exporta siempre todas las partidas, de modo que el paquete sirva en una PC sin datos previos.
@@ -217,7 +237,8 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     // El nombre local también se mostró: si ya es otro, la elección no vale.
     let local_nickname = store.profiles.iter().find(|p| p.id == profile.id).map(|p| p.nickname.clone());
     let changed = shown.is_some_and(|s| s.bundle_sha256 != bundle_sha256 || s.local_nickname != local_nickname);
-    if taken(&profile.id)? {
+    let mut fresh = !taken(&profile.id)?;
+    if !fresh {
         match choice.filter(|_| !changed) {
             None => return Err(ProfileConflict {
                 id: profile.id,
@@ -228,6 +249,7 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
             Some(ImportChoice::Replace) => {}
             Some(ImportChoice::AddAsNew) => {
                 while taken(&profile.id)? { profile.id = random_profile_id(); }
+                fresh = true;
             }
         }
     }
@@ -237,16 +259,31 @@ fn import_checked(profiles_dir: &Path, bundle: &Path, store: &mut ProfileStore, 
     let mut next_store = store.clone();
     next_store.upsert(profile.clone());
     stage.copy_existing_saves().context("No se pudo preparar el respaldo de las partidas")?;
-    stage.create_snapshot().context(
+    stage.create_snapshot(false).context(
         "No se pudo completar el respaldo de las partidas. No se importó el perfil.",
     )?;
     extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::PROFILE_STRICT)?;
     let manifest = scan_saves_manifest(&profile.id, &stage.next().join("saves"))?;
+    if fresh {
+        // Un paquete antiguo podía traer solo lo que cambió y contar con las partidas que ya había.
+        let listed = bundle_save_list(&mut archive);
+        if let Some(missing) = listed.iter().find(|rel| !manifest.files.contains_key(*rel)) {
+            bail!("El paquete está incompleto: falta la partida «{missing}». Expórtalo otra vez o impórtalo sobre el perfil que la tiene.");
+        }
+    }
     save_baseline_manifest(stage.next(), &manifest)?;
-    next_store.save(stage.next())?;
+    next_store.write_index(stage.next())?;
     stage.commit()?;
     *store = next_store;
     Ok(profile)
+}
+
+/// Partidas que el paquete dice tener. Vacío si no trae la lista o no se entiende.
+fn bundle_save_list(archive: &mut ZipArchive<Cursor<Vec<u8>>>) -> Vec<String> {
+    let mut raw = String::new();
+    let Ok(entry) = archive.by_name("manifest.toml") else { return Vec::new() };
+    if entry.take(ZipExtractPolicy::PROFILE_STRICT.max_entry_bytes).read_to_string(&mut raw).is_err() { return Vec::new(); }
+    toml::from_str::<SaveManifest>(&raw).map(|m| m.files.into_keys().collect()).unwrap_or_default()
 }
 
 /// Lo máximo que puede ocupar un paquete válido, con margen para sus cabeceras.
@@ -309,12 +346,13 @@ fn prepare_restore(root: &Path, id: &str, archive_name: &str, store: &ProfileSto
     let path = profile_import_dir(root, id)?.join(archive_name);
     ensure!(import_tx::ordinary(&path, false)?, "El respaldo ya no existe");
     let mut archive = ZipArchive::new(File::open(&path)?).context("El respaldo está dañado")?;
+    let was_empty = archive.len() == 1 && archive.by_name(EMPTY_SAVES).is_ok();
     let mut stage = import_tx::Stage::new(root, id)?;
     stage.check_store(store)?;
-    stage.create_snapshot().context("No se pudieron respaldar las partidas actuales. No se restauró nada.")?;
+    stage.create_snapshot(true).context("No se pudieron respaldar las partidas actuales. No se restauró nada.")?;
     let count = extract_archive_safely(&mut archive, stage.next(), ZipExtractPolicy::LOCAL_ROLLBACK)
         .context("No se pudo leer el respaldo. No se restauró nada.")?;
-    ensure!(count > 0, "El respaldo no contiene partidas");
+    ensure!(count > 0 || was_empty, "El respaldo no contiene partidas");
     let manifest = scan_saves_manifest(id, &stage.next().join("saves"))?;
     save_baseline_manifest(stage.next(), &manifest)?;
     store.save(stage.next())?;
