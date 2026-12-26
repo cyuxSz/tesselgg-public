@@ -22,7 +22,8 @@ class App:
         self.mem = k.VirtualAllocEx(self.ph, None, 64, 0x3000, 4)
         self.lado('normal')
     def lado(self, tam, esc=100):
-        poner(self.h, self.mem, self.ph, esc, tam); time.sleep(.8)
+        w, a = {'normal': (1280, 800), 'chica': (800, 600)}[tam]
+        u.SetWindowPos(self.h, None, 0, 0, round(w * esc / 100), round(a * esc / 100), 0x16); time.sleep(1.2)
     def foto(self, que):
         foto(self.h, f'{dest}/{self.nombre}-{que}.png'); print('foto', self.nombre, que, flush=True)
     def arbol(self):
@@ -64,7 +65,7 @@ try:
     beto.pulsar('Your name in the room'); beto.escribir('beto')
     beto.pulsar('Paste'); beto.foto('2-pegado'); beto.pulsar('Join'); time.sleep(3)
     beto.foto('3-dentro'); ana.foto('5-dos')
-    ana.lado('chica'); ana.foto('5-chica'); beto.lado('normal', 150); beto.foto('3-150'); beto.lado('normal')
+    ana.lado('chica'); ana.foto('5-chica'); beto.lado('chica'); beto.foto('3-chica'); beto.lado('normal')
     ana.lado('normal'); ana.pulsar('Cerrar la sala'); time.sleep(2); ana.foto('6-cerrada'); beto.foto('4-cerrada')
 finally:
     for a in apps: a.p.kill()
