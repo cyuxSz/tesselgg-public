@@ -251,7 +251,8 @@ impl MainWindow {
 
     /// Deja la ventana, recién creada, como estaba.
     pub fn volver_a(&mut self, lugar: Lugar, cx: &mut Context<Self>) {
-        let Lugar { catalogo, sesion, perfiles, audio, seccion, busqueda, .. } = lugar;
+        let Lugar { mut catalogo, sesion, perfiles, audio, seccion, busqueda, .. } = lugar;
+        catalogo.criterios = catalogo.criterios.for_mode(false);
         self.stores.perfiles.update(cx, |store, cx| {
             store.recordar_asientos(perfiles);
             cx.notify();
@@ -277,6 +278,9 @@ impl MainWindow {
             cx.notify();
         });
         self.section = seccion.filter(|seccion| seccion.available(false)).unwrap_or(self.section);
+        if let Some(page) = Self::secondary_section(self.section) {
+            self.sections.update(cx, |view, cx| view.set_section(page, cx));
+        }
         self.query = busqueda;
         self.library_view.update(cx, |vista, cx| {
             vista.volver_a(lugar.biblioteca);

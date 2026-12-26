@@ -495,7 +495,11 @@ pub fn run_app() {
             .flatten()
             .reduce(|all, notice| format!("{all}\n{notice}"));
 
-            let catalog = cx.new(|_| catalog_for_startup(demo, initial_idioma));
+            let catalog = cx.new(|_| {
+                let mut catalog = catalog_for_startup(demo, initial_idioma);
+                catalog.capture_only = startup_view.needs_samples() && !explicit_demo;
+                catalog
+            });
             let session = cx.new(|_| {
                 let mut session = session_for_startup(explicit_demo);
                 session.notice = settings.notice;
@@ -559,7 +563,7 @@ pub fn run_app() {
                 perfiles,
                 collections: std::rc::Rc::new(collections),
                 split_dir,
-                nav_section: startup_view.nav_section(demo),
+                nav_section: startup_view.nav_section(explicit_demo),
             };
 
             perf::watch_memory(cx);
@@ -1004,15 +1008,11 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn startup_views_work_with_and_without_demo() {
-        for (name, section) in [
-            ("mods", NavSection::Mods),
-            ("doctor", NavSection::Doctor),
-        ] {
-            let view = StartupView::from_name(name);
-            assert_eq!(view.nav_section(true), section);
-            assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
-        }
+        let mods = StartupView::from_name("mods");
+        assert_eq!(mods.nav_section(true), NavSection::Mods);
+        assert_eq!(mods.nav_section(false), NavSection::Bibliotecas);
         for demo in [false, true] {
+            assert_eq!(StartupView::from_name("doctor").nav_section(demo), NavSection::Doctor);
             assert_eq!(StartupView::from_name("amigos").nav_section(demo), NavSection::Amigos);
         }
         let handlers = StartupView::from_name("handlers");

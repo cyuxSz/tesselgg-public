@@ -633,3 +633,23 @@ pub fn bridge_no_abrir_lanzador(idioma: Idioma, error: &str) -> String {
         Idioma::Es => format!("No se pudo abrir el lanzador: {error}"),
     }
 }
+
+pub fn aviso_memoria(idioma: Idioma, copias: u8, ram: Option<u64>, vram: Option<u64>) -> Option<String> {
+    let gb = |bytes: u64| bytes as f64 / (1_u64 << 30) as f64;
+    let libres = ram.map(gb);
+    let total = vram.map(gb);
+    let mut aviso = match (idioma, libres, total) {
+        (_, None, None) => return None,
+        (Idioma::Es, Some(r), _) => format!("Quedan {r:.1} GB de RAM libres y vas a abrir {copias} copias."),
+        (Idioma::En, Some(r), _) => format!("{r:.1} GB of RAM available for {copias} copies."),
+        (Idioma::Es, None, _) => format!("Vas a abrir {copias} copias."),
+        (Idioma::En, None, _) => format!("You are about to open {copias} copies."),
+    };
+    if let Some(v) = total {
+        aviso.push_str(&match idioma {
+            Idioma::Es => format!(" La gráfica tiene {v:.1} GB de VRAM dedicada en total."),
+            Idioma::En => format!(" The GPU has {v:.1} GB of dedicated VRAM in total."),
+        });
+    }
+    Some(aviso)
+}

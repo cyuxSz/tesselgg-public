@@ -49,6 +49,41 @@ pares! {
         "Mods detectados por juego. Se cargan al lanzar la partida; puedes desactivarlos sin desinstalarlos."
     );
 
+    pub const DOC_LOCAL = (
+        "Read-only checks of your saved data and hardware.",
+        "Comprobaciones de tus datos guardados y tu equipo, solo de lectura."
+    );
+    pub const DOC_REVISAR = ("Check again", "Volver a comprobar");
+    pub const DOC_LEYENDO = ("Checking…", "Comprobando…");
+    pub const DOC_SIN_DATO = ("Unavailable", "Sin datos");
+    pub const DOC_PERFILES = ("Profiles", "Perfiles");
+    pub const DOC_PERFILES_OK = ("The active profile is in the list.", "El perfil activo está en la lista.");
+    pub const DOC_SIN_ACTIVO = ("No active profile saved.", "No se guardó un perfil activo.");
+    pub const DOC_PERFILES_INVALIDOS = (
+        "Invalid or duplicate ID, or active profile missing from the list.",
+        "Hay un ID inválido o duplicado, o el perfil activo falta en la lista."
+    );
+    pub const DOC_INDICE = ("Cannot read the profile index.", "No se pudo leer el índice de perfiles.");
+    pub const DOC_SIN_INDICE = ("No saved profile index.", "No hay un índice de perfiles guardado.");
+    pub const DOC_DATOS = ("Data folder", "Carpeta de datos");
+    pub const DOC_CARPETA = ("Folder found", "Carpeta encontrada");
+    pub const DOC_FALTA = ("Folder missing", "Falta la carpeta");
+    pub const DOC_NO_CARPETA = ("Not a folder", "La ruta no es una carpeta");
+    pub const DOC_ACCESO = ("Cannot access locally", "No se pudo acceder localmente");
+    pub const DOC_ENLACE = ("Link or reparse point skipped", "Se omitió un enlace o punto de reanálisis");
+    pub const DOC_ESPACIO = ("Free disk space", "Espacio libre en disco");
+    pub const DOC_AJUSTES = ("Settings", "Configuración");
+    pub const DOC_VALIDOS = ("Valid settings file.", "El archivo de ajustes es válido.");
+    pub const DOC_AUSENTES = ("No settings file yet.", "Todavía no hay archivo de ajustes.");
+    pub const DOC_INVALIDOS = ("Cannot read or validate settings.", "No se pudieron leer o validar los ajustes.");
+    pub const DOC_PLATAFORMA = ("Split screen", "Pantalla dividida");
+    pub const DOC_COMPATIBLE = ("Available on Windows.", "Disponible en Windows.");
+    pub const DOC_NO_COMPATIBLE = ("Requires Windows.", "Requiere Windows.");
+    pub const DOC_RAM = ("Physical RAM", "RAM física");
+    pub const DOC_VRAM = ("Primary GPU · dedicated VRAM", "Gráfica principal · VRAM dedicada");
+    pub const DOC_PANTALLAS = ("Displays detected", "Pantallas detectadas");
+    pub const DOC_MANDOS = ("Controllers detected", "Mandos detectados");
+
     // Doctor (demo)
     pub const DOCTOR_TITULO = ("Tessel Doctor", "Tessel Doctor");
     pub const DOCTOR_SUBTITULO = (
@@ -211,5 +246,24 @@ pub fn doctor_hallazgos_pendientes(idioma: Idioma, n: usize) -> String {
             1 => "1 hallazgo pendiente".to_owned(),
             n => format!("{n} hallazgos pendientes"),
         },
+    }
+}
+
+pub fn capacidad(idioma: Idioma, bytes: u64, libres: Option<u64>) -> String {
+    let gb = |n: u64| n as f64 / (1_u64 << 30) as f64;
+    let total = gb(bytes);
+    match (idioma, libres.map(gb)) {
+        (Idioma::En, Some(free)) => format!("{free:.1} GB available of {total:.1} GB"),
+        (Idioma::Es, Some(free)) => format!("{free:.1} GB disponibles de {total:.1} GB"),
+        (_, None) => format!("{total:.1} GB"),
+    }
+}
+
+pub fn espacio(idioma: Idioma, bytes: u64, referencia: u64) -> String {
+    let libre = capacidad(idioma, bytes, None);
+    let umbral = capacidad(idioma, referencia, None);
+    match idioma {
+        Idioma::En => format!("{libre} free · warning below {umbral}"),
+        Idioma::Es => format!("{libre} libres · aviso por debajo de {umbral}"),
     }
 }

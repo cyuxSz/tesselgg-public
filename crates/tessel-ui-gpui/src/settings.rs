@@ -87,6 +87,16 @@ fn add_notice(loaded: &mut Loaded, notice: String) {
     });
 }
 
+fn parse_settings(bytes: &[u8]) -> serde_json::Result<ThemeAtmosphereStore> {
+    // Una lista también se leería, pero nunca la escribió esta app.
+    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)?;
+    serde_json::from_slice(bytes)
+}
+
+pub(crate) fn valid_settings(bytes: &[u8]) -> bool {
+    parse_settings(bytes).is_ok() && damaged_part(bytes).is_none()
+}
+
 fn load_settings(dir: &Path) -> Loaded {
     let path = dir.join(SETTINGS_FILE);
     let default_idioma = Idioma::default();
@@ -126,9 +136,7 @@ fn load_settings(dir: &Path) -> Loaded {
             );
         }
     };
-    // Una lista también se leería, pero nunca la escribió esta app.
-    let parsed = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
-        .and_then(|_| serde_json::from_slice::<ThemeAtmosphereStore>(&bytes));
+    let parsed = parse_settings(&bytes);
     if let Ok(mut theme) = parsed {
         theme.intensity_pct = theme.intensity_pct.min(100);
         let idioma = theme.idioma;
