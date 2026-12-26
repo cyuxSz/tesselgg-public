@@ -15,7 +15,7 @@ impl FocusManager {
             if (newly & 0x0100) != 0 { acts.push(NavAction::PrevTab); } if (newly & 0x0200) != 0 { acts.push(NavAction::NextTab); }
             if (newly & 0x8000) != 0 { acts.push(NavAction::ToggleCommandPalette); }
         }
-        let wants_kb = ctx.wants_keyboard_input();
+        let wants_kb = ctx.egui_wants_keyboard_input();
         ctx.input(|i| {
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K) { acts.push(NavAction::ToggleCommandPalette); }
             if i.key_pressed(egui::Key::F11) { acts.push(NavAction::ToggleFullscreen); }

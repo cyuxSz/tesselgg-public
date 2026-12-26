@@ -1,0 +1,65 @@
+"""Local checks for the release license list, independent of workflows and advisory services."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+POLICY = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "deny-licenses.toml"
+CARGO = shutil.which("cargo")
+DENY = os.environ.get("CARGO_DENY") or shutil.which("cargo-deny")
+EXPECTED = {
+    "0BSD", "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
+    "ISC", "MPL-2.0", "OFL-1.1", "Ubuntu-font-1.0", "Unicode-3.0", "Unlicense", "Zlib",
+}
+
+
+class Policy(unittest.TestCase):
+    def test_license_only_exact_policy(self):
+        with POLICY.open("rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual(set(cfg), {"licenses"})
+        self.assertEqual(cfg["licenses"].keys(), {"allow", "confidence-threshold"})
+        licenses = cfg["licenses"]["allow"]
+        self.assertEqual(len(licenses), len(EXPECTED))
+        self.assertEqual(set(licenses), EXPECTED)
+        self.assertEqual(cfg["licenses"]["confidence-threshold"], 0.8)
+
+
+@unittest.skipUnless(CARGO and DENY, "cargo and cargo-deny required; set CARGO_DENY to the binary if needed")
+class LicenseGate(unittest.TestCase):
+    def check(self, licenses):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('[workspace]\nresolver="2"\nmembers=["crate-*"]\n', encoding="utf-8")
+            for i, spdx_id in enumerate(licenses):
+                name = f"crate-{i}"
+                package = root / name
+                (package / "src").mkdir(parents=True)
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname="{name}"\nversion="0.0.1"\nedition="2021"\nlicense="{spdx_id}"\n',
+                    encoding="utf-8")
+                (package / "src" / "lib.rs").write_text("", encoding="utf-8")
+            env = dict(os.environ, CARGO_HOME=str(root / ".cargo"), CARGO_NET_OFFLINE="true",
+                       CARGO_TERM_COLOR="never")
+            subprocess.run([CARGO, "generate-lockfile", "--offline"], cwd=root, env=env,
+                           check=True, capture_output=True)
+            return subprocess.run([DENY, "--frozen", "--workspace", "--config", str(POLICY),
+                                   "check", "licenses"], cwd=root, env=env,
+                                  capture_output=True, text=True, timeout=60)
+
+    def test_all_approved_crates_pass(self):
+        result = self.check(sorted(EXPECTED))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unlisted_license_refused(self):
+        result = self.check(["GPL-3.0-only"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GPL-3.0-only", result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

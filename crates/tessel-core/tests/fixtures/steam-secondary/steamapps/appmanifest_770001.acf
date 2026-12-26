@@ -1,0 +1,8 @@
+"AppState"
+{
+    "appid" "770001"
+    "name" "Órbita de prueba"
+    "StateFlags" "4"
+    "installdir" "DemoSinEjecutable"
+    "UserConfig" { "name" "No es el título" }
+}
