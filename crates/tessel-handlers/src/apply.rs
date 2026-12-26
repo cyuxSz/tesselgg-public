@@ -450,18 +450,26 @@ pub fn launch_options(game_dir: &Path, store: &Path, exe: &Path, players: u8) ->
     Ok(Some(launch))
 }
 
-/// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
-pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
+/// Las carpetas de respaldo que hay. Al lado de cada una está su candado, que no lo es.
+fn backups(store: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(store) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed(store)(error)),
     };
+    Ok(entries.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.is_dir()).collect())
+}
+
+fn read_journal(dir: &Path) -> Option<Journal> {
+    toml::from_str(&fs::read_to_string(dir.join(JOURNAL)).ok()?).ok()
+}
+
+/// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
+pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     let mut all = Vec::new();
-    for dir in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+    for dir in backups(store)? {
         // Uno dañado no impide ver los demás: sale al intentar deshacerlo.
-        let raw = fs::read_to_string(dir.join(JOURNAL)).ok();
-        let Some(journal) = raw.and_then(|raw| toml::from_str::<Journal>(&raw).ok()) else { continue };
+        let Some(journal) = read_journal(&dir) else { continue };
         let root = PathBuf::from(&journal.root);
         if backup_dir(store, &root) == dir
             && let Ok(Some(found)) = applied(&root, store)
@@ -498,6 +506,7 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
+    refuse_shared_files(plan, store)?;
     refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
@@ -542,6 +551,25 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
         Ok(kept) if kept.is_empty() => Err(error),
         _ => Err(ApplyError::NotRestored(Box::new(error))),
     }
+}
+
+/// El mismo archivo se puede alcanzar eligiendo la carpeta del juego o una de fuera, cada una con su
+/// respaldo. El segundo guardaría como original lo que dejó el primero.
+fn refuse_shared_files(plan: &Plan, store: &Path) -> Result<()> {
+    let place = |root: &Path, path: &str| {
+        let file = root.join(path).to_string_lossy().into_owned();
+        if cfg!(windows) { file.replace('\\', "/").to_lowercase() } else { file }
+    };
+    let own: Vec<String> = plan.steps.iter().map(|step| place(&plan.root, &step.path)).collect();
+    for dir in backups(store)? {
+        // Uno dañado no dice qué archivos tiene.
+        let Some(journal) = read_journal(&dir) else { continue };
+        let root = Path::new(&journal.root);
+        if journal.files.iter().any(|entry| own.contains(&place(root, &entry.path))) {
+            return Err(ApplyError::AlreadyApplied(journal.handler));
+        }
+    }
+    Ok(())
 }
 
 fn still_as_shown(plan: &Plan, step: &Step) -> Result<()> {
