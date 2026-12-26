@@ -138,7 +138,7 @@ mod native {
     use crate::com::Com;
 
     /// Media Foundation, mientras se use en este hilo.
-    struct Session(#[expect(dead_code, reason = "se cierra al soltarla")] Com);
+    struct Session(Com);
 
     impl Session {
         fn start() -> windows::core::Result<Self> {
