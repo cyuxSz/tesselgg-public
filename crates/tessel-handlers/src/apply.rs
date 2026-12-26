@@ -598,10 +598,10 @@ pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String
 
 fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
     // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
-    if journal.launch.take().is_some() {
-        let file = dir.join(JOURNAL);
-        save_toml(&file, &journal).map_err(not_saved(&file))?;
-    }
+    let list = dir.join(JOURNAL);
+    let save = |journal: &Journal| save_toml(&list, journal).map_err(not_saved(&list));
+    // Si la lista no se puede escribir, antes de decirlo se devuelve lo que se pueda.
+    let without_options = if journal.launch.take().is_some() { save(&journal) } else { Ok(()) };
     // Primero se comprueba que todos los originales están enteros.
     let mut originals = Vec::with_capacity(journal.files.len());
     for entry in &journal.files {
@@ -649,16 +649,16 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
             let _ = fs::remove_dir(inside(root, folder)?);
         }
         // Sin este archivo ya no hay nada que deshacer; los originales sobran.
-        let file = dir.join(JOURNAL);
-        fs::remove_file(&file).map_err(failed(&file))?;
+        fs::remove_file(&list).map_err(failed(&list))?;
         for entry in &journal.files {
             let _ = fs::remove_file(dir.join(&entry.backup));
         }
         let _ = fs::remove_dir(dir);
     } else if kept.len() < journal.files.len() {
         journal.files = kept;
-        let file = dir.join(JOURNAL);
-        save_toml(&file, &journal).map_err(not_saved(&file))?;
+        save(&journal)?;
+    } else {
+        without_options?;
     }
     Ok(paths)
 }
