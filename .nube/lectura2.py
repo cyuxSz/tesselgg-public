@@ -4,7 +4,7 @@ exe, dest = sys.argv[1:3]
 aqui = os.path.dirname(os.path.abspath(__file__))
 exec(compile(open(aqui + '/sala.py', encoding='utf-8').read().split('apps = []')[0], aqui + '/sala.py', 'exec'))
 NOMBRES = {'Es': ['Faro de Nubes', 'Karts de Corcho', 'Micro Orbital', 'Polar Panic', 'Rana y Robot', 'Setas Nocturnas', 'Taller de Golems', 'Torre de Naipes'],
-    'En': ['Cloud Lighthouse', 'Cork Karts', 'Frog and Robot', 'Polar Panic', 'Tiny Orbit', 'Tower of Cards', 'Vine Valley', 'Whale Post']}
+    'En': ['Cloud Lighthouse', 'Cork Karts', 'Frog and Robot', 'Moss Kingdom', 'Tiny Orbit', 'Tower of Cards', 'Vine Valley', 'Whale Post']}
 juegos = {i: os.path.abspath('juegos-' + i) for i in NOMBRES}
 for i, ns in NOMBRES.items():
     for n in ns:
@@ -31,7 +31,10 @@ class Una(App):
         for m, w in ((0x200, 0), (0x201, 1), (0x202, 0)): u.PostMessageW(self.h, m, w, en); time.sleep(.15)
         time.sleep(1.5)
     def texto(self, trozo, cual=0):
-        filas = [(c, t) for c, t in self.arbol() if trozo.lower() in t.lower()]
+        for _ in range(8):
+            filas = [(c, t) for c, t in self.arbol() if trozo.lower() in t.lower()]
+            if len(filas) > cual: break
+            time.sleep(1)
         if len(filas) <= cual: print('NO ESTA', self.nombre, trozo, flush=True); return
         c, t = filas[cual]; p = W.POINT(c[0] + c[2] // 2, c[1] + c[3] // 2); u.ScreenToClient(self.h, C.byref(p))
         print('pulsado', self.nombre, t, p.x, p.y, flush=True); self.clic(p.x, p.y)
