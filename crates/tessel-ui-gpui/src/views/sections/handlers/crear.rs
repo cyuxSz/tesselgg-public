@@ -281,7 +281,7 @@ impl SectionsView {
             with_mouse: i18n::CON_RATON.get(idioma).to_owned(),
         };
         self.handlers.sin_teclados = None;
-        self.en_fondo(cx, move || Keyboards::open(words), |this, hecho, cx| match hecho {
+        self.en_fondo(cx, move || Keyboards::open(words), move |this, hecho, cx| match hecho {
             Ok(teclados) => {
                 this.handlers.teclados = Some(teclados);
                 this.seguir_teclados(cx);
