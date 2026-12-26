@@ -4,7 +4,7 @@ exe, dest = sys.argv[1:3]
 aqui = os.path.dirname(os.path.abspath(__file__))
 exec(compile(open(aqui + '/sala.py', encoding='utf-8').read().split('apps = []')[0], aqui + '/sala.py', 'exec'))
 NOMBRES = {'Es': ['Faro de Nubes', 'Karts de Corcho', 'Micro Orbital', 'Polar Panic', 'Rana y Robot', 'Setas Nocturnas', 'Taller de Golems', 'Torre de Naipes'],
-    'En': ['Cloud Lighthouse', 'Cork Karts', 'Frog and Robot', 'Golem Workshop', 'Micro Orbital', 'Night Mushrooms', 'Polar Panic', 'Tower of Cards']}
+    'En': ['Cloud Lighthouse', 'Cork Karts', 'Frog and Robot', 'Polar Panic', 'Tiny Orbit', 'Tower of Cards', 'Vine Valley', 'Whale Post']}
 juegos = {i: os.path.abspath('juegos-' + i) for i in NOMBRES}
 for i, ns in NOMBRES.items():
     for n in ns:
@@ -15,7 +15,7 @@ for i, ns in NOMBRES.items():
     shutil.copy(r'C:\Windows\System32\whoami.exe', d + '/bin/juego.exe')
     open(d + '/config/video.ini', 'w', newline='').write('[Video]\nPantallaCompleta=1\n'); open(d + '/config/red.cfg', 'w', newline='').write('max_jugadores 1\n')
 class Una(App):
-    def __init__(self, nombre, idioma, vista, tema='oscuro', ajustes={}):
+    def __init__(self, nombre, idioma, vista, tema='oscuro', ajustes={}, alto=800):
         self.nombre, dir = nombre, os.path.abspath(f'app-{nombre}')
         os.makedirs(dir + '/TesselGG_Data/handlers', exist_ok=True)
         ej = open('crates/tessel-handlers/ejemplos/configuracion-local.toml', encoding='utf-8').read()
@@ -25,7 +25,7 @@ class Una(App):
         json.dump({'idioma': idioma, 'local_notice_accepted': True, 'local_folders': [juegos[idioma]], 'fetch_store_covers': False, **ajustes}, open(dir + '/TesselGG_Data/ajustes.json', 'w'))
         self.p = subprocess.Popen([self.exe, f'--vista={vista}', f'--ambiente=Estandar:{tema}'], cwd=dir)
         self.h = ventana(self.p.pid); assert self.h
-        time.sleep(4); self.lado('normal')
+        time.sleep(4); u.SetWindowPos(self.h, None, 0, 0, 1280, alto, 0x16); time.sleep(1.2)
     def clic(self, x, y):
         en = (y << 16) | x
         for m, w in ((0x200, 0), (0x201, 1), (0x202, 0)): u.PostMessageW(self.h, m, w, en); time.sleep(.15)
