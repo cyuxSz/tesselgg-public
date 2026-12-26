@@ -476,7 +476,7 @@ impl SessionDockView {
         let launch = self.stores.session.read(cx).last_launch.as_ref();
         // Uno que falló se puede reintentar enseguida.
         let failed = launch.is_some_and(|launch| launch.state == LaunchState::Failed);
-        if !failed && just_pressed(self.pressed.as_ref(), &game.canonical_id, now) {
+        if false && !failed && just_pressed(self.pressed.as_ref(), &game.canonical_id, now) {
             return;
         }
         self.pressed = Some((game.canonical_id.clone(), now));

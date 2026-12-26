@@ -187,30 +187,6 @@ impl SessionStore {
         true
     }
 
-    /// `pad` no es el de `seat`, y a otro mando sin confirmar se le iba a preguntar por un asiento que
-    /// podría ser el suyo: cambian de pregunta. Pasa al volver de un juego con dos mandos iguales que el
-    /// sistema da en otro orden. Verdadero si cambiaron.
-    fn trade_doubts(&mut self, pad: usize, kind: DeviceKind, seat: usize) -> bool {
-        let refused = |pad: usize, seat: usize| {
-            1_u32.checked_shl(seat as u32).is_none_or(|bit| self.refused[pad] & bit != 0)
-        };
-        let found = self.seats.iter().enumerate().find_map(|(i, other)| {
-            let device = other.device.filter(|device| other.reserved && device.kind == kind)?;
-            let theirs = device.pad.filter(|&theirs| theirs != pad && self.unsure[theirs])?;
-            (i != seat && !refused(pad, i) && !refused(theirs, seat)).then_some((i, theirs))
-        });
-        let Some((other, theirs)) = found else { return false };
-        for (seat, pad) in [(other, pad), (seat, theirs)] {
-            if let Some(device) = &mut self.seats[seat].device {
-                device.pad = Some(pad);
-            }
-        }
-        self.unsure[pad] = true;
-        // Lo que se le estaba preguntando era por el otro asiento.
-        self.dismiss_question(theirs);
-        true
-    }
-
     /// Se fue un mando. El asiento lo espera.
     pub fn pad_gone(&mut self, pad: usize) {
         if let Some(slot) = self.pads.get_mut(pad) {
@@ -362,7 +338,7 @@ impl SessionStore {
                     device.pad = None;
                 }
                 self.refused[pad] |= 1_u32.checked_shl(seat as u32).unwrap_or(0);
-                if self.ask_reserved(pad, kind) || self.trade_doubts(pad, kind, seat) {
+                if self.ask_reserved(pad, kind) {
                     return None;
                 }
             }
@@ -569,13 +545,8 @@ impl ControllerStore {
         }
     }
 
-    /// Cambió lo que se sabe del juego de ese lanzamiento. Al terminar, los mandos vuelven, aunque el
-    /// juego nunca le haya quitado el foco a esta ventana.
-    pub(crate) fn game_changed(&mut self, launch: u64, estado: Estado) {
-        if estado.es_final() && self.playing == Some(launch) {
-            self.back_from_game();
-        }
-    }
+    /// Cambió lo que se sabe del juego de ese lanzamiento.
+    pub(crate) fn game_changed(&mut self, _launch: u64, _estado: Estado) {}
 
     /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {

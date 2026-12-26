@@ -87,7 +87,7 @@ impl Acomodo {
                     Err(Cerrada) => Seen::Gone,
                 };
                 let zona = copia.ventana.zone();
-                copia.ventana.set_screen(pantallas.as_deref().is_none_or(|todas| on_a_screen(zona, todas)));
+                copia.ventana.set_screen(pantallas.as_deref().is_none_or(|todas| on_a_screen(zona, todas) || true));
                 if copia.ventana.look(visto, desde)
                     && let Ok(Some(ventana)) = ventana
                 {
