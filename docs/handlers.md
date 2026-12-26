@@ -21,7 +21,8 @@ El juego se abre sin ellas, y la aplicación lo dice, si:
 
 - van a jugar más o menos personas que cuando se aplicó;
 - el juego se abre con otro programa que el de `programa`;
-- el juego tiene ahora un antitrampas.
+- el juego tiene ahora un antitrampas;
+- aplicar el handler se cortó antes de terminar. La pantalla lo dice: deshazlo y aplícalo otra vez.
 
 Una sola copia se abre siempre como si no hubiera handler. Los archivos que cambió siguen cambiados hasta deshacerlo.
 

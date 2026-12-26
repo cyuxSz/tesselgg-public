@@ -52,6 +52,10 @@ pares! {
         "There is nothing to change in this game.",
         "No hay nada que cambiar en este juego."
     );
+    pub const INCOMPLETO = (
+        "It was cut off before finishing: the game may have only some of the changes. Undo it, and apply it again if you want.",
+        "Se cortó antes de terminar: el juego puede tener solo una parte de los cambios. Deshazlo y, si quieres, aplícalo otra vez."
+    );
     pub const APLICADO = (
         "Done. You can undo it whenever you want.",
         "Listo. Puedes deshacerlo cuando quieras."

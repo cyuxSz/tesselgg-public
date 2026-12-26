@@ -429,7 +429,9 @@ impl SectionsView {
             .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
             .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
-            .when_some(aplicado.launch.as_ref(), |el, launch| {
+            .when(aplicado.incomplete, |el| el.child(self.texto(i18n::INCOMPLETO.get(idioma), p.warn)))
+            // Mientras esté a medias no se pasan.
+            .when_some(aplicado.launch.as_ref().filter(|_| !aplicado.incomplete), |el, launch| {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
             })
             .when_some(pendientes, |el, (_, paths)| {

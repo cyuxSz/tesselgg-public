@@ -381,6 +381,10 @@ struct Journal {
     root: String,
     handler: String,
     version: String,
+    /// Desde antes de tocar el juego hasta terminar. Solo se escribe si es cierto: los respaldos
+    /// terminados y los de antes no lo llevan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
     /// Carpetas que no existían, de fuera hacia dentro.
     folders: Vec<String>,
     /// Ausente si no pasa opciones o si ya se empezó a deshacer.
@@ -441,7 +445,7 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
         version: journal.version,
         paths: journal.files.into_iter().map(|entry| entry.path).collect(),
         launch: journal.launch,
-        incomplete: false,
+        incomplete: journal.incomplete,
     }))
 }
 
@@ -450,9 +454,11 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
 pub fn launch_options(game_dir: &Path, store: &Path, exe: &Path, players: u8) -> Result<Option<Launch>> {
     // En una carpeta que no está o está en la red no se aplica nada.
     let Ok(root) = game_root(game_dir) else { return Ok(None) };
-    let Some(launch) = load(&backup_dir(store, &root), &root)?.and_then(|journal| journal.launch) else {
-        return Ok(None);
-    };
+    let Some(journal) = load(&backup_dir(store, &root), &root)? else { return Ok(None) };
+    let Some(launch) = journal.launch else { return Ok(None) };
+    if journal.incomplete {
+        return Err(ApplyError::Incomplete(journal.handler));
+    }
     let program = inside(&root, &launch.program)?;
     let same = match (program.canonicalize(), exe.canonicalize()) {
         (Ok(program), Ok(exe)) => program == exe,
@@ -566,10 +572,11 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
             backup,
         });
     }
-    let journal = Journal {
+    let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
         handler: plan.handler.clone(),
         version: plan.version.clone(),
+        incomplete: !plan.steps.is_empty(),
         folders: missing_folders(plan)?,
         launch: plan.launch.clone(),
         files,
@@ -588,7 +595,16 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
             create_with(&file, |out| Ok(out.write_all(step.after.as_bytes())?)).map_err(not_saved(&file))
         }
     });
+    // Si no se puede decir que terminó, se devuelve como cualquier otro fallo.
+    let result = result.and_then(|()| {
+        if !journal.incomplete {
+            return Ok(());
+        }
+        journal.incomplete = false;
+        save_toml(&file, &journal).map_err(not_saved(&file))
+    });
     let Err(error) = result else { return Ok(()) };
+    journal.incomplete = true;
     match undo_locked(&plan.root, &dir, journal, false) {
         Ok(kept) if kept.is_empty() => Err(error),
         _ => Err(ApplyError::NotRestored(Box::new(error))),
