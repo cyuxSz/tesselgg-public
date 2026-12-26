@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 use tessel_handlers::{
-    apply::{Applied, Plan, apply, plan, undo},
+    apply::{Applied, Away, Plan, apply, plan, undo},
     format::Handler,
 };
 
@@ -382,6 +382,7 @@ impl SectionsView {
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
             .collect();
+        let lejos: Vec<_> = self.handlers.lista.lejos.iter().map(|lejos| self.render_lejos(lejos)).collect();
         let rotos: Vec<_> = (self.handlers.lista.rotos.iter())
             .map(|(file, fallo)| {
                 self.tarjeta()
@@ -399,6 +400,9 @@ impl SectionsView {
             page.children(nota)
                 .when(!aplicados.is_empty(), |el| {
                     el.child(self.titulo(i18n::APLICADOS.get(idioma), 17.)).children(aplicados)
+                })
+                .when(!lejos.is_empty(), |el| {
+                    el.child(self.titulo(i18n::LEJOS.get(idioma), 17.)).children(lejos)
                 })
                 .child(self.titulo(i18n::TUS_HANDLERS.get(idioma), 17.))
                 .children(vacio)
@@ -429,7 +433,9 @@ impl SectionsView {
             .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
             .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
-            .when_some(aplicado.launch.as_ref(), |el, launch| {
+            .when(aplicado.incomplete, |el| el.child(self.texto(i18n::INCOMPLETO.get(idioma), p.warn)))
+            // Mientras esté a medias no se pasan.
+            .when_some(aplicado.launch.as_ref().filter(|_| !aplicado.incomplete), |el, launch| {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
             })
             .when_some(pendientes, |el, (_, paths)| {
@@ -442,6 +448,16 @@ impl SectionsView {
                 cx,
                 move |this, cx| this.deshacer_handler(root.clone(), todo, cx),
             )))
+    }
+
+    /// Solo se cuenta: sin saber dónde está el juego no hay nada que pulsar.
+    fn render_lejos(&self, lejos: &Away) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        let Applied { handler, version, paths, .. } = &lejos.applied;
+        self.tarjeta()
+            .child(self.titulo(format!("{handler} · v{version}"), 15.))
+            .child(self.texto(i18n::lejos(idioma, &legible(&lejos.root), &legible(&lejos.backup)), p.warn))
+            .when(!paths.is_empty(), |el| el.child(self.texto(paths.join(" · "), p.ink)))
     }
 
     fn render_handler(&self, handler: &Handler, cx: &mut Context<Self>) -> Div {
