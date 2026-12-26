@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
-pub mod actions;
+pub mod ambientes;
 pub mod bridge;
+pub mod collections;
 pub mod fonts;
+pub mod locales;
+mod mandos;
 pub mod perf;
+pub mod perfiles;
+mod segundo_plano;
 pub mod settings;
 pub mod state;
 pub mod teso;
@@ -18,7 +23,7 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use state::{
     AppStores, AudioPrivacyStore, CatalogStore, ControllerStore, DockState, DockStyle, GameSource,
-    LaunchState, SessionStore,
+    SessionStore,
 };
 
 pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
@@ -58,12 +63,23 @@ pub enum StartupView {
     Ajustes,
     /// Ajustes con el selector de ambientes abierto.
     AjustesAmbientes,
+    /// Ajustes con el aviso de la primera carpeta de juegos.
+    AjustesLocales,
+    /// El selector de ambientes con el resultado de una acción encima.
+    AjustesAviso,
     Filtros,
     Sofa,
+    /// El modo sofá con el tablero completo.
+    SofaTablero,
     /// Editor de «Tu Teso» en una de sus pestañas: `teso` o `teso-<pestaña>`.
     Teso(u8),
     /// Todos los animales, mandos y tamaños.
     TesoHoja,
+    /// Los perfiles, con uno de sus diálogos: `perfiles` o `perfiles-<diálogo>`. Los diálogos solo
+    /// tienen datos de muestra.
+    Perfiles(u8),
+    /// Tablero completo con los perfiles de cada asiento a la vista.
+    DockPerfiles,
     /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
     Tablero {
         style: DockStyle,
@@ -100,11 +116,16 @@ impl StartupView {
             "audio" => Self::Audio,
             "ajustes" => Self::Ajustes,
             "ajustes-ambientes" => Self::AjustesAmbientes,
+            "ajustes-locales" => Self::AjustesLocales,
+            "ajustes-aviso" => Self::AjustesAviso,
             "filtros" => Self::Filtros,
             "sofa" => Self::Sofa,
+            "sofa-tablero" => Self::SofaTablero,
             "teso" => Self::Teso(0),
             "teso-hoja" => Self::TesoHoja,
+            "dock-perfiles" => Self::DockPerfiles,
             _ => Self::teso_from_name(name)
+                .or_else(|| Self::perfiles_from_name(name))
                 .or_else(|| Self::board_from_name(name))
                 .unwrap_or(Self::Biblioteca),
         }
@@ -114,6 +135,15 @@ impl StartupView {
         let pestana = name.strip_prefix("teso-")?;
         let i = views::teso::PESTANAS.iter().position(|p| *p == pestana)?;
         Some(Self::Teso(i as u8))
+    }
+
+    fn perfiles_from_name(name: &str) -> Option<Self> {
+        let dialogo = match name.strip_prefix("perfiles")? {
+            "" => "",
+            resto => resto.strip_prefix('-').filter(|dialogo| !dialogo.is_empty())?,
+        };
+        let i = views::teso::DIALOGOS.iter().position(|d| *d == dialogo)?;
+        Some(Self::Perfiles(i as u8))
     }
 
     fn board_from_name(name: &str) -> Option<Self> {
@@ -159,6 +189,7 @@ impl StartupView {
                 | Self::AmbienteRetro
                 | Self::AmbienteVaporwave
                 | Self::Sofa
+                | Self::SofaTablero
                 | Self::Teso(_)
                 | Self::TesoHoja
                 | Self::Tablero { .. }
@@ -186,7 +217,7 @@ impl StartupView {
 type StorageDirs = (PathBuf, PathBuf, PathBuf);
 
 const TEMPORARY_SESSION: &str = "No se encontró tu carpeta de usuario. Esta sesión es temporal: \
-     los ajustes y las portadas no se conservarán.";
+     los ajustes, las colecciones y las portadas no se conservarán.";
 const TEMP_DIR_ATTEMPTS: usize = 16;
 
 fn resolve_user_storage_dirs() -> Option<StorageDirs> {
@@ -264,12 +295,54 @@ fn storage_dirs(
     }
 }
 
-fn startup_view_from_process() -> StartupView {
+fn startup_view_from_process() -> (StartupView, (f32, f32)) {
     let name = std::env::args()
         .find_map(|arg| arg.strip_prefix("--vista=").map(str::to_owned))
         .or_else(|| std::env::var("TESSEL_VISTA").ok())
         .unwrap_or_else(|| "biblioteca".to_owned());
-    StartupView::from_name(&name)
+    let (name, size) = split_window_size(&name);
+    (StartupView::from_name(name), size)
+}
+
+const WINDOW_SIZE: (f32, f32) = (1280., 800.);
+
+/// `--vista=<nombre>+<ancho>x<alto>` abre la ventana con ese tamaño, para las capturas. Un tamaño
+/// que no se entiende o no cabe en ninguna pantalla no cuenta.
+fn split_window_size(name: &str) -> (&str, (f32, f32)) {
+    let Some((view, size)) = name.split_once('+') else {
+        return (name, WINDOW_SIZE);
+    };
+    let size = size.split_once('x').and_then(|(w, h)| {
+        let side = |text: &str| text.parse::<u16>().ok().filter(|v| (400..=8000).contains(v));
+        Some((side(w)?.into(), side(h)?.into()))
+    });
+    (view, size.unwrap_or(WINDOW_SIZE))
+}
+
+/// `--ambiente=<id>`, `--ambiente=<id>:claro` u `:oscuro`: para capturas y para probar un archivo.
+/// No se guarda.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForcedAtmosphere {
+    id: ambientes::AmbienteId,
+    dark: Option<bool>,
+}
+
+impl ForcedAtmosphere {
+    fn from_arg(value: &str) -> Option<Self> {
+        let (id, dark) = match value.split_once(':') {
+            None => (value, None),
+            Some((id, "claro")) => (id, Some(false)),
+            Some((id, "oscuro")) => (id, Some(true)),
+            Some(_) => return None,
+        };
+        let id = ambientes::AmbienteId::new(id).ok()?;
+        Some(Self { id, dark })
+    }
+
+    fn apply(&self, theme: &mut state::ThemeAtmosphereStore) {
+        theme.atmosphere = self.id.clone();
+        theme.dark_mode = self.dark.unwrap_or(theme.dark_mode);
+    }
 }
 
 /// Los juegos de muestra solo existen con `--demo`; sin él se anuncia el primer escaneo.
@@ -282,58 +355,134 @@ fn catalog_for_startup(demo: bool) -> CatalogStore {
     catalog
 }
 
+/// Los mandos y jugadores de muestra solo existen con `--demo`. Una `--vista` puede traer
+/// juegos de muestra, pero nunca mandos que no están conectados.
+fn session_for_startup(explicit_demo: bool) -> SessionStore {
+    let mut session = SessionStore::default();
+    if explicit_demo {
+        session.seat_samples();
+    }
+    session
+}
+
+/// Abierta sin pedir nada especial. Una vista de captura o de prueba siempre abre su propia ventana.
+fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> bool {
+    !forced_view
+        && !args.into_iter().any(|arg| {
+            arg == "--demo" || arg.starts_with("--vista=") || arg.starts_with("--ambiente=")
+        })
+}
+
 pub fn run_app() {
     perf::init_process_start();
-    let startup_view = startup_view_from_process();
-    let demo = startup_view.needs_samples() || std::env::args().any(|arg| arg == "--demo");
+    let stable = resolve_user_storage_dirs();
+    // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
+    if let Some((data_dir, ..)) = &stable
+        && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some())
+        && segundo_plano::mostrar_la_escondida(data_dir)
+    {
+        return;
+    }
+    let (startup_view, window_size) = startup_view_from_process();
+    let explicit_demo = std::env::args().any(|arg| arg == "--demo");
+    let demo = startup_view.needs_samples() || explicit_demo;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::base::init(cx);
             fonts::register(cx);
 
-            let (storage, settings) =
-                open_storage(resolve_user_storage_dirs(), &std::env::temp_dir());
+            // En una sesión temporal no se confirma un guardado que se perdería al cerrar.
+            let collections_dir = stable.as_ref().map(|(data_dir, ..)| data_dir.clone());
+            let (storage, mut settings) = open_storage(stable, &std::env::temp_dir());
+
+            if let Some((data_dir, ..)) = &storage {
+                ambientes::carga::usar_carpeta(ambientes::carga::carpeta(data_dir));
+            }
+            let forced = std::env::args()
+                .find_map(|arg| ForcedAtmosphere::from_arg(arg.strip_prefix("--ambiente=")?));
+            if let Some(forced) = &forced {
+                forced.apply(&mut settings.theme);
+            }
+            let atmospheres = ambientes::carga::recargar();
+            settings.notice = [settings.notice, atmospheres.aviso_si_falta(&settings.theme.atmosphere)]
+                .into_iter()
+                .flatten()
+                .reduce(|all, notice| format!("{all}\n{notice}"));
 
             let catalog = cx.new(|_| catalog_for_startup(demo));
-            let session = cx.new(|_| SessionStore {
-                notice: settings.notice,
-                ..Default::default()
+            let session = cx.new(|_| {
+                let mut session = session_for_startup(explicit_demo);
+                session.notice = settings.notice;
+                session
             });
             let audio_privacy = cx.new(|_| AudioPrivacyStore::with_defaults());
             let controller = cx.new(|_| ControllerStore::default());
+            let adopcion = settings.writable.then(|| perfiles::Adopcion {
+                teso: settings.theme.teso.clone(),
+                mapeo: settings.theme.seat_profile(0),
+            });
+            let perfiles = open_profiles(
+                explicit_demo,
+                collections_dir.as_deref().filter(|_| !startup_view.overrides_theme()),
+                adopcion,
+                &settings.theme.teso,
+                &session,
+                cx,
+            );
             let theme_atmosphere = cx.new(|_| settings.theme);
+            let theme_for_games = theme_atmosphere.clone();
+            let own_data = collections_dir.clone();
+            let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
                 && !startup_view.overrides_theme()
+                && forced.is_none()
             {
-                keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
+                let writer = keep_settings(&theme_atmosphere, &session, data_dir.clone(), cx);
+                settings_writer = Some(writer);
+            }
+            let collections = collections::open(
+                collections_dir.as_deref(),
+                collections::previous_file().as_deref(),
+            );
+            if let Some(notice) = &collections.notice {
+                session.update(cx, |session, _| session.add_notice(notice));
             }
             let (bridge_dirs, raster_dir) = match storage {
                 Some((data, covers, raster)) => (Some((data, covers)), Some(raster)),
                 None => (None, None),
             };
 
+            // Al cerrar se espera al hilo de los mandos, que detiene toda vibración.
+            let closing = controller.clone();
+            cx.on_app_quit(move |cx| {
+                closing.update(cx, |controller, _| controller.reader = None);
+                async {}
+            })
+            .detach();
+
             let stores = AppStores {
                 catalog: catalog.clone(),
                 session: session.clone(),
                 audio_privacy: audio_privacy.clone(),
-                controller,
+                controller: controller.clone(),
                 theme_atmosphere,
+                perfiles,
+                collections: std::rc::Rc::new(collections),
                 nav_section: startup_view.nav_section(demo),
             };
 
+            perf::watch_memory(cx);
             teso::imagenes::arrancar(cx);
+            ambientes::imagenes::arrancar(cx);
             let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);
             views::artwork::attach_raster_dispatcher(raster_dispatcher);
 
             let initial_theme = stores.theme_atmosphere.read(cx).clone();
             views::artwork::set_static_mode_hint(initial_theme.reduce_motion);
             views::artwork::set_dark_mode_hint(initial_theme.dark_mode);
-            let initial_palette = views::theme::ThemePalette::for_preset(
-                initial_theme.atmosphere.clone(),
-                initial_theme.dark_mode,
-            );
+            let initial_palette = initial_theme.palette();
 
             let bridge = bridge::BackendBridge::start(bridge_dirs);
             let command_tx = bridge.cmd_tx.clone();
@@ -362,6 +511,7 @@ pub fn run_app() {
 
             let startup_tx = command_tx.clone();
             let initial_fetch_covers = stores.theme_atmosphere.read(cx).fetch_store_covers;
+            let initial_folders = locales::rutas(stores.theme_atmosphere.read(cx));
             let demo_cloud_targets: Vec<bridge::CloudCoverTarget> = views::u7_data::GAMES
                 .iter()
                 .filter(|g| demo && !g.installed && g.store == "steam")
@@ -416,6 +566,14 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
+                        bridge::BackendEvent::StoreLogoReady { source, images } => {
+                            views::store_logo::insert_store_logo(source, images);
+                            catalog.update(app, |_, cx| cx.notify());
+                        }
+                        bridge::BackendEvent::GameIconReady { game_id, icon } => {
+                            views::artwork::insert_game_icon(game_id, icon);
+                            catalog.update(app, |_, cx| cx.notify());
+                        }
                         bridge::BackendEvent::CoverLoading { game_id, loading } => {
                             views::artwork::set_cover_loading(&game_id, loading);
                             catalog.update(app, |_, cx| {
@@ -429,24 +587,28 @@ pub fn run_app() {
                             });
                         }
                         bridge::BackendEvent::LaunchResult {
+                            turno,
                             game_id,
                             ok,
                             message,
                         } => {
+                            if let Some(turno) = turno.filter(|_| !ok) {
+                                controller
+                                    .update(app, |controller, _| controller.launch_failed(turno));
+                            }
                             let selected = catalog.read(app).selected_game_id.clone();
                             session.update(app, |session, cx| {
                                 session.finish_launch(selected.as_deref(), &game_id, ok, message);
                                 cx.notify();
                             });
                         }
-                        bridge::BackendEvent::CoverImportFailed { game_id } => {
+                        bridge::BackendEvent::Partida { turno, estado } => {
+                            let on_launch = theme_for_games.read(app).on_launch;
+                            segundo_plano::aviso(turno, estado, on_launch, app);
+                        }
+                        bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
-                                session.set_launch(
-                                    &game_id,
-                                    LaunchState::Failed,
-                                    "No se pudo usar esa imagen como carátula".to_owned(),
-                                    false,
-                                );
+                                session.finish_cover(game_id, error);
                                 cx.notify();
                             });
                         }
@@ -458,7 +620,7 @@ pub fn run_app() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1280.0), px(800.0)),
+                    size(px(window_size.0), px(window_size.1)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -473,6 +635,8 @@ pub fn run_app() {
             };
 
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                warn_before_closing(settings_writer, &stores, window, cx);
+                segundo_plano::conectar(own_data.as_deref(), window, cx);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
                     tessel_win32_ffi::window_ops::apply_window_theme(
@@ -505,7 +669,6 @@ pub fn run_app() {
                 let _ = cx.update(|_| {
                     views::artwork::preheat_visible_startup_rasters(
                         &initial_palette,
-                        &initial_theme,
                         demo,
                     );
                 });
@@ -514,7 +677,15 @@ pub fn run_app() {
                         initial_fetch_covers,
                     ))
                     .await;
+                // Antes del escaneo, para que las incluya.
+                let _ = startup_tx
+                    .send_async(bridge::BackendCommand::SetLocalFolders(initial_folders))
+                    .await;
+                // El modo de muestra es el de las capturas de referencia: nunca lleva logos ajenos.
                 if !demo {
+                    let _ = startup_tx
+                        .send_async(bridge::BackendCommand::LoadStoreLogos)
+                        .await;
                     let _ = startup_tx
                         .send_async(bridge::BackendCommand::ScanLibraries)
                         .await;
@@ -532,20 +703,82 @@ pub fn run_app() {
         });
 }
 
+/// Abre los perfiles en otro hilo. Sin una carpeta estable no hay perfiles, y los de muestra solo
+/// existen con `--demo`.
+fn open_profiles(
+    demo: bool,
+    data_dir: Option<&Path>,
+    adopcion: Option<perfiles::Adopcion>,
+    teso: &teso::Teso,
+    session: &Entity<SessionStore>,
+    cx: &mut App,
+) -> Entity<perfiles::PerfilesStore> {
+    let (store, respuestas) = match data_dir {
+        _ if demo => (perfiles::PerfilesStore::de_muestra(teso), None),
+        None => (perfiles::PerfilesStore::sin_carpeta(), None),
+        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion)),
+    };
+    let store = cx.new(|_| store);
+    let Some(respuestas) = respuestas else {
+        return store;
+    };
+    let (perfiles, session) = (store.clone(), session.clone());
+    cx.spawn(async move |cx| {
+        while let Ok(respuesta) = respuestas.recv_async().await {
+            cx.update(|app| {
+                let aviso = perfiles.update(app, |perfiles, cx| {
+                    cx.notify();
+                    perfiles.recibir(respuesta)
+                });
+                if let Some(aviso) = aviso {
+                    session.update(app, |session, cx| {
+                        session.add_notice(&aviso);
+                        cx.notify();
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+    let closing = store.clone();
+    cx.on_app_quit(move |cx| {
+        // La ventana ya avisó al cerrarse; esto cubre las demás formas de salir.
+        if let Err(error) = closing.read(cx).terminar() {
+            eprintln!("{error}");
+        }
+        async {}
+    })
+    .detach();
+    store
+}
+
+/// La misma carpeta y la misma migración que el lanzador anterior.
+fn profile_dirs(data_dir: &Path, adopcion: Option<perfiles::Adopcion>) -> perfiles::Carpetas {
+    perfiles::Carpetas {
+        perfiles: data_dir.join("profiles"),
+        anterior: Some(tessel_core::profile_migration::legacy_profiles_dir()),
+        adopcion,
+    }
+}
+
 /// Guarda el tema al cambiar y al cerrar, y avisa si no se pudo.
 fn keep_settings(
     theme: &Entity<state::ThemeAtmosphereStore>,
     session: &Entity<SessionStore>,
     dir: PathBuf,
     cx: &mut App,
-) {
+) -> settings::SettingsWriter {
     let (writer, errors) = settings::SettingsWriter::start(dir);
     let on_change = writer.clone();
     cx.observe(theme, move |theme, cx| on_change.save(theme.read(cx).clone()))
         .detach();
     let theme = theme.clone();
+    let on_quit = writer.clone();
     cx.on_app_quit(move |cx| {
-        writer.flush(theme.read(cx).clone());
+        // La ventana ya avisó al cerrarse; esto cubre las demás formas de salir.
+        if let Err(error) = on_quit.flush(theme.read(cx).clone()) {
+            eprintln!("{error}");
+        }
         async {}
     })
     .detach();
@@ -561,6 +794,34 @@ fn keep_settings(
         }
     })
     .detach();
+    writer
+}
+
+/// Guarda antes de cerrar la ventana. Si no se puede, la deja abierta una vez para avisar.
+fn warn_before_closing(
+    writer: Option<settings::SettingsWriter>,
+    stores: &AppStores,
+    window: &Window,
+    cx: &App,
+) {
+    let theme = stores.theme_atmosphere.clone();
+    let perfiles = stores.perfiles.clone();
+    let session = stores.session.clone();
+    window.on_window_should_close(cx, move |_, cx| {
+        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
+        let flushed = settings.and(perfiles.read(cx).terminar());
+        let shown = session.read(cx).visible_notice();
+        let Some(notice) = settings::closing_notice(flushed, shown) else {
+            return true;
+        };
+        session.update(cx, |session, cx| {
+            session.notice_first(notice);
+            cx.notify();
+        });
+        // «Salir» desde el ícono: el aviso no se vería con la ventana escondida.
+        segundo_plano::mostrar_si_oculta(cx);
+        false
+    });
 }
 
 #[cfg(test)]
@@ -575,6 +836,27 @@ mod tests {
         let demo = catalog_for_startup(true);
         assert_eq!(demo.games.len(), 14);
         assert!(!demo.is_scanning && demo.demo);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_a_plain_start_wakes_the_hidden_window() {
+        let plain = |args: &[&str], forced| is_plain_start(args.iter().map(|arg| (*arg).to_owned()), forced);
+        assert!(plain(&[], false) && plain(&["--otra-cosa"], false));
+        for arg in ["--demo", "--vista=ajustes", "--ambiente=Anime"] {
+            assert!(!plain(&[arg], false), "{arg}");
+        }
+        assert!(!plain(&[], true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_view_without_demo_never_invents_controllers() {
+        assert!(StartupView::from_name("tablero-mesa-completo-4").needs_samples());
+        let seated = |demo| {
+            let session = session_for_startup(demo);
+            session.seats.iter().filter(|seat| seat.device.is_some()).count()
+        };
+        assert_eq!(seated(false), 0);
+        assert!(seated(true) > 0);
     }
 
     #[::core::prelude::v1::test]
@@ -598,10 +880,36 @@ mod tests {
         let picker = StartupView::from_name("ajustes-ambientes");
         assert_eq!(picker, StartupView::AjustesAmbientes);
         assert!(!picker.overrides_theme());
+        for (name, expected) in [
+            ("ajustes", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800x600", ("ajustes", (800., 600.))),
+            ("ajustes+1900x1000", ("ajustes", (1900., 1000.))),
+            ("ajustes+", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+0x600", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+-800x600", ("ajustes", WINDOW_SIZE)),
+            ("", ("", WINDOW_SIZE)),
+        ] {
+            assert_eq!(split_window_size(name), expected, "{name}");
+        }
         // Fuerza un ancho de tarjetas: no puede guardarse encima del elegido.
         let slim = StartupView::from_name("coleccion-steam-delgado");
         assert_eq!(slim, StartupView::ColeccionSteamDelgado);
         assert!(slim.overrides_theme());
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_atmosphere_can_be_forced_for_one_session() {
+        let read = |value| ForcedAtmosphere::from_arg(value).map(|f| (f.id.as_str().to_owned(), f.dark));
+        assert_eq!(read("Anime"), Some(("Anime".to_owned(), None)));
+        assert_eq!(read("Celuloide:claro"), Some(("Celuloide".to_owned(), Some(false))));
+        assert_eq!(read("mio:oscuro"), Some(("mio".to_owned(), Some(true))));
+        for bad in ["", ":claro", "../x", "Anime:gris", "Anime:claro:oscuro"] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+        let mut theme = state::ThemeAtmosphereStore::default();
+        ForcedAtmosphere::from_arg("Anime").unwrap().apply(&mut theme);
+        assert!(theme.dark_mode && theme.atmosphere.as_str() == "Anime");
     }
 
     #[::core::prelude::v1::test]
@@ -639,6 +947,28 @@ mod tests {
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
         assert_eq!(StartupView::from_name("teso-otro"), StartupView::Biblioteca);
+    }
+
+    #[::core::prelude::v1::test]
+    fn profile_views_open_each_dialog() {
+        for (i, dialogo) in views::teso::DIALOGOS.iter().enumerate() {
+            let name = if dialogo.is_empty() { "perfiles".to_owned() } else { format!("perfiles-{dialogo}") };
+            assert_eq!(StartupView::from_name(&name), StartupView::Perfiles(i as u8));
+        }
+        assert!(!StartupView::Perfiles(0).needs_samples() && !StartupView::Perfiles(0).overrides_theme());
+        for bad in ["perfiles-", "perfiles-otro", "perfilesquitar"] {
+            assert_eq!(StartupView::from_name(bad), StartupView::Biblioteca, "{bad}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn profiles_live_in_the_same_folder_as_the_older_launcher() {
+        let exe = tempfile::tempdir().unwrap();
+        let marker = tessel_core::portable_mode::PORTABLE_MARKER_FILE;
+        std::fs::write(exe.path().join(marker), b"").unwrap();
+        let (data, ..) = storage_dirs(Some(exe.path()), None).unwrap();
+        let older = tessel_core::portable_mode::StoragePaths::resolve(exe.path(), false, None).unwrap();
+        assert_eq!(profile_dirs(&data, None).perfiles, older.profiles_dir);
     }
 
     #[::core::prelude::v1::test]

@@ -5,10 +5,11 @@
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Valor cargado y, si hubo que apartar un archivo dañado, el aviso para mostrar.
 #[derive(Debug, Clone, Default)]
@@ -17,8 +18,40 @@ pub struct Loaded<T> {
     pub warning: Option<String>,
 }
 
+/// Bloqueo entre ventanas del programa. Dura lo que dure el archivo devuelto, también si el
+/// programa se corta. Espera como mucho `wait` y no escribe nada en `path`.
+pub fn lock_file(path: &Path, wait: Duration) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(io::Error::other(format!("{} es un enlace", path.display())));
+    }
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let busy = "otra ventana del programa los está usando";
+                return Err(io::Error::new(ErrorKind::TimedOut, busy));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 /// Escribe en un temporal vecino y lo publica solo si `write` termina bien.
 pub fn write_atomic_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result<R>) -> Result<R> {
+    publish(file, true, write)
+}
+
+/// Sin `replace` falla si `file` ya existe, también si aparece mientras se escribe.
+pub(crate) fn publish<R>(file: &Path, replace: bool, write: impl FnOnce(&mut File) -> Result<R>) -> Result<R> {
+    let taken = || format!("Ya existe {}. Elige otro nombre", file.display());
     let parent = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -29,6 +62,7 @@ pub fn write_atomic_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("No se pudo comprobar {}", file.display())),
     };
+    ensure!(replace || previous.is_none(), taken());
     if let Some(meta) = &previous {
         // Publicar encima reemplazaría el enlace en vez del archivo al que apunta.
         ensure!(!meta.is_symlink(), "No se guarda sobre un enlace: {}", file.display());
@@ -44,9 +78,14 @@ pub fn write_atomic_with<R>(file: &Path, write: impl FnOnce(&mut File) -> Result
         temp.as_file().set_permissions(meta.permissions())?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(file)
-        .map_err(|e| e.error)
-        .with_context(|| format!("No se pudo guardar {}", file.display()))?;
+    let published = if replace { temp.persist(file) } else { temp.persist_noclobber(file) };
+    published.map_err(|e| e.error).with_context(|| {
+        if !replace && fs::symlink_metadata(file).is_ok() {
+            taken()
+        } else {
+            format!("No se pudo guardar {}", file.display())
+        }
+    })?;
     Ok(result)
 }
 
@@ -101,6 +140,40 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn el_bloqueo_es_de_uno_solo_y_se_suelta_al_cerrar() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nueva").join("a.lock");
+        let held = lock_file(&path, Duration::ZERO)?;
+        assert_eq!(lock_file(&path, Duration::ZERO).unwrap_err().kind(), ErrorKind::TimedOut);
+        drop(held);
+        lock_file(&path, Duration::ZERO)?;
+        // Un archivo donde va la carpeta: no hay bloqueo, y se dice.
+        assert!(lock_file(&path.join("b.lock"), Duration::ZERO).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publicar_sin_reemplazar_respeta_lo_que_aparezca_a_ultima_hora() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("ana.tesselprofile");
+        let late = publish(&file, false, |out| {
+            out.write_all(b"exportado")?;
+            // Otro programa crea el archivo después de comprobar que no existía.
+            Ok(fs::write(&file, b"ajeno")?)
+        });
+        assert!(late.unwrap_err().to_string().contains("Ya existe"));
+        assert_eq!(fs::read(&file)?, b"ajeno");
+        // Si ya estaba, ni siquiera se empieza a escribir.
+        assert!(publish(&file, false, |_| -> Result<()> { panic!("no debe escribir") }).is_err());
+        assert_eq!(names(dir.path()), ["ana.tesselprofile"]);
+        let new = dir.path().join("beto.tesselprofile");
+        publish(&new, false, |out| Ok(out.write_all(b"exportado")?))?;
+        assert_eq!(fs::read(&new)?, b"exportado");
+        assert_eq!(names(dir.path()), ["ana.tesselprofile", "beto.tesselprofile"]);
+        Ok(())
     }
 
     #[test]

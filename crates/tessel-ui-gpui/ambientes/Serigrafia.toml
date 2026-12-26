@@ -1,0 +1,35 @@
+formato = 1
+id = "Serigrafia"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Screen Print"
+es = "Serigrafía"
+
+[estilo]
+trazo = "irregular"
+grosor = 3.5
+esquinas = "suaves"
+sombra = "dura"
+textura = "grano"
+textura_pct = 70
+adorno = "desfase"
+fondo = "tintas"
+fondo_pct = 90
+movimiento = "quieto"
+movimiento_s = 40
+
+[claro]
+bg = "#F1E6D0"
+surface = "#FFF8E6"
+surface_2 = "#E8D9BC"
+mat_bg = "#EDE0C8"
+border = "#8A6A55"
+ink = "#231B26"
+ink_muted = "#4C3D3E"
+accent = "#C23A22"
+accent_text = "#86200F"
+ok = "#0E5050"
+warn = "#614100"
+danger = "#8A1C2B"

@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::teso::Teso;
 
+use super::sofa::{self, SofaTarget};
 use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
 use super::{
     color_alpha,
@@ -104,7 +105,7 @@ impl Default for SectionsView {
     fn default() -> Self {
         Self::new(
             Section::Handlers,
-            Palette::for_preset(Default::default(), true),
+            Palette::for_preset(&Default::default(), true),
         )
     }
 }
@@ -223,7 +224,7 @@ impl SectionsView {
             .items_center()
             .h(px(42.0))
             .px(px(13.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(if focused { p.accent } else { p.border }))
             .bg(rgb(p.surface_2))
@@ -472,11 +473,13 @@ impl SectionsView {
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .overflow_hidden()
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::CARD)))
     }
 
     fn pill(&self, label: &'static str, color: u32) -> Div {
+        let p = self.palette;
         div()
             .flex()
             .flex_shrink_0()
@@ -484,7 +487,7 @@ impl SectionsView {
             .justify_center()
             .px(px(8.0))
             .py(px(3.0))
-            .rounded(px(7.0))
+            .rounded(px(p.radio(7.0)))
             .bg(if color == self.palette.ink_muted {
                 rgb(self.palette.surface_2)
             } else {
@@ -506,7 +509,7 @@ impl SectionsView {
             .gap(px(6.0))
             .px(px(12.0))
             .h(px(40.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(p.border))
             .child(
@@ -534,13 +537,14 @@ impl SectionsView {
 
         div()
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .h(px(40.0))
             .px(px(14.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(if primary { p.accent } else { p.border }))
@@ -586,7 +590,7 @@ impl SectionsView {
                     .items_center()
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded(px(7.0))
+                    .rounded(px(p.radio(7.0)))
                     .bg(rgb(p.surface_2))
                     .border_1()
                     .border_color(color_alpha(p.border, 180))
@@ -703,22 +707,29 @@ impl SectionsView {
                 .map(|game| game.title)
                 .unwrap_or(entry.game_id);
 
-            let switch = toggle(p, enabled, self.switches[index])
+            let switch = div()
                 .id(("u7-mod-switch", index))
+                .sofa()
+                .flex_shrink_0()
+                .py(px(sofa::margen(24.)))
+                .cursor_pointer()
+                .child(toggle(p, enabled, self.switches[index]))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_mod(index, cx)));
 
             // Two rounded surfaces keep the accent within the curved left edge.
             div()
-                .rounded(px(shape::CARD))
+                .rounded(px(p.radio(shape::CARD)))
                 .overflow_hidden()
-                .when(enabled, |row| row.bg(rgb(p.accent)).pl(px(5.)))
+                .when(enabled, |row| row.bg(rgb(p.accent)).pl(px(FRANJA)))
                 .child(
                     self.panel()
                         .flex()
                         .items_center()
                         .justify_between()
                         .w_full()
-                        .px(px(16.))
+                        // La franja no empuja el texto: al activar un mod no se mueve nada.
+                        .pl(px(if enabled { 16. - FRANJA } else { 16. }))
+                        .pr(px(16.))
                         .py(px(12.))
                         .gap(px(16.))
                         .child(
@@ -1238,6 +1249,9 @@ pub(super) fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     curve((low + high) * 0.5, y1, y2)
 }
 
+/// Ancho de la franja de un mod activo.
+const FRANJA: f32 = 5.;
+
 pub(super) fn toggle(p: Palette, on: bool, start: Option<Instant>) -> Div {
     let ms = start.map_or(160., |t| t.elapsed().as_secs_f32() * 1000.);
     let progress = |v: f32| if on { v } else { 1. - v };
@@ -1292,6 +1306,7 @@ impl Render for SectionsView {
         };
         let p = self.palette;
         div().relative().size_full().overflow_hidden().bg(rgb(p.bg)).font_family(crate::fonts::family())
+            .child(super::ambiente::textura(p, p.bg))
             .when(p.bg==0x141315,|e|e.child(super::artwork::vector(640,360,r##"
                 <defs>
                   <radialGradient id="red"><stop stop-color="#b83528" stop-opacity=".09"/><stop offset="1" stop-color="#b83528" stop-opacity="0"/></radialGradient>

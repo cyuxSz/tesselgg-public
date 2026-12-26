@@ -11,21 +11,23 @@ use std::{
 use flume::Sender;
 use gpui_kit::*;
 
+use super::ambiente::{contorno, temblor};
 use crate::{
+    ambientes::{Esquinas, Estilo, Trazo},
     bridge::{
         cover_cache::{memory_cache_key, CoverLruCache, MAX_MEMORY_COVERS},
         raster_cache::{
             raster_cache_key, RasterDispatcher, RasterPriority, RasterRequest, RasterResult,
-            RasterSource,
+            RasterSource, TITLE_BAND_CLOSE, TITLE_BAND_OPEN,
         },
         BackendCommand,
     },
+    segundo_plano::pausa,
     state::{GameCardModel, NavSection},
 };
 
 pub const RASTER_FADE_MS: u64 = 120;
 const MAX_VECTOR_CACHE_ENTRIES: usize = 256;
-const MAX_BACKDROP_CACHE_ENTRIES: usize = 64;
 
 pub const CLOUD_ICON: &str =
     r#"<path d="M6.5 18h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 8.3 4.2 4.2 0 0 0 6.5 18Z"/>"#;
@@ -36,6 +38,11 @@ struct CoverMemoryRuntime {
     pending_decodes: HashSet<String>,
     failed_decodes: HashSet<String>,
     loading_games: HashSet<String>,
+    /// Las que pidió el dibujo en curso, y cuántas pidió el anterior.
+    asked: HashSet<String>,
+    asked_before: usize,
+    /// Las que dibujan a la vez las listas largas.
+    listed: usize,
     live_thumbnails: HashMap<String, PathBuf>,
     decode_tx: Option<Sender<BackendCommand>>,
     static_mode_hint: bool,
@@ -50,6 +57,9 @@ impl Default for CoverMemoryRuntime {
             pending_decodes: HashSet::new(),
             failed_decodes: HashSet::new(),
             loading_games: HashSet::new(),
+            asked: HashSet::new(),
+            asked_before: 0,
+            listed: 0,
             live_thumbnails: HashMap::new(),
             decode_tx: None,
             static_mode_hint: true,
@@ -58,10 +68,21 @@ impl Default for CoverMemoryRuntime {
     }
 }
 
+impl CoverMemoryRuntime {
+    /// Caben todas las que se ven a la vez, y unas pocas más para el tablero y la carta que vuela.
+    fn room(&self) -> usize {
+        let drawn = self.listed.max(self.asked.len()).max(self.asked_before);
+        (drawn + 16).max(MAX_MEMORY_COVERS)
+    }
+}
+
+/// Lo que pesan como mucho los dibujos guardados que ya no se ven.
+const MAX_VECTOR_BYTES: usize = 16 * 1024 * 1024;
+
 struct RasterMemoryRuntime {
+    /// Los que se han enseñado desde el último dibujo de la biblioteca.
+    asked: HashSet<String>,
     vector_lru: CoverLruCache<Arc<RenderImage>>,
-    backdrop_lru: CoverLruCache<Arc<RenderImage>>,
-    backdrop_aliases: HashMap<String, String>,
     pending: HashSet<String>,
     failed: HashSet<String>,
     arrived_at: HashMap<String, Instant>,
@@ -71,9 +92,8 @@ struct RasterMemoryRuntime {
 impl Default for RasterMemoryRuntime {
     fn default() -> Self {
         Self {
+            asked: HashSet::new(),
             vector_lru: CoverLruCache::new(MAX_VECTOR_CACHE_ENTRIES),
-            backdrop_lru: CoverLruCache::new(MAX_BACKDROP_CACHE_ENTRIES),
-            backdrop_aliases: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             arrived_at: HashMap::new(),
@@ -85,6 +105,11 @@ impl Default for RasterMemoryRuntime {
 thread_local! {
     static COVER_RUNTIME: RefCell<CoverMemoryRuntime> = RefCell::default();
     static RASTER_RUNTIME: RefCell<RasterMemoryRuntime> = RefCell::default();
+    static GAME_ICONS: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::default();
+    static ICON_PRINTS: RefCell<CoverLruCache<Arc<RenderImage>>> =
+        RefCell::new(CoverLruCache::new(MAX_MEMORY_COVERS));
+    /// Cartas ya inclinadas, por imagen y ángulo.
+    static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(40));
 }
 
 /// Conecta el pool de hilos en segundo plano para rasterizar SVGs / leer caché PNG en disco.
@@ -94,20 +119,58 @@ pub fn attach_raster_dispatcher(dispatcher: RasterDispatcher) {
     });
 }
 
+/// Suelta todas las imágenes que se pueden volver a preparar y las devuelve, para liberar también
+/// sus texturas. Lo pedido sigue en camino.
+pub(crate) fn release_images() -> Vec<Arc<RenderImage>> {
+    let mut out = COVER_RUNTIME.with_borrow_mut(|rt| rt.lru.take_all());
+    out.extend(RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.take_all()));
+    out.extend(ICON_PRINTS.with_borrow_mut(CoverLruCache::take_all));
+    out.extend(TILTS.with_borrow_mut(CoverLruCache::take_all));
+    SYMBOLS.with_borrow_mut(|symbols| {
+        out.extend(symbols.values_mut().filter_map(|symbol| symbol.image.take()));
+    });
+    // Un símbolo o una carta inclinada puede estar en dos sitios.
+    let mut seen = HashSet::new();
+    out.retain(|image| seen.insert(Arc::as_ptr(image)));
+    out
+}
+
+/// Cuántas imágenes guarda cada caché y cuánto pesan, para `TESSEL_PERF`.
+pub(crate) fn memory_report() -> String {
+    fn weigh<'a>(name: &str, images: impl Iterator<Item = &'a Arc<RenderImage>>) -> String {
+        let mut seen = HashSet::new();
+        let bytes: usize = images
+            .filter(|image| seen.insert(Arc::as_ptr(image)))
+            .map(|image| image.as_bytes(0).map_or(0, <[u8]>::len))
+            .sum();
+        format!("{name}={}/{:.1}MB", seen.len(), bytes as f64 / 1_048_576.)
+    }
+    [
+        COVER_RUNTIME.with_borrow(|rt| weigh("portadas", rt.lru.values())),
+        RASTER_RUNTIME.with_borrow(|rt| weigh("dibujos", rt.vector_lru.values())),
+        TILTS.with_borrow(|cache| weigh("inclinadas", cache.values())),
+        ICON_PRINTS.with_borrow(|cache| weigh("con_icono", cache.values())),
+        GAME_ICONS.with_borrow(|icons| weigh("iconos", icons.values())),
+    ]
+    .join(" ")
+}
+
 /// Inserta un raster completado fuera del hilo de UI en la caché LRU correspondiente.
 pub fn insert_raster_result(result: RasterResult) {
+    store_raster(result, !pausa::activa());
+}
+
+/// Sin `keep` solo anota que llegó: se vuelve a pedir cuando haga falta.
+fn store_raster(result: RasterResult, keep: bool) {
     crate::perf::record_raster_hit(result.source == RasterSource::DiskCache);
     RASTER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending.remove(&result.key);
         match result.image {
+            Some(_) if !keep => {}
             Some(bitmap) => {
                 rt.failed.remove(&result.key);
                 rt.arrived_at.insert(result.key.clone(), Instant::now());
-                if result.is_backdrop {
-                    rt.backdrop_lru.insert(result.key.clone(), bitmap);
-                } else {
-                    rt.vector_lru.insert(result.key.clone(), bitmap);
-                }
+                rt.vector_lru.insert(result.key.clone(), bitmap);
             }
             None => {
                 rt.failed.insert(result.key.clone());
@@ -131,15 +194,25 @@ pub fn register_game_thumbnail(game_id: &str, path: PathBuf) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         let key = memory_cache_key(game_id, &path);
         rt.failed_decodes.remove(&key);
+        // La anterior ya no se enseña.
+        if let Some((game, _)) = key.split_once("::") {
+            rt.lru.forget_others(&format!("{game}::"), &key);
+        }
         rt.live_thumbnails.insert(game_id.to_owned(), path);
     });
 }
 
-/// Inserta una imagen ya decodificada fuera del hilo de UI en la caché LRU (máx. 64).
+/// Inserta una imagen ya decodificada fuera del hilo de UI en la caché LRU (64, o las que se dibujen a la vez).
 pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) {
+    store_cover(cache_key, image, !pausa::activa());
+}
+
+/// Sin `keep` solo anota que llegó: se vuelve a pedir cuando haga falta.
+fn store_cover(cache_key: String, image: Option<Arc<RenderImage>>, keep: bool) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending_decodes.remove(&cache_key);
         match image {
+            Some(_) if !keep => {}
             Some(bitmap) => {
                 rt.failed_decodes.remove(&cache_key);
                 rt.arrived_at.insert(cache_key.clone(), Instant::now());
@@ -149,6 +222,56 @@ pub fn insert_decoded_cover(cache_key: String, image: Option<Arc<RenderImage>>) 
                 rt.failed_decodes.insert(cache_key);
             }
         }
+    });
+}
+
+/// Listas largas de portadas que pueden estar a la vez en pantalla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoverList {
+    Library,
+    Vote,
+}
+
+/// Hace sitio en memoria para las portadas que cada lista dibuja a la vez: con menos, cada cuadro
+/// echaría las que necesita el siguiente.
+pub(super) fn reserve_covers(list: CoverList, drawn: usize) {
+    thread_local! {
+        static DRAWN: RefCell<[usize; 2]> = const { RefCell::new([0; 2]) };
+    }
+    let drawn: usize = DRAWN.with_borrow_mut(|lists| {
+        lists[list as usize] = drawn;
+        lists.iter().sum()
+    });
+    let wanted = COVER_RUNTIME.with_borrow_mut(|rt| {
+        rt.listed = drawn;
+        let room = rt.room();
+        rt.lru.set_capacity(room);
+        room
+    });
+    ICON_PRINTS.with_borrow_mut(|prints| prints.set_capacity(wanted));
+    // Las ilustraciones comparten sitio con otros dibujos de la interfaz.
+    let vectors = (wanted + MAX_VECTOR_CACHE_ENTRIES / 2).max(MAX_VECTOR_CACHE_ENTRIES);
+    RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.set_capacity(vectors));
+}
+
+/// Empieza un dibujo de la biblioteca: suelta las portadas que ya nadie enseña.
+pub(super) fn begin_covers() {
+    let room = COVER_RUNTIME.with_borrow_mut(|rt| {
+        rt.asked_before = rt.asked.len();
+        rt.asked.clear();
+        let room = rt.room();
+        rt.lru.set_capacity(room);
+        rt.lru.trim();
+        room
+    });
+    ICON_PRINTS.with_borrow_mut(|prints| {
+        prints.set_capacity(room);
+        prints.trim();
+    });
+    RASTER_RUNTIME.with_borrow_mut(|rt| {
+        let shown = std::mem::take(&mut rt.asked);
+        let weigh = |image: &Arc<RenderImage>| image.as_bytes(0).map_or(0, <[u8]>::len);
+        rt.vector_lru.trim_weight(MAX_VECTOR_BYTES, weigh, |key| shown.contains(key));
     });
 }
 
@@ -264,39 +387,6 @@ pub fn skeleton_bar_rel(
     }
 }
 
-/// Círculo gris para avatares en listas mientras cargan datos (p. ej. Amigos).
-pub fn skeleton_circle(
-    id: impl Into<SharedString>,
-    diameter: f32,
-    color: Rgba,
-    static_mode: bool,
-) -> AnyElement {
-    skeleton_block(id, diameter, diameter, diameter * 0.5, color, static_mode)
-}
-
-/// Barras skeleton de título y metadatos bajo una portada en carga.
-pub fn skeleton_card_meta(id_prefix: &str, color: Rgba, static_mode: bool) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(skeleton_bar_rel(
-            format!("skel-title-{id_prefix}"),
-            0.72,
-            11.0,
-            color,
-            static_mode,
-        ))
-        .child(skeleton_bar_rel(
-            format!("skel-meta-{id_prefix}"),
-            0.48,
-            9.0,
-            color,
-            static_mode,
-        ))
-}
-
 /// Indica si la portada de un juego está en curso de descarga o decodificación (debe pintar skeleton).
 pub fn is_cover_loading(game_id: &str, explicit_path: Option<&Path>) -> bool {
     COVER_RUNTIME.with_borrow(|rt| {
@@ -333,6 +423,11 @@ fn resolve_cached_cover(
         };
 
         let key = memory_cache_key(game_id, &path);
+        if rt.asked.insert(key.clone()) {
+            // Antes de que llegue: si no cupiera, echaría a otra que también se ve.
+            let room = rt.room();
+            rt.lru.set_capacity(room.max(rt.lru.capacity()));
+        }
         if let Some(hit) = rt.lru.get(&key) {
             return (Some(hit), false);
         }
@@ -389,9 +484,10 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
                 return symbol.image.clone();
             }
         }
+        let mark = mark();
+        let (dx, dy) = super::optica::corrimiento(mark, 2.);
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{SYMBOL_SIZE}" height="{SYMBOL_SIZE}" viewBox="2 2 20 20"><g stroke="#F5F3FB" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">{}</g></svg>"##,
-            mark()
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{SYMBOL_SIZE}" height="{SYMBOL_SIZE}" viewBox="2 2 20 20"><g transform="translate({dx:.2} {dy:.2})" stroke="#F5F3FB" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">{mark}</g></svg>"##
         );
         let key = raster_cache_key(&svg, SYMBOL_SIZE, SYMBOL_SIZE, 2.0);
         let image = request_or_get_raster(
@@ -401,7 +497,6 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
             2.0,
             svg,
             false,
-            false,
             RasterPriority::High,
         );
         symbols.insert(id, SharedSymbol { key, image: image.clone() });
@@ -409,9 +504,11 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
     })
 }
 
+/// Borde de las insignias y fondo de las que llevan un logo a color.
+pub(super) const BADGE_EDGE: u32 = 0x17132A;
+
 /// Insignia redonda sobre una carátula: solo el símbolo, con su nombre al pasar el puntero.
-fn symbol_badge(id: &'static str, name: &'static str, mark: &'static str, color: u32) -> Stateful<Div> {
-    let size = SYMBOL_SIZE as f32;
+pub(super) fn badge_frame(id: &'static str, name: &'static str, color: u32) -> Stateful<Div> {
     div()
         .id(id)
         .role(accesskit::Role::Image)
@@ -425,30 +522,18 @@ fn symbol_badge(id: &'static str, name: &'static str, mark: &'static str, color:
         .rounded(px(super::theme::shape::CHIP))
         .bg(rgb(color))
         .border_2()
-        .border_color(rgb(0x17132A))
-        .child(
-            div().size(px(size)).children(
-                shared_symbol(id, || mark)
-                    .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
-            ),
-        )
+        .border_color(rgb(BADGE_EDGE))
 }
 
 /// La nube de un juego sin instalar.
 pub fn cloud_badge() -> Stateful<Div> {
-    symbol_badge("badge-cloud", "En la nube, sin instalar", CLOUD_ICON, 0x4A4270)
-}
-
-/// El símbolo de la tienda de un juego.
-pub fn store_badge(store: &str) -> Stateful<Div> {
-    let (id, name, code, color) = match store {
-        "Steam" => ("badge-steam", "Steam", "STM", 0x3E78C9),
-        "GOG" => ("badge-gog", "GOG", "GOG", 0x2C8069),
-        "Epic" => ("badge-epic", "Epic", "EPC", 0xA87710),
-        "Battle.net" => ("badge-bnet", "Battle.net", "BNET", 0x6B4FA3),
-        _ => ("badge-local", "Local", "LOC", 0x625A8A),
-    };
-    symbol_badge(id, name, store_mark(code), color)
+    let id = "badge-cloud";
+    badge_frame(id, "En la nube, sin instalar", 0x4A4270).child(
+        div().size(px(SYMBOL_SIZE as f32)).children(
+            shared_symbol(id, || CLOUD_ICON)
+                .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
+        ),
+    )
 }
 
 /// Chip "Nube" con ícono y texto, para la tabla de Detalles.
@@ -474,6 +559,8 @@ pub fn cloud_chip() -> Div {
 pub struct CoverSpec<'a> {
     pub game_id: &'a str,
     pub reference: &'a super::u7_data::Game,
+    /// Nombre que se escribe en el dibujo si no hay portada. Los juegos de muestra no lo llevan.
+    pub title: Option<&'a str>,
     pub thumbnail_path: Option<&'a Path>,
     pub installed: bool,
     pub radius: f32,
@@ -498,318 +585,110 @@ fn cover_vignette(w: u32, h: u32, rx: f32) -> Div {
     )
 }
 
-#[allow(dead_code)]
-fn layer(color: u32, width: f32, height: f32) -> Div {
-    div().w(px(width)).h(px(height)).bg(rgb(color))
-}
-
-#[allow(dead_code)]
-fn geometric_cover(motif: &str, width: f32, height: f32) -> Div {
-    let base = match motif {
-        "horizon" => 0x18293A,
-        "peaks" => 0x9FC2B5,
-        "sigil" => 0x152B27,
-        "arena" => 0x172742,
-        "blocks" => 0x7DB9B4,
-        "crystal" => 0x251F1B,
-        "grid" => 0x17152D,
-        "rings" => 0x2F817E,
-        "blades" => 0x261518,
-        "orbit" => 0x162230,
-        _ => 0x1E222B,
-    };
-
-    let art = div()
-        .relative()
-        .w(px(width))
-        .h(px(height))
-        .overflow_hidden()
-        .bg(rgb(base));
-
-    let art = match motif {
-        "horizon" => art
-            .child(
-                layer(0xF4C95D, width * 0.40, height * 0.28)
-                    .rounded_full()
-                    .absolute()
-                    .top(px(height * 0.12))
-                    .left(px(width * 0.30)),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.95, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.48))
-                    .left(px(width * 0.03)),
-            )
-            .child(
-                layer(0x26384A, width * 1.2, height * 0.42)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(-width * 0.1)),
-            )
-            .child(
-                layer(0x254C50, width * 0.48, height * 0.12)
-                    .absolute()
-                    .bottom(px(height * 0.14))
-                    .left(px(width * 0.30)),
-            ),
-        "peaks" => art
-            .child(
-                layer(0xF5E2A8, width * 0.34, height * 0.26)
-                    .absolute()
-                    .top(px(height * 0.12))
-                    .left(px(width * 0.40)),
-            )
-            .child(
-                layer(0x325B59, width * 0.92, height * 0.30)
-                    .absolute()
-                    .top(px(height * 0.33))
-                    .left(px(width * 0.04)),
-            )
-            .child(
-                layer(0x142536, width * 0.98, height * 0.42)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.01)),
-            )
-            .child(
-                layer(0xB73B25, width * 0.18, height * 0.25)
-                    .absolute()
-                    .bottom(px(height * 0.25))
-                    .left(px(width * 0.41)),
-            )
-            .child(
-                layer(0x162C39, width * 0.34, height * 0.07)
-                    .absolute()
-                    .bottom(px(height * 0.14))
-                    .left(px(width * 0.31))
-                    .rounded_full(),
-            ),
-        "sigil" => art
-            .child(
-                layer(0xE3D5A4, width * 0.50, height * 0.50)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.25))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xCDAE73, width * 0.08, height * 0.35)
-                    .absolute()
-                    .top(px(height * 0.58))
-                    .left(px(width * 0.46)),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.18, height * 0.18)
-                    .absolute()
-                    .top(px(height * 0.34))
-                    .left(px(width * 0.41))
-                    .rounded_full(),
-            ),
-        "arena" => art
-            .child(
-                layer(0xF0932B, width * 0.46, height * 0.32)
-                    .absolute()
-                    .top(px(height * 0.14))
-                    .left(px(width * 0.27))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x2E86DE, width * 0.72, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.34))
-                    .left(px(width * 0.14)),
-            )
-            .child(
-                layer(0x17203A, width * 0.92, height * 0.36)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.04)),
-            )
-            .child(
-                layer(0x111923, width * 0.10, height * 0.22)
-                    .absolute()
-                    .top(px(height * 0.48))
-                    .left(px(width * 0.45))
-                    .rounded_full(),
-            ),
-        "blocks" => art
-            .child(
-                layer(0xCBE8E0, width * 0.20, height * 0.18)
-                    .absolute()
-                    .top(px(height * 0.15))
-                    .left(px(width * 0.66)),
-            )
-            .child(
-                layer(0x4D8D58, width * 0.28, height * 0.30)
-                    .absolute()
-                    .bottom(px(height * 0.16))
-                    .left(px(width * 0.12)),
-            )
-            .child(
-                layer(0x765237, width * 0.18, height * 0.30)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.17)),
-            )
-            .child(
-                layer(0xA6CC43, width * 0.26, height * 0.10)
-                    .absolute()
-                    .bottom(px(height * 0.30))
-                    .left(px(width * 0.13)),
-            ),
-        "crystal" => art
-            .child(
-                layer(0xE08A2B, width * 0.76, height * 0.30)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.12)),
-            )
-            .child(
-                layer(0x5CA4A9, width * 0.16, height * 0.48)
-                    .absolute()
-                    .bottom(px(height * 0.22))
-                    .left(px(width * 0.18)),
-            )
-            .child(
-                layer(0x8BE8E8, width * 0.15, height * 0.34)
-                    .absolute()
-                    .bottom(px(height * 0.19))
-                    .left(px(width * 0.55)),
-            ),
-        "grid" => art
-            .child(
-                layer(0xE5C636, width * 0.12, height * 0.12)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.43))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x2FA8CC, width * 0.90, height * 0.02)
-                    .absolute()
-                    .bottom(px(height * 0.26))
-                    .left(px(width * 0.05)),
-            )
-            .child(
-                layer(0x2FA8CC, width * 0.02, height * 0.38)
-                    .absolute()
-                    .bottom(px(0.))
-                    .left(px(width * 0.50)),
-            ),
-        "rings" => art
-            .child(
-                layer(0xF6E3B0, width * 0.70, width * 0.70)
-                    .absolute()
-                    .top(px(height * 0.15))
-                    .left(px(width * 0.15))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xD85A2A, width * 0.52, width * 0.52)
-                    .absolute()
-                    .top(px(height * 0.24))
-                    .left(px(width * 0.24))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x3EB489, width * 0.13, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.39))
-                    .left(px(width * 0.44))
-                    .rounded_full(),
-            ),
-        "blades" => art
-            .child(
-                layer(0xC93B3B, width * 0.28, height * 0.42)
-                    .absolute()
-                    .top(px(height * 0.24))
-                    .left(px(width * 0.36))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xC2955B, width * 0.06, height * 0.58)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.25)),
-            )
-            .child(
-                layer(0xC2955B, width * 0.06, height * 0.58)
-                    .absolute()
-                    .top(px(height * 0.18))
-                    .left(px(width * 0.69)),
-            ),
-        "orbit" => art
-            .child(
-                layer(0x3FA7D6, width * 0.54, width * 0.54)
-                    .absolute()
-                    .top(px(height * 0.20))
-                    .left(px(width * 0.23))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0xA7C6DA, width * 0.78, height * 0.05)
-                    .absolute()
-                    .top(px(height * 0.45))
-                    .left(px(width * 0.11))
-                    .rounded_full(),
-            )
-            .child(
-                layer(0x162230, width * 0.20, height * 0.20)
-                    .absolute()
-                    .top(px(height * 0.37))
-                    .left(px(width * 0.41))
-                    .rounded_full(),
-            ),
-        _ => art
-            .child(
-                layer(0xD85A2A, width * 0.62, height * 0.12)
-                    .absolute()
-                    .bottom(px(height * 0.20))
-                    .left(px(width * 0.19)),
-            )
-            .child(
-                layer(0x62B6CB, width * 0.18, height * 0.20)
-                    .absolute()
-                    .bottom(px(height * 0.26))
-                    .left(px(width * 0.41)),
-            ),
-    };
-
-    art.child(div().absolute().inset_0().bg(rgba(0x00000022)))
-}
-
-pub fn render_game_cover(
-    canonical_id: &str,
-    _title: &str,
-    cover_path: Option<&PathBuf>,
-    width: f32,
-    height: f32,
-) -> Div {
-    let reference = super::u7_data::art_for(canonical_id);
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    cover_for_spec(
-        CoverSpec {
-            game_id: canonical_id,
-            reference,
-            thumbnail_path: cover_path.map(PathBuf::as_path),
-            installed: reference.installed,
-            radius: 8.0,
-            static_mode,
-            show_cloud_chip: !reference.installed,
-            hover_group: None,
-        },
-        width,
-        height,
-    )
-}
-
-#[allow(dead_code)]
 fn svg_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// Parte un título en renglones de `width` letras. Los caracteres anchos cuentan doble y lo que no
+/// cabe en `max_lines` termina en puntos suspensivos.
+fn title_lines(title: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let cells = |text: &str| -> usize {
+        text.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum()
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for word in title.split_whitespace() {
+        if let Some(line) = lines.last_mut()
+            && cells(line) + 1 + cells(word) <= width
+        {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        lines.push(String::new());
+        for c in word.chars() {
+            if lines.last().is_some_and(|line| cells(line) + cells(c.encode_utf8(&mut [0; 4])) > width) {
+                lines.push(String::new());
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push(c);
+            }
+        }
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            while cells(last) + 1 > width {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    lines
+}
+
+/// Título al pie del dibujo de 240×300, sobre una franja oscura.
+fn svg_title(title: &str) -> String {
+    // Un carácter que XML no admite dejaría el dibujo entero en blanco.
+    let title: String = title
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') { ' ' } else { c })
+        .collect();
+    let lines = title_lines(&title, 13, 3);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let top = 284 - 28 * lines.len();
+    let mut out = format!(
+        r##"{TITLE_BAND_OPEN}<linearGradient id="title-shade" x2="0" y2="1"><stop stop-color="#0b0f1a" stop-opacity="0"/><stop offset=".45" stop-color="#0b0f1a" stop-opacity=".82"/><stop offset="1" stop-color="#0b0f1a" stop-opacity=".94"/></linearGradient><path fill="url(#title-shade)" d="M0 {}H240V300H0Z"/>"##,
+        top - 44
+    );
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&format!(
+            r##"<text x="16" y="{}" font-size="24" font-weight="bold" fill="#fff8ea">{}</text>"##,
+            top + 24 + 28 * i,
+            svg_escape(line)
+        ));
+    }
+    out.push_str(TITLE_BAND_CLOSE);
+    out
+}
+
+/// Guarda el ícono de un juego para dibujarlo mientras no tenga portada.
+pub fn insert_game_icon(game_id: String, icon: Arc<RenderImage>) {
+    GAME_ICONS.with_borrow_mut(|icons| icons.insert(game_id, icon));
+}
+
+/// El dibujo con el ícono del juego encima, si se conoce. Cada combinación se prepara una vez.
+fn print_with_icon(game_id: &str, key: &str, print: Arc<RenderImage>) -> Arc<RenderImage> {
+    let Some(icon) = GAME_ICONS.with_borrow(|icons| icons.get(game_id).cloned()) else {
+        return print;
+    };
+    let key = format!("{key}/{:?}/{:?}", print.id, icon.id);
+    if let Some(ready) = ICON_PRINTS.with_borrow_mut(|prints| prints.get(&key)) {
+        return ready;
+    }
+    let composed = icon_over_print(&print, &icon).unwrap_or(print);
+    ICON_PRINTS.with_borrow_mut(|prints| prints.insert(key, composed.clone()));
+    composed
+}
+
+fn icon_over_print(print: &RenderImage, icon: &RenderImage) -> Option<Arc<RenderImage>> {
+    let pixels = |source: &RenderImage| {
+        let size = source.size(0);
+        image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, source.as_bytes(0)?.to_vec())
+    };
+    // Los dos vienen en BGRA, así que se mezclan sin cambiar el orden.
+    let mut canvas = pixels(print)?;
+    let (w, h) = canvas.dimensions();
+    let icon = crate::bridge::store_icons::fit(&pixels(icon)?, (w * 2 / 5).max(1));
+    // Por encima del centro, para dejar libre el título.
+    let x = (i64::from(w) - i64::from(icon.width())) / 2;
+    let y = (i64::from(h) * 2 / 5 - i64::from(icon.height()) / 2).max(0);
+    image::imageops::overlay(&mut canvas, &icon, x, y);
+    Some(Arc::new(RenderImage::new([image::Frame::new(canvas)])))
 }
 
 fn svg_stars() -> String {
@@ -1036,34 +915,6 @@ pub fn cover_print_body(game: &super::u7_data::Game) -> String {
 
 /// Único resolutor visual de portadas para el catálogo U7.
 /// Todas las superficies que representan el mismo juego deben pasar por aquí.
-pub fn cover_for(game: &super::u7_data::Game, width: f32, height: f32) -> Div {
-    cover_for_with_radius(game, width, height, 8.0)
-}
-
-/// Variante de `cover_for` con radio de recorte explícito para eliminar costuras en esquinas.
-pub fn cover_for_with_radius(
-    game: &super::u7_data::Game,
-    width: f32,
-    height: f32,
-    radius: f32,
-) -> Div {
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    cover_for_spec(
-        CoverSpec {
-            game_id: game.id,
-            reference: game,
-            thumbnail_path: None,
-            installed: game.installed,
-            radius,
-            static_mode,
-            show_cloud_chip: !game.installed,
-            hover_group: None,
-        },
-        width,
-        height,
-    )
-}
-
 /// Resolutor único de portada para `GameCardModel` (miniatura real en caché LRU o print SVG).
 pub fn cover_for_model(
     game: &GameCardModel,
@@ -1083,6 +934,7 @@ pub fn cover_for_model(
         CoverSpec {
             game_id: &game.canonical_id,
             reference,
+            title: game.sample().is_none().then_some(&game.title),
             thumbnail_path: disk_cover,
             installed: game.installed,
             radius,
@@ -1093,6 +945,13 @@ pub fn cover_for_model(
         width,
         height,
     )
+}
+
+/// Un filo gris a media opacidad: separa la portada del fondo aunque las dos sean blancas o negras.
+const COVER_EDGE: u32 = 0x7F7F7F70;
+
+fn cover_edge(radius: f32) -> Div {
+    div().absolute().inset_0().rounded(px(radius)).border_1().border_color(rgba(COVER_EDGE))
 }
 
 /// Punto de entrada único que resuelve:
@@ -1134,9 +993,9 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
             .unwrap_or_else(|| spec.game_id.to_owned());
         (decoded, true, key)
     } else {
-        let (svg, key) = cover_print_svg_and_key(spec.reference, width, height, rx);
+        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, width, height, rx);
         let Some(svg_bitmap) =
-            request_or_get_raster(&key, w, h, 2.0, svg, false, true, RasterPriority::High)
+            request_or_get_raster(&key, w, h, 2.0, svg, true, RasterPriority::High)
         else {
             let color = default_skeleton_color();
             return div()
@@ -1155,7 +1014,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
                     spec.static_mode,
                 ));
         };
-        (svg_bitmap, false, key)
+        (print_with_icon(spec.game_id, &key, svg_bitmap), false, key)
     };
     let object_fit = || {
         if is_real {
@@ -1193,6 +1052,9 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
 
     if let Some(group_name) = own_group {
         frame = frame.group(group_name);
+    }
+    if is_real {
+        frame = frame.child(cover_edge(rx));
     }
 
     if !spec.installed {
@@ -1237,7 +1099,9 @@ const COVER_FIT: ObjectFit = ObjectFit::Cover;
 /// GPUI only rotates monochrome SVG sprites. Keep a small cache of rotated
 /// cover textures so both the decoded thumbnails and prints use the same pivot.
 fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage>> {
-    use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
+    use resvg::tiny_skia::{
+        FilterQuality, Paint, Pixmap, PixmapPaint, PixmapRef, Stroke, Transform,
+    };
     let size = source.size(0);
     let (w, h) = (size.width.0 as u32, size.height.0 as u32);
     let src = PixmapRef::from_bytes(source.as_bytes(0)?, w, h)?;
@@ -1264,8 +1128,9 @@ fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage
     path.quad_to(20., 20., 36., 20.);
     path.close();
     let mut mask = resvg::tiny_skia::Mask::new(360, 440)?;
+    let path = path.finish()?;
     mask.fill_path(
-        &path.finish()?,
+        &path,
         resvg::tiny_skia::FillRule::Winding,
         true,
         Transform::from_rotate_at(angle, 180., 220.),
@@ -1281,6 +1146,17 @@ fn tilted_cover(source: &Arc<RenderImage>, angle: f32) -> Option<Arc<RenderImage
         transform,
         Some(&mask),
     );
+    let mut edge = Paint::default();
+    let [r, g, b, alpha] = COVER_EDGE.to_be_bytes();
+    edge.set_color_rgba8(r, g, b, alpha);
+    // El trazo va a caballo del borde: la máscara deja la mitad de dentro, 1 px en pantalla.
+    pixmap.stroke_path(
+        &path,
+        &edge,
+        &Stroke { width: 4., ..Default::default() },
+        Transform::from_rotate_at(angle, 180., 220.),
+        Some(&mask),
+    );
     let frame = image::Frame::new(image::RgbaImage::from_raw(360, 440, pixmap.take())?);
     let bitmap = Arc::new(RenderImage::new(vec![frame]));
 
@@ -1294,7 +1170,8 @@ pub(crate) fn card_frame(
     r: f32,
     fill: u32,
     edge: u32,
-    stroke: f32,
+    estilo: Estilo,
+    selected: bool,
     drop: (Point<Pixels>, Rgba),
 ) -> impl IntoElement {
     canvas(
@@ -1305,23 +1182,35 @@ pub(crate) fn card_frame(
                 let (x, y) = (x - w / 2., y - h / 2.);
                 bounds.center() + point(px(x * cos - y * sin), px(y * cos + x * sin))
             };
-            let flat = at;
             let none = Point::default();
+            let stroke = estilo.grosor() + if selected { 1. } else { 0. };
+            let cortada = estilo.esquinas == Esquinas::Cortadas;
+            let r = if cortada { 9. } else { r };
             for (mut path, color, shift) in [
                 (PathBuilder::fill(), drop.1, drop.0),
                 (PathBuilder::fill(), rgb(fill), none),
                 (PathBuilder::stroke(px(stroke)), rgb(edge), none),
             ] {
-                let at = |x: f32, y: f32| flat(x, y) + shift;
-                path.move_to(at(r, 0.));
-                path.line_to(at(w - r, 0.));
-                path.curve_to(at(w, r), at(w, 0.));
-                path.line_to(at(w, h - r));
-                path.curve_to(at(w - r, h), at(w, h));
-                path.line_to(at(r, h));
-                path.curve_to(at(0., h - r), at(0., h));
-                path.line_to(at(0., r));
-                path.curve_to(at(r, 0.), at(0., 0.));
+                let at = |x: f32, y: f32| at(x, y) + shift;
+                if estilo.trazo == Trazo::Irregular {
+                    for (i, (x, y)) in contorno(w, h, r, 16.).into_iter().enumerate() {
+                        let punto = at(x + 1.6 * (temblor(i) - 0.5), y + 1.6 * (temblor(i + 300) - 0.5));
+                        if i == 0 { path.move_to(punto) } else { path.line_to(punto) }
+                    }
+                } else {
+                    let esquina = |path: &mut PathBuilder, to, ctrl| {
+                        if cortada { path.line_to(to) } else { path.curve_to(to, ctrl) }
+                    };
+                    path.move_to(at(r, 0.));
+                    path.line_to(at(w - r, 0.));
+                    esquina(&mut path, at(w, r), at(w, 0.));
+                    path.line_to(at(w, h - r));
+                    esquina(&mut path, at(w - r, h), at(w, h));
+                    path.line_to(at(r, h));
+                    esquina(&mut path, at(0., h - r), at(0., h));
+                    path.line_to(at(0., r));
+                    esquina(&mut path, at(r, 0.), at(0., 0.));
+                }
                 path.close();
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
@@ -1347,8 +1236,9 @@ pub(crate) fn card_media(
         if loading {
             return None;
         }
-        let (svg, key) = cover_print_svg_and_key(spec.reference, 160., 200., 8.);
-        request_or_get_raster(&key, 160, 200, 2., svg, false, true, RasterPriority::High)
+        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, 160., 200., 8.);
+        request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High)
+            .map(|print| print_with_icon(spec.game_id, &key, print))
     });
     let Some(bitmap) = bitmap else {
         return div().size_full().child(skeleton_block(
@@ -1362,7 +1252,6 @@ pub(crate) fn card_media(
     };
     let tilted = if angle != 0. {
         thread_local! {
-            static TILTS: RefCell<CoverLruCache<Arc<RenderImage>>> = RefCell::new(CoverLruCache::new(80));
             static PENDING: RefCell<HashSet<String>> = RefCell::default();
         }
         let key = format!("{:?}/{angle:.1}", bitmap.id);
@@ -1383,7 +1272,7 @@ pub(crate) fn card_media(
             cx.spawn(async move |view, cx| {
                 let rotated = task.await;
                 PENDING.with_borrow_mut(|pending| pending.remove(&key));
-                if let Some(image) = rotated {
+                if let Some(image) = rotated.filter(|_| !pausa::activa()) {
                     TILTS.with_borrow_mut(|cache| {
                         cache.insert(last, image.clone());
                         cache.insert(key, image);
@@ -1430,7 +1319,8 @@ pub(crate) fn card_media(
         .relative()
         .size_full()
         .opacity(1. - 0.25 * muted)
-        .child(layer(false));
+        .child(layer(false))
+        .children(tilted.is_none().then(|| cover_edge(spec.radius)));
     if muted > 0. {
         media = media.child(layer(true).opacity(0.60 * muted));
     }
@@ -1507,116 +1397,6 @@ pub fn torn_pack_header_art(accent: u32, surface: u32, _bg: u32) -> Div {
         )
 }
 
-/// Variante de `cover_for` que conserva la composición de carta del abanico de Recientes.
-pub fn fan_card_for_game(
-    index: usize,
-    game: &super::u7_data::Game,
-    real_game: Option<&GameCardModel>,
-    static_mode: bool,
-    meta: &str,
-    p: &super::theme::ThemePalette,
-) -> Div {
-    let game_id = real_game
-        .map(|g| g.canonical_id.as_str())
-        .unwrap_or(game.id);
-    let title = real_game
-        .map(|g| g.title.clone())
-        .unwrap_or_else(|| game.title.to_owned());
-    let store = real_game
-        .map(|g| g.source.label().to_owned())
-        .unwrap_or_else(|| game.store_label.to_owned());
-    let installed = real_game.map(|g| g.installed).unwrap_or(game.installed);
-    let cover_path =
-        real_game.and_then(|g| g.thumbnail_path.as_deref().or(g.preferred_cover.as_deref()));
-
-    let hover_group = SharedString::from(format!("recent-card-hover-{index}-{game_id}"));
-    let loading = is_cover_loading(game_id, cover_path);
-    let skel_color = skeleton_color_for_palette(p);
-    let art = cover_for_spec(
-        CoverSpec {
-            game_id,
-            reference: game,
-            thumbnail_path: cover_path,
-            installed,
-            radius: 8.0,
-            static_mode,
-            show_cloud_chip: !installed,
-            hover_group: Some(hover_group.clone()),
-        },
-        148.,
-        185.,
-    );
-
-    let mut media = div()
-        .absolute()
-        .top(px(7.))
-        .left(px(7.))
-        .w(px(148.))
-        .h(px(185.))
-        .child(art);
-    if !loading {
-        media = media.child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .left(px(8.))
-                .child(store_badge(&store)),
-        );
-    }
-
-    let footer = if loading {
-        div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(9.))
-            .child(skeleton_card_meta(
-                &format!("recent-{index}-{game_id}"),
-                skel_color,
-                static_mode,
-            ))
-    } else {
-        div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(7.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(rgb(p.ink))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(rgb(p.ink_muted))
-                    .text_size(px(11.))
-                    .child(meta.to_owned()),
-            )
-    };
-
-    div()
-        .group(hover_group)
-        .relative()
-        .w(px(162.))
-        .h(px(243.))
-        .overflow_hidden()
-        .rounded(px(11.))
-        .bg(rgb(p.surface))
-        .border_1()
-        .border_color(rgb(p.border))
-        .child(media)
-        .child(footer)
-}
-
 fn should_fade_key(key: &str, is_real_cover: bool, static_mode: bool) -> bool {
     if static_mode {
         return false;
@@ -1670,6 +1450,7 @@ fn render_image_with_optional_fade(
 
 fn cover_print_svg_and_key(
     game: &super::u7_data::Game,
+    title: Option<&str>,
     width: f32,
     height: f32,
     radius: f32,
@@ -1677,7 +1458,11 @@ fn cover_print_svg_and_key(
     let w = width.max(1.0).round() as u32;
     let h = height.max(1.0).round() as u32;
     let rx = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
-    let body = cover_print_body(game);
+    let mut body = cover_print_body(game);
+    // En las miniaturas de la tabla no se leería, y el nombre ya está al lado.
+    if let Some(title) = title.filter(|_| width >= 64.) {
+        body.push_str(&svg_title(title));
+    }
     let sx = (width + 2.0) / 240.0;
     let sy = (height + 2.0) / 300.0;
     let svg = format!(
@@ -1693,17 +1478,14 @@ fn request_or_get_raster(
     h: u32,
     scale: f32,
     svg: String,
-    is_backdrop: bool,
     is_cover: bool,
     priority: RasterPriority,
 ) -> Option<Arc<RenderImage>> {
     RASTER_RUNTIME.with_borrow_mut(|rt| {
-        let hit = if is_backdrop {
-            rt.backdrop_lru.get(key)
-        } else {
-            rt.vector_lru.get(key)
-        };
-        if let Some(bitmap) = hit {
+        if !rt.asked.contains(key) {
+            rt.asked.insert(key.to_owned());
+        }
+        if let Some(bitmap) = rt.vector_lru.get(key) {
             return Some(bitmap);
         }
         if rt.failed.contains(key) || rt.pending.contains(key) {
@@ -1717,7 +1499,6 @@ fn request_or_get_raster(
                 width: w.max(1),
                 height: h.max(1),
                 scale,
-                is_backdrop,
                 is_cover,
                 priority,
             });
@@ -1729,14 +1510,13 @@ fn request_or_get_raster(
 /// Precalienta en segundo plano las portadas visibles primero y luego los íconos y fondo inicial.
 pub fn preheat_visible_startup_rasters(
     palette: &super::theme::ThemePalette,
-    theme: &crate::state::ThemeAtmosphereStore,
     demo: bool,
 ) {
     let mut visible_cover_keys = Vec::new();
     for game in super::u7_data::recent_games().into_iter().filter(|_| demo) {
-        let (svg, key) = cover_print_svg_and_key(game, 148.0, 185.0, 8.0);
+        let (svg, key) = cover_print_svg_and_key(game, None, 148.0, 185.0, 8.0);
         visible_cover_keys.push(key.clone());
-        let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, false, true, RasterPriority::High);
+        let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, true, RasterPriority::High);
     }
     if visible_cover_keys.is_empty() {
         // Biblioteca aún vacía: no hay portadas que esperar.
@@ -1778,86 +1558,6 @@ pub fn preheat_visible_startup_rasters(
         palette.ink_muted,
         18,
     );
-
-    // Atmósfera inicial en prioridad normal.
-    let _ = super::overlays::render_atmosphere_backdrop(
-        theme.atmosphere.clone(),
-        theme.intensity_pct,
-        true,
-        theme.dark_mode,
-    );
-}
-
-/// Caché por alias lógico para capas de atmósfera: evita incluso reconstruir/hashear el SVG
-/// en cada frame y nunca re-rasteriza una capa ya cacheada.
-pub fn cached_backdrop_layer(
-    alias: &str,
-    w: u32,
-    h: u32,
-    build_body: impl FnOnce() -> String,
-) -> Div {
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    let existing = RASTER_RUNTIME.with_borrow_mut(|rt| {
-        let key = rt.backdrop_aliases.get(alias)?.clone();
-        let bitmap = rt.backdrop_lru.get(&key)?;
-        Some((key, bitmap))
-    });
-
-    if let Some((key, bitmap)) = existing {
-        return div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ));
-    }
-
-    let w = w.max(1);
-    let h = h.max(1);
-    let body = build_body();
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">{body}</svg>"#
-    );
-    let key = raster_cache_key(&svg, w, h, 1.0);
-    RASTER_RUNTIME.with_borrow_mut(|rt| {
-        rt.backdrop_aliases.insert(alias.to_owned(), key.clone());
-    });
-
-    if let Some(bitmap) =
-        request_or_get_raster(&key, w, h, 1.0, svg, true, false, RasterPriority::Normal)
-    {
-        div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ))
-    } else {
-        div().size_full()
-    }
-}
-
-/// Rasteriza capas SVG de fondo a escala 1x en segundo plano (con caché LRU y disco PNG).
-pub fn backdrop_vector(w: u32, h: u32, body: String) -> Div {
-    let w = w.max(1);
-    let h = h.max(1);
-    let static_mode = COVER_RUNTIME.with_borrow(|rt| rt.static_mode_hint);
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">{body}</svg>"#
-    );
-    let key = raster_cache_key(&svg, w, h, 1.0);
-    if let Some(bitmap) =
-        request_or_get_raster(&key, w, h, 1.0, svg, true, false, RasterPriority::Normal)
-    {
-        div().size_full().child(render_image_with_optional_fade(
-            img(bitmap).size_full().object_fit(ObjectFit::Fill),
-            &key,
-            false,
-            static_mode,
-        ))
-    } else {
-        div().size_full()
-    }
 }
 
 pub fn vector(w: u32, h: u32, body: String) -> Div {
@@ -1875,7 +1575,7 @@ pub fn vector(w: u32, h: u32, body: String) -> Div {
     };
     let container = div().flex_shrink_0().w(px(w as f32)).h(px(h as f32));
 
-    if let Some(bitmap) = request_or_get_raster(&key, w, h, 2.0, svg, false, false, priority) {
+    if let Some(bitmap) = request_or_get_raster(&key, w, h, 2.0, svg, false, priority) {
         container.child(render_image_with_optional_fade(
             img(bitmap).size_full().object_fit(ObjectFit::Fill),
             &key,
@@ -1898,13 +1598,16 @@ pub fn app_logo(size: u32) -> Div {
         ),
     )
 }
+/// Un icono de trazo, centrado por su masa: ver `optica::corrimiento`.
 pub fn line_icon(mark: &str, color: u32, size: u32) -> Div {
+    let (dx, dy) = super::optica::corrimiento(mark, 0.);
     vector(
         size,
         size,
         format!(
-            r##"<g transform="scale({})" stroke="#{color:06x}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">{mark}</g>"##,
-            size as f32 / 24.
+            r#"<g transform="scale({}) translate({dx:.2} {dy:.2})">{}</g>"#,
+            size as f32 / super::optica::REJILLA,
+            super::optica::trazo(mark, color)
         ),
     )
 }
@@ -1925,93 +1628,8 @@ pub fn render_nav_icon(section: NavSection, color: u32) -> Div {
             "M6 6h12q3 0 4 11q0 5-5-1H7q-5 6-5 1Q3 6 6 6M6 11h4M8 9v4M15 12h.2M18 10h.2"
         }
     };
-    line_icon(&format!(r#"<path d="{path}"/>"#), color, 21)
+    line_icon(&format!(r#"<path d="{path}"/>"#), color, 22)
 }
-pub fn render_store_icon(code: &str, color: u32) -> Div {
-    line_icon(store_mark(code), color, 66)
-}
-
-fn store_mark(code: &str) -> &'static str {
-    match code {
-        "all" | "HUB" => {
-            r#"<rect x="5" y="5" width="6" height="6" rx="1.5"/><rect x="13" y="5" width="6" height="6" rx="1.5"/><rect x="5" y="13" width="6" height="6" rx="1.5"/><rect x="13" y="13" width="6" height="6" rx="1.5"/>"#
-        }
-        "steam" | "STM" => {
-            r#"<circle cx="12" cy="12" r="3.2"/><path d="M4 16.5l5.2 2.1M16.4 8.6l3.2-2.4"/>"#
-        }
-        "gog" | "GOG" => {
-            r#"<path d="M12 4l7.5 4v8L12 20l-7.5-4V8z"/><path d="M9 10.5h6M9 13.5h4"/>"#
-        }
-        "epic" | "EPC" => {
-            r#"<path d="M12 3.5l7 3v6.2c0 4-2.9 6.9-7 8.3-4.1-1.4-7-4.3-7-8.3V6.5z"/><path d="M9.5 9v6l5-3z"/>"#
-        }
-        "battlenet" | "BNET" => {
-            r#"<path d="M5 9.5a4 4 0 0 1 6.8-1.6M19 14.5a4 4 0 0 1-6.8 1.6"/><circle cx="8" cy="16" r="2.2"/><circle cx="16" cy="8" r="2.2"/>"#
-        }
-        "local" | "LOC" => {
-            r#"<path d="M4.5 8.5V18h15V8.5"/><path d="M3.5 6.5h17V10h-17z"/><path d="M10 13h4"/>"#
-        }
-        _ => store_mark("HUB"),
-    }
-}
-
-pub fn fan_card(
-    index: usize,
-    motif: &str,
-    title: &str,
-    store: &str,
-    meta: &str,
-    p: &super::theme::ThemePalette,
-) -> Div {
-    let print = match motif {
-        "peaks" => include_str!("prints/peaks.svg"),
-        "sigil" => include_str!("prints/sigil.svg"),
-        "arena" => include_str!("prints/arena.svg"),
-        "blocks" => include_str!("prints/blocks.svg"),
-        _ => include_str!("prints/horizon.svg"),
-    };
-    let escape = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let print = print
-        .split_once('>')
-        .unwrap()
-        .1
-        .trim_end()
-        .trim_end_matches("</svg>");
-    let title = if title.chars().count() > 20 {
-        format!("{}…", title.chars().take(17).collect::<String>())
-    } else {
-        title.to_owned()
-    };
-    let font_size = if title.chars().count() > 16 { 11 } else { 13 };
-    let title = escape(&title);
-    let store = escape(store);
-    let angle = (index as f32 - 2.) * 1.5;
-    let chip = store.chars().count() * 7 + 14;
-    vector(
-        162,
-        243,
-        format!(
-            r##"
- <g transform="scale(.92) rotate({angle} 88 132)">
- <rect x="8" y="8" width="160" height="248" rx="11" fill="#{:06x}" stroke="#{:06x}"/>
- <clipPath id="art"><rect x="14" y="14" width="148" height="185" rx="7"/></clipPath>
- <g clip-path="url(#art)" transform="translate(0 0)"><g transform="translate(14 14) scale(.616667)">{print}</g></g>
- <rect x="20" y="20" width="{chip}" height="22" rx="11" fill="#10151e" opacity=".87"/>
- <text x="27" y="35" font-weight="bold" font-size="12" fill="white">{store}</text>
- <clipPath id="caption"><rect x="16" y="200" width="143" height="52"/></clipPath>
- <g clip-path="url(#caption)">
- <text x="17" y="220" font-size="{font_size}" font-weight="bold" fill="#{:06x}">{title}</text>
- <text x="17" y="239" font-size="11" fill="#{:06x}">{meta}</text>
- </g></g>"##,
-            p.surface, p.border, p.ink, p.ink_muted
-        ),
-    )
-}
-
 /// Brillo de un sobre, con las esquinas de abajo redondeadas: GPUI no recorta las imágenes a la curva del contenedor.
 pub fn foil(accent: u32, width: f32, height: f32, radius: f32) -> Div {
     let (w, h) = (width.max(1.).round(), height.max(1.).round());
@@ -2032,6 +1650,7 @@ pub fn foil(accent: u32, width: f32, height: f32, radius: f32) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store_logo::store_mark;
     use super::*;
 
     #[::core::prelude::v1::test]
@@ -2073,6 +1692,49 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_hidden_window_keeps_no_covers_and_asks_for_them_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"x").unwrap();
+        let (tx, orders) = flume::unbounded();
+        attach_cover_bridge(tx);
+        let image = || {
+            let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        };
+        let key = memory_cache_key("a", &path);
+        let raster = |keep| {
+            let result = RasterResult {
+                key: "dibujo".into(),
+                is_cover: false,
+                image: Some(image()),
+                source: RasterSource::Resvg,
+            };
+            store_raster(result, keep);
+        };
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_none());
+        assert_eq!(orders.drain().count(), 1);
+        store_cover(key.clone(), Some(image()), true);
+        raster(true);
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_some());
+
+        assert_eq!(release_images().len(), 2);
+        assert!(release_images().is_empty());
+        // Lo que ya venía en camino tampoco se guarda.
+        store_cover(key.clone(), Some(image()), false);
+        raster(false);
+        assert!(release_images().is_empty());
+
+        // Al volver se pide otra vez, una sola, y mientras tanto se ve que está cargando.
+        let (cover, loading) = resolve_cached_cover("a", Some(&path));
+        assert!(cover.is_none() && loading);
+        let _ = resolve_cached_cover("a", Some(&path));
+        assert_eq!(orders.drain().count(), 1);
+        store_cover(key, Some(image()), true);
+        assert!(resolve_cached_cover("a", Some(&path)).0.is_some());
+    }
+
+    #[::core::prelude::v1::test]
     fn cover_loading_flag_controls_skeleton_detection() {
         let id = "unit-test-skeleton-game";
         assert!(!is_cover_loading(id, None));
@@ -2093,7 +1755,6 @@ mod tests {
         ));
         insert_raster_result(RasterResult {
             key: key.clone(),
-            is_backdrop: false,
             is_cover: false,
             image: Some(Arc::new(RenderImage::new([img_frame]))),
             source: RasterSource::DiskCache,
@@ -2116,7 +1777,6 @@ mod tests {
         let frame = image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba([0; 4])));
         insert_raster_result(RasterResult {
             key,
-            is_backdrop: false,
             is_cover: false,
             image: Some(Arc::new(RenderImage::new([frame]))),
             source: RasterSource::DiskCache,
@@ -2127,34 +1787,131 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn cached_backdrop_layer_does_not_rebuild_svg_once_cached() {
-        let alias = "unit-test-atmo-alias";
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4" preserveAspectRatio="none"><rect width="4" height="4" fill="#112233"/></svg>"##;
-        let key = raster_cache_key(svg, 4, 4, 1.0);
-        let frame = image::Frame::new(image::RgbaImage::from_pixel(
-            4,
-            4,
-            image::Rgba([0x33, 0x22, 0x11, 255]),
-        ));
-        insert_raster_result(RasterResult {
-            key: key.clone(),
-            is_backdrop: true,
-            is_cover: false,
-            image: Some(Arc::new(RenderImage::new([frame]))),
-            source: RasterSource::DiskCache,
-        });
+    fn titles_wrap_and_end_in_an_ellipsis_only_if_they_do_not_fit() {
+        assert_eq!(title_lines("Overwatch", 13, 3), ["Overwatch"]);
+        assert_eq!(title_lines("Deep Rock Galactic", 13, 3), ["Deep Rock", "Galactic"]);
+        assert_eq!(title_lines("  ", 13, 3), Vec::<String>::new());
+        assert_eq!(title_lines("Supercalifragilístico", 13, 3), ["Supercalifrag", "ilístico"]);
+        assert_eq!(title_lines("上海上海上海上海", 13, 3), ["上海上海上海", "上海"]);
+        let long = title_lines("Uno dos tres cuatro cinco seis siete ocho nueve diez once", 13, 3);
+        assert_eq!(long.len(), 3);
+        assert!(long[2].ends_with('…') && long.iter().all(|line| line.chars().count() <= 13));
+        // Justo tres renglones: no falta nada.
+        assert!(!title_lines("aaaaaaaaaaaaa bbbbbbbbbbbbb ccccccccccccc", 13, 3)[2].contains('…'));
+    }
 
-        let mut build_calls = 0usize;
-        let _ = cached_backdrop_layer(alias, 4, 4, || {
-            build_calls += 1;
-            r##"<rect width="4" height="4" fill="#112233"/>"##.to_owned()
-        });
-        assert_eq!(build_calls, 1);
+    #[::core::prelude::v1::test]
+    fn a_game_without_a_cover_shows_its_own_title() {
+        use crate::bridge::raster_cache::load_or_rasterize_svg;
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let pixels = |title: Option<&str>| {
+            let (svg, key) = cover_print_svg_and_key(game, title, 160., 200., 8.);
+            let image = load_or_rasterize_svg(None, &key, &svg, 160, 200, 2.).unwrap().image;
+            image.as_bytes(0).unwrap().to_vec()
+        };
+        let plain = pixels(None);
+        let titles = ["Juego", "Otro", "<b>&\"'", "Con\u{1}control\u{ffff}", "!!!"].map(|title| pixels(Some(title)));
+        for (i, titled) in titles.iter().enumerate() {
+            assert!(titled.chunks_exact(4).filter(|pixel| pixel[3] == 255).count() > 60_000, "{i}");
+            assert_ne!(*titled, plain, "{i}");
+            assert!(titles[..i].iter().all(|other| other != titled), "{i}");
+        }
+        assert_eq!(pixels(Some("   ")), plain);
+        // En la miniatura de la tabla no cabe.
+        let small = |title| cover_print_svg_and_key(game, title, 28., 35., 5.).1;
+        assert_eq!(small(Some("Juego")), small(None));
+    }
 
-        let _ = cached_backdrop_layer(alias, 4, 4, || {
-            build_calls += 1;
-            r##"<rect width="4" height="4" fill="#112233"/>"##.to_owned()
-        });
-        assert_eq!(build_calls, 1);
+    #[::core::prelude::v1::test]
+    fn the_game_icon_goes_over_the_print_until_there_is_a_cover() {
+        let solid = |w, h, color| {
+            let pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        };
+        let print = solid(320, 400, [1, 2, 3, 255]);
+        let same = print_with_icon("icono-prueba", "k", print.clone());
+        assert!(Arc::ptr_eq(&same, &print));
+
+        insert_game_icon("icono-prueba".to_owned(), solid(256, 256, [200, 100, 50, 255]));
+        let composed = print_with_icon("icono-prueba", "k", print.clone());
+        let at = |x: usize, y: usize| composed.as_bytes(0).unwrap()[(y * 320 + x) * 4..][..4].to_vec();
+        assert_eq!(composed.size(0), print.size(0));
+        assert_eq!(at(160, 160), [200, 100, 50, 255]);
+        assert_eq!(at(4, 160), [1, 2, 3, 255]);
+        assert_eq!(at(160, 330), [1, 2, 3, 255]);
+        assert!(Arc::ptr_eq(&composed, &print_with_icon("icono-prueba", "k", print.clone())));
+        assert!(Arc::ptr_eq(&print, &print_with_icon("otro", "k", print.clone())));
+    }
+
+    #[::core::prelude::v1::test]
+    fn six_hundred_games_without_a_cover_stop_asking_for_drawings() {
+        use crate::views::library::visible_rows;
+        attach_raster_dispatcher(RasterDispatcher::idle());
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let blank = image::RgbaImage::from_pixel(1, 1, image::Rgba([0; 4]));
+        let blank = Arc::new(RenderImage::new([image::Frame::new(blank)]));
+        let asked = std::cell::Cell::new(0);
+        // Un cuadro: pide lo que dibuja y después llega todo lo pedido.
+        let frame = |lists: &[(CoverList, std::ops::Range<usize>, f32)]| {
+            for (list, titles, _) in lists {
+                reserve_covers(*list, titles.len());
+            }
+            for (_, titles, width) in lists {
+                for i in titles.clone() {
+                    let title = format!("Juego {i}");
+                    let (svg, key) = cover_print_svg_and_key(game, Some(&title), *width, 200., 8.);
+                    request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High);
+                }
+            }
+            let pending = RASTER_RUNTIME.with_borrow(|rt| rt.pending.clone());
+            for key in &pending {
+                insert_raster_result(RasterResult {
+                    key: key.clone(),
+                    is_cover: false,
+                    image: Some(blank.clone()),
+                    source: RasterSource::Resvg,
+                });
+            }
+            asked.set(asked.get() + pending.len());
+            pending.len()
+        };
+        // Todas a la vez no caben: así se pedían sin fin.
+        let covers = |rows: std::ops::Range<usize>, columns: usize| rows.start * columns..(rows.end * columns).min(600);
+        // La biblioteca detrás y la votación delante, las dos con 600 juegos.
+        for step in 0..60 {
+            let top = -(step as f32) * 900.;
+            let library = covers(visible_rows(100, 260., top, 1080., 2), 6);
+            let vote = covers(visible_rows(200, 366., top, 1080., 2), 3);
+            assert!(library.len() + vote.len() < 100);
+            let lists = [(CoverList::Library, library, 160.), (CoverList::Vote, vote, 229.)];
+            frame(&lists);
+            for _ in 0..3 {
+                assert_eq!(frame(&lists), 0, "{step}");
+            }
+        }
+        assert!((600..=1200).contains(&asked.get()), "{}", asked.get());
+        reserve_covers(CoverList::Library, 0);
+        reserve_covers(CoverList::Vote, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_title_no_font_can_write_leaves_no_empty_band() {
+        use crate::bridge::raster_cache::{drawn_letters, parse_svg, shared_fontdb};
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let texts = |title: &str| {
+            let (svg, _) = cover_print_svg_and_key(game, Some(title), 160., 200., 8.);
+            // Las fuentes de siempre, que no traen estas letras.
+            let (tree, complete) = parse_svg(&svg, shared_fontdb()).unwrap();
+            let mut letters = Vec::new();
+            drawn_letters(tree.root(), &mut letters);
+            (!letters.is_empty(), complete)
+        };
+        for title in ["上海", "東京 ゲーム", "서울", "上海上海上海上海上海上海上海上海上海上海"] {
+            assert_eq!(texts(title), (false, false), "{title}");
+        }
+        assert_eq!(texts("上海 Juego"), (true, false));
+        for title in ["Juego", "!!!", "Año…"] {
+            assert_eq!(texts(title), (true, true), "{title}");
+        }
     }
 }

@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use super::artwork::{line_icon, vector};
+use super::artwork::{CoverList, line_icon, reserve_covers, vector};
+use super::library::LongList;
 use super::sections::bezier;
+use super::sofa::{self, SofaTarget};
 use super::u7_data::{self, GAMES, Game};
 use crate::state::GameCardModel;
 use super::{
@@ -635,6 +637,8 @@ pub struct ModesModalView {
     player_focus: Option<FocusHandle>,
     choose_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    /// Dónde empiezan las cartas de la votación, sin contar el desplazamiento.
+    votes_top: std::rc::Rc<std::cell::Cell<f32>>,
     games: Vec<ModeGame>,
     catalog: Vec<usize>,
     compatible: Vec<usize>,
@@ -652,9 +656,12 @@ impl EventEmitter<ModesModalEvent> for ModesModalView {}
 
 impl Default for ModesModalView {
     fn default() -> Self {
-        Self::new(Palette::for_preset(Default::default(), true))
+        Self::new(Palette::for_preset(&Default::default(), true))
     }
 }
+
+/// Separación entre las cartas de la votación.
+const VOTE_GAP: f32 = 12.;
 
 impl ModesModalView {
     pub fn new(palette: Palette) -> Self {
@@ -684,6 +691,7 @@ impl ModesModalView {
             player_focus: None,
             choose_focus: None,
             scroll: ScrollHandle::new(),
+            votes_top: Default::default(),
             games: GAMES.iter().map(ModeGame::from).collect(),
             catalog: (0..GAMES.len()).collect(),
             compatible: Vec::new(),
@@ -1153,13 +1161,14 @@ impl ModesModalView {
         let color = if primary { p.on_accent() } else { p.ink };
         div()
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .justify_center()
             .gap(px(8.))
             .h(px(42.))
             .px(px(15.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(if primary { p.accent } else { p.border }))
@@ -1184,7 +1193,7 @@ impl ModesModalView {
 
     fn panel(&self, background: u32) -> Div {
         div()
-            .rounded(px(shape::CONTROL))
+            .rounded(px(self.palette.radio(shape::CONTROL)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(self.palette.border))
@@ -1247,6 +1256,7 @@ impl ModesModalView {
         let spec = super::artwork::CoverSpec {
             game_id: &game.id,
             reference: u7_data::art_for(&game.id),
+            title: (!game.sample).then_some(&game.title),
             thumbnail_path: None,
             installed: game.installed,
             radius: r as f32,
@@ -1268,12 +1278,12 @@ impl ModesModalView {
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         div().flex().flex_shrink_0().items_center().gap(px(12.)).h(px(74.)).px(px(20.)).border_b_2().border_color(rgb(p.border))
-            .child(div().flex().items_center().justify_center().size(px(44.)).rounded(px(shape::CONTROL)).overflow_hidden()
+            .child(div().flex().items_center().justify_center().size(px(44.)).rounded(px(p.radio(shape::CONTROL))).overflow_hidden()
                 .bg(rgb(p.accent))
                 .child(line_icon(r#"<rect x="3" y="3" width="11" height="11" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M14 8h5q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-5"/>"#,p.on_accent(),24)))
             .child(div().flex_1().flex().flex_col().gap(px(3.)).child(div().text_size(px(22.)).line_height(px(25.)).font_weight(FontWeight::BOLD).child("¿Qué jugamos?"))
                 .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(rgb(p.ink_muted)).child("Elige cuántos van a jugar.")))
-            .child(self.panel(p.surface_2).id("u7-modes-close").size(px(38.)).flex().items_center().justify_center().cursor_pointer()
+            .child(self.panel(p.surface_2).id("u7-modes-close").sofa().size(px(38.)).flex().items_center().justify_center().cursor_pointer()
                 .focusable().focus_visible(move |s|s.border_2().border_color(rgb(p.accent)))
                 .hover(move |s|s.border_color(rgb(p.accent))).child(line_icon(r#"<path d="M5 5l14 14M5 19L19 5"/>"#,p.ink_muted,16))
                 .on_click(cx.listener(|this,_,_,cx|this.close(cx))))
@@ -1294,6 +1304,7 @@ impl ModesModalView {
         let color = if active { p.ink } else { p.ink_muted };
         self.panel(p.surface)
             .id(id)
+            .sofa()
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1357,6 +1368,7 @@ impl ModesModalView {
             let mut pill = self
                 .panel(p.surface)
                 .id(("u7-player-count", n as usize))
+                .sofa()
                 .focusable()
                 .flex_1()
                 .h(px(46.))
@@ -1401,7 +1413,7 @@ impl ModesModalView {
                 }));
             if selected {
                 if let Some(f) = &self.player_focus {
-                    pill = pill.track_focus(f);
+                    pill = pill.sofa_focus(f);
                 }
             }
             pill
@@ -1531,7 +1543,7 @@ impl ModesModalView {
             p.accent, p.mat_bg
         );
         div()
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.mat_bg))
@@ -1557,6 +1569,7 @@ impl ModesModalView {
             .child(
                 self.die()
                     .id("u7-die")
+                    .sofa()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.roll();
@@ -1621,7 +1634,7 @@ impl ModesModalView {
             .flex_grow(1.25)
             .when(self.dialog_width < 415., |e| e.flex_none());
         if let Some(f) = &self.choose_focus {
-            choose = choose.track_focus(f);
+            choose = choose.sofa_focus(f);
         }
         buttons = buttons
             .child(
@@ -1703,7 +1716,7 @@ impl ModesModalView {
             .child(
                 self.panel(p.surface_2)
                     .flex_1()
-                    .rounded(px(shape::CARD))
+                    .rounded(px(p.radio(shape::CARD)))
                     .when(self.dialog_width < 730., |e| e.flex_none().gap(px(16.)))
                     .min_w(px(0.))
                     .flex()
@@ -1718,15 +1731,33 @@ impl ModesModalView {
             )
     }
 
+    /// Alto de una carta de la votación.
+    fn vote_height(&self) -> f32 {
+        (self.vote_width * 1.25).round() + 68.
+    }
+
+    /// Las filas de cartas. Con una biblioteca grande solo se dibujan las que se ven.
+    fn vote_rows(&self, view: f32) -> LongList {
+        LongList {
+            list: CoverList::Vote,
+            top: self.votes_top.clone(),
+            scroll: self.scroll.clone(),
+            rows: self.candidates.len().div_ceil(self.vote_columns),
+            step: self.vote_height() + VOTE_GAP,
+            view,
+        }
+    }
+
     fn vote_card(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let game = &self.games[index];
         let p = self.palette;
         let w = self.vote_width;
         self.panel(p.surface_2)
             .id(("u7-vote-game", index))
+            .sofa()
             .w(px(w + 20.))
-            .h(px((w * 1.25).round() + 68.))
-            .rounded(px(shape::CARD))
+            .h(px(self.vote_height()))
+            .rounded(px(p.radio(shape::CARD)))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1764,7 +1795,7 @@ impl ModesModalView {
             }))
     }
 
-    fn render_voting(&self, cx: &mut Context<Self>) -> Div {
+    fn render_voting(&self, view: f32, cx: &mut Context<Self>) -> Div {
         if self.candidates.is_empty() {
             return self.empty_state();
         }
@@ -1823,9 +1854,20 @@ impl ModesModalView {
             .when(self.dialog_width < 590., |e| e.flex_wrap())
             .child(div().flex().flex_wrap().gap(px(5.)).children(seats));
         let mut body = div().flex().flex_col().gap(px(14.)).child(head);
-        let mut grid = div().flex().flex_col().flex_shrink_0().gap(px(12.));
-        for games in self.candidates.chunks(self.vote_columns) {
-            let mut row = div().flex().gap(px(12.)).flex_shrink_0();
+        let rows = self.vote_rows(view);
+        let drawn = rows.rows_to_draw(self.vote_columns);
+        // Las filas que no se dibujan dejan su hueco: la lista mide y se desplaza igual.
+        let mut grid = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(VOTE_GAP))
+            .pt(px(drawn.start as f32 * rows.step))
+            .pb(px((rows.rows - drawn.end) as f32 * rows.step))
+            .child(rows.watch(drawn.clone()));
+        for games in self.candidates.chunks(self.vote_columns).skip(drawn.start).take(drawn.len()) {
+            let mut row = div().flex().gap(px(VOTE_GAP)).flex_shrink_0();
             for &index in games {
                 row = row.child(self.vote_card(index, cx));
             }
@@ -2090,7 +2132,7 @@ impl ModesModalView {
         if let Some(index) = self.winner {
             footer = footer.child(
                 self.button("u7-choose-winner", "Elegir ganador", true)
-                    .when_some(self.choose_focus.as_ref(), |e, f| e.track_focus(f))
+                    .when_some(self.choose_focus.as_ref(), |e, f| e.sofa_focus(f))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.choose(index, cx);
                     })),
@@ -2117,6 +2159,8 @@ impl ModesModalView {
 
 impl Render for ModesModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // La votación reserva su sitio al dibujarse.
+        reserve_covers(CoverList::Vote, 0);
         if !self.open {
             return div().into_any_element();
         }
@@ -2181,7 +2225,7 @@ impl Render for ModesModalView {
         let content = match self.mode {
             DecisionMode::Surprise => self.render_surprise(cx),
             DecisionMode::Vote => match self.phase {
-                VotePhase::Voting => self.render_voting(cx),
+                VotePhase::Voting => self.render_voting(size.height.into(), cx),
                 VotePhase::Tie | VotePhase::Winner | VotePhase::TieBreakerWinner => {
                     self.render_results(cx)
                 }
@@ -2198,7 +2242,7 @@ impl Render for ModesModalView {
             .max_w(relative(1.0))
             .max_h(px((f32::from(size.height) * 0.92).min(800.)))
             .min_h(px(0.0))
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .shadow(p.drop_shadow(shape::DROP))
             .tab_group()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -2216,6 +2260,7 @@ impl Render for ModesModalView {
             .on_click(cx.listener(|_this, _ev, _w, cx| {
                 cx.stop_propagation();
             }))
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(self.header(cx))
             .child(self.controls(cx))
             .child(
@@ -2248,6 +2293,7 @@ impl Render for ModesModalView {
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.close(cx);
             }))
+            .child(sofa::only_from_here())
             .child(
                 div()
                     .absolute()
@@ -2571,5 +2617,21 @@ mod tests {
             view.roll();
             assert_eq!(view.revealed_game().unwrap().id, "valheim");
         }
+    }
+
+    #[test]
+    fn voting_with_a_large_library_draws_only_the_cards_in_view() {
+        let mut view = voting_view(2);
+        view.candidates = (0..600).collect();
+        let rows = view.vote_rows(1080.);
+        assert_eq!(rows.rows, 200);
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..200 {
+            view.votes_top.set(200. - step as f32 * rows.step);
+            let drawn = rows.rows_to_draw(view.vote_columns);
+            assert!(!drawn.is_empty() && drawn.len() <= 9, "{step} {drawn:?}");
+            seen.extend(drawn);
+        }
+        assert_eq!(seen.len(), 200);
     }
 }

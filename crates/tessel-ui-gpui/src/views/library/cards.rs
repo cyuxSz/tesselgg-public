@@ -1,6 +1,8 @@
+use std::{cell::Cell, ops::Range, rc::Rc};
+
 use super::*;
 use crate::views::{
-    artwork,
+    artwork, store_logo,
     theme::{ease, ease_out, mix, Transition},
 };
 
@@ -69,6 +71,11 @@ pub(super) fn available(vw: f32, side: f32) -> f32 {
     (vw - 64. - 48. - side).max(1.)
 }
 
+/// Alto de una carta de «Todos».
+pub(super) fn grid_card_height(width: f32) -> f32 {
+    card_height(width, GRID_PAD)
+}
+
 /// Alto de una carta: la carátula, el título y los datos.
 fn card_height(width: f32, pad: f32) -> f32 {
     ((width - 2. * pad) * 1.25).round() + pad + 54.
@@ -78,6 +85,7 @@ fn card_height(width: f32, pad: f32) -> f32 {
 pub(super) const GRID_GAP: f32 = 14.;
 
 const RECENT_PAD: f32 = 6.;
+const GRID_PAD: f32 = 7.;
 /// Cuánto baja, como mucho, la carta de un extremo respecto a la del centro.
 pub(super) const RECENT_DIP: f32 = 8.;
 /// Desde arriba hasta las cartas recientes, con el encabezado de la página y sin él.
@@ -148,6 +156,21 @@ pub(super) fn grid_columns(available: f32, width: CardWidth) -> (usize, f32) {
     (columns as usize, card.min(max).floor().max(1.))
 }
 
+/// Filas de más a cada lado de las visibles: al mando le hacen falta para seguir bajando.
+const ROW_MARGIN: usize = 2;
+
+/// Qué filas de `step` de alto se ven si la primera empieza en `top` y la ventana mide `view`.
+/// Nunca queda vacío mientras haya filas.
+pub(in crate::views) fn visible_rows(rows: usize, step: f32, top: f32, view: f32, margin: usize) -> Range<usize> {
+    if rows == 0 {
+        return 0..0;
+    }
+    let first = (-top / step).floor().max(0.) as usize;
+    let last = ((view - top) / step).ceil().max(0.) as usize;
+    let first = first.min(rows - 1).saturating_sub(margin);
+    first..last.saturating_add(margin).clamp(first + 1, rows)
+}
+
 /// Recorrido hacia abajo que abre «Todos» al soltar.
 const PULL_TO_ALL: f32 = 48.;
 
@@ -162,7 +185,61 @@ pub(super) fn wheel_opens_all(dx: f32, dy: f32) -> bool {
     dy < -1. && dy.abs() > dx.abs()
 }
 
+/// Una lista larga que solo dibuja lo que se ve.
+#[derive(Clone)]
+pub(in crate::views) struct LongList {
+    pub list: artwork::CoverList,
+    /// Dónde empieza, sin contar el desplazamiento.
+    pub top: Rc<Cell<f32>>,
+    pub scroll: ScrollHandle,
+    pub rows: usize,
+    /// Alto de una fila con su separación.
+    pub step: f32,
+    /// Alto de la ventana.
+    pub view: f32,
+}
+
+impl LongList {
+    /// Las filas que hay que dibujar. `per_row` es cuántas portadas lleva cada una: en memoria
+    /// tienen que caber todas, o se decodificarían sin parar.
+    pub(in crate::views) fn rows_to_draw(&self, per_row: usize) -> Range<usize> {
+        let top = self.top.get() + f32::from(self.scroll.offset().y);
+        let range = visible_rows(self.rows, self.step, top, self.view, ROW_MARGIN);
+        artwork::reserve_covers(self.list, range.len() * per_row);
+        range
+    }
+
+    /// Mide dónde quedó la lista. Si con eso falta alguna fila visible, pide otro dibujado.
+    pub(in crate::views) fn watch(&self, drawn: Range<usize>) -> impl IntoElement + use<> {
+        let list = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                let top = f32::from(bounds.origin.y);
+                list.top.set(top - f32::from(list.scroll.offset().y));
+                let seen = visible_rows(list.rows, list.step, top, list.view, 0);
+                if seen.start < drawn.start || seen.end > drawn.end {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 impl LibraryView {
+    pub(super) fn long_list(&self, rows: usize, step: f32, view: f32) -> LongList {
+        LongList {
+            list: artwork::CoverList::Library,
+            top: self.list_top.clone(),
+            scroll: self.scroll.clone(),
+            rows,
+            step,
+            view,
+        }
+    }
+
     pub(super) fn interaction(
         &self,
         key: String,
@@ -171,6 +248,7 @@ impl LibraryView {
     ) -> Stateful<Div> {
         let over = key.clone();
         let down = key.clone();
+        let up = key.clone();
         el.on_hover(cx.listener(move |this, inside: &bool, _, cx| {
             if *inside {
                 this.hovered = Some(over.clone());
@@ -186,15 +264,21 @@ impl LibraryView {
                 cx.notify();
             }),
         )
+        // La carta tapa a la biblioteca: si se suelta encima, solo ella se entera.
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| this.release_card(&up, cx)),
+        )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                if this.pressed.as_ref() == Some(&key) {
-                    this.pressed = None;
-                    cx.notify();
-                }
-            }),
+            cx.listener(move |this, _, _, cx| this.release_card(&key, cx)),
         )
+    }
+
+    fn release_card(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.pressed.take_if(|pressed| *pressed == *key).is_some() {
+            cx.notify();
+        }
     }
 
     pub(super) fn card(
@@ -213,7 +297,7 @@ impl LibraryView {
         let [lift, edge, shade, color, press] = self.motion_for(&key);
         let recent = mode == "recent";
         let scale = (1. + 0.02 * lift) * (1. - 0.03 * press);
-        let pad = if recent { RECENT_PAD } else { 7. };
+        let pad = if recent { RECENT_PAD } else { GRID_PAD };
         let height = card_height(width, pad);
         let (w, h) = (width * scale, height * scale);
         let pad = pad * scale;
@@ -230,6 +314,7 @@ impl LibraryView {
             source: entry.game.source,
             source_label: entry.store_label.to_owned(),
             cover_path: cover_path.clone(),
+            sample: entry.game.sample().is_some(),
         };
         let chosen = dragged.clone();
         let label = format!(
@@ -248,14 +333,15 @@ impl LibraryView {
         } else {
             mix(mix(p.border, p.surface, muted * 0.45), p.accent, edge)
         };
-        let radius = if recent { 14. } else { 16. };
+        let radius = p.radio(if recent { 14. } else { 16. });
         let media = artwork::card_media(
             artwork::CoverSpec {
                 game_id: &id,
                 reference: entry.reference,
+                title: entry.game.sample().is_none().then_some(&entry.title),
                 thumbnail_path: cover_path.as_deref(),
                 installed: entry.installed,
-                radius: radius - 4.,
+                radius: optica::radio_interior(radius, pad),
                 static_mode,
                 show_cloud_chip: false,
                 hover_group: None,
@@ -291,7 +377,8 @@ impl LibraryView {
                 radius,
                 p.surface,
                 border,
-                if selected { 3. } else { 2. },
+                p.estilo,
+                selected,
                 (point(px(drop_x), px(drop_y)), color_alpha(drop_color, drop_alpha)),
             ))
             .child(
@@ -308,7 +395,7 @@ impl LibraryView {
                     .absolute()
                     .left(px(pad + 6. + (h / 2. - 20.) * sin))
                     .top(px(pad + 6. - aw * 0.4 * sin))
-                    .child(artwork::store_badge(entry.store_label)),
+                    .child(store_logo::store_badge(entry.store_label)),
             )
             .child(
                 div()
@@ -345,6 +432,7 @@ impl LibraryView {
         }
         let hit = div()
             .id(SharedString::from(key.clone()))
+            .sofa()
             .relative()
             .flex_shrink_0()
             .w(px(width))
@@ -358,6 +446,7 @@ impl LibraryView {
                 if mode == "fan" {
                     this.focused_index = index;
                 }
+                this.chosen_by_key = matches!(ev, ClickEvent::Keyboard(_));
                 this.choose_card(&chosen, ev.position(), cx);
             }))
             .on_drag(dragged, move |dragged, offset, _, cx| {
@@ -461,6 +550,28 @@ mod tests {
         }
         assert!(wheel_opens_all(0., -20.));
         assert!(!wheel_opens_all(0., 20.) && !wheel_opens_all(-30., -20.));
+    }
+    #[::core::prelude::v1::test]
+    fn only_the_rows_in_view_are_drawn() {
+        let rows = |top, margin| visible_rows(100, 50., top, 400., margin);
+        assert_eq!(rows(0., 0), 0..8);
+        assert_eq!(rows(0., 2), 0..10);
+        // La lista empieza más abajo, o ya se desplazó.
+        assert_eq!(rows(120., 0), 0..6);
+        assert_eq!(rows(-1010., 0), 20..29);
+        assert_eq!(rows(-1010., 2), 18..31);
+        // Al final, y también si el desplazamiento se pasó del final o la lista queda debajo.
+        assert_eq!(rows(-4600., 2), 90..100);
+        assert_eq!(rows(-90_000., 0), 99..100);
+        assert_eq!(rows(900., 0), 0..1);
+        assert_eq!(visible_rows(0, 50., 0., 400., 2), 0..0);
+        assert_eq!(visible_rows(1, 50., -10., 400., 2), 0..1);
+        for top in 0..5000 {
+            let range = rows(-(top as f32), 0);
+            assert!(range.start as f32 * 50. <= top as f32);
+            let end = (range.end as f32 * 50.).min(5000.);
+            assert!(end >= (top as f32 + 400.).min(5000.), "{top} {range:?}");
+        }
     }
     #[::core::prelude::v1::test]
     fn each_card_width_fills_the_row() {

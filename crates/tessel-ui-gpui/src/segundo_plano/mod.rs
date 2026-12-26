@@ -1,0 +1,279 @@
+//! Quitarse de en medio mientras se juega: esconder la ventana junto al reloj cuando el juego abre,
+//! gastar lo mínimo y volver cuando termina.
+//!
+//! - `partida`: si el juego empezó o terminó, según lo que se ve.
+//! - `vigia`: el hilo que mira.
+//! - `control`: qué hacer con la ventana ante cada aviso.
+//! - `pausa`: detiene a los hilos de imágenes mientras no hay nada que enseñar.
+
+mod control;
+pub(crate) mod partida;
+pub mod pausa;
+pub(crate) mod vigia;
+
+use std::path::Path;
+
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window, WindowVisibility};
+use sha2::{Digest, Sha256};
+use tessel_win32_ffi::{
+    background_window::{self, Place},
+    tray::{self, Tray, TrayEvent, TrayTexts},
+};
+
+use crate::state::OnLaunch;
+use control::{Control, Orden};
+pub(crate) use partida::Estado;
+
+const TEXTOS: TrayTexts =
+    TrayTexts { tip: "TesselGG", open: "Abrir TesselGG", quit: "Salir" };
+
+#[derive(Default)]
+struct SegundoPlano {
+    control: Control,
+    ventana: Option<AnyWindowHandle>,
+    /// La misma ventana para Windows; en otros sistemas no hay.
+    hwnd: Option<isize>,
+    /// Con ella la encuentra otra copia que use los mismos datos.
+    clave: String,
+    icono: Option<Tray>,
+    lugar: Option<Place>,
+    /// La minimizó la app y no el usuario: al terminar el juego se deshace.
+    minimizada_por_la_app: bool,
+}
+
+impl Global for SegundoPlano {}
+
+/// Distinta para cada carpeta de datos, así que una copia portátil no se mezcla con la instalada.
+fn clave(datos: Option<&Path>) -> String {
+    let Some(datos) = datos else {
+        // Una sesión temporal no comparte datos con nadie.
+        return format!("sesion-{}", std::process::id());
+    };
+    let real = datos.canonicalize().unwrap_or_else(|_| datos.to_path_buf());
+    let texto = real.to_string_lossy();
+    let texto = if cfg!(windows) { texto.to_lowercase() } else { texto.into_owned() };
+    Sha256::digest(texto.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Si hay otra copia escondida con esos datos, le pide que se muestre. Verdadero si lo hará.
+pub fn mostrar_la_escondida(datos: &Path) -> bool {
+    tray::wake(&clave(Some(datos)))
+}
+
+/// Recuerda la ventana. Hay que llamarla al crearla.
+pub fn conectar(datos: Option<&Path>, window: &mut Window, cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    plano.ventana = Some(window.window_handle());
+    plano.hwnd = crate::window_hwnd(window);
+    plano.clave = clave(datos);
+    // También cubre que el usuario la devuelva desde la barra de tareas. Al minimizarla se duerme
+    // aquí y no antes: donde no se sabe si se ve, nunca se queda sin imágenes a la vista.
+    window
+        .observe_window_visibility(|visible, _, cx| {
+            if visible == WindowVisibility::Visible {
+                a_la_vista(cx);
+            } else if cx.default_global::<SegundoPlano>().control.oculta() {
+                dormir(cx);
+            }
+        })
+        .detach();
+    cx.on_app_quit(|cx| {
+        drop(cx.default_global::<SegundoPlano>().icono.take());
+        async {}
+    })
+    .detach();
+}
+
+/// Empieza un lanzamiento: los avisos de los anteriores dejan de contar.
+pub fn nuevo_turno(cx: &mut App) -> u64 {
+    cx.default_global::<SegundoPlano>().control.lanzar()
+}
+
+/// Atiende un cambio del juego lanzado en `turno`.
+pub fn aviso(turno: u64, estado: Estado, ajuste: OnLaunch, cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    match plano.control.aviso(turno, estado, ajuste) {
+        Orden::Nada => {}
+        Orden::PonerIcono => poner_icono(turno, cx),
+        Orden::Minimizar => minimizar(cx),
+        Orden::Volver => volver(false, cx),
+    }
+}
+
+/// Pone el ícono sin detener la interfaz y, solo si quedó puesto, esconde la ventana.
+fn poner_icono(turno: u64, cx: &mut App) {
+    let clave = cx.default_global::<SegundoPlano>().clave.clone();
+    let (tx, eventos) = flume::unbounded();
+    let icono = cx.background_executor().spawn(async move {
+        Tray::show(&clave, TEXTOS, move |evento| {
+            let _ = tx.send(evento);
+        })
+    });
+    cx.spawn(async move |cx| {
+        let icono = icono.await.ok();
+        let sigue = cx.update(|app| {
+            let plano = app.default_global::<SegundoPlano>();
+            plano.control.espera_icono(turno).then_some(plano.hwnd)
+        });
+        // El juego terminó o se lanzó otro mientras tanto.
+        let Some(hwnd) = sigue else {
+            soltar_icono(icono, cx);
+            return;
+        };
+        // Fuera de `update`: Windows avisa a la ventana antes de volver.
+        let lugar = icono.as_ref().and(hwnd).and_then(background_window::hide);
+        let escondida = lugar.is_some();
+        cx.update(|app| {
+            let plano = app.default_global::<SegundoPlano>();
+            plano.control.icono_puesto(escondida);
+            if escondida {
+                plano.lugar = lugar;
+                plano.minimizada_por_la_app = false;
+                plano.icono = icono;
+                dormir(app);
+            } else {
+                soltar_icono(icono, &app.to_async());
+                minimizar(app);
+            }
+        });
+        while let Ok(evento) = eventos.recv_async().await {
+            cx.update(|app| del_icono(evento, app));
+        }
+    })
+    .detach();
+}
+
+/// Quitarlo puede esperar al Explorador: no se hace en el hilo de la interfaz.
+fn soltar_icono(icono: Option<Tray>, cx: &AsyncApp) {
+    if let Some(icono) = icono {
+        cx.background_executor().spawn(async move { drop(icono) }).detach();
+    }
+}
+
+fn del_icono(evento: TrayEvent, cx: &mut App) {
+    match evento {
+        TrayEvent::Open => mostrar(cx),
+        TrayEvent::Quit => {
+            // Pasa por el cierre normal, que guarda y puede avisar de un problema.
+            if let Some(hwnd) = cx.default_global::<SegundoPlano>().hwnd {
+                background_window::request_close(hwnd);
+            }
+        }
+        TrayEvent::Lost => {
+            let plano = cx.default_global::<SegundoPlano>();
+            if !plano.control.icono_perdido() {
+                return;
+            }
+            let (icono, hwnd) = (plano.icono.take(), plano.hwnd);
+            let ya_minimizada = hwnd.is_some_and(background_window::is_minimized);
+            plano.minimizada_por_la_app = !ya_minimizada;
+            cx.spawn(async move |cx| {
+                hwnd.map(background_window::show_minimized);
+                soltar_icono(icono, cx);
+            })
+            .detach();
+        }
+    }
+}
+
+/// La trae delante porque el usuario lo pidió.
+fn mostrar(cx: &mut App) {
+    cx.default_global::<SegundoPlano>().control.a_la_vista();
+    volver(true, cx);
+}
+
+/// Si no se veía, la trae delante: tiene algo que decir antes de cerrarse.
+pub fn mostrar_si_oculta(cx: &mut App) {
+    if cx.default_global::<SegundoPlano>().control.a_la_vista() {
+        volver(true, cx);
+    }
+}
+
+fn minimizar(cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    let ya_minimizada = plano.hwnd.is_some_and(background_window::is_minimized);
+    plano.minimizada_por_la_app = !ya_minimizada;
+    let ventana = plano.ventana;
+    if ya_minimizada {
+        dormir(cx);
+    } else if let Some(ventana) = ventana {
+        let _ = ventana.update(cx, |_, window, _| window.minimize_window());
+    }
+}
+
+/// Devuelve la ventana a su sitio. Si no la pidió el usuario, no le quita el foco a otra aplicación.
+fn volver(pedida: bool, cx: &mut App) {
+    despertar(cx);
+    let plano = cx.default_global::<SegundoPlano>();
+    let (icono, lugar) = (plano.icono.take(), plano.lugar.take());
+    let desminimizar = std::mem::take(&mut plano.minimizada_por_la_app);
+    let (hwnd, ventana) = (plano.hwnd, plano.ventana);
+    cx.spawn(async move |cx| {
+        if let Some(hwnd) = hwnd {
+            let activar = pedida || background_window::focus_is_free();
+            // Una que el usuario ya había minimizado se queda así, salvo que él la pida.
+            let activar = activar && (pedida || desminimizar || !background_window::is_minimized(hwnd));
+            background_window::show(hwnd, lugar, activar, desminimizar);
+        } else if let Some(ventana) = ventana {
+            // Aquí no se puede restaurar sin quitar el foco: solo se avisa.
+            let _ = ventana.update(cx, |_, window, _| {
+                if pedida { window.activate_window() } else { window.request_attention() }
+            });
+        }
+        soltar_icono(icono, cx);
+    })
+    .detach();
+}
+
+/// La ventana volvió por cualquier camino: nada debe quedar en pausa ni sobrar un ícono.
+fn a_la_vista(cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    if !plano.control.a_la_vista() {
+        if pausa::activa() {
+            despertar(cx);
+        }
+        return;
+    }
+    plano.minimizada_por_la_app = false;
+    plano.lugar = None;
+    let icono = plano.icono.take();
+    soltar_icono(icono, &cx.to_async());
+    despertar(cx);
+}
+
+/// Sin ventana no se preparan imágenes, y las que había se sueltan: siguen en la caché del disco.
+fn dormir(cx: &mut App) {
+    pausa::poner(true);
+    let imagenes = crate::views::artwork::release_images()
+        .into_iter()
+        .chain(crate::teso::imagenes::vaciar())
+        .chain(crate::ambientes::imagenes::vaciar());
+    for imagen in imagenes {
+        cx.drop_image(imagen, None);
+    }
+    // El dibujo que había ya no tiene imágenes: el primero al volver tiene que ser nuevo.
+    cx.refresh_windows();
+}
+
+fn despertar(cx: &mut App) {
+    pausa::poner(false);
+    cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_data_folder_has_its_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (una, otra) = (dir.path().join("una"), dir.path().join("otra"));
+        std::fs::create_dir_all(&una).unwrap();
+        std::fs::create_dir_all(&otra).unwrap();
+        assert_eq!(clave(Some(&una)), clave(Some(&dir.path().join("otra/../una"))));
+        assert_ne!(clave(Some(&una)), clave(Some(&otra)));
+        assert_ne!(clave(None), clave(Some(&una)));
+        // Nadie escondido con esos datos: se abre una copia normal.
+        assert!(!mostrar_la_escondida(&una));
+    }
+}

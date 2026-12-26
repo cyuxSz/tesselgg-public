@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use flume::Sender;
@@ -12,7 +11,9 @@ use crate::state::{AppStores, CatalogStore, GameCardModel, GameSource};
 use crate::views::artwork::line_icon;
 use crate::views::color_alpha;
 use crate::views::sections::bezier;
-use crate::views::theme::{ThemePalette, shape};
+use crate::views::sofa::{self, SofaTarget};
+use crate::views::store_logo::store_image;
+use crate::views::theme::{ThemePalette, hint, shape};
 use crate::views::u7_data::{HANDLERS, MODS};
 
 pub const FILTERS_OPEN_MS: f32 = 150.0;
@@ -83,6 +84,18 @@ impl StoreFilter {
             Self::Epic => "Epic",
             Self::BattleNet => "Battle.net",
             Self::Local => "Local",
+        }
+    }
+
+    /// Código de su marca; «Todas» no es una tienda.
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Steam => Some("STM"),
+            Self::Gog => Some("GOG"),
+            Self::Epic => Some("EPC"),
+            Self::BattleNet => Some("BNET"),
+            Self::Local => Some("LOC"),
         }
     }
 }
@@ -326,15 +339,12 @@ impl FilterCriteria {
             return false;
         }
 
+        let unknown = game.multiplayer.is_none() || (multiplayer && !has_handler);
         let matches_compat = match self.compat {
             CompatFilter::Any => true,
-            CompatFilter::Ready => {
-                game.installed && (!multiplayer || connected_pads > 0 || has_handler)
-            }
+            CompatFilter::Ready => game.installed && !unknown,
             CompatFilter::Missing => !game.installed || (multiplayer && connected_pads == 0),
-            CompatFilter::Unknown => {
-                game.multiplayer.is_none() || (multiplayer && !has_handler)
-            }
+            CompatFilter::Unknown => unknown,
         };
         matches_compat
     }
@@ -372,39 +382,15 @@ impl SmartCollection {
     }
 }
 
-fn smart_collections_storage_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)?;
-    Some(base.join("TesselGG").join("smart_collections.json"))
-}
-
-fn load_smart_collections() -> Vec<SmartCollection> {
-    let Some(path) = smart_collections_storage_path() else {
-        return Vec::new();
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<SmartCollection>>(&bytes).unwrap_or_default()
-}
-
-fn save_smart_collections(collections: &[SmartCollection]) {
-    let Some(path) = smart_collections_storage_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_vec_pretty(collections) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FiltersEvent {
     Closed,
     Changed,
+}
+
+/// Con el foco en un botón del formulario, y no en el nombre, la tecla que pulsa es suya.
+fn button_takes(key: &str, name_focused: bool) -> bool {
+    !name_focused && matches!(key, "enter" | "space")
 }
 
 pub struct FiltersPopoverView {
@@ -434,6 +420,7 @@ impl FiltersPopoverView {
         cx: &mut Context<Self>,
     ) -> Self {
         let criteria = stores.catalog.read(cx).criteria.clone();
+        let saved_collections = stores.collections.saved.clone();
 
         cx.observe(&stores.catalog, |this, _, cx| {
             let scanning = this.stores.catalog.read(cx).is_scanning;
@@ -453,7 +440,7 @@ impl FiltersPopoverView {
             command_tx,
             open: false,
             criteria,
-            saved_collections: load_smart_collections(),
+            saved_collections,
             active_collection_id: None,
             saving_collection: false,
             draft_name: String::new(),
@@ -536,14 +523,34 @@ impl FiltersPopoverView {
             self.criteria.clone(),
             self.saved_collections.len() + 1,
         );
+        let mut next = self.saved_collections.clone();
+        next.push(created.clone());
+        // Si no se guarda, el formulario sigue abierto con lo escrito.
+        if !self.store_collections(next, cx) {
+            return None;
+        }
         self.active_collection_id = Some(created.id.clone());
-        self.saved_collections.push(created.clone());
-        save_smart_collections(&self.saved_collections);
         self.saving_collection = false;
         self.draft_name.clear();
         self.feedback_notice = Some(format!("Colección «{name}» guardada (AUTO)"));
         cx.notify();
         Some(created)
+    }
+
+    /// Escribe la lista y solo entonces la usa. Si falla, lo dice y deja la que había.
+    fn store_collections(&mut self, next: Vec<SmartCollection>, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if let Err(error) = self.stores.collections.save(&next) {
+            self.feedback_notice = None;
+            let notice = format!("No se pudieron guardar las colecciones: {error}");
+            self.stores.session.update(cx, |session, cx| {
+                session.notice = Some(notice);
+                cx.notify();
+            });
+            return false;
+        }
+        self.saved_collections = next;
+        true
     }
 
     fn apply_saved_collection(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -562,12 +569,15 @@ impl FiltersPopoverView {
             cx.notify();
             return;
         }
-        self.saved_collections.retain(|c| c.id != id);
+        self.confirm_delete_id = None;
+        let mut next = self.saved_collections.clone();
+        next.retain(|c| c.id != id);
+        if !self.store_collections(next, cx) {
+            return;
+        }
         if self.active_collection_id.as_deref() == Some(id) {
             self.active_collection_id = None;
         }
-        self.confirm_delete_id = None;
-        save_smart_collections(&self.saved_collections);
         self.feedback_notice = Some("Colección automática eliminada".to_owned());
         cx.notify();
     }
@@ -581,7 +591,7 @@ impl FiltersPopoverView {
 
     fn palette(&self, cx: &Context<Self>) -> ThemePalette {
         let theme = self.stores.theme_atmosphere.read(cx);
-        ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode)
+        theme.palette()
     }
 
     fn chip(
@@ -591,14 +601,33 @@ impl FiltersPopoverView {
         label: &'static str,
         active: bool,
     ) -> Stateful<Div> {
+        Self::chip_frame(p, id, active).child(label)
+    }
+
+    /// Una tienda se reconoce por su logo; el nombre va en la ayuda emergente.
+    fn store_chip(p: ThemePalette, id: &'static str, store: StoreFilter, active: bool) -> Stateful<Div> {
+        let name = store.label();
+        let chip = Self::chip_frame(p, id, active);
+        let Some(code) = store.code() else {
+            return chip.child(name);
+        };
+        let color = if active { p.on_accent() } else { p.ink_muted };
+        chip.role(accesskit::Role::Button)
+            .aria_label(name)
+            .tooltip(move |_, cx| hint(name, cx))
+            .child(store_image(code, color, 16))
+    }
+
+    fn chip_frame(p: ThemePalette, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         div()
             .id(id)
-            .h(px(32.0))
+            .sofa()
+            .h(px(sofa::zona(32.0)))
             .px(px(11.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(shape::CHIP))
+            .rounded(px(p.radio(shape::CHIP)))
             .border_2()
             .border_color(rgb(if active { p.accent } else { p.border }))
             .bg(rgb(if active { p.accent } else { p.surface_2 }))
@@ -614,7 +643,6 @@ impl FiltersPopoverView {
                     s.border_color(rgb(p.ink_muted)).text_color(rgb(p.ink))
                 }
             })
-            .child(label)
     }
 
     fn section_label(p: ThemePalette, title: &'static str) -> Div {
@@ -785,7 +813,7 @@ impl FiltersPopoverView {
                     ]
                     .into_iter()
                     .map(|(store, id)| {
-                        self.chip(p, id, store.label(), self.criteria.store == store)
+                        Self::store_chip(p, id, store, self.criteria.store == store)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.criteria.store = store;
                                 this.active_collection_id = None;
@@ -889,12 +917,13 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filter-device-select")
+                            .sofa()
                             .h(px(34.0))
                             .px(px(10.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .bg(rgb(p.surface_2))
                             .border_2()
                             .border_color(rgb(if self.criteria.device != DeviceFilter::Any {
@@ -907,7 +936,7 @@ impl FiltersPopoverView {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
                             .child(div().truncate().child(self.criteria.device.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.device = this.criteria.device.next();
                                 this.active_collection_id = None;
@@ -926,12 +955,13 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filter-compat-select")
+                            .sofa()
                             .h(px(34.0))
                             .px(px(10.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .bg(rgb(p.surface_2))
                             .border_2()
                             .border_color(rgb(if self.criteria.compat != CompatFilter::Any {
@@ -944,7 +974,7 @@ impl FiltersPopoverView {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(rgb(p.ink_muted)))
                             .child(div().truncate().child(self.criteria.compat.label()))
-                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 13))
+                            .child(line_icon(r#"<path d="M6 9l6 6 6-6"/>"#, p.ink_muted, 14))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.criteria.compat = this.criteria.compat.next();
                                 this.active_collection_id = None;
@@ -965,7 +995,7 @@ impl FiltersPopoverView {
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(10.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(p.radio(shape::CONTROL)))
                 .bg(rgb(p.mat_bg))
                 .border_2()
                 .border_color(color_alpha(AUTO_COLLECTION_ACCENT, 160))
@@ -1002,7 +1032,7 @@ impl FiltersPopoverView {
                         .px(px(10.0))
                         .flex()
                         .items_center()
-                        .rounded(px(shape::CHIP))
+                        .rounded(px(p.radio(shape::CHIP)))
                         .bg(rgb(p.surface))
                         .border_2()
                         .border_color(rgb(p.accent))
@@ -1022,11 +1052,12 @@ impl FiltersPopoverView {
                         .child(
                             div()
                                 .id("smart-save-cancel")
-                                .h(px(30.0))
+                                .sofa()
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(10.0))
                                 .flex()
                                 .items_center()
-                                .rounded(px(shape::CHIP))
+                                .rounded(px(p.radio(shape::CHIP)))
                                 .bg(rgb(p.surface_2))
                                 .border_2()
                                 .border_color(rgb(p.border))
@@ -1043,11 +1074,12 @@ impl FiltersPopoverView {
                         .child(
                             div()
                                 .id("smart-save-confirm")
-                                .h(px(30.0))
+                                .sofa()
+                                .h(px(sofa::zona(32.0)))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded(px(shape::CHIP))
+                                .rounded(px(p.radio(shape::CHIP)))
                                 .bg(rgb(AUTO_COLLECTION_ACCENT))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
@@ -1075,8 +1107,8 @@ impl FiltersPopoverView {
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(shape::CHIP))
+                    .py(px(2.0))
+                    .rounded(px(p.radio(shape::CHIP)))
                     .bg(if active {
                         color_alpha(AUTO_COLLECTION_ACCENT, 42)
                     } else {
@@ -1091,8 +1123,10 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id(("apply-smart-col", idx))
+                            .sofa()
                             .flex_1()
                             .min_w(px(0.0))
+                            .h(px(sofa::zona(32.0)))
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -1135,12 +1169,14 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id(("delete-smart-col", idx))
-                            .h(px(24.0))
+                            .sofa()
+                            .h(px(sofa::zona(32.0)))
+                            .min_w(px(sofa::zona(32.0)))
                             .px(px(if confirming { 7.0 } else { 5.0 }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.0))
+                            .rounded(px(p.radio(5.0)))
                             .bg(if confirming {
                                 color_alpha(p.danger, 48)
                             } else {
@@ -1159,7 +1195,7 @@ impl FiltersPopoverView {
                             .hover(move |s| s.text_color(rgb(p.danger)))
                             .when(confirming, |e| e.child("Confirmar"))
                             .when(!confirming, |e| {
-                                e.child(line_icon(TRASH_ICON, p.ink_muted, 13))
+                                e.child(line_icon(TRASH_ICON, p.ink_muted, 14))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_saved_collection(&del_id, cx);
@@ -1188,7 +1224,7 @@ impl FiltersPopoverView {
                 .flex_col()
                 .gap(px(5.0))
                 .p(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(p.radio(7.0)))
                 .bg(color_alpha(p.accent, 26))
                 .border_1()
                 .border_color(color_alpha(p.accent, 110))
@@ -1267,11 +1303,12 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filters-close-btn")
+                            .sofa()
                             .size(px(34.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(p.radio(shape::CHIP)))
                             .border_2()
                             .border_color(rgb(p.border))
                             .bg(rgb(p.surface_2))
@@ -1320,12 +1357,13 @@ impl FiltersPopoverView {
                             .child(
                                 div()
                                     .id("filters-save-smart")
+                                    .sofa()
                                     .h(px(32.0))
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .rounded(px(shape::CHIP))
+                                    .rounded(px(p.radio(shape::CHIP)))
                                     .bg(rgb(p.surface_2))
                                     .border_2()
                                     .border_color(rgb(p.border))
@@ -1335,7 +1373,7 @@ impl FiltersPopoverView {
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .hover(move |s| s.border_color(rgb(p.ink_muted)))
-                                    .child(line_icon(BOOKMARK_ICON, p.ok, 13))
+                                    .child(line_icon(BOOKMARK_ICON, p.ok, 14))
                                     .child("Guardar como colección")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_save_form(window, cx);
@@ -1344,11 +1382,12 @@ impl FiltersPopoverView {
                             .child(
                                 div()
                                     .id("filters-clear-btn")
+                                    .sofa()
                                     .h(px(32.0))
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(shape::CHIP))
+                                    .rounded(px(p.radio(shape::CHIP)))
                                     .bg(rgb(p.surface_2))
                                     .border_2()
                                     .border_color(rgb(p.border))
@@ -1369,12 +1408,13 @@ impl FiltersPopoverView {
                     .child(
                         div()
                             .id("filters-scan-btn")
+                            .sofa()
                             .h(px(36.0))
                             .px(px(14.0))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(p.radio(shape::CONTROL)))
                             .bg(rgb(if is_scanning { p.accent_hover() } else { p.accent }))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
@@ -1403,12 +1443,15 @@ impl FiltersPopoverView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.saving_collection {
                     return;
                 }
                 let ks = &event.keystroke;
-                if ks.key == "escape" {
+                if button_takes(&ks.key, this.focus_handle.is_focused(window)) {
+                    // «Cancelar», «Guardar AUTO» o el que sea hace lo suyo al soltar la tecla.
+                    cx.stop_propagation();
+                } else if ks.key == "escape" {
                     this.saving_collection = false;
                     cx.notify();
                     cx.stop_propagation();
@@ -1435,14 +1478,17 @@ impl FiltersPopoverView {
             .w(px(width))
             .max_h(px(max_height))
             .font_family(crate::fonts::family())
-            .rounded(px(shape::PANEL))
+            .rounded(px(p.radio(shape::PANEL)))
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border))
             .shadow(p.drop_shadow(shape::DROP))
             .opacity(progress)
             .overflow_hidden()
+            .child(sofa::panel_start(open))
+            .child(super::ambiente::panel(p, p.surface, p.radio(shape::PANEL)))
             .child(body)
+            .child(sofa::panel_end())
             .into_any_element()
     }
 }
@@ -1456,6 +1502,17 @@ impl Render for FiltersPopoverView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn enter_obeys_the_focused_button_and_saves_only_from_the_name() {
+        for key in ["enter", "space"] {
+            assert!(button_takes(key, false) && !button_takes(key, true), "{key}");
+        }
+        // Escribir y salir funcionan con el foco en cualquier parte del formulario.
+        for key in ["escape", "backspace", "a"] {
+            assert!(!button_takes(key, false), "{key}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn filter_criteria_counts_active_filters_like_prototype() {
@@ -1532,6 +1589,32 @@ mod tests {
         let games = catalog.visible_games(0);
         assert_eq!(games[0].title, "Fortnite");
         assert_eq!(games.last().unwrap().title, "Juego real");
+    }
+
+    #[::core::prelude::v1::test]
+    fn unknown_compatibility_is_never_ready() {
+        let ready = FilterCriteria { compat: CompatFilter::Ready, ..Default::default() };
+        let unknown = FilterCriteria { compat: CompatFilter::Unknown, ..Default::default() };
+        let mut games = CatalogStore::with_samples().games;
+        for multiplayer in [None, Some(true), Some(false)] {
+            // Un juego real: instalado, pero sin nadie que lo haya comprobado.
+            games.push(GameCardModel {
+                canonical_id: "real".into(),
+                installed: true,
+                multiplayer,
+                ..games[0].clone()
+            });
+        }
+        for pads in [0, 2] {
+            for game in &games {
+                let both = ready.matches_game(game, pads) && unknown.matches_game(game, pads);
+                assert!(!both, "{} {pads}", game.title);
+            }
+            assert!(games.iter().any(|game| ready.matches_game(game, pads)));
+            let [none, multi, solo] = &games[games.len() - 3..] else { unreachable!() };
+            assert!(!ready.matches_game(none, pads) && !ready.matches_game(multi, pads));
+            assert!(ready.matches_game(solo, pads));
+        }
     }
 
     #[::core::prelude::v1::test]

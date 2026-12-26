@@ -1,0 +1,35 @@
+formato = 1
+id = "HoraDorada"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Golden Hour"
+es = "Hora dorada"
+
+[estilo]
+trazo = "irregular"
+grosor = 1.5
+esquinas = "redondas"
+sombra = "suave"
+textura = "papel"
+textura_pct = 40
+adorno = "luz_baja"
+fondo = "sol_bajo"
+fondo_pct = 95
+movimiento = "vaiven"
+movimiento_s = 50
+
+[oscuro]
+bg = "#1C130C"
+surface = "#281B11"
+surface_2 = "#3A2818"
+mat_bg = "#221710"
+border = "#9A7446"
+ink = "#FFF5E3"
+ink_muted = "#DCC8A8"
+accent = "#E9A53C"
+accent_text = "#FFCB78"
+ok = "#9AD690"
+warn = "#FFD25E"
+danger = "#FFA48C"

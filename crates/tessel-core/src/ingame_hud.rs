@@ -107,7 +107,8 @@ pub struct IngameHudState {
     pub seats: BTreeMap<u8, HudSeatState>,
     pub ping_summary: Option<PingSummary>,
     pub command_log: Vec<HudCommand>,
-    #[serde(skip)]
+    /// Los registros guardados antes no lo traían: ver `take_sequence`.
+    #[serde(default)]
     next_sequence: u64,
 }
 
@@ -189,14 +190,21 @@ impl IngameHudState {
         }
 
         let command = HudCommand {
-            sequence: self.next_sequence,
+            sequence: self.take_sequence(),
             trace: trace_for(&action),
             action,
         };
 
-        self.next_sequence = self.next_sequence.saturating_add(1);
         self.command_log.push(command.clone());
         Ok(command)
+    }
+
+    /// Siempre mayor que los del registro, también si se restauró de un archivo.
+    fn take_sequence(&mut self) -> u64 {
+        let logged = self.command_log.iter().map(|command| command.sequence).max().unwrap_or(0);
+        let sequence = self.next_sequence.max(logged.saturating_add(1));
+        self.next_sequence = sequence.saturating_add(1);
+        sequence
     }
 
     fn connected_seat_mut(&mut self, seat: u8) -> Result<&mut HudSeatState> {
@@ -311,6 +319,29 @@ mod tests {
 
         assert!(state.dispatch(HudAction::SetSeatVolume(1, 1.5)).is_err());
         assert!(state.command_log.is_empty());
+    }
+
+    #[test]
+    fn a_restored_log_never_repeats_a_sequence() {
+        let mut state = IngameHudState::new();
+        for _ in 0..3 {
+            state.dispatch(HudAction::RefocusWindows).unwrap();
+        }
+        let saved = serde_json::to_value(&state).unwrap();
+        let mut old = saved.clone();
+        old.as_object_mut().unwrap().remove("next_sequence");
+        for json in [saved.clone(), old] {
+            let mut restored: IngameHudState = serde_json::from_value(json).unwrap();
+            for expected in [4, 5] {
+                let command = restored.dispatch(HudAction::RefocusWindows).unwrap();
+                assert_eq!(command.sequence, expected);
+            }
+        }
+        // Aunque se haya vaciado el registro.
+        let mut cleared = saved;
+        cleared["command_log"] = serde_json::json!([]);
+        let mut restored: IngameHudState = serde_json::from_value(cleared).unwrap();
+        assert_eq!(restored.dispatch(HudAction::RefocusWindows).unwrap().sequence, 4);
     }
 
     #[test]

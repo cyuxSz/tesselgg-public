@@ -1,0 +1,49 @@
+formato = 1
+id = "Celuloide"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Celluloid"
+es = "Celuloide"
+
+[estilo]
+trazo = "liso"
+grosor = 2.0
+esquinas = "suaves"
+sombra = "suave"
+textura = "grano"
+textura_pct = 55
+adorno = "perforaciones"
+fondo = "pelicula"
+fondo_pct = 90
+movimiento = "vaiven"
+movimiento_s = 40
+
+[claro]
+bg = "#F3EDE1"
+surface = "#FCF8EF"
+surface_2 = "#E6DDCC"
+mat_bg = "#EBE3D4"
+border = "#8B7964"
+ink = "#1C1712"
+ink_muted = "#4B4137"
+accent = "#A83A1A"
+accent_text = "#7C270D"
+ok = "#27522E"
+warn = "#614400"
+danger = "#8A2323"
+
+[oscuro]
+bg = "#12100E"
+surface = "#1C1815"
+surface_2 = "#29231E"
+mat_bg = "#171411"
+border = "#81705E"
+ink = "#F7F1E6"
+ink_muted = "#CBBFAE"
+accent = "#D35C34"
+accent_text = "#F7AE80"
+ok = "#9CCB95"
+warn = "#E8C063"
+danger = "#FF9F90"

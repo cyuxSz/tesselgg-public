@@ -183,6 +183,26 @@ pub fn mark_visible_covers_ready() {
     }
 }
 
+/// Con `TESSEL_PERF`, cada tanto cuenta lo que pesan las imágenes guardadas.
+pub fn watch_memory(cx: &mut gpui_kit::App) {
+    if !is_enabled() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            let mb = |bytes: usize| bytes as f64 / 1_048_576.;
+            emit_line(&format!(
+                "[TESSEL_PERF] memoria {} ambiente={:.1}MB tesos={:.1}MB",
+                crate::views::artwork::memory_report(),
+                mb(crate::ambientes::imagenes::bytes()),
+                mb(crate::teso::imagenes::bytes()),
+            ));
+        }
+    })
+    .detach();
+}
+
 fn maybe_emit_summary() {
     if !is_enabled() {
         return;

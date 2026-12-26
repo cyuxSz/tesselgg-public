@@ -4,7 +4,9 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use super::super::{color_alpha, theme::{ThemePalette, shape}};
+use super::super::{
+    ambiente::pintar_textura, color_alpha, optica::radio_interior, sofa::{self, SofaTarget}, theme::{ThemePalette, shape},
+};
 
 struct DockTooltip {
     text: SharedString,
@@ -16,7 +18,7 @@ impl Render for DockTooltip {
         div()
             .px(px(8.0))
             .py(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(self.palette.radio(6.0)))
             .bg(rgb(self.palette.surface_2))
             .border_1()
             .border_color(rgb(self.palette.border))
@@ -48,11 +50,11 @@ pub(super) const UP: &str = r#"<path d="M5 15l7-7 7 7"/>"#;
 pub(super) const DOWN: &str = r#"<path d="M5 9l7 7 7-7"/>"#;
 pub(super) const LEFT: &str = r#"<path d="M15 5l-7 7 7 7"/>"#;
 pub(super) const RIGHT: &str = r#"<path d="M9 5l7 7-7 7"/>"#;
-pub(super) const PLAY: &str = r#"<path d="M7 5l12 7-12 7Z"/>"#;
+pub(in crate::views) const PLAY: &str = r#"<path d="M7 5l12 7-12 7Z"/>"#;
 pub(super) const INSTALL: &str = r#"<path d="M12 3v12M6 10l6 6 6-6M4 21h16"/>"#;
 pub(super) const CLOSE: &str = r#"<path d="M5 5l14 14M5 19L19 5"/>"#;
-pub(super) const KB: &str = r#"<rect x="1" y="7" width="14" height="10" rx="1"/><path d="M4 10h.1M7 10h.1M10 10h.1M13 10h.1M5 14h6M18 10a2.5 2.5 0 1 1 5 0v5a2.5 2.5 0 0 1-5 0z"/>"#;
-pub(super) const PAD: &str = r#"<rect x="3" y="8" width="18" height="9" rx="4.5"/><path d="M7 12.5h3M8.5 11v3M15 12h.1M17 14h.1"/>"#;
+pub(in crate::views) const KB: &str = r#"<rect x="1" y="7" width="14" height="10" rx="1"/><path d="M4 10h.1M7 10h.1M10 10h.1M13 10h.1M5 14h6M18 10a2.5 2.5 0 1 1 5 0v5a2.5 2.5 0 0 1-5 0z"/>"#;
+pub(in crate::views) const PAD: &str = r#"<rect x="3" y="8" width="18" height="9" rx="4.5"/><path d="M7 12.5h3M8.5 11v3M15 12h.1M17 14h.1"/>"#;
 
 pub(super) fn row() -> Div {
     div().flex().items_center()
@@ -74,10 +76,11 @@ pub(super) fn control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div
 pub(super) fn base_control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
+        .sofa()
         .justify_center()
-        .h(px(34.))
+        .h(px(sofa::zona(34.)))
         .gap(px(6.))
-        .rounded(px(shape::CHIP))
+        .rounded(px(p.radio(shape::CHIP)))
         .border_1()
         .border_color(rgb(p.border))
         .overflow_hidden()
@@ -96,7 +99,9 @@ pub(super) fn segment(
 ) -> Stateful<Div> {
     control(p, id)
         .flex_1()
-        .h(px(30.))
+        .h(px(sofa::zona(30.)))
+        // Dentro de un grupo con 3 de relleno y 1 de borde.
+        .rounded(px(radio_interior(p.radio(shape::CHIP), 4.)))
         .border_color(rgba(0))
         .text_color(rgb(if selected { p.on_accent() } else { p.ink_muted }))
         .when(selected, |e| e.bg(rgb(p.accent)))
@@ -131,7 +136,9 @@ pub(super) fn track(
     div()
         .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
         .id(id)
-        .h(px(18.))
+        // La barra mide 18; lo demás es sitio para atinarle, sin mover lo que tiene al lado.
+        .h(px(sofa::zona(18.)))
+        .my(px(-sofa::margen(18.)))
         .w_full()
         .px(px(7.5))
         .flex()
@@ -155,7 +162,7 @@ pub(super) fn track(
                 .w_full()
                 .h(px(8.))
                 .rounded_full()
-                .bg(rgb(0xebebeb))
+                .bg(rgb(p.border))
                 .child(
                     div()
                         .absolute()
@@ -172,7 +179,7 @@ pub(super) fn track(
                         .w(px(15.))
                         .h_full()
                         .rounded_full()
-                        .bg(rgb(0xebebeb)),
+                        .bg(rgb(p.border)),
                 )
                 .child(div().h_full().w(relative(ratio)).bg(rgb(p.accent)))
                 .child(
@@ -227,6 +234,9 @@ pub(super) fn table_shape(rx: f32, ry: f32, p: ThemePalette) -> impl IntoElement
             if let Ok(path) = body.build() {
                 window.paint_path(path, rgb(p.surface));
             }
+            // Por debajo de la curva la mesa ya es recta.
+            let recta = Bounds::from_corners(point(left, top + ry), point(right, bottom));
+            pintar_textura(p, p.surface, recta, window);
             if let Ok(path) = outline(PathBuilder::stroke(px(2.))).build() {
                 window.paint_path(path, rgb(p.border));
             }

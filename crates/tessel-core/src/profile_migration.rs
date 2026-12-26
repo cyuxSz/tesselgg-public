@@ -2,12 +2,12 @@
 //! Copia única de los perfiles que versiones anteriores guardaban en la carpeta temporal.
 //! El origen nunca se modifica y el destino aparece completo, con un solo cambio de nombre.
 use crate::authorized_backup::{copy_tree_except, ordinary, verify_tree_except};
-use crate::profiles::{IMPORT_LOCK, create_private_dir, lock_without_recovery};
+use crate::profiles::{IMPORT_LOCK, ProfileStore, create_private_dir, lock_without_recovery};
 use crate::safe_store::write_atomic_with;
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MARKER: &str = "migracion-perfiles-v1.txt";
 const PARTIAL: &str = ".migracion-perfiles-v1.parcial";
@@ -29,6 +29,48 @@ pub enum LegacyMigration {
 
 pub fn migrate_legacy_profiles(old: &Path, new: &Path) -> Result<LegacyMigration> {
     migrate_with(old, new, is_ours, |from, to| fs::rename(from, to))
+}
+
+/// Carpeta temporal que usaban las versiones anteriores.
+pub fn legacy_profiles_dir() -> PathBuf {
+    std::env::temp_dir().join("tesselgg-public-sandbox-profiles")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenedProfiles {
+    pub store: ProfileStore,
+    pub notices: Vec<String>,
+    /// Partidas que un juego guardó durante una importación que no terminó.
+    pub recovered: Vec<PathBuf>,
+}
+
+/// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
+/// crea nada en la nueva, para que se pueda repetir.
+/// Los avisos van aparte del resultado de cada operación para que ninguna los tape.
+pub fn open_profiles(dir: &Path, legacy: Option<&Path>) -> Result<OpenedProfiles> {
+    let mut notices = Vec::new();
+    if let Some(old) = legacy {
+        match migrate_legacy_profiles(old, dir)? {
+            LegacyMigration::NotNeeded | LegacyMigration::AlreadyDone => {}
+            LegacyMigration::Copied => notices.push(format!(
+                "Se copiaron los perfiles de {}; el original se conserva.",
+                old.display()
+            )),
+            LegacyMigration::BothHaveData => notices.push(format!(
+                "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
+                old.display()
+            )),
+            LegacyMigration::Untrusted => notices.push(format!(
+                "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
+                old.display()
+            )),
+        }
+    }
+    let (loaded, recovered) = ProfileStore::open_with_recovered_saves(dir)?;
+    if let Some(warning) = loaded.warning {
+        notices.push(format!("Aviso: {warning}"));
+    }
+    Ok(OpenedProfiles { store: loaded.value, notices, recovered })
 }
 
 fn has_entries(dir: &Path, skip: &[&str]) -> Result<bool> {

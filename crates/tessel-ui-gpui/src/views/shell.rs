@@ -1,3 +1,5 @@
+mod pads;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -7,22 +9,23 @@ use std::time::{Duration, Instant};
 use flume::Sender;
 use gpui_kit::{prelude::FluentBuilder, *};
 
+use super::ambiente;
 use super::theme::{ease, ease_out, mix, shape, Transition};
+use crate::ambientes::{AmbienteId, Fondo};
 use crate::bridge::BackendCommand;
 use crate::state::{
-    AppStores, AtmospherePreset, CardWidth, CollectionStyle, DockState, DockStyle, NavSection,
+    AppStores, CardWidth, CollectionStyle, ControllerStore, DockState, DockStyle, NavSection,
 };
-use crate::views::controller_lab::ControllerLabView;
+use crate::views::controller_lab::{BackToBoard, ControllerLabView};
 use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
-use crate::views::overlays::{
-    render_atmosphere_backdrop, render_retro_lines, SettingsPopoverLayer,
-};
+use crate::views::overlays::{SettingsPopoverLayer, notice_place};
 use crate::views::sections::{bezier, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, SessionDockView,
 };
+use crate::views::sofa::{self, SofaTarget};
 use crate::views::teso::{asiento, TesoView};
 use crate::views::theme::ThemePalette;
 use crate::StartupView;
@@ -61,7 +64,8 @@ impl SearchBarMotion {
     }
 
     pub fn set_expanded(&mut self, target: bool, immediate: bool, now: Instant) -> bool {
-        if self.expanded == target && self.started_at.is_none() {
+        // Se llama en cada cuadro: hacia el mismo destino sigue la animación en curso.
+        if self.expanded == target && !(immediate && self.started_at.is_some()) {
             return false;
         }
         if self.started_at.is_some() {
@@ -192,11 +196,18 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let demo = stores.catalog.read(cx).demo;
+        if let StartupView::Perfiles(i) = startup {
+            let dialogo = super::teso::DIALOGOS[usize::from(i)];
+            stores.perfiles.update(cx, |perfiles, _| perfiles.abrir_muestra(dialogo));
+        }
         if matches!(startup, StartupView::DockVacio | StartupView::Audio) {
             stores.session.update(cx, |session, _| {
                 session.dock = DockState::Completo;
             });
-        } else if startup == StartupView::DockLleno {
+        } else if matches!(
+            startup,
+            StartupView::DockLleno | StartupView::DockPerfiles | StartupView::SofaTablero
+        ) {
             stores.catalog.update(cx, |catalog, _| {
                 catalog.selected_game_id = demo.then(|| "minecraft-local".into());
             });
@@ -224,7 +235,7 @@ impl MainWindow {
                 session.set_player_count(players);
             });
         }
-        if startup == StartupView::Sofa {
+        if matches!(startup, StartupView::Sofa | StartupView::SofaTablero) {
             stores.theme_atmosphere.update(cx, |theme, _| {
                 theme.couch_mode = true;
             });
@@ -253,18 +264,18 @@ impl MainWindow {
         match startup {
             StartupView::AmbienteAurora => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::AuroraBoreal;
+                    theme.atmosphere = AmbienteId::AURORA_BOREAL;
                     theme.intensity_pct = 90;
                 });
             }
             StartupView::AmbienteRetro => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::RetroTv;
+                    theme.atmosphere = AmbienteId::RETRO_TV;
                 });
             }
             StartupView::AmbienteVaporwave => {
                 stores.theme_atmosphere.update(cx, |theme, _| {
-                    theme.atmosphere = AtmospherePreset::Vaporwave;
+                    theme.atmosphere = AmbienteId::VAPORWAVE;
                     theme.intensity_pct = 90;
                 });
             }
@@ -293,6 +304,7 @@ impl MainWindow {
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
         session_dock.update(cx, |dock, _| {
             dock.audio_expanded = startup == StartupView::Audio;
+            dock.show_profiles = startup == StartupView::DockPerfiles;
         });
         let filters_popover =
             cx.new(|cx| FiltersPopoverView::new(stores.clone(), command_tx.clone(), cx));
@@ -314,19 +326,35 @@ impl MainWindow {
         .detach();
         let settings_popover = SettingsPopoverLayer::default();
         settings_popover.show_atmospheres(startup == StartupView::AjustesAmbientes);
+        if startup == StartupView::AjustesAviso {
+            settings_popover.show_atmospheres(true);
+            stores.session.update(cx, |session, _| {
+                session.notice =
+                    Some("Se creó «RetroTv-copia.toml» en la carpeta de ambientes.".to_owned());
+            });
+        }
+        if startup == StartupView::AjustesLocales {
+            settings_popover.aviso_local.abrir();
+        }
 
-        let controller = stores.controller.read(cx).clone();
         let teso = cx.new(|cx| TesoView::new(stores.clone(), startup, cx));
 
         let theme = stores.theme_atmosphere.read(cx);
-        let atmosphere = theme.atmosphere.clone();
-
         let static_mode = theme.reduce_motion || cx.reduce_motion();
         let dark_mode = theme.dark_mode;
         super::artwork::set_static_mode_hint(static_mode);
         super::artwork::set_dark_mode_hint(dark_mode);
-        let palette = ThemePalette::for_preset(atmosphere.clone(), dark_mode);
-        let controller_lab = cx.new(|_| ControllerLabView::new(controller).with_palette(palette));
+        let palette = theme.palette();
+        let controller_lab = cx.new(|cx| ControllerLabView::new(stores.clone(), palette, cx));
+        cx.subscribe(&controller_lab, |this, _, _: &BackToBoard, cx| {
+            this.section = NavSection::Bibliotecas;
+            this.stores.session.update(cx, |session, cx| {
+                session.show_dock();
+                cx.notify();
+            });
+            cx.notify();
+        })
+        .detach();
 
         if demo && startup == StartupView::BibliotecaCargando {
             for sample in super::u7_data::recent_games().into_iter().take(3) {
@@ -337,7 +365,7 @@ impl MainWindow {
         let section = Self::secondary_section(stores.nav_section).unwrap_or_default();
         let sections = cx.new(|cx| {
             let mut view = SectionsView::new(section, palette);
-            view.teso = stores.theme_atmosphere.read(cx).teso.clone();
+            view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
             view.demo = demo;
             view.track_code_field(startup == StartupView::AmigosAgregar, cx);
@@ -376,10 +404,10 @@ impl MainWindow {
         cx.observe(&theme_store, |this, _, cx| {
             let theme = this.stores.theme_atmosphere.read(cx);
             let static_mode = theme.reduce_motion || cx.reduce_motion();
-            let teso = theme.teso.clone();
+            let teso = this.stores.mi_teso(cx);
             super::artwork::set_static_mode_hint(static_mode);
             super::artwork::set_dark_mode_hint(theme.dark_mode);
-            this.palette = ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode);
+            this.palette = theme.palette();
             let palette = this.palette;
             this.session_dock.update(cx, |_, cx| cx.notify());
             this.sections.update(cx, |view, cx| {
@@ -394,6 +422,17 @@ impl MainWindow {
             this.controller_lab
                 .update(cx, |view, cx| view.set_palette(palette, cx));
             this.library_view.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
+
+        cx.observe(&stores.perfiles, |this, _, cx| {
+            let teso = this.stores.mi_teso(cx);
+            this.session_dock.update(cx, |_, cx| cx.notify());
+            this.sections.update(cx, |view, cx| {
+                view.teso = teso;
+                cx.notify();
+            });
             cx.notify();
         })
         .detach();
@@ -453,7 +492,10 @@ impl MainWindow {
             filters_open: startup == StartupView::Filtros,
             settings_open: matches!(
                 startup,
-                StartupView::Ajustes | StartupView::AjustesAmbientes
+                StartupView::Ajustes
+                    | StartupView::AjustesAmbientes
+                    | StartupView::AjustesLocales
+                    | StartupView::AjustesAviso
             ),
             first_frame_scheduled: false,
             window_revealed: Arc::new(AtomicBool::new(false)),
@@ -487,6 +529,15 @@ impl MainWindow {
         }
     }
 
+    /// Olvida lo buscado y cierra la barra.
+    fn leave_search(&mut self, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.sync_search_query(cx);
+        }
+        self.collapse_search(cx);
+    }
+
     fn section_button(
         &self,
         label: &'static str,
@@ -498,13 +549,14 @@ impl MainWindow {
 
         let element = div()
             .id(SharedString::from(format!("navrail-{label}")))
+            .sofa()
             .w(px(48.0))
             .h(px(48.0))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .rounded(px(14.0))
+            .rounded(px(palette.radio(14.0)))
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(label)
@@ -515,10 +567,10 @@ impl MainWindow {
                     this.sections
                         .update(cx, |view, cx| view.set_section(page, cx));
                 }
-                let polling_active = section == NavSection::Mandos;
-                this.controller_lab.update(cx, |controller, cx| {
-                    controller.set_polling_active(polling_active, cx);
-                });
+                if section == NavSection::Mandos {
+                    // El icono siempre lleva a la portada.
+                    this.controller_lab.update(cx, |lab, cx| lab.close_seat(cx));
+                }
                 cx.notify();
             }))
             .child(Self::section_icon(
@@ -573,6 +625,7 @@ impl MainWindow {
             .bg(palette.surface_color())
             .border_color(palette.border_color())
             .border_r_2()
+            .child(ambiente::barra(palette, palette.surface, false))
             .child(
                 div()
                     .w(px(64.0))
@@ -612,6 +665,7 @@ impl MainWindow {
             .child(
                 div()
                     .id("navrail-settings")
+                    .sofa()
                     .w(px(52.0))
                     .h(px(42.0))
                     .flex()
@@ -619,7 +673,7 @@ impl MainWindow {
                     .items_center()
                     .justify_center()
                     .gap(px(3.0))
-                    .rounded(px(14.0))
+                    .rounded(px(palette.radio(14.0)))
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label("Ajustes")
@@ -665,7 +719,10 @@ impl MainWindow {
         let vw = f32::from(window.viewport_size().width);
         let bar_w = vw - 64. - WINDOW_CONTROLS_WIDTH;
         let compact = bar_w < 580.;
-        let hints = sofa_mode && bar_w > 960.;
+        // Sin mandos no hay botones que explicar.
+        let hints =
+            sofa_mode && bar_w > 960. && self.stores.session.read(cx).connected_pads() > 0;
+        let can_go_back = self.can_go_back(cx);
         let (pill, pill_w) = match self.board_pill(bar_w, cx) {
             Some((pill, width)) => (Some(pill), width),
             None => (None, 0.),
@@ -709,7 +766,7 @@ impl MainWindow {
             .relative()
             .w(px(cur_w))
             .h(px(SEARCH_COLLAPSED_HEIGHT))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .overflow_hidden()
             .cursor_pointer()
             .role(Role::SearchInput)
@@ -841,7 +898,7 @@ impl MainWindow {
             .gap(px(16.0))
             .px(px(18.0))
             .bg(
-                if self.stores.theme_atmosphere.read(cx).atmosphere == AtmospherePreset::Estandar {
+                if palette.estilo.fondo == Fondo::Liso {
                     palette.bg_color()
                 } else {
                     super::color_alpha(palette.bg, 214)
@@ -849,6 +906,7 @@ impl MainWindow {
             )
             .border_color(palette.border_color())
             .border_b_2()
+            .child(ambiente::barra(palette, palette.bg, true))
             .child(
                 div()
                     .w(px(cur_w))
@@ -869,8 +927,9 @@ impl MainWindow {
                     .child(
                         div()
                             .id("sofa-toggle")
+                            .sofa()
                             .size(px(sofa_size))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -898,6 +957,7 @@ impl MainWindow {
                     ),
             )
             .when(hints, |el| {
+                let [choose, back] = self.stores.session.read(cx).sofa_labels();
                 let key = |button: &'static str, color: u32, action: &'static str| {
                     div()
                         .flex()
@@ -925,8 +985,11 @@ impl MainWindow {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.muted_color())
-                        .child(key("A", 0x39c87c, "Elegir"))
-                        .child(key("B", 0xff7c97, "Volver")),
+                        .child(key(choose, 0x39c87c, "Elegir"))
+                        .child(
+                            key(back, 0xff7c97, "Volver")
+                                .when(!can_go_back, |el| el.opacity(0.35)),
+                        ),
                 )
             })
             // Solo el hueco libre arrastra la ventana, para no robar clics a los botones.
@@ -979,7 +1042,7 @@ impl MainWindow {
             return None;
         }
         let (shown, extra) = topbar_seats(self.stores.players(cx).into());
-        let teso = self.stores.theme_atmosphere.read(cx).teso.clone();
+        let tesos = self.stores.tesos(cx);
         let title = self
             .stores
             .selected_game(cx)
@@ -992,6 +1055,7 @@ impl MainWindow {
             + if with_title { 98. } else { 0. };
         let pill = div()
             .id("topbar-board")
+            .sofa()
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -999,7 +1063,7 @@ impl MainWindow {
             .w(px(width))
             .h(px(40.))
             .gap(px(3.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .border_2()
             .border_color(rgb(p.border))
             .bg(rgb(p.surface))
@@ -1012,7 +1076,7 @@ impl MainWindow {
             .role(Role::Button)
             .aria_label("Mostrar tablero")
             .tooltip(|_, cx| super::theme::hint("Mostrar tablero", cx))
-            .children((0..shown).map(|seat| asiento(seat, size, &teso, None)))
+            .children((0..shown).map(|seat| asiento(seat, size, &tesos[seat], None)))
             .when(extra > 0, |el| el.child(format!("+{extra}")))
             .when(with_title, |el| {
                 el.child(div().ml(px(4.)).w(px(80.)).truncate().child(title))
@@ -1047,11 +1111,12 @@ impl MainWindow {
 
         let element=div()
             .id(SharedString::from(format!("topbar-button-{label}")))
+            .sofa()
             .h(px(32.0))
             .px(px(12.0))
             .flex()
             .items_center()
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .cursor_pointer()
             .text_size(px(13.0))
             .text_color(if active {
@@ -1212,7 +1277,7 @@ impl MainWindow {
             .map(|el| match style {
                 DockStyle::Mesa => el.rounded_t(px(44.)),
                 DockStyle::Lateral => el,
-                DockStyle::Bandeja | DockStyle::Libro => el.rounded(px(shape::PANEL)),
+                DockStyle::Bandeja | DockStyle::Libro => el.rounded(px(p.radio(shape::PANEL))),
             })
             .border_2()
             .border_color(rgb(accent))
@@ -1294,6 +1359,7 @@ impl MainWindow {
                     super::artwork::CoverSpec {
                         game_id: &game.canonical_id,
                         reference: super::u7_data::art_for(&game.canonical_id),
+                        title: (!game.sample).then_some(&game.title),
                         thumbnail_path: game.cover_path.as_deref(),
                         installed: true,
                         radius: 8.,
@@ -1317,9 +1383,9 @@ impl MainWindow {
     }
 
     /// Escape cierra lo que esté encima y, si no hay nada, baja un nivel el tablero.
-    fn step_back(&mut self, cx: &mut Context<Self>) -> bool {
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.settings_open {
-            if !self.settings_popover.close_atmospheres() {
+            if !self.settings_popover.aviso_local.cerrar() && !self.settings_popover.close_atmospheres() {
                 self.settings_open = false;
             }
         } else if self.filters_open {
@@ -1327,10 +1393,7 @@ impl MainWindow {
             self.filters_popover
                 .update(cx, |fp, cx| fp.set_open(false, cx));
         } else if !self.modes_modal.read(cx).open && self.stores.session.read(cx).dock.is_open() {
-            self.stores.session.update(cx, |session, cx| {
-                session.dock = session.dock.lower();
-                cx.notify();
-            });
+            self.session_dock.update(cx, |dock, cx| dock.step_back(window, cx));
         } else {
             return false;
         }
@@ -1357,6 +1420,7 @@ impl Render for MainWindow {
             self.first_frame_scheduled = true;
             // Sin foco inicial no llegan Ctrl+K ni el texto de la búsqueda.
             self.focus_handle.focus(window, cx);
+            self.start_pads(window, cx);
             let revealed = Arc::clone(&self.window_revealed);
             let fallback_revealed = Arc::clone(&self.window_revealed);
             let fallback_hwnd = crate::window_hwnd(window);
@@ -1393,11 +1457,12 @@ impl Render for MainWindow {
         }
 
         let theme = self.stores.theme_atmosphere.read(cx).clone();
+        sofa::begin_frame(theme.couch_mode, cx);
         let immediate = theme.reduce_motion || cx.reduce_motion();
         let still_background = theme.still_background(cx.reduce_motion());
         let intensity =
             self.intensity
-                .sample(theme.intensity_pct as f32, 140., ease, immediate, window);
+                .sample(theme.background_pct() as f32, 140., ease, immediate, window);
         if !cx.has_active_drag() {
             self.dragging_card = false;
         }
@@ -1420,13 +1485,15 @@ impl Render for MainWindow {
         let topbar = self.render_topbar(window, cx);
         let space = dock_space(&self.stores, window.viewport_size(), cx);
         let covered = space.bottom;
+        // Lo que se le pregunta a un mando va antes que un aviso, que espera su turno.
+        let session = self.stores.session.read(cx);
+        let question = session.question();
+        let asking = question.is_some();
+        let notice = question.or_else(|| session.notice.clone());
         let flight = self.render_flight(immediate, window, cx);
         let drop_target = self
             .dragging_card
             .then(|| self.render_drop_target(window, cx));
-        let retro_lines = (theme.atmosphere == AtmospherePreset::RetroTv
-            && theme.retro_lines_pct > 0)
-            .then(|| render_retro_lines(theme.retro_lines_pct, theme.dark_mode));
 
         div()
             .relative()
@@ -1437,6 +1504,15 @@ impl Render for MainWindow {
             .font_family(crate::fonts::family())
             .text_color(self.palette.ink_color())
             .track_focus(&self.focus_handle)
+            .child(sofa::only_from_here())
+            // Quien usa el ratón o el teclado aquí ya volvió del juego.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                sofa::rest();
+                this.controller(cx, ControllerStore::back_from_game);
+            }))
+            .capture_key_down(cx.listener(|this, _, _, cx| {
+                this.controller(cx, ControllerStore::back_from_game);
+            }))
             .on_drag_move::<DraggedGame>(cx.listener(|this, _, _, cx| {
                 if !this.dragging_card {
                     this.dragging_card = true;
@@ -1454,7 +1530,10 @@ impl Render for MainWindow {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
                 if opens_search(ks) {
-                    this.open_search(window, cx);
+                    // Con Modos abierto el teclado es suyo.
+                    if !this.modes_modal.read(cx).open {
+                        this.open_search(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -1463,17 +1542,13 @@ impl Render for MainWindow {
                     return;
                 }
                 if !this.search_motion.expanded {
-                    if ks.key == "escape" && this.step_back(cx) {
+                    if ks.key == "escape" && this.step_back(window, cx) {
                         cx.stop_propagation();
                     }
                     return;
                 }
                 if ks.key == "escape" {
-                    if !this.query.is_empty() {
-                        this.query.clear();
-                        this.sync_search_query(cx);
-                    }
-                    this.collapse_search(cx);
+                    this.leave_search(cx);
                     cx.stop_propagation();
                 } else if ks.key == "backspace" {
                     if this.query.pop().is_some() {
@@ -1492,12 +1567,7 @@ impl Render for MainWindow {
                     }
                 }
             }))
-            .child(div().absolute().inset_0().child(render_atmosphere_backdrop(
-                theme.atmosphere,
-                intensity.round() as u8,
-                still_background,
-                theme.dark_mode,
-            )))
+            .child(ambiente::fondo(self.palette, intensity.round() as u8, still_background))
             .child(
                 div()
                     .relative()
@@ -1544,7 +1614,7 @@ impl Render for MainWindow {
                         .left(px(84.))
                         .bottom(px(8. + 10. * v + covered))
                         .opacity(v)
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(self.palette.radio(shape::CONTROL)))
                         .shadow(self.palette.drop_shadow((5., 6.)))
                         .bg(self.palette.surface_2_color())
                         .border_2()
@@ -1555,42 +1625,6 @@ impl Render for MainWindow {
                         .truncate()
                         .text_size(px(13.))
                         .child(format!("✓  {title} en el tablero")),
-                )
-            })
-            .when_some(self.stores.session.read(cx).notice.clone(), |el, notice| {
-                let session = self.stores.session.clone();
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(84.))
-                        .bottom(px(18. + covered))
-                        .max_w(px(460.))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(shape::CONTROL))
-                        .shadow(self.palette.drop_shadow((5., 6.)))
-                        .occlude()
-                        .bg(self.palette.surface_2_color())
-                        .border_2()
-                        .border_color(rgb(self.palette.warn))
-                        .text_size(px(13.))
-                        .child(div().flex_1().min_w(px(0.)).child(notice))
-                        .child(
-                            div()
-                                .id("app-notice-close")
-                                .cursor_pointer()
-                                .font_weight(FontWeight::BOLD)
-                                .child("Entendido")
-                                .on_click(move |_, _, cx| {
-                                    session.update(cx, |session, cx| {
-                                        session.notice = None;
-                                        cx.notify();
-                                    })
-                                }),
-                        ),
                 )
             })
             .child(self.filters_popover.clone())
@@ -1604,15 +1638,84 @@ impl Render for MainWindow {
             ))
             .child(self.modes_modal.clone())
             .child(self.teso.clone())
+            // Encima de los paneles: dice qué pasó con lo que se acaba de pulsar en ellos.
+            .when_some(notice, |el, notice| {
+                let session = self.stores.session.clone();
+                let warn = self.palette.warn;
+                let place = self.settings_open.then(|| {
+                    let width = f32::from(window.viewport_size().width);
+                    notice_place(width, self.settings_popover.picking())
+                });
+                el.child(
+                    div()
+                        .absolute()
+                        .map(|el| match place {
+                            // Debajo de los botones de la ventana.
+                            Some((left, width, true)) => el.left(px(left)).top(px(44.)).max_w(px(width)),
+                            Some((left, width, false)) => {
+                                el.left(px(left)).bottom(px(18. + covered)).max_w(px(width))
+                            }
+                            None => el.left(px(84.)).bottom(px(18. + covered)).max_w(px(460.)),
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(self.palette.radio(shape::CONTROL)))
+                        .shadow(self.palette.drop_shadow((5., 6.)))
+                        .occlude()
+                        .bg(self.palette.surface_2_color())
+                        .border_2()
+                        .border_color(rgb(self.palette.warn))
+                        .text_size(px(13.))
+                        .child(div().flex_1().min_w(px(0.)).child(notice))
+                        .child(
+                            div()
+                                .id("app-notice-close")
+                                .sofa()
+                                .flex_shrink_0()
+                                .py(px(sofa::margen(20.)))
+                                .my(px(-sofa::margen(20.)))
+                                .tab_index(0)
+                                .focus_visible(move |s| s.text_color(rgb(warn)))
+                                .cursor_pointer()
+                                .font_weight(FontWeight::BOLD)
+                                .child(if asking { "Ahora no" } else { "Entendido" })
+                                .on_click(move |_, _, cx| {
+                                    session.update(cx, |session, cx| {
+                                        if session.asking.take().is_none() {
+                                            session.notice = None;
+                                        }
+                                        cx.notify();
+                                    })
+                                }),
+                        ),
+                )
+            })
             // Al final: se puede cerrar la ventana aunque haya un panel abierto.
             .child(self.render_window_controls(window))
-            .children(retro_lines)
+            .child(sofa::ring(self.palette.warn))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_search_bar_does_not_restart_towards_the_same_target() {
+        let t0 = Instant::now();
+        let mut motion = SearchBarMotion::new(false);
+        motion.set_expanded(true, false, t0);
+        for ms in (0..SEARCH_TRANSITION_MS as u64).step_by(16) {
+            let now = t0 + Duration::from_millis(ms);
+            assert!(!motion.set_expanded(true, false, now));
+            assert!(motion.sample(now, false).1);
+        }
+        let end = t0 + Duration::from_millis(SEARCH_TRANSITION_MS as u64);
+        assert_eq!(motion.sample(end, false), (1., false));
+    }
 
     #[::core::prelude::v1::test]
     fn search_opens_with_a_click_or_ctrl_k_and_grows_from_the_icon() {

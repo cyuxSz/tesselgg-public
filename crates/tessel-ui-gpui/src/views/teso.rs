@@ -1,5 +1,7 @@
 //! Tesos en pantalla: el retrato de cada asiento, el editor «Tu Teso» y la hoja de revisión.
 
+mod perfiles;
+
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{prelude::FluentBuilder, *};
@@ -18,10 +20,13 @@ use crate::{
     StartupView,
 };
 
+use super::sofa::{self, SofaTarget};
 use super::{
     artwork::line_icon, color_alpha, modes_modal::PLAYER_COLORS, sections::scroll_indicator,
     theme::ThemePalette,
 };
+
+pub(crate) use perfiles::DIALOGOS;
 
 const TITULO: &str = "Tu Teso";
 /// Por debajo de este tamaño las patas y el mando no se distinguen: se enseña solo el busto.
@@ -44,8 +49,8 @@ fn retrato(teso: &Teso, vista: Vista, size: f32, ranura: Option<u32>) -> Div {
     imagen(Dibujo::Teso(teso.clone(), vista), size, ranura)
 }
 
-/// Teso de un asiento con el borde de su color. El asiento 0 es el del usuario.
-pub(super) fn asiento(asiento: usize, size: f32, propio: &Teso, mando: Option<Mando>) -> Div {
+/// Teso de un asiento con el borde de su color. Cuál le toca lo dice `AppStores::tesos`.
+pub(super) fn asiento(asiento: usize, size: f32, teso: &Teso, mando: Option<Mando>) -> Div {
     let vista = mando
         .filter(|_| size >= MIN_CON_MANDO)
         .map_or(Vista::Busto, Vista::Mando);
@@ -54,7 +59,7 @@ pub(super) fn asiento(asiento: usize, size: f32, propio: &Teso, mando: Option<Ma
         .relative()
         .flex_shrink_0()
         .size(px(size))
-        .child(retrato(de_asiento(asiento, propio), vista, size, None))
+        .child(retrato(teso, vista, size, None))
         .child(
             div()
                 .absolute()
@@ -144,6 +149,7 @@ fn titulo_de(parte: Parte) -> &'static str {
 enum Modo {
     Cerrado,
     Editor,
+    Perfiles,
     Hoja,
 }
 
@@ -156,12 +162,30 @@ enum Arrastre {
     Giro,
 }
 
+/// Si se escribe un nombre y qué diálogo hay.
+type Encima = (bool, Option<std::mem::Discriminant<crate::perfiles::Dialogo>>);
 type Medida = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 pub struct TesoView {
     stores: AppStores,
     modo: Modo,
     editor: Editor,
+    /// De qué perfil es el Teso que se edita. `None` si salió de los ajustes.
+    editando: Option<String>,
+    /// El Teso que se está escribiendo en su perfil y el número de ese pedido.
+    guardando: Option<(u64, Teso)>,
+    /// Ya se guardó: se cierra en el próximo dibujado, que es quien puede mover el foco.
+    guardado: bool,
+    /// Lo que hay en el editor no se pudo guardar: al volver a abrirlo sigue ahí.
+    sin_guardar: bool,
+    /// El perfil cuyos datos se miran.
+    mirado: Option<String>,
+    /// El perfil al que se le escribe un nombre y lo escrito.
+    nombre: Option<(String, String)>,
+    foco_nombre: FocusHandle,
+    /// Lo que tapaba la lista de perfiles en el último dibujado.
+    encima: Encima,
+    scroll_perfiles: ScrollHandle,
     pestana: Pestana,
     /// Mensaje y si es un error.
     aviso: Option<(String, bool)>,
@@ -181,16 +205,33 @@ impl TesoView {
     pub fn new(stores: AppStores, inicio: StartupView, cx: &mut Context<Self>) -> Self {
         cx.observe(&stores.theme_atmosphere, |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&stores.perfiles, |este, _, cx| {
+            este.seguir_guardado(cx);
+            este.seguir_perfil(cx);
+            cx.notify();
+        })
+        .detach();
         let modo = match inicio {
             StartupView::Teso(_) => Modo::Editor,
             StartupView::TesoHoja => Modo::Hoja,
+            StartupView::Perfiles(_) => Modo::Perfiles,
             _ => Modo::Cerrado,
         };
-        let teso = stores.theme_atmosphere.read(cx).teso.clone();
+        let teso = stores.mi_teso(cx);
+        let editando = stores.perfiles.read(cx).activo().map(|p| p.id.clone());
         Self {
             stores,
             modo,
             editor: Editor::new(teso),
+            editando,
+            guardando: None,
+            guardado: false,
+            sin_guardar: false,
+            mirado: None,
+            nombre: None,
+            foco_nombre: cx.focus_handle().tab_index(0).tab_stop(true),
+            encima: (false, None),
+            scroll_perfiles: ScrollHandle::new(),
             pestana: match inicio {
                 StartupView::Teso(i) => Pestana::TODAS[usize::from(i)],
                 _ => Pestana::TODAS[0],
@@ -210,11 +251,12 @@ impl TesoView {
     /// Botón de la barra lateral.
     pub fn boton(vista: &Entity<Self>, p: ThemePalette, cx: &App) -> Stateful<Div> {
         let este = vista.read(cx);
-        let abierto = este.modo == Modo::Editor;
-        let teso = &este.stores.theme_atmosphere.read(cx).teso;
+        let abierto = matches!(este.modo, Modo::Editor | Modo::Perfiles);
+        let teso = &este.stores.mi_teso(cx);
         let vista = vista.clone();
         div()
             .id("navrail-teso")
+            .sofa()
             .p(px(2.))
             .rounded(px(13.))
             .border_2()
@@ -229,16 +271,69 @@ impl TesoView {
     }
 
     fn abrir(&mut self, cx: &mut Context<Self>) {
-        self.editor = Editor::new(self.stores.theme_atmosphere.read(cx).teso.clone());
+        // Uno que no se guardó, o que aún se está guardando, sigue como estaba: no hay otra copia.
+        if self.guardando.is_none() && !std::mem::take(&mut self.sin_guardar) {
+            self.cargar_editor(cx);
+        }
         self.modo = Modo::Editor;
         self.aviso = None;
         self.enfocar = true;
         cx.notify();
     }
 
+    fn cargar_editor(&mut self, cx: &App) {
+        self.editor = Editor::new(self.stores.mi_teso(cx));
+        self.editando = self.stores.perfiles.read(cx).activo().map(|p| p.id.clone());
+        self.arrastre = None;
+    }
+
+    /// Si cambió el perfil del usuario, el editor pasa al suyo. Lo que esté a medias no se pierde:
+    /// se guardará en el perfil del que salió.
+    fn seguir_perfil(&mut self, cx: &App) {
+        let activo = self.stores.perfiles.read(cx).activo().map(|p| &p.id);
+        let mismo = activo == self.editando.as_ref();
+        if !self.editor.cambiado()
+            && !self.editor.en_gesto()
+            && perfiles::otro_teso(self.editor.actual(), &self.stores.mi_teso(cx), mismo)
+        {
+            self.cargar_editor(cx);
+        }
+    }
+
+    /// «Volver» del modo sofá: suelta el adorno elegido o cierra sin guardar, como Escape.
+    pub(super) fn volver(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.modo == Modo::Cerrado {
+            return false;
+        }
+        if self.modo == Modo::Perfiles {
+            self.volver_perfiles(window, cx);
+        } else if self.modo == Modo::Editor && self.editor.elegido().is_some() {
+            self.editar(cx, |e| e.elegir(None));
+        } else {
+            self.cerrar(window, cx);
+        }
+        true
+    }
+
+    /// Distinto en cada una de sus pantallas.
+    pub(super) fn pantalla(&self) -> u8 {
+        self.modo as u8
+    }
+
+    pub(super) fn abierto(&self) -> bool {
+        self.modo != Modo::Cerrado
+    }
+
     fn cerrar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modo = Modo::Cerrado;
+        self.guardado = false;
+        self.sin_guardar = false;
         self.arrastre = None;
+        self.nombre = None;
+        self.stores.perfiles.update(cx, |perfiles, _| {
+            perfiles.dialogo = None;
+            perfiles.mensaje = None;
+        });
         if let Some(foco) = self.foco_previo.take() {
             foco.focus(window, cx);
         }
@@ -248,20 +343,63 @@ impl TesoView {
     fn guardar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.terminar_gesto();
         let teso = self.editor.actual().clone();
-        self.stores.theme_atmosphere.update(cx, |tema, cx| {
-            if tema.teso != teso {
-                tema.teso = teso;
+        if self
+            .guardando
+            .as_ref()
+            .is_some_and(|(_, suyo)| *suyo == teso)
+        {
+            return;
+        }
+        match self
+            .stores
+            .guardar_teso(self.editando.as_deref(), teso.clone(), cx)
+        {
+            Ok(None) => self.cerrar(window, cx),
+            Ok(Some(turno)) => {
+                self.guardando = Some((turno, teso));
+                self.aviso = Some(("Guardando…".to_owned(), false));
                 cx.notify();
             }
-        });
-        self.cerrar(window, cx);
+            Err(motivo) => {
+                self.aviso = Some((motivo, true));
+                cx.notify();
+            }
+        }
     }
 
-    /// Todo cambio pasa por aquí: limpia el aviso y repinta.
+    /// Cierra el editor cuando su Teso ya está en disco. Si no se pudo guardar, sigue ahí con el
+    /// perfil del que salió, para volver a intentarlo.
+    fn seguir_guardado(&mut self, cx: &App) {
+        let Some((turno, _)) = &self.guardando else {
+            return;
+        };
+        let Some(resultado) = self.stores.perfiles.read(cx).como_quedo(*turno) else {
+            return;
+        };
+        let Some((_, teso)) = self.guardando.take() else {
+            return;
+        };
+        match resultado {
+            // Lo que se cambió mientras se guardaba todavía no está guardado.
+            Ok(()) if *self.editor.actual() != teso => self.aviso = None,
+            Ok(()) => self.guardado = self.modo == Modo::Editor,
+            Err(error) => {
+                self.sin_guardar = true;
+                self.aviso = Some((format!("No se guardó: {error}. Tu Teso sigue aquí."), true));
+            }
+        }
+    }
+
+    /// Todo cambio pasa por aquí: limpia el aviso y repinta. Si terminó el gesto en curso, el mouse
+    /// suelta lo que arrastraba.
     fn editar<T>(&mut self, cx: &mut Context<Self>, cambio: impl FnOnce(&mut Editor) -> T) -> T {
         self.aviso = None;
         cx.notify();
-        cambio(&mut self.editor)
+        let resultado = cambio(&mut self.editor);
+        if !self.editor.en_gesto() {
+            self.arrastre = None;
+        }
+        resultado
     }
 
     fn sumar(&mut self, cx: &mut Context<Self>, cambio: impl FnOnce(&mut Editor) -> bool) {
@@ -287,7 +425,7 @@ impl TesoView {
             .unwrap_or_default();
         self.aviso = Some(match Teso::desde_codigo(&texto) {
             Ok(teso) => {
-                self.editor.poner(teso);
+                self.editar(cx, |e| e.poner(teso));
                 ("Teso cargado del código.".to_owned(), false)
             }
             Err(error) => (error.to_string(), true),
@@ -359,6 +497,10 @@ impl TesoView {
         // Con esto abierto, nada llega a la búsqueda ni al tablero.
         cx.stop_propagation();
         let tecla = &ev.keystroke;
+        if self.modo == Modo::Perfiles {
+            self.tecla_perfiles(tecla, window, cx);
+            return;
+        }
         let mayus = tecla.modifiers.shift;
         if self.modo == Modo::Hoja {
             if tecla.key == "escape" {
@@ -437,13 +579,14 @@ impl TesoView {
     ) -> Stateful<Div> {
         div()
             .id(id)
+            .sofa()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(4.))
             .w(px(86.))
             .p(px(6.))
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .border_2()
             .border_color(rgb(if elegida { p.accent } else { p.surface_2 }))
             .bg(rgb(p.surface_2))
@@ -493,6 +636,7 @@ impl TesoView {
             let elegido = usize::from(actual) == i;
             div()
                 .id((id, i))
+                .sofa()
                 .p(px(3.))
                 .rounded_full()
                 .border_2()
@@ -574,7 +718,7 @@ impl TesoView {
                         // Sobre crema se ven todos los contornos, también en temas oscuros.
                         let dibujo = div()
                             .p(px(6.))
-                            .rounded(px(14.))
+                            .rounded(px(p.radio(14.)))
                             .bg(rgb(COLORES[7].0))
                             .child(imagen(Dibujo::Adorno(i as u8), 52., None));
                         self.ficha(p, ("teso-adorno", i), false, dibujo, info.nombre)
@@ -625,7 +769,9 @@ impl TesoView {
                     .on_children_prepainted(move |hijos, _, _| medida.set(hijos.first().copied()))
                     .id(id)
                     .px(px(8.))
-                    .py(px(5.))
+                    // La barra mide 18; lo demás es sitio para atinarle.
+                    .py(px(5. + super::sofa::margen(18.)))
+                    .my(px(-super::sofa::margen(18.)))
                     .rounded_full()
                     .cursor_pointer()
                     .tab_index(0)
@@ -735,7 +881,7 @@ impl TesoView {
                 div()
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(p.radio(6.)))
                     .bg(rgb(p.surface_2))
                     .text_size(px(12.))
                     .truncate()
@@ -891,7 +1037,7 @@ impl TesoView {
                     .on_click(cx.listener(|este, _, window, cx| este.guardar(window, cx))),
             );
         ventana(p, ancho, alto)
-            .child(titulo(TITULO))
+            .child(self.secciones(p, cx))
             .child(
                 div()
                     .flex()
@@ -938,7 +1084,7 @@ impl TesoView {
         hoja = hoja
             .child(rotulo(p, "Los ocho asientos"))
             .child(rejilla().children(
-                (0..8).map(|i| asiento(i, 72., &LISTOS[0].1, Some(Mando::TODOS[i % 6]))),
+                (0..8).map(|i| asiento(i, 72., de_asiento(i, &LISTOS[0].1), Some(Mando::TODOS[i % 6]))),
             ));
         ventana(p, f32::from(area.width) - 24., f32::from(area.height) - 24.)
             .child(
@@ -1007,7 +1153,7 @@ fn caja(p: ThemePalette) -> Div {
     columna()
         .gap(px(8.))
         .p(px(10.))
-        .rounded(px(10.))
+        .rounded(px(p.radio(10.)))
         .border_1()
         .border_color(rgb(p.border))
 }
@@ -1015,13 +1161,14 @@ fn caja(p: ThemePalette) -> Div {
 fn boton(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .sofa()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .h(px(32.))
+        .h(px(super::sofa::zona(32.)))
         .px(px(10.))
-        .rounded(px(6.))
+        .rounded(px(p.radio(6.)))
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.surface))
@@ -1048,13 +1195,14 @@ fn ventana(p: ThemePalette, ancho: f32, alto: f32) -> Stateful<Div> {
         .h(px(alto.max(1.)))
         .gap(px(12.))
         .p(px(18.))
-        .rounded(px(12.))
+        .rounded(px(p.radio(12.)))
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.surface))
         .text_color(rgb(p.ink))
         .text_size(px(13.))
         .overflow_hidden()
+        .child(super::ambiente::panel(p, p.surface, p.radio(12.)))
 }
 
 impl Render for TesoView {
@@ -1062,16 +1210,32 @@ impl Render for TesoView {
         if self.modo == Modo::Cerrado {
             return div().absolute().into_any_element();
         }
+        if std::mem::take(&mut self.guardado) {
+            self.cerrar(window, cx);
+            return div().absolute().into_any_element();
+        }
         if self.enfocar {
             self.enfocar = false;
-            self.foco_previo = window.focused(cx);
+            if self.foco_previo.is_none() {
+                self.foco_previo = window.focused(cx);
+            }
             self.foco.focus(window, cx);
         }
+        let dialogo = self.stores.perfiles.read(cx).dialogo.as_ref().map(std::mem::discriminant);
+        let encima = (self.nombre.is_some(), dialogo);
+        if self.encima != encima {
+            // El botón que tenía el foco ya no se dibuja.
+            self.encima = encima;
+            let foco = if encima.0 { &self.foco_nombre } else { &self.foco };
+            foco.focus(window, cx);
+            self.scroll_perfiles.set_offset(Default::default());
+        }
         let tema = self.stores.theme_atmosphere.read(cx);
-        let p = ThemePalette::for_preset(tema.atmosphere.clone(), tema.dark_mode);
+        let p = tema.palette();
         let area = window.viewport_size();
         let contenido = match self.modo {
             Modo::Hoja => self.hoja(p, area, cx),
+            Modo::Perfiles => self.perfiles(p, area, window, cx),
             _ => self.editor(p, area, cx),
         };
         div()
@@ -1084,6 +1248,7 @@ impl Render for TesoView {
             .items_center()
             .justify_center()
             .bg(rgba(0x06080CE0))
+            .child(sofa::only_from_here())
             .on_key_down(cx.listener(Self::tecla))
             .on_mouse_move(cx.listener(|este, ev: &MouseMoveEvent, _, cx| {
                 if ev.dragging() {

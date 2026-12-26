@@ -16,7 +16,7 @@ use super::{
     dibujo::{self, Vista},
     modelo::Teso,
 };
-use crate::bridge::raster_cache::load_or_rasterize_svg;
+use crate::{bridge::raster_cache::load_or_rasterize_svg, segundo_plano::pausa};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -30,7 +30,7 @@ pub enum Dibujo {
 type Clave = (Dibujo, u32);
 
 /// Caché que expulsa lo menos usado al pasar de un tope de bytes.
-struct Cache<K, V> {
+pub(crate) struct Cache<K, V> {
     entradas: HashMap<K, (V, usize, u64)>,
     bytes: usize,
     tope: usize,
@@ -38,7 +38,7 @@ struct Cache<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
-    fn new(tope: usize) -> Self {
+    pub(crate) fn new(tope: usize) -> Self {
         Self {
             entradas: HashMap::new(),
             bytes: 0,
@@ -47,15 +47,38 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         }
     }
 
-    fn get(&mut self, clave: &K) -> Option<V> {
+    pub(crate) fn get(&mut self, clave: &K) -> Option<V> {
         self.reloj += 1;
         let entrada = self.entradas.get_mut(clave)?;
         entrada.2 = self.reloj;
         Some(entrada.0.clone())
     }
 
+    /// Suelta todo y lo devuelve para liberar también sus texturas.
+    pub(crate) fn vaciar(&mut self) -> Vec<V> {
+        self.bytes = 0;
+        self.entradas.drain().map(|(_, (valor, ..))| valor).collect()
+    }
+
+    /// Saca lo que cumpla la condición y lo devuelve para liberar también su textura.
+    pub(crate) fn quitar(&mut self, sobra: impl Fn(&K) -> bool) -> Vec<V> {
+        let claves: Vec<K> = self.entradas.keys().filter(|clave| sobra(clave)).cloned().collect();
+        claves
+            .iter()
+            .filter_map(|clave| {
+                let (valor, bytes, _) = self.entradas.remove(clave)?;
+                self.bytes -= bytes;
+                Some(valor)
+            })
+            .collect()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Devuelve lo que salió para liberar también su textura.
-    fn insert(&mut self, clave: K, valor: V, bytes: usize) -> Vec<V> {
+    pub(crate) fn insert(&mut self, clave: K, valor: V, bytes: usize) -> Vec<V> {
         self.reloj += 1;
         let mut fuera = Vec::new();
         let entrada = (valor, bytes, self.reloj);
@@ -157,6 +180,7 @@ fn trabajar(pedidos: Receiver<Pedido>, hechos: Sender<Hecho>) {
             let Some(pedido) = cola.pop_front() else {
                 break;
             };
+            pausa::esperar();
             // Lo que no se puede dibujar queda pendiente: así no se vuelve a intentar sin fin.
             let Some(imagen) = dibujar(&pedido.clave) else {
                 continue;
@@ -168,13 +192,27 @@ fn trabajar(pedidos: Receiver<Pedido>, hechos: Sender<Hecho>) {
     }
 }
 
-/// Guarda lo que llegó y devuelve las imágenes expulsadas.
-fn recibir(hechos: Vec<Hecho>) -> Vec<Arc<RenderImage>> {
+/// Lo que pesan las imágenes guardadas.
+pub(crate) fn bytes() -> usize {
+    ESTADO.with_borrow(|estado| estado.cache.bytes())
+}
+
+/// Suelta las imágenes. Lo pedido sigue en camino y se vuelve a pedir si hace falta.
+pub(crate) fn vaciar() -> Vec<Arc<RenderImage>> {
+    ESTADO.with_borrow_mut(|estado| estado.cache.vaciar())
+}
+
+/// Guarda lo que llegó y devuelve las imágenes expulsadas. Si no se deben `guardar`, todas.
+fn recibir(hechos: Vec<Hecho>, guardar: bool) -> Vec<Arc<RenderImage>> {
     ESTADO.with_borrow_mut(|estado| {
         let mut fuera = Vec::new();
         for (clave, imagen) in hechos {
             estado.pendientes.remove(&clave);
             if let Some(imagen) = imagen {
+                if !guardar {
+                    fuera.push(imagen);
+                    continue;
+                }
                 let bytes = clave.1 as usize * clave.1 as usize * 4;
                 fuera.extend(estado.cache.insert(clave, imagen, bytes));
             }
@@ -199,7 +237,7 @@ pub fn arrancar(cx: &mut App) {
             let mut nuevos = vec![primero];
             nuevos.extend(hechos.try_iter());
             cx.update(|app| {
-                for imagen in recibir(nuevos) {
+                for imagen in recibir(nuevos, !pausa::activa()) {
                     app.drop_image(imagen, None);
                 }
                 // También tras un descarte: ese dibujo pudo volver a hacer falta.
@@ -266,7 +304,7 @@ mod tests {
         let atender = || {
             let pedido: Pedido = por_hacer.try_recv().unwrap();
             let imagen = dibujar(&pedido.clave);
-            recibir(vec![(pedido.clave, imagen)]);
+            recibir(vec![(pedido.clave, imagen)], true);
         };
         assert!(pedir(Dibujo::Adorno(0), 16, Some(1)).is_none());
         assert!(pedir(Dibujo::Adorno(0), 16, Some(1)).is_none());
@@ -279,6 +317,18 @@ mod tests {
         let nueva = pedir(Dibujo::Adorno(1), 16, Some(1)).unwrap();
         assert!(!Arc::ptr_eq(&primera, &nueva));
         assert!(por_hacer.is_empty(), "en reposo no hay trabajo");
+
+        // Al esconder la ventana se suelta todo, y al volver se pide otra vez.
+        assert_eq!(vaciar().len(), 2);
+        assert!(vaciar().is_empty());
+        assert!(pedir(Dibujo::Adorno(1), 16, Some(1)).is_none());
+        // Lo que llega mientras está escondida no se guarda, y se puede volver a pedir.
+        let pedido = por_hacer.try_recv().unwrap();
+        let imagen = dibujar(&pedido.clave);
+        assert_eq!(recibir(vec![(pedido.clave, imagen)], false).len(), 1);
+        assert!(pedir(Dibujo::Adorno(1), 16, Some(1)).is_none());
+        atender();
+        assert!(pedir(Dibujo::Adorno(1), 16, Some(1)).is_some());
     }
 
     #[test]

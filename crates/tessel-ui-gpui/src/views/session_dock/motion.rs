@@ -31,7 +31,8 @@ impl DockWidthMotion {
     }
 
     pub fn set_open(&mut self, target: bool, immediate: bool, now: Instant) -> bool {
-        if self.open == target && self.started_at.is_none() {
+        // Se llama en cada cuadro: hacia el mismo destino sigue la animación en curso.
+        if self.open == target && !(immediate && self.started_at.is_some()) {
             return false;
         }
         if self.started_at.is_some() {
@@ -111,7 +112,8 @@ impl MultiExpandMotion {
     }
 
     pub fn set_expanded(&mut self, target: bool, immediate: bool, now: Instant) -> bool {
-        if self.expanded == target && self.started_at.is_none() {
+        // Se llama en cada cuadro: hacia el mismo destino sigue la animación en curso.
+        if self.expanded == target && !(immediate && self.started_at.is_some()) {
             return false;
         }
         if self.started_at.is_some() {
@@ -267,6 +269,31 @@ mod tests {
         // Activarlo a mitad de camino también termina al instante.
         seats.restart(8, false, t0 + ms(400));
         assert_eq!(seats.sample(t0 + ms(410), true), ([1.0; 8], false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn asking_for_the_same_target_every_frame_does_not_restart() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let (mut dock, mut multi) = (DockWidthMotion::new(false), MultiExpandMotion::new(false));
+        let (mut once_dock, mut once_multi) = (dock.clone(), multi.clone());
+        once_dock.set_open(true, false, t0);
+        once_multi.set_expanded(true, false, t0);
+        for ms in (0..DOCK_TRANSITION_MS as u64).step_by(16) {
+            let now = t0 + Duration::from_millis(ms);
+            assert_eq!(dock.set_open(true, false, now), ms == 0);
+            assert_eq!(multi.set_expanded(true, false, now), ms == 0);
+            assert_eq!(dock.sample(now, false), once_dock.sample(now, false));
+            assert_eq!(multi.sample(now, false), once_multi.sample(now, false));
+        }
+        let end = t0 + Duration::from_millis(DOCK_TRANSITION_MS as u64);
+        assert_eq!(dock.sample(end, false), (1., false));
+        assert_eq!(multi.sample(end, false), (1., false));
+
+        // Pedirlo sin animación sí termina la que estaba en curso.
+        dock.set_open(false, false, end);
+        assert!(dock.set_open(false, true, end));
+        assert_eq!(dock.sample(end, false), (0., false));
     }
 
     #[::core::prelude::v1::test]

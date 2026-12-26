@@ -3,12 +3,17 @@
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
-    state::{DockState, DockStyle, GameCardModel, LaunchState, LaunchStatus, SessionStore},
-    teso::{Mando, Teso},
+    state::{
+        DeviceKind, DockState, DockStyle, GameCardModel, LINK_HINT, LaunchState, LaunchStatus,
+        SessionStore,
+    },
+    perfiles::{ASIENTOS, Carga},
+    teso::Teso,
     views::{
         artwork::{cover_for_model, line_icon},
-        color_alpha,
+        color_alpha, optica::{self, cifras},
         modes_modal::PLAYER_COLORS,
+        sofa::{self, SofaTarget},
         teso::asiento,
         theme::{ThemePalette, shape},
         u7_data::art_for,
@@ -22,6 +27,9 @@ use super::{
     widgets::*,
 };
 
+const LINK_TIP: &str = "Pulsa un botón del mando, o haz clic para usar teclado y ratón";
+/// Lo que TesselGG hace, y lo que todavía no, con los perfiles.
+const PROFILES_NOTE: &str = "Cada perfil lleva su Teso y su mapeo. TesselGG aún no separa las partidas por perfil ni por juego: al abrirlo, el juego usa las de siempre.";
 const SOLO_ONLY: &str = "Este juego solo admite un jugador";
 
 /// Datos que comparten todas las piezas durante un dibujado.
@@ -32,13 +40,23 @@ struct Scene {
     players: usize,
     demo: bool,
     static_mode: bool,
-    teso: Teso,
+    tesos: [Teso; ASIENTOS],
+    /// Nombre del perfil de cada asiento.
+    nombres: [Option<String>; ASIENTOS],
     p: ThemePalette,
 }
 
 impl Scene {
     fn max_players(&self) -> Option<u8> {
         self.game.as_ref().and_then(GameCardModel::max_players)
+    }
+
+    /// «P1», o «P1 · Ana» con un perfil.
+    fn seat_name(&self, seat: usize) -> String {
+        match &self.nombres[seat] {
+            Some(nombre) => format!("P{} · {nombre}", seat + 1),
+            None => format!("P{}", seat + 1),
+        }
     }
 
     fn solo_only(&self) -> bool {
@@ -60,6 +78,12 @@ impl Scene {
         (status.game_id == game.canonical_id)
             .then_some((status, status.state == LaunchState::Failed))
     }
+
+    /// Por qué no se pudo cambiar la carátula de este juego.
+    fn cover_error(&self) -> Option<&str> {
+        let (failed, error) = self.session.cover_error.as_ref()?;
+        (*failed == self.game.as_ref()?.canonical_id).then_some(error.as_str())
+    }
 }
 
 fn launch_text(message: &str, failed: bool) -> String {
@@ -70,8 +94,79 @@ fn launch_text(message: &str, failed: bool) -> String {
     }
 }
 
+/// Los datos se separan entre uno y otro, no dentro: «hace 2 / sem.» deja una palabra sola.
+fn sin_viudas(datos: &str) -> String {
+    datos.replace(' ', "\u{a0}").replace("\u{a0}·\u{a0}", "\u{a0}· ")
+}
+
+fn cover_status(scene: &Scene) -> Option<Div> {
+    let error = scene.cover_error()?;
+    Some(status_row(scene.p, true).child(launch_text(error, true)))
+}
+
+/// Resultado de una acción; si falló, dentro de un recuadro de error.
+fn status_row(p: ThemePalette, failed: bool) -> Div {
+    row()
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_color(rgb(if failed { p.danger } else { p.ink_muted }))
+        .when(failed, |el| {
+            el.px(px(10.))
+                .py(px(8.))
+                .rounded(px(p.radio(6.)))
+                .border_1()
+                .border_color(color_alpha(p.danger, 118))
+                .bg(color_alpha(p.danger, 32))
+        })
+}
+
+fn device_icon(kind: DeviceKind) -> &'static str {
+    if kind == DeviceKind::KeyboardMouse { KB } else { PAD }
+}
+
+/// Vista dividida y utilidades: solo en grupo o en la muestra.
+fn shows_extras(scene: &Scene) -> bool {
+    scene.multi || scene.demo
+}
+
+fn action(
+    p: ThemePalette,
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    control(p, id)
+        .px(px(8.))
+        .bg(rgb(p.surface))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(active, |e| {
+            e.border_color(rgb(p.accent))
+                .bg(color_alpha(p.accent, 42))
+                .text_color(rgb(p.accent_text))
+        })
+        .child(line_icon(icon, if active { p.accent_text } else { p.ink }, 14))
+        .child(label)
+}
+
+fn note(p: ThemePalette, text: String) -> Div {
+    div()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(p.radio(6.)))
+        .bg(rgb(p.surface_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .text_size(px(12.))
+        .text_color(rgb(p.ink_muted))
+        .child(text)
+}
+
 impl SessionDockView {
     fn scene(&self, multi: bool, p: ThemePalette, cx: &mut Context<Self>) -> Scene {
+        let perfiles = self.stores.perfiles.read(cx);
+        let nombres = std::array::from_fn(|i| perfiles.en_asiento(i).map(|p| p.nickname.clone()));
         Scene {
             game: self.stores.selected_game(cx).cloned(),
             session: self.stores.session.read(cx).clone(),
@@ -79,7 +174,8 @@ impl SessionDockView {
             players: self.stores.players(cx).into(),
             demo: self.stores.catalog.read(cx).demo,
             static_mode: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
-            teso: self.stores.theme_atmosphere.read(cx).teso.clone(),
+            tesos: self.stores.tesos(cx),
+            nombres,
             p,
         }
     }
@@ -166,7 +262,7 @@ impl SessionDockView {
                 .w(px(w))
                 .h(px(h))
                 .p(px(4.))
-                .rounded(px(10.))
+                .rounded(px(p.radio(10.)))
                 .border_2()
                 .border_dashed()
                 .border_color(rgb(p.warn))
@@ -183,7 +279,7 @@ impl SessionDockView {
             .flex_shrink_0()
             .w(px(w))
             .h(px(h))
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .overflow_hidden()
             .shadow_md()
             .child(cover_for_model(
@@ -191,7 +287,7 @@ impl SessionDockView {
                 art_for(&game.canonical_id),
                 w,
                 h,
-                10.0,
+                p.radio(10.),
                 scene.static_mode,
                 !game.installed && w >= 110.,
                 Some(hover_group),
@@ -218,9 +314,9 @@ impl SessionDockView {
         };
         let game = scene.game.clone();
         base_control(p, "dock-play")
-            .track_focus(&self.play_focus)
+            .sofa_focus(&self.play_focus)
             .flex_shrink_0()
-            .h(px(40.))
+            .h(px(sofa::zona(40.)))
             .px(px(12.))
             .bg(rgb(0xd92c54))
             .border_2()
@@ -270,7 +366,7 @@ impl SessionDockView {
         };
         control(p, "dock-multi")
             .flex_shrink_0()
-            .h(px(40.))
+            .h(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
             .tooltip(dock_tooltip(tip, p))
             .when(multi, |e| {
@@ -279,7 +375,7 @@ impl SessionDockView {
             .child(line_icon(
                 PEOPLE,
                 if multi { p.accent_text } else { p.ink },
-                21,
+                22,
             ))
             .when(!icon_only, |el| {
                 el.child(if multi { "Con amigos" } else { "Sumar amigos" })
@@ -307,12 +403,14 @@ impl SessionDockView {
             .as_ref()
             .map_or("Sin juego".into(), |game| game.title.clone().into());
         // Bajo el título van los jugadores o el resultado del lanzamiento.
-        let (note, note_color) = match scene.launch() {
-            Some((status, failed)) => (
+        let (note, note_color) = match (scene.launch(), scene.cover_error()) {
+            // Un lanzamiento que falló importa más; si no, se enseña el error de la carátula.
+            (None | Some((_, false)), Some(error)) => (launch_text(error, true), p.danger),
+            (Some((status, failed)), _) => (
                 launch_text(&status.message, failed),
                 if failed { p.danger } else { p.ink_muted },
             ),
-            None => (scene.players_label(), p.ink_muted),
+            (None, None) => (scene.players_label(), p.ink_muted),
         };
         let heading = |lines: usize| {
             column()
@@ -340,7 +438,7 @@ impl SessionDockView {
         };
         let raise = control(p, "dock-raise")
             .flex_shrink_0()
-            .size(px(40.))
+            .size(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
             .tooltip(dock_tooltip("Todas las opciones", p))
             .child(line_icon(
@@ -353,7 +451,7 @@ impl SessionDockView {
         let close = |size: f32, cx: &mut Context<Self>| {
             control(p, "dock-small-close")
                 .flex_shrink_0()
-                .size(px(size))
+                .size(px(sofa::zona(size)))
                 .bg(rgb(p.surface))
                 .tooltip(dock_tooltip("Cerrar tablero", p))
                 .child(line_icon(CLOSE, p.ink_muted, (size * 0.42) as u32))
@@ -366,7 +464,7 @@ impl SessionDockView {
                 .flex_shrink_0()
                 .gap(px(6.))
                 .w(px(across * size + (across - 1.) * 6.))
-                .children(seats.iter().map(|&seat| asiento(seat, size, &scene.teso, None)))
+                .children(seats.iter().map(|&seat| asiento(seat, size, &scene.tesos[seat], None)))
         };
         let everyone: Vec<usize> = (0..scene.players).collect();
         let grip = self.grip(style, false, p, cx);
@@ -376,7 +474,6 @@ impl SessionDockView {
                 let [left, right] = layout::seat_groups(scene.players);
                 let (size, across) = if many { (32., 2.) } else { (46., 1.) };
                 let side = || row().justify_center().w(px(74.));
-                let device = if self.seat_uses_gamepad[0] { PAD } else { KB };
                 column()
                     .size_full()
                     .items_center()
@@ -387,7 +484,7 @@ impl SessionDockView {
                             .child(side().child(group(&left, size, across)))
                             .child(self.cover(&scene, 94.))
                             .child(if right.is_empty() {
-                                side().child(line_icon(device, p.ink_muted, 34))
+                                side().child(self.solo_device(&scene, cx))
                             } else {
                                 side().child(group(&right, size, across))
                             }),
@@ -412,10 +509,14 @@ impl SessionDockView {
             DockStyle::Bandeja => {
                 let narrow = panel.w < 760.;
                 let size = if many && narrow { 22. } else { 32. };
+                // En el modo sofá los botones son más altos: en la esquina se encimaría con el de al lado.
+                let in_corner = sofa::zona(0.) <= 32.;
                 column()
                     .size_full()
                     .child(grip.h(px(16.)))
-                    .child(close(24., cx).absolute().top(px(3.)).right(px(8.)))
+                    .when(in_corner, |el| {
+                        el.child(close(24., cx).absolute().top_0().right(px(14.)))
+                    })
                     .child(
                         row()
                             .flex_1()
@@ -431,7 +532,8 @@ impl SessionDockView {
                                 self.play_button(&scene, narrow, cx)
                                     .w(px(if narrow { 44. } else { 130. })),
                             )
-                            .child(raise),
+                            .child(raise)
+                            .when(!in_corner, |el| el.child(close(24., cx))),
                     )
                     .into_any_element()
             }
@@ -481,7 +583,14 @@ impl SessionDockView {
                     .size_full()
                     .items_center()
                     .child(grip)
-                    .child(close(26., cx).absolute().top(px(6.)).right(px(6.)))
+                    .child(
+                        // A 4 del filo del panel, contando el borde: con su misma curva por dentro.
+                        close(26., cx)
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .rounded(px(optica::radio_interior(p.radio(shape::PANEL), 4.))),
+                    )
                     .child(self.cover(&scene, (cover_h / 1.25).floor()))
                     .child(
                         heading(1)
@@ -638,7 +747,7 @@ impl SessionDockView {
             .w(px(if tall { 200. } else { 144. }))
             .h(px(if tall { (height - 260.).min(250.) } else { (height - 60.).min(180.) }.max(90.)))
             .p(px(10.))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .border_3()
             .border_dashed()
             .border_color(rgb(p.warn))
@@ -665,7 +774,7 @@ impl SessionDockView {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(rgb(p.ink_muted))
-                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en ella."),
+                    .child("Arrastra cualquier carta de tu biblioteca o haz clic en\u{a0}ella."),
             )
             .child(
                 row()
@@ -675,7 +784,7 @@ impl SessionDockView {
                     .child(self.friends_button(scene, false, cx).px(px(14.)))
                     .child(
                         control(p, "dock-lower")
-                            .h(px(40.))
+                            .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
                             .child(line_icon(
@@ -690,7 +799,7 @@ impl SessionDockView {
                     )
                     .child(
                         control(p, "dock-close")
-                            .h(px(40.))
+                            .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
                             .child(line_icon(CLOSE, p.ink_muted, 14))
@@ -777,7 +886,7 @@ impl SessionDockView {
                 if game.multiplayer.is_none() {
                     text.push_str(" · Multijugador sin verificar");
                 }
-                text
+                sin_viudas(&text)
             },
         );
         let real_game = scene
@@ -787,13 +896,13 @@ impl SessionDockView {
             .map(|game| game.canonical_id.clone());
         let edit_cover = control(p, "dock-edit-art")
             .flex_shrink_0()
-            .size(px(30.))
+            .size(px(sofa::zona(30.)))
             .bg(rgb(p.surface_2))
             .tooltip(dock_tooltip("Cambiar carátula", p))
             .child(line_icon(
                 r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 5 6"/>"#,
                 p.ink,
-                17,
+                18,
             ))
             .when_some(real_game, |el, id| {
                 el.on_click(cx.listener(move |this, _, _, cx| this.pick_cover(id.clone(), cx)))
@@ -824,7 +933,7 @@ impl SessionDockView {
                     .child(details),
             )
             .child(self.play_button(scene, false, cx))
-            .child(self.friends_button(scene, false, cx).h(px(34.)));
+            .child(self.friends_button(scene, false, cx).h(px(sofa::zona(34.))));
         let top = if page {
             column()
                 .items_center()
@@ -841,7 +950,7 @@ impl SessionDockView {
         let step = |id: &'static str, icon: &'static str, label: &'static str, to: DockState| {
             control(p, id)
                 .flex_1()
-                .h(px(32.))
+                .h(px(sofa::zona(32.)))
                 .bg(rgb(p.surface))
                 .child(line_icon(icon, p.ink_muted, 14))
                 .child(label)
@@ -861,6 +970,7 @@ impl SessionDockView {
             .child(top)
             .children(self.readiness(scene))
             .children(self.launch_status(scene, cx))
+            .children(cover_status(scene))
             .child(steps)
     }
 
@@ -883,7 +993,7 @@ impl SessionDockView {
                 .px(px(10.))
                 .py(px(5.))
                 .gap(px(6.))
-                .rounded(px(6.))
+                .rounded(px(p.radio(6.)))
                 .overflow_hidden()
                 .border_1()
                 .border_color(color_alpha(color, 118))
@@ -918,18 +1028,7 @@ impl SessionDockView {
         let game = scene.game.clone()?;
         let (status, failed) = scene.launch()?;
         Some(
-            row()
-                .gap(px(10.))
-                .text_size(px(12.))
-                .text_color(rgb(if failed { p.danger } else { p.ink_muted }))
-                .when(failed, |el| {
-                    el.px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(color_alpha(p.danger, 118))
-                        .bg(color_alpha(p.danger, 32))
-                })
+            status_row(p, failed)
                 .child(
                     div()
                         .flex_1()
@@ -959,7 +1058,7 @@ impl SessionDockView {
         let count_button =
             |id: &'static str, label: &'static str, delta: i8, enabled: bool| {
                 control(p, id)
-                    .size(px(28.))
+                    .size(px(sofa::zona(28.)))
                     .bg(rgb(p.surface))
                     .child(label)
                     .when(!enabled, |el| el.opacity(0.4).cursor_not_allowed())
@@ -991,7 +1090,11 @@ impl SessionDockView {
                                 .text_size(px(11.))
                                 .line_height(px(14.))
                                 .text_color(rgb(p.ink_muted))
-                                .child(format!("{pads} mandos conectados")),
+                                .child(if pads == 1 {
+                                    "1 mando conectado".to_owned()
+                                } else {
+                                    format!("{pads} mandos conectados")
+                                }),
                         )
                     }),
             )
@@ -1000,11 +1103,7 @@ impl SessionDockView {
                     row()
                         .gap(px(10.))
                         .child(fewer)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .child(scene.players.to_string()),
-                        )
+                        .child(cifras(&scene.players.to_string(), 14.).font_weight(FontWeight::BOLD))
                         .child(more),
                 )
             });
@@ -1027,7 +1126,110 @@ impl SessionDockView {
             }
             seats = seats.child(line);
         }
-        column().gap(px(8.)).child(header).child(seats)
+        column()
+            .gap(px(8.))
+            .child(header)
+            .child(seats)
+            // Donde hay extras, los perfiles van con ellos.
+            .when(!shows_extras(scene), |el| {
+                el.child(self.profiles_button(p, cx)).children(self.profiles_panel(scene, cx))
+            })
+    }
+
+    fn profiles_button(&self, p: ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+        action(
+            p,
+            "show-profiles",
+            r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
+            "Perfiles",
+            self.show_profiles,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_profiles = !this.show_profiles;
+            this.choosing_seat = None;
+            cx.notify();
+        }))
+    }
+
+    /// El perfil activo y el de cada asiento. Dice lo que TesselGG todavía no hace con ellos.
+    fn profiles_panel(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.show_profiles {
+            return None;
+        }
+        let p = scene.p;
+        let store = self.stores.perfiles.read(cx);
+        let Some(active) = store.activo() else {
+            return Some(note(p, match &store.carga {
+                Carga::SinCarpeta => "Esta sesión no guarda perfiles.".to_owned(),
+                Carga::Cargando => "Abriendo tus perfiles…".to_owned(),
+                _ => "Tus perfiles no se pudieron abrir. Mira Tu Teso › Perfiles.".to_owned(),
+            }));
+        };
+        let active = format!("Perfil activo: {}", active.nickname);
+        let options: Vec<_> = store
+            .perfiles()
+            .iter()
+            .map(|perfil| (perfil.id.clone(), perfil.nickname.clone(), store.asiento_de(&perfil.id)))
+            .collect();
+        let mut panel = column().gap(px(6.)).child(note(p, active));
+        for seat in 0..scene.players {
+            let open = self.choosing_seat == Some(seat);
+            let name = scene.nombres[seat].clone().unwrap_or_else(|| "Sin perfil".to_owned());
+            panel = panel.child(
+                control(p, ("seat-profile", seat))
+                    .px(px(8.))
+                    .justify_between()
+                    .bg(rgb(p.surface))
+                    .when(open, |el| el.border_color(rgb(p.accent)))
+                    .aria_label(format!("Perfil de P{}: {name}", seat + 1))
+                    .child(div().min_w(px(0.)).truncate().child(format!("P{} · {name}", seat + 1)))
+                    .child(line_icon(if open { UP } else { DOWN }, p.ink_muted, 12))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choosing_seat = (!open).then_some(seat);
+                        cx.notify();
+                    })),
+            );
+            if !open {
+                continue;
+            }
+            let none = std::iter::once((None, "Sin perfil".to_owned(), None));
+            let some = options.iter().map(|(id, name, at)| (Some(id.clone()), name.clone(), *at));
+            let choices = none.chain(some).enumerate().map(|(i, (id, name, at))| {
+                let chosen = match &id {
+                    Some(_) => at == Some(seat),
+                    None => scene.nombres[seat].is_none(),
+                };
+                let taken = at.filter(|&at| at != seat);
+                let label = match taken {
+                    Some(at) => format!("{name} (en P{})", at + 1),
+                    None => name,
+                };
+                control(p, SharedString::from(format!("seat-{seat}-profile-{i}")))
+                    .h(px(sofa::zona(28.)))
+                    .max_w_full()
+                    .px(px(8.))
+                    .bg(rgb(p.surface))
+                    .when(chosen, |el| {
+                        el.border_color(rgb(p.accent))
+                            .bg(color_alpha(p.accent, 42))
+                            .text_color(rgb(p.accent_text))
+                    })
+                    .child(div().min_w(px(0.)).truncate().child(label))
+                    .when(taken.is_some(), |el| el.opacity(0.45).cursor_not_allowed())
+                    .when(taken.is_none(), |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.stores.perfiles.update(cx, |perfiles, cx| {
+                                perfiles.sentar(seat, id.as_deref());
+                                cx.notify();
+                            });
+                            this.choosing_seat = None;
+                            cx.notify();
+                        }))
+                    })
+            });
+            panel = panel.child(row().flex_wrap().gap(px(5.)).children(choices));
+        }
+        Some(panel.child(note(p, PROFILES_NOTE.to_owned())))
     }
 
     fn seat_card(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
@@ -1035,46 +1237,50 @@ impl SessionDockView {
         let compact = scene.players > 4;
         let alone = scene.players == 1;
         let look = layout::seat_look(scene.players);
-        let pad = self.seat_uses_gamepad[seat];
-        let connected = scene.session.seats.get(seat).is_some_and(|s| s.occupied);
-        let pending = pad && !connected;
-        // Todavía no se detecta el modelo del mando.
-        let mando = if pad { Mando::Generico } else { Mando::Teclado };
-        let teso = asiento(seat, look.avatar, &scene.teso, Some(mando));
+        let Some(device) = scene.session.device(seat) else {
+            return self.free_seat(scene, seat, cx);
+        };
+        let waiting = !device.connected;
+        let teso = asiento(seat, look.avatar, &scene.tesos[seat], Some(device.kind.mando()));
         let color = PLAYER_COLORS[seat];
-        let device = control(p, ("seat-device", seat))
+        let unlink = control(p, ("seat-device", seat))
             .w_full()
             .min_w(px(0.))
-            .h(px(if compact { 24. } else { 28. }))
+            .h(px(sofa::zona(28.)))
             .px(px(3.))
             .gap(px(4.))
             .bg(rgb(p.surface))
             .text_size(px(if compact { 11. } else { 12. }))
-            .tooltip(dock_tooltip("Cambiar entre teclado y mando", p))
+            .aria_label(format!("Desvincular {}", device.kind.label()))
+            .tooltip(dock_tooltip(
+                format!("{} · Clic para desvincular", device.kind.label()),
+                p,
+            ))
             .when(!compact, |el| {
-                el.child(line_icon(if pad { PAD } else { KB }, p.ink_muted, 16))
+                el.child(line_icon(device_icon(device.kind), p.ink_muted, 16))
             })
-            .child(if pad { "Mando" } else { "Teclado" })
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_seat_device(seat, cx)));
+            .child("Quitar")
+            .on_click(cx.listener(move |this, _, _, cx| this.stores.unlink_seat(seat, cx)));
         let state = div()
-            .text_size(px(11.))
-            .line_height(px(14.))
-            .text_color(rgb(if pending { p.accent_text } else { p.ok }))
-            .child(if pending { "Revisar" } else { "Listo" });
+            .text_size(px(if compact { 10. } else { 11. }))
+            .line_height(px(if compact { 12. } else { 14. }))
+            .text_color(rgb(if waiting { p.warn } else { p.ok }))
+            .child(if waiting { scene.session.waiting_hint(seat) } else { "Listo" });
         let name = div()
             .text_size(px(if compact { 12. } else { 13. }))
             .line_height(px(16.))
             .font_weight(FontWeight::BOLD)
-            .whitespace_nowrap()
-            .child(format!("P{}", seat + 1));
+            .max_w_full()
+            .truncate()
+            .child(scene.seat_name(seat));
         let card = div()
             .flex()
             .min_w(px(0.))
             .items_center()
-            .rounded(px(10.))
+            .rounded(px(p.radio(10.)))
             .border_1()
             .border_color(color_alpha(color, 150))
-            .when(pending, |el| el.border_dashed())
+            .when(waiting, |el| el.border_dashed())
             .bg(rgb(p.surface_2))
             .gap(px(look.gap))
             .px(px(look.pad))
@@ -1083,7 +1289,8 @@ impl SessionDockView {
             card.flex_col()
                 .child(teso)
                 .child(name)
-                .child(device)
+                .when(waiting, |el| el.child(state.text_center()))
+                .child(unlink)
         } else {
             card.when(alone, |el| el.py(px(18.)))
                 .child(teso)
@@ -1093,9 +1300,81 @@ impl SessionDockView {
                         .gap(px(3.))
                         .child(name)
                         .child(state)
-                        .child(device),
+                        .child(unlink),
                 )
         }
+    }
+
+    /// Tarjeta gris de un asiento libre. Pulsar un botón del mando lo toma; un clic sienta al
+    /// teclado y ratón, que es con lo que se hizo.
+    fn free_seat(&self, scene: &Scene, seat: usize, cx: &mut Context<Self>) -> Div {
+        let p = scene.p;
+        let compact = scene.players > 4;
+        div().flex().min_w(px(0.)).child(
+            control(p, ("seat-free", seat))
+                .size_full()
+                .min_h(px(if compact { 92. } else { 78. }))
+                .flex_col()
+                .gap(px(3.))
+                .px(px(if compact { 3. } else { 8. }))
+                .py(px(6.))
+                .rounded(px(p.radio(10.)))
+                .border_dashed()
+                .bg(rgb(p.surface_2))
+                .text_color(rgb(p.ink_muted))
+                .text_center()
+                .aria_label(format!("P{}: {LINK_HINT}", seat + 1))
+                .tooltip(dock_tooltip(LINK_TIP, p))
+                .child(
+                    div()
+                        .text_size(px(if compact { 12. } else { 13. }))
+                        .line_height(px(16.))
+                        .max_w_full()
+                        .truncate()
+                        .child(scene.seat_name(seat)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(if compact { 9.5 } else { 12. }))
+                        .line_height(px(if compact { 12. } else { 15. }))
+                        .child(LINK_HINT),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.stores.choose_keyboard(seat, cx))),
+        )
+    }
+
+    /// Dispositivo de quien juega solo, en el tablero pequeño.
+    fn solo_device(&self, scene: &Scene, cx: &mut Context<Self>) -> AnyElement {
+        let p = scene.p;
+        let Some(device) = scene.session.device(0) else {
+            return control(p, "dock-link")
+                .w_full()
+                .h(px(74.))
+                .px(px(4.))
+                .border_dashed()
+                .bg(rgb(p.surface_2))
+                .text_center()
+                .text_size(px(10.5))
+                .line_height(px(13.))
+                .text_color(rgb(p.ink_muted))
+                .tooltip(dock_tooltip(LINK_TIP, p))
+                .child(div().w_full().child(LINK_HINT))
+                .on_click(cx.listener(|this, _, _, cx| this.stores.choose_keyboard(0, cx)))
+                .into_any_element();
+        };
+        let color = if device.connected { p.ink_muted } else { p.warn };
+        column()
+            .items_center()
+            .child(line_icon(device_icon(device.kind), color, 34))
+            .when(!device.connected, |el| {
+                el.text_center()
+                    .text_size(px(10.5))
+                    .line_height(px(13.))
+                    .text_color(rgb(p.warn))
+                    .child(scene.session.waiting_hint(0))
+            })
+            .into_any_element()
     }
 
     fn session_section(&self, scene: &Scene, cx: &mut Context<Self>) -> Div {
@@ -1112,7 +1391,7 @@ impl SessionDockView {
             return column()
                 .gap(px(6.))
                 .p(px(14.))
-                .rounded(px(10.))
+                .rounded(px(p.radio(10.)))
                 .border_1()
                 .border_dashed()
                 .border_color(rgb(p.border))
@@ -1127,7 +1406,7 @@ impl SessionDockView {
         }
         let is_host = scene.session.is_host;
         let role = row()
-            .rounded(px(6.))
+            .rounded(px(p.radio(6.)))
             .overflow_hidden()
             .border_1()
             .border_color(rgb(p.border))
@@ -1146,10 +1425,10 @@ impl SessionDockView {
             .child(field(p, "Tipo de lanzamiento"))
             .child(
                 control(p, "launch-mode")
-                    .track_focus(&self.menu_focus)
+                    .sofa_focus(&self.menu_focus)
                     .justify_between()
                     .px(px(10.))
-                    .h(px(36.))
+                    .h(px(sofa::zona(36.)))
                     .bg(rgb(p.surface_2))
                     .child(
                         div()
@@ -1212,7 +1491,7 @@ impl SessionDockView {
                 row()
                     .justify_between()
                     .child(field(p, label))
-                    .child(div().text_size(px(12.)).child(format!("{value} {unit}"))),
+                    .child(cifras(&format!("{value} {unit}"), 12.).text_size(px(12.))),
             )
             .child(track(p, id, value, min, max, 2, move |v, cx| {
                 entity.update(cx, |this, cx| {
@@ -1229,7 +1508,7 @@ impl SessionDockView {
     /// Vista dividida y utilidades. Vacío si no hay nada que enseñar.
     fn extras_section(&self, scene: &Scene, width: f32, cx: &mut Context<Self>) -> Option<Div> {
         let p = scene.p;
-        if !scene.multi && !scene.demo {
+        if !shows_extras(scene) {
             return None;
         }
         let mut extras = column().gap(px(8.));
@@ -1242,7 +1521,7 @@ impl SessionDockView {
                     row()
                         .col_span(span as u16)
                         .justify_center()
-                        .rounded(px(5.))
+                        .rounded(px(optica::radio_interior(p.radio(8.), 5.)))
                         .bg(color_alpha(PLAYER_COLORS[i], 90))
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(12.))
@@ -1261,42 +1540,16 @@ impl SessionDockView {
                             .gap(px(3.))
                             .h(px(92.))
                             .p(px(5.))
-                            .rounded(px(8.))
+                            .rounded(px(p.radio(8.)))
                             .bg(rgb(0x0d0a1a))
                             .children(screens),
                     ),
             );
         }
-        let action = |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
-            control(p, id)
-                .px(px(8.))
-                .bg(rgb(p.surface))
-                .font_weight(FontWeight::SEMIBOLD)
-                .whitespace_nowrap()
-                .when(active, |e| {
-                    e.border_color(rgb(p.accent))
-                        .bg(color_alpha(p.accent, 42))
-                        .text_color(rgb(p.accent_text))
-                })
-                .child(line_icon(
-                    icon,
-                    if active { p.accent_text } else { p.ink },
-                    14,
-                ))
-                .child(label)
-        };
-        let profiles = action(
-            "show-profiles",
-            r#"<path d="M3 3h13l5 5v13H3zM7 3v6h9V3M7 21v-8h10v8"/>"#,
-            "Perfiles",
-            self.show_profiles,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.show_profiles = !this.show_profiles;
-            cx.notify();
-        }));
+        let profiles = self.profiles_button(p, cx);
         let can_repeat = self.previous.is_some();
         let repeat = action(
+            p,
             "repeat-last",
             r#"<path d="M3 3v6h6M3 9a9 9 0 1 1 0 6"/>"#,
             "Repetir última",
@@ -1311,6 +1564,7 @@ impl SessionDockView {
             el.on_click(cx.listener(|this, _, _, cx| this.repeat_last(cx)))
         });
         let changes = action(
+            p,
             "show-changes",
             r#"<path d="M3 3l18 18M3 21l18-18M15 3h6v6M15 21h6v-6"/>"#,
             "¿Qué cambió?",
@@ -1320,18 +1574,6 @@ impl SessionDockView {
             this.show_changes = !this.show_changes;
             cx.notify();
         }));
-        let note = |text: String| {
-            div()
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(rgb(p.surface_2))
-                .border_1()
-                .border_color(rgb(p.border))
-                .text_size(px(12.))
-                .text_color(rgb(p.ink_muted))
-                .child(text)
-        };
         extras = if dock_actions_need_compact(width, false) {
             extras.child(profiles).child(repeat)
         } else {
@@ -1345,16 +1587,9 @@ impl SessionDockView {
         Some(
             extras
                 .child(changes)
-                .when(self.show_profiles, |el| {
-                    // Guardar perfiles aún no existe: fuera de la demostración se dice tal cual.
-                    el.child(note(if scene.demo {
-                        "Perfil activo · Predeterminado".to_owned()
-                    } else {
-                        "Aún no hay perfiles guardados para este juego".to_owned()
-                    }))
-                })
+                .children(self.profiles_panel(scene, cx))
                 .when(self.show_changes, |el| {
-                    el.child(note(format!(
+                    el.child(note(p, format!(
                         "{} GB · {} hilos · {}",
                         self.ram_gb,
                         self.cpu_threads,
@@ -1407,6 +1642,22 @@ impl SessionDockView {
                     })
                 },
             )))
-            .child(format!("{}%", audio.volume_pct))
+            // Con sitio para «100%», para que la barra no cambie de largo.
+            .child(row().w(px(44.)).justify_end().child(cifras(&format!("{}%", audio.volume_pct), 14.)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_line_only_breaks_between_two_facts() {
+        let text = sin_viudas("Local · Sin instalar · 175 h · hace 2 sem.");
+        let parts: Vec<_> = text.split(' ').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3], "hace\u{a0}2\u{a0}sem.");
+        assert_eq!(text.replace('\u{a0}', " "), "Local · Sin instalar · 175 h · hace 2 sem.");
+        assert_eq!(sin_viudas(""), "");
     }
 }

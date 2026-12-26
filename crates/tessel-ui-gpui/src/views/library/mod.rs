@@ -1,5 +1,10 @@
 mod cards;
+pub(super) use cards::LongList;
+#[cfg(test)]
+pub(super) use cards::visible_rows;
+use super::sofa::{self, SofaTarget};
 use super::theme::{ease, ease_out, mix};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
@@ -10,7 +15,7 @@ use crate::{
     bridge::{self, BackendCommand},
     state::{AppStores, CardWidth, CollectionStyle, DockState, DockStyle, GameCardModel, GameSource, NO_RECORD},
     views::{
-        color_alpha,
+        color_alpha, optica,
         session_dock::{DockSpace, dock_space},
         theme::{ThemePalette, shape},
     },
@@ -25,33 +30,14 @@ pub struct DraggedGame {
     pub source: GameSource,
     pub source_label: String,
     pub cover_path: Option<PathBuf>,
+    /// Juego de muestra: su dibujo no lleva título.
+    pub sample: bool,
 }
 
 pub struct DraggedCardPreview {
     dragged: DraggedGame,
     offset: Point<Pixels>,
     static_mode: bool,
-}
-
-impl DraggedCardPreview {
-    /// Constructor de preview compatible con el bloque U7.
-    pub fn render(game: &crate::views::u7_data::Game) -> Div {
-        div()
-            .w(px(172.0))
-            .h(px(258.0))
-            .p(px(6.0))
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(rgb(0xFF8FA6))
-            .bg(rgb(0x161B22))
-            .child(crate::views::artwork::cover_for(game, 160.0, 200.0))
-            .child(
-                div()
-                    .p(px(7.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(game.title),
-            )
-    }
 }
 
 impl DraggedCardPreview {
@@ -71,6 +57,7 @@ impl Render for DraggedCardPreview {
             crate::views::artwork::CoverSpec {
                 game_id: &self.dragged.canonical_id,
                 reference,
+                title: (!self.dragged.sample).then_some(&self.dragged.title),
                 thumbnail_path: self.dragged.cover_path.as_deref(),
                 installed: true,
                 radius: 0.0,
@@ -99,7 +86,7 @@ impl Render for DraggedCardPreview {
                     .absolute()
                     .top(px(6.0))
                     .left(px(6.0))
-                    .child(crate::views::artwork::store_badge(&self.dragged.source_label)),
+                    .child(crate::views::store_logo::store_badge(&self.dragged.source_label)),
             )
             .child(
                 div()
@@ -269,6 +256,17 @@ fn home_state(total: usize, visible: usize, searching: bool, scanning: bool) -> 
     }
 }
 
+fn games_label(count: usize) -> String {
+    if count == 1 { "1 juego".to_owned() } else { format!("{count} juegos") }
+}
+
+/// Anchos de los sobres de una fila, en píxeles enteros. Lo que sobra se reparte de a uno: el
+/// último termina donde termina el contenido.
+fn envelope_widths(available: f32, columns: usize) -> impl Iterator<Item = f32> {
+    let total = (available - 12. * (columns - 1) as f32).floor().max(0.) as usize;
+    (0..columns).map(move |i| (total / columns + usize::from(i < total % columns)) as f32)
+}
+
 /// Suma de horas conocidas, o «Sin registro» si no se conoce ninguna.
 fn total_hours_label(entries: &[CollectionEntry]) -> String {
     let hours: Vec<f32> = entries.iter().filter_map(|e| e.game.hours_played).collect();
@@ -282,7 +280,6 @@ fn total_hours_label(entries: &[CollectionEntry]) -> String {
 #[derive(Clone, Copy)]
 struct Zip {
     collection: CollectionKind,
-    auto: bool,
     width: f32,
     x: f32,
     start: Instant,
@@ -301,7 +298,9 @@ impl EventEmitter<CardChosen> for LibraryView {}
 
 pub struct LibraryView {
     scroll: ScrollHandle,
-    tear: Option<(CollectionKind, bool, Instant, f32)>,
+    /// Dónde empieza la lista larga a la vista, sin contar el desplazamiento.
+    list_top: std::rc::Rc<std::cell::Cell<f32>>,
+    tear: Option<(CollectionKind, Instant, f32)>,
     zip: Option<Zip>,
     stores: AppStores,
     command_tx: flume::Sender<BackendCommand>,
@@ -314,12 +313,18 @@ pub struct LibraryView {
     pull: f32,
     hovered: Option<String>,
     pressed: Option<String>,
+    /// Cartas del abanico, de izquierda a derecha.
+    fan_ids: RefCell<Vec<String>>,
+    /// La última carta se eligió con teclas o mando.
+    pub(super) chosen_by_key: bool,
     motions: std::collections::HashMap<String, cards::Motion>,
     dealing: bool,
     deal_start: Option<Instant>,
     compact: bool,
     narrow: bool,
     fan_scroll: ScrollHandle,
+    /// La tabla de una colección, hacia los lados.
+    details_scroll: ScrollHandle,
     fan_center: std::cell::Cell<Option<(usize, i32)>>,
     tarjeta_action_note: Option<&'static str>,
 }
@@ -331,6 +336,7 @@ impl LibraryView {
             command_tx,
             open_collection: None,
             scroll: ScrollHandle::new(),
+            list_top: Default::default(),
             tear: None,
             zip: None,
             view_mode: LibraryViewMode::Fan,
@@ -340,12 +346,15 @@ impl LibraryView {
             pull: 0.,
             hovered: None,
             pressed: None,
+            fan_ids: RefCell::default(),
+            chosen_by_key: false,
             motions: Default::default(),
             dealing: false,
             deal_start: None,
             compact: false,
             narrow: false,
             fan_scroll: ScrollHandle::new(),
+            details_scroll: ScrollHandle::new(),
             fan_center: Default::default(),
             tarjeta_action_note: None,
         }
@@ -395,6 +404,37 @@ impl LibraryView {
             cx.emit(CardChosen { from, game: game.clone() });
         }
         self.select_game(game.canonical_id.clone(), cx);
+    }
+
+    /// El mando llegó a un control: si es una carta, se levanta como con el ratón encima.
+    pub(super) fn sofa_focus(&mut self, id: &ElementId, cx: &mut Context<Self>) {
+        let key = id.to_string();
+        if let Some(i) = self.fan_ids.borrow().iter().position(|fan| *fan == key) {
+            self.focused_index = i;
+        }
+        let card = ["recent-", "fan-", "grid-", "pack-"]
+            .iter()
+            .any(|mode| key.starts_with(mode));
+        self.hovered = card.then_some(key);
+        cx.notify();
+    }
+
+    pub(super) fn collection_open(&self) -> bool {
+        self.open_collection.is_some()
+    }
+
+    /// De una colección a la portada. Falso si ya estaba en ella.
+    pub(super) fn close_collection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.open_collection.take().is_none() {
+            return false;
+        }
+        self.scroll.set_offset(Point::default());
+        self.dealing = false;
+        self.fan_center.set(None);
+        self.focused_index = 0;
+        self.hovered = None;
+        cx.notify();
+        true
     }
 
     fn in_fan(&self, cx: &App) -> bool {
@@ -449,7 +489,6 @@ impl LibraryView {
     fn begin_open(
         &mut self,
         collection: CollectionKind,
-        auto: bool,
         dir: f32,
         cx: &mut Context<Self>,
     ) {
@@ -461,7 +500,7 @@ impl LibraryView {
         if self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion() {
             self.finish_open(collection, false);
         } else {
-            self.tear = Some((collection, auto, Instant::now(), dir));
+            self.tear = Some((collection, Instant::now(), dir));
         }
         cx.notify();
     }
@@ -482,7 +521,6 @@ impl LibraryView {
     fn collection_envelope(
         &self,
         collection: CollectionKind,
-        auto: bool,
         games: &[&GameCardModel],
         width: f32,
         height: f32,
@@ -490,23 +528,15 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let count = games.len();
-        let (code, name, accent) = if auto {
-            ("AUTO", "Auto", 0x3aa88a)
-        } else {
-            (collection.code(), collection.name(), collection.accent())
-        };
+        let (code, name, accent) = (collection.code(), collection.name(), collection.accent());
         let key = format!("pack-{code}");
         let [_, edge, shade, _, press] = self.motion_for(&key);
-        let tint = mix(accent, p.ink, 0.42);
         let paper = mix(p.surface, accent, 0.13);
-        let tear = self
-            .tear
-            .filter(|(c, a, _, _)| *c == collection && *a == auto);
-        let ms = tear.map_or(0., |(_, _, start, _)| start.elapsed().as_secs_f32() * 1000.);
-        let zip = self
-            .zip
-            .filter(|z| z.collection == collection && z.auto == auto);
-        let pull = if let Some((_, _, _, dir)) = tear {
+        let tint = p.legible(mix(accent, p.ink, 0.42), paper);
+        let tear = self.tear.filter(|(c, _, _)| *c == collection);
+        let ms = tear.map_or(0., |(_, start, _)| start.elapsed().as_secs_f32() * 1000.);
+        let zip = self.zip.filter(|z| z.collection == collection);
+        let pull = if let Some((_, _, dir)) = tear {
             dir * ease_out(ms / 210.)
         } else if let Some(z) = zip {
             z.progress
@@ -517,7 +547,7 @@ impl LibraryView {
             0.
         };
         // Curva interior del sobre: la exterior menos el borde.
-        let corner = shape::CARD - shape::LINE;
+        let corner = optica::radio_interior(p.radio(shape::CARD), shape::LINE);
         let handle = div()
             .absolute()
             .top(px(4.))
@@ -546,7 +576,6 @@ impl LibraryView {
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     this.zip = Some(Zip {
                         collection,
-                        auto,
                         width,
                         x: ev.position.x.into(),
                         start: Instant::now(),
@@ -583,10 +612,12 @@ impl LibraryView {
                     .font_weight(FontWeight::BOLD)
                     .child(count.to_string()),
             );
+        // Con el logo real, el sobre no repite la sigla ni el nombre de la tienda.
+        let logo_only = super::store_logo::has_logo(code);
         let body = div()
             .absolute()
             .inset(px(press * width * 0.015))
-            .rounded(px(shape::CARD))
+            .rounded(px(p.radio(shape::CARD)))
             .overflow_hidden()
             .when(tear.is_none(), |el| el.bg(rgb(paper)))
             .border_2()
@@ -632,24 +663,27 @@ impl LibraryView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(
-                        div()
-                            .border_2()
-                            .rounded(px(5.))
-                            .border_color(color_alpha(accent, 150))
-                            .px(px(6.))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(tint))
-                            .child(code),
-                    )
-                    .child(
-                        div()
-                            .w(px(2.))
-                            .h(px(height * 0.5 - 86.))
-                            .bg(color_alpha(accent, 68)),
-                    )
-                    .child(super::artwork::render_store_icon(code, tint)),
+                    .when(logo_only, |el| el.child(div().h(px(height * 0.5 - 64.))))
+                    .when(!logo_only, |el| {
+                        el.child(
+                            div()
+                                .border_2()
+                                .rounded(px(5.))
+                                .border_color(color_alpha(accent, 150))
+                                .px(px(6.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(tint))
+                                .child(code),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(px(height * 0.5 - 86.))
+                                .bg(color_alpha(accent, 68)),
+                        )
+                    })
+                    .child(super::store_logo::store_logo(code, name, tint, 66)),
             )
             .child(
                 div()
@@ -660,22 +694,25 @@ impl LibraryView {
                     .flex_col()
                     .items_center()
                     .gap(px(3.))
-                    .child(
-                        div()
-                            .text_color(rgb(p.ink))
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(name),
-                    )
+                    .when(!logo_only, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(p.ink))
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(name),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(rgb(p.ink_muted))
                             .text_size(px(12.))
-                            .child(format!("{count} juegos")),
+                            .child(games_label(count)),
                     ),
             );
         let mut wrap = div()
             .id(SharedString::from(key.clone()))
+            .sofa()
             .relative()
             .flex_shrink_0()
             .w(px(width))
@@ -683,7 +720,7 @@ impl LibraryView {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.zip.is_none() && this.open_collection.is_none() {
-                    this.begin_open(collection, auto, 1., cx);
+                    this.begin_open(collection, 1., cx);
                 }
             }));
         if tear.is_some() {
@@ -777,7 +814,11 @@ impl LibraryView {
         }
         for (i, e, active, _) in order {
             let (tilt, dip, _) = cards::pose(i, n, None);
-            let focus = couch_mode && i == 0 && (!dock.open || selected.is_none());
+            // Mientras el mando mueve el foco, el borde ya dice dónde está.
+            let focus = couch_mode
+                && !sofa::in_use()
+                && i == 0
+                && (!dock.open || selected.is_none());
             let card = self.card(
                 &e,
                 "recent",
@@ -796,20 +837,13 @@ impl LibraryView {
             );
         }
         let cols = (((avail + 12.) / 164.).floor() as usize).clamp(1, 6);
-        let width = ((avail - 12. * (cols - 1) as f32) / cols as f32).floor();
         let mut envelopes = div().w_full().flex().flex_col().gap(px(12.)).mt(px(12.));
-        let mut packs: Vec<_> = CollectionKind::all()
-            .into_iter()
-            .map(|c| (c, false))
-            .collect();
-        packs.push((CollectionKind::All, true));
-        for line in packs.chunks(cols) {
+        for line in CollectionKind::all().chunks(cols) {
             let mut row = div().w_full().flex().gap(px(12.));
-            for &(collection, auto) in line {
+            for (&collection, width) in line.iter().zip(envelope_widths(avail, cols)) {
                 let in_pack: Vec<_> = games.iter().filter(|g| collection.matches(g)).collect();
                 row = row.child(self.collection_envelope(
                     collection,
-                    auto,
                     &in_pack,
                     width,
                     pack_height,
@@ -901,7 +935,7 @@ impl LibraryView {
                         div()
                             .border_2()
                             .border_color(rgb(palette.border))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .bg(rgb(palette.surface))
                             .px(px(14.))
                             .py(px(8.))
@@ -946,10 +980,11 @@ impl LibraryView {
                 el.child(
                     div()
                         .id("home-scan")
+                        .sofa()
                         .mt(px(8.))
                         .px(px(20.))
                         .py(px(10.))
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(p.radio(shape::CONTROL)))
                         .bg(rgb(p.accent))
                         .text_color(rgb(p.on_accent()))
                         .text_size(px(14.))
@@ -1024,12 +1059,13 @@ impl LibraryView {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("collection-tab-{}", tab.code())))
-                    .h(px(36.0))
+                    .sofa()
+                    .h(px(sofa::zona(36.0)))
                     .px(px(if self.compact { 10.0 } else { 14.0 }))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .rounded(px(shape::CONTROL))
+                    .rounded(px(palette.radio(shape::CONTROL)))
                     .border_2()
                     .border_color(rgb(if active { accent } else { palette.border }))
                     .bg(rgb(if active {
@@ -1067,14 +1103,14 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> Div {
         let instant = self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion();
-        let height = if mode { 30. } else { 32. };
+        let height = 32.;
         let mut group = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .p(px(3.))
             .gap(px(4.))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(p.radio(shape::CONTROL)))
             .bg(rgb(p.surface))
             .border_2()
             .border_color(rgb(p.border));
@@ -1082,6 +1118,7 @@ impl LibraryView {
             let active = (i == 1) == second;
             let element = div()
                 .id(id)
+                .sofa()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(if self.narrow {
@@ -1091,7 +1128,7 @@ impl LibraryView {
                 } else {
                     16.
                 }))
-                .rounded(px(7.))
+                .rounded(px(optica::radio_interior(p.radio(shape::CONTROL), 3. + shape::LINE)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1164,6 +1201,8 @@ impl LibraryView {
     ) -> Stateful<Div> {
         let visible: Vec<&CollectionEntry> = entries.iter().take(7).collect();
         let n = visible.len();
+        self.fan_ids
+            .replace(visible.iter().map(|entry| format!("fan-{}", entry.id)).collect());
         if n == 0 {
             return div()
                 .id("fan-stage-empty")
@@ -1293,7 +1332,21 @@ impl LibraryView {
         let gap = cards::GRID_GAP;
         let (cols, width) =
             cards::grid_columns(avail_w, self.stores.theme_atmosphere.read(cx).card_width);
-        let mut grid = div().w_full().flex().flex_col().gap(px(gap));
+        let step = cards::grid_card_height(width) + gap;
+        let view = f32::from(viewport.height);
+        let rows = entries.len().div_ceil(cols);
+        let list = self.long_list(rows, step, view);
+        let drawn = list.rows_to_draw(cols);
+        // Las filas que no se dibujan dejan su hueco: la lista mide y se desplaza igual.
+        let mut grid = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .pt(px(drawn.start as f32 * step))
+            .pb(px((rows - drawn.end) as f32 * step))
+            .child(list.watch(drawn.clone()));
         if entries.is_empty() {
             grid = grid.child(
                 div()
@@ -1303,7 +1356,7 @@ impl LibraryView {
                     .child(NO_MATCHES),
             );
         }
-        for chunk in entries.chunks(cols) {
+        for chunk in entries.chunks(cols).skip(drawn.start).take(drawn.len()) {
             let mut row = div().w_full().flex().gap(px(gap));
             for entry in chunk {
                 let selected = selected_id == Some(entry.id.as_str());
@@ -1327,6 +1380,7 @@ impl LibraryView {
     fn render_details_table(
         &self,
         entries: &[CollectionEntry],
+        viewport: Size<Pixels>,
         is_loading_list: bool,
         static_mode: bool,
         palette: &ThemePalette,
@@ -1349,7 +1403,7 @@ impl LibraryView {
                 .gap(px(6.0))
                 .px(px(12.0))
                 .py(px(7.0))
-                .rounded(px(shape::CONTROL))
+                .rounded(px(palette.radio(shape::CONTROL)))
                 .bg(rgb(palette.surface))
                 .border_2()
                 .border_color(rgb(palette.border))
@@ -1378,7 +1432,7 @@ impl LibraryView {
                     div()
                         .px(px(12.0))
                         .py(px(9.0))
-                        .rounded(px(shape::CONTROL))
+                        .rounded(px(palette.radio(shape::CONTROL)))
                         .bg(rgb(palette.surface))
                         .border_2()
                         .border_color(rgb(palette.border))
@@ -1407,11 +1461,12 @@ impl LibraryView {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(shape::CARD))
+            .rounded(px(palette.radio(shape::CARD)))
             .overflow_hidden()
             .border_2()
             .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface));
+            .bg(rgb(palette.surface))
+            .child(super::ambiente::panel(*palette, palette.surface, palette.radio(shape::CARD)));
 
         table = table.child(
             div()
@@ -1550,8 +1605,21 @@ impl LibraryView {
                 );
         }
 
+        // La miniatura de 35, el aire de arriba y abajo y la línea que separa las filas.
+        const ROW: f32 = 35. + 2. * 8. + 1.;
         let last_idx = entries.len().saturating_sub(1);
-        for (idx, entry) in entries.iter().enumerate() {
+        let view = f32::from(viewport.height);
+        let long = self.long_list(entries.len(), ROW, view);
+        let drawn = long.rows_to_draw(1);
+        let mut list = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pt(px(drawn.start as f32 * ROW))
+            .pb(px((entries.len() - drawn.end) as f32 * ROW))
+            .child(long.watch(drawn.clone()));
+        for (idx, entry) in entries.iter().enumerate().skip(drawn.start).take(drawn.len()) {
             let id = entry.id.clone();
             let id_btn = entry.id.clone();
             let title = entry.title.clone();
@@ -1579,6 +1647,7 @@ impl LibraryView {
                 super::artwork::CoverSpec {
                     game_id: &entry.id,
                     reference: entry.reference,
+                    title: None,
                     thumbnail_path: cover_path,
                     installed: entry.installed,
                     radius: 5.0,
@@ -1594,6 +1663,8 @@ impl LibraryView {
                 .id(SharedString::from(format!("collection-game-row-{id}")))
                 .group(row_group)
                 .w_full()
+                .flex_shrink_0()
+                .h(px(if idx < last_idx { ROW } else { ROW - 1. }))
                 .px(px(14.0))
                 .py(px(8.0))
                 .flex()
@@ -1648,10 +1719,11 @@ impl LibraryView {
                 .child(
                     div()
                         .id(SharedString::from(format!("collection-row-pick-{id_btn}")))
+                        .sofa()
                         .w(px(106.0))
-                        .h(px(30.0))
+                        .h(px(sofa::zona(32.0)))
                         .px(px(10.0))
-                        .rounded(px(shape::CHIP))
+                        .rounded(px(palette.radio(shape::CHIP)))
                         .bg(rgb(palette.surface_2))
                         .border_2()
                         .border_color(rgb(palette.border))
@@ -1674,8 +1746,9 @@ impl LibraryView {
             if idx < last_idx {
                 row = row.border_b_1().border_color(rgb(palette.border));
             }
-            table = table.child(row);
+            list = list.child(row);
         }
+        table = table.child(list);
 
         div()
             .w_full()
@@ -1687,8 +1760,11 @@ impl LibraryView {
                 div()
                     .id("scroll-details")
                     .overflow_x_scroll()
+                    .track_scroll(&self.details_scroll)
                     .w_full()
-                    .child(table.min_w(px(760.))),
+                    .child(sofa::side_area(Some(self.details_scroll.clone())))
+                    .child(table.min_w(px(760.)))
+                    .child(sofa::side_area(None)),
             )
     }
 
@@ -1708,15 +1784,13 @@ impl LibraryView {
             .child(
                 div()
                     .id("collection-crumb-home")
+                    .sofa()
+                    .py(px(sofa::margen(16.)))
+                    .my(px(-sofa::margen(16.)))
                     .cursor_pointer()
                     .text_color(rgb(palette.accent_text))
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.open_collection = None;
-                        this.scroll.set_offset(Point::default());
-                        this.dealing = false;
-                        this.fan_center.set(None);
-                        this.focused_index = 0;
-                        cx.notify();
+                        this.close_collection(cx);
                     }))
                     .child("Bibliotecas"),
             )
@@ -1729,9 +1803,10 @@ impl LibraryView {
         let hover_ink = palette.ink;
         div()
             .id("collection-back")
-            .h(px(38.0))
+            .sofa()
+            .h(px(sofa::zona(38.0)))
             .px(px(12.0))
-            .rounded(px(shape::CONTROL))
+            .rounded(px(palette.radio(shape::CONTROL)))
             .bg(rgb(palette.surface))
             .border_2()
             .border_color(rgb(palette.border))
@@ -1744,12 +1819,7 @@ impl LibraryView {
             .font_weight(FontWeight::SEMIBOLD)
             .hover(move |s| s.border_color(rgb(hover_border)).text_color(rgb(hover_ink)))
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.open_collection = None;
-                this.scroll.set_offset(Point::default());
-                this.dealing = false;
-                this.fan_center.set(None);
-                this.focused_index = 0;
-                cx.notify();
+                this.close_collection(cx);
             }))
             .child(super::artwork::line_icon(
                 r#"<path d="M15 18l-6-6 6-6"/>"#,
@@ -1772,8 +1842,9 @@ impl LibraryView {
         let arrow_btn = |id: &'static str, path: &'static str| {
             div()
                 .id(id)
-                .size(px(36.0))
-                .rounded(px(shape::CONTROL))
+                .sofa()
+                .size(px(sofa::zona(36.0)))
+                .rounded(px(palette.radio(shape::CONTROL)))
                 .bg(rgb(palette.surface))
                 .border_2()
                 .border_color(rgb(palette.border))
@@ -1781,7 +1852,7 @@ impl LibraryView {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .child(super::artwork::line_icon(path, palette.ink_muted, 15))
+                .child(super::artwork::line_icon(path, palette.ink_muted, 16))
         };
 
         let fan_count = total.clamp(1, 7);
@@ -1801,6 +1872,8 @@ impl LibraryView {
             .child(
                 div()
                     .id("fan-pull-hint")
+                    .py(px(sofa::margen(20.)))
+                    .my(px(-sofa::margen(20.)))
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(rgb(palette.ink_muted))
@@ -1936,9 +2009,10 @@ impl LibraryView {
             header_row = header_row.child(
                 div()
                     .id("collection-toggle-all")
-                    .h(px(38.0))
+                    .sofa()
+                    .h(px(sofa::zona(38.0)))
                     .px(px(16.0))
-                    .rounded(px(shape::CONTROL))
+                    .rounded(px(palette.radio(shape::CONTROL)))
                     .bg(rgb(palette.surface))
                     .border_2()
                     .border_color(rgb(palette.border))
@@ -1987,7 +2061,14 @@ impl LibraryView {
                 ));
         } else {
             let body = if self.details_mode {
-                self.render_details_table(entries, is_loading_list, static_mode, palette, cx)
+                self.render_details_table(
+                    entries,
+                    viewport,
+                    is_loading_list,
+                    static_mode,
+                    palette,
+                    cx,
+                )
             } else {
                 self.render_games_grid(
                     entries,
@@ -2052,7 +2133,7 @@ impl LibraryView {
             .relative()
             .w_full()
             .h(px(84.0))
-            .rounded_t(px(shape::CARD))
+            .rounded_t(px(palette.radio(shape::CARD)))
             .overflow_hidden()
             .child(
                 div()
@@ -2131,7 +2212,7 @@ impl LibraryView {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.ink_muted))
-                                    .child(format!("{game_count} juegos")),
+                                    .child(games_label(game_count)),
                             )
                             .child(mode_toggle),
                     ),
@@ -2187,9 +2268,10 @@ impl LibraryView {
                     div().w_full().flex().justify_center().child(
                         div()
                             .id("collection-fan-view-all")
+                            .sofa()
                             .px(px(20.0))
                             .py(px(10.0))
-                            .rounded(px(shape::CONTROL))
+                            .rounded(px(palette.radio(shape::CONTROL)))
                             .bg(rgb(palette.accent))
                             .text_color(rgb(palette.on_accent()))
                             .text_size(px(13.0))
@@ -2211,6 +2293,7 @@ impl LibraryView {
                 .gap(px(16.0))
                 .child(self.render_details_table(
                     entries,
+                    viewport,
                     is_loading_list,
                     static_mode,
                     palette,
@@ -2283,7 +2366,7 @@ impl LibraryView {
             .w_full()
             .px(px(16.0))
             .py(px(13.0))
-            .rounded(px(shape::CARD))
+            .rounded(px(palette.radio(shape::CARD)))
             .bg(rgb(palette.surface))
             .border_2()
             .border_color(rgb(palette.border))
@@ -2332,9 +2415,10 @@ impl LibraryView {
                         };
                         let element=div()
                             .id(id)
-                            .h(px(32.0))
+                            .sofa()
+                            .h(px(sofa::zona(32.0)))
                             .px(px(11.0))
-                            .rounded(px(shape::CHIP))
+                            .rounded(px(palette.radio(shape::CHIP)))
                             .bg(rgb(palette.surface_2))
                             .border_2()
                             .border_color(rgb(palette.border))
@@ -2353,7 +2437,7 @@ impl LibraryView {
                             .tooltip(move|_,cx|super::theme::hint(label,cx))
                             .when(!self.compact,|el|el.child(label))
                             .when(self.compact,|el|{
-                                el.size(px(32.)).p_0().child(super::artwork::line_icon(mark,palette.ink_muted,17))
+                                el.size(px(32.)).p_0().child(super::artwork::line_icon(mark,palette.ink_muted,18))
                             });
                         super::theme::buttons::Button {
                             id,element,instant:self.stores.theme_atmosphere.read(cx).reduce_motion||cx.reduce_motion(),
@@ -2366,17 +2450,18 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::artwork::begin_covers();
         let (palette, couch_mode, collection_style, static_mode) = {
             let theme = self.stores.theme_atmosphere.read(cx);
             (
-                ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode),
+                theme.palette(),
                 theme.couch_mode,
                 theme.collection_style,
                 theme.reduce_motion || cx.reduce_motion(),
             )
         };
 
-        if let Some((collection, _, start, _)) = self.tear {
+        if let Some((collection, start, _)) = self.tear {
             if static_mode || start.elapsed() >= Duration::from_millis(440) {
                 self.finish_open(collection, !static_mode);
             } else {
@@ -2550,8 +2635,8 @@ impl Render for LibraryView {
                             || z.progress.abs() > 0.55
                             || dx.abs() / ((z.start.elapsed().as_secs_f32() * 1000.).max(1.)) > 0.45
                         {
-                            let (c, a) = (z.collection, z.auto);
-                            this.begin_open(c, a, if dx < 0. { -1. } else { 1. }, cx);
+                            let c = z.collection;
+                            this.begin_open(c, if dx < 0. { -1. } else { 1. }, cx);
                         } else {
                             z.release = Some(Instant::now());
                             cx.notify();
@@ -2563,6 +2648,10 @@ impl Render for LibraryView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
                     this.release_fan(ev.position, cx);
+                    // La carta apretada pudo quedar fuera de las filas dibujadas y no enterarse.
+                    if this.pressed.take().is_some() {
+                        cx.notify();
+                    }
                     if let Some(z) = &mut this.zip {
                         z.release = Some(Instant::now());
                         cx.notify();
@@ -2584,7 +2673,9 @@ impl Render for LibraryView {
             .px(px(24.0))
             .pt(px(18.0))
             .pb(px(18.0 + dock.bottom - dock.clip))
+            .child(sofa::scroll_area(Some((self.scroll.clone(), px(dock.bottom - dock.clip)))))
             .child(content)
+            .child(sofa::scroll_area(None))
     }
 }
 
@@ -2636,7 +2727,41 @@ mod tests {
             .collect();
 
         assert_eq!(collections.len(), 6);
+        // Cada sobre es una colección distinta: ninguna sale dos veces.
+        for (i, collection) in collections.iter().enumerate() {
+            assert!(!collections[..i].contains(collection));
+        }
         assert_eq!(codes, vec!["HUB", "STM", "GOG", "EPC", "BNET", "LOC"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_envelopes_end_where_the_content_ends() {
+        for (available, columns) in [(1168., 6), (1168.5, 6), (728., 4), (500., 3), (152., 1), (1808., 6)] {
+            let widths: Vec<_> = envelope_widths(available, columns).collect();
+            assert_eq!(widths.len(), columns);
+            let end = widths.iter().sum::<f32>() + 12. * (columns - 1) as f32;
+            assert_eq!(end, f32::floor(available), "{available}");
+            assert!(widths.iter().all(|w| w.fract() == 0. && widths[0] - w <= 1.));
+        }
+        // Con todas en una fila no queda ninguna columna vacía.
+        assert_eq!(envelope_widths(1168., 6).count(), CollectionKind::all().len());
+        assert_eq!([games_label(0), games_label(1), games_label(9999)], ["0 juegos", "1 juego", "9999 juegos"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_code_of_every_envelope_can_be_read_in_every_atmosphere() {
+        use crate::ambientes::{Catalogo, contraste::{TEXTO, contraste}};
+        for atmosphere in Catalogo::de_fabrica().ambientes {
+            for dark in atmosphere.variantes() {
+                let p = atmosphere.paleta(dark);
+                for collection in CollectionKind::all() {
+                    let paper = mix(p.surface, collection.accent(), 0.13);
+                    let tint = p.legible(mix(collection.accent(), p.ink, 0.42), paper);
+                    let found = contraste(tint, paper);
+                    assert!(found >= TEXTO, "{} {dark} {collection:?}: {found}", atmosphere.nombre());
+                }
+            }
+        }
     }
 
     #[::core::prelude::v1::test]

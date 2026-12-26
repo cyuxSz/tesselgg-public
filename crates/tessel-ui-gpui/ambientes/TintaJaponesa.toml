@@ -1,0 +1,49 @@
+formato = 1
+id = "TintaJaponesa"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Japanese Ink"
+es = "Tinta japonesa"
+
+[estilo]
+trazo = "irregular"
+grosor = 3.0
+esquinas = "suaves"
+sombra = "ninguna"
+textura = "papel"
+textura_pct = 60
+adorno = "sello"
+fondo = "pincel"
+fondo_pct = 95
+movimiento = "vaiven"
+movimiento_s = 64
+
+[claro]
+bg = "#F6F1E7"
+surface = "#FCF9F2"
+surface_2 = "#EBE4D6"
+mat_bg = "#F0EADD"
+border = "#857C70"
+ink = "#181614"
+ink_muted = "#47413A"
+accent = "#B52E21"
+accent_text = "#84190F"
+ok = "#27563E"
+warn = "#624700"
+danger = "#8C1D1D"
+
+[oscuro]
+bg = "#100F10"
+surface = "#1A1818"
+surface_2 = "#262322"
+mat_bg = "#151413"
+border = "#7A7269"
+ink = "#F4EFE6"
+ink_muted = "#C8C0B4"
+accent = "#D0402F"
+accent_text = "#FFA193"
+ok = "#9CC7A4"
+warn = "#E3C274"
+danger = "#FF9C90"

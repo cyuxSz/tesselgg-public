@@ -1,12 +1,17 @@
+pub mod ambiente;
 pub mod artwork;
 pub mod controller_lab;
 pub mod filters;
 pub mod library;
+mod locales;
 pub mod modes_modal;
+mod optica;
 pub mod overlays;
 pub mod sections;
 pub mod session_dock;
 pub mod shell;
+mod sofa;
+pub mod store_logo;
 pub mod teso;
 pub mod theme;
 pub mod u7_data;

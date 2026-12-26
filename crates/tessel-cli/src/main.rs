@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use tessel_core::playability::{assess, EditionEvidence, Input, Layout, Need, Player, Readiness, Seat};
 use tessel_core::portable_mode::{user_data_dir, StoragePaths};
-use tessel_core::profile_migration::{migrate_legacy_profiles, LegacyMigration};
+use tessel_core::profile_migration::{self, legacy_profiles_dir};
 use tessel_core::profiles::{
     import_tesselprofile_confirmed, import_tesselprofile_safe, list_rollbacks, recovered_saves_notice, restore_rollback, ImportChoice, ProfileConflict,
     ProfileStore,
@@ -43,33 +43,13 @@ struct PendingImport {
     conflict: ProfileConflict,
 }
 
-/// Copia primero los perfiles de la ubicación anterior. Si esa copia falla no se abre ni se
-/// crea nada en la nueva, para que se pueda repetir.
-/// Los avisos van aparte del resultado de cada operación para que ninguna los tape.
+/// Aquí las partidas recuperadas se avisan con texto, junto a lo demás.
 fn open_profiles(dir: &Path, legacy: Option<&Path>) -> anyhow::Result<(ProfileStore, Vec<String>)> {
-    let mut notices = Vec::new();
-    if let Some(old) = legacy {
-        match migrate_legacy_profiles(old, dir)? {
-            LegacyMigration::NotNeeded | LegacyMigration::AlreadyDone => {}
-            LegacyMigration::Copied => notices.push(format!(
-                "Se copiaron los perfiles de {}; el original se conserva.",
-                old.display()
-            )),
-            LegacyMigration::BothHaveData => notices.push(format!(
-                "Aviso: también hay perfiles en {}. No se mezclaron ni se modificaron.",
-                old.display()
-            )),
-            LegacyMigration::Untrusted => notices.push(format!(
-                "Aviso: hay perfiles de una versión anterior en {}. No se copiaron porque no se puede comprobar que solo tu cuenta los haya modificado. Siguen ahí, sin cambios.",
-                old.display()
-            )),
-        }
+    let mut opened = profile_migration::open_profiles(dir, legacy)?;
+    if !opened.recovered.is_empty() {
+        opened.notices.push(format!("Aviso: {}", recovered_saves_notice(&opened.recovered)));
     }
-    let loaded = ProfileStore::open(dir)?;
-    if let Some(warning) = loaded.warning {
-        notices.push(format!("Aviso: {warning}"));
-    }
-    Ok((loaded.value, notices))
+    Ok((opened.store, opened.notices))
 }
 
 fn loaded_status(dir: &Path) -> String {
@@ -518,11 +498,6 @@ impl eframe::App for LauncherApp {
     }
 }
 
-/// Carpeta temporal que usaban las versiones anteriores.
-fn legacy_profiles_dir() -> PathBuf {
-    std::env::temp_dir().join("tesselgg-public-sandbox-profiles")
-}
-
 /// La misma carpeta escrita de otra forma (relativa, con `..` o por un enlace) da la misma ruta.
 /// Puede no existir todavía, y no se crea.
 fn resolved(path: &Path) -> PathBuf {
@@ -577,17 +552,20 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             let (Some(dir), Some(zip_path)) = (args.get(2), args.get(3)) else {
                 return Some(Err(USAGE.into()));
             };
+            let dir_path = Path::new(dir);
             let choice = match args.get(4).map(String::as_str) {
                 None => None,
                 Some("--reemplazar") => Some(ImportChoice::Replace),
                 Some("--agregar-como-nuevo") => Some(ImportChoice::AddAsNew),
                 Some(_) => return Some(Err(USAGE.into())),
             };
-            let dir_path = Path::new(dir);
             // En la carpeta que usa la ventana también hay que traer antes los perfiles anteriores.
-            let shared = storage_paths(args)
-                .is_ok_and(|paths| resolved(&paths.profiles_dir) == resolved(dir_path));
-            let legacy = shared.then(legacy_profiles_dir);
+            let own = storage_paths(args).ok().map(|paths| paths.profiles_dir);
+            let shared = own.filter(|own| resolved(own) == resolved(dir_path));
+            let legacy = shared.is_some().then(legacy_profiles_dir);
+            // Por su ruta de siempre: preparar `profiles/x/..` crearía `x` dentro, y la carpeta ya no
+            // estaría vacía para traerlos.
+            let dir_path = shared.as_deref().unwrap_or(dir_path);
             let mut store = match open_profiles(dir_path, legacy.as_deref()) {
                 Ok((store, notices)) => {
                     for notice in notices {

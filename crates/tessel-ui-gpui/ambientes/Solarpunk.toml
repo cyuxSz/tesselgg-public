@@ -1,0 +1,35 @@
+formato = 1
+id = "Solarpunk"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Solarpunk"
+es = "Solarpunk"
+
+[estilo]
+trazo = "irregular"
+grosor = 2.5
+esquinas = "redondas"
+sombra = "suave"
+textura = "papel"
+textura_pct = 45
+adorno = "hojas"
+fondo = "vitral"
+fondo_pct = 85
+movimiento = "vaiven"
+movimiento_s = 44
+
+[claro]
+bg = "#F6F1DC"
+surface = "#FFFBEC"
+surface_2 = "#E6ECCF"
+mat_bg = "#EDEFD6"
+border = "#6F8A5C"
+ink = "#17301F"
+ink_muted = "#37503C"
+accent = "#B4551B"
+accent_text = "#7A3409"
+ok = "#165C34"
+warn = "#684800"
+danger = "#8E2626"

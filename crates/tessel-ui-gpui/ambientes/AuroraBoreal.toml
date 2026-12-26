@@ -1,0 +1,49 @@
+formato = 1
+id = "AuroraBoreal"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Northern Lights"
+es = "Aurora boreal"
+
+[estilo]
+trazo = "liso"
+grosor = 1.5
+esquinas = "redondas"
+sombra = "suave"
+textura = "ninguna"
+textura_pct = 0
+adorno = "estrellas"
+fondo = "aurora"
+fondo_pct = 100
+movimiento = "vaiven"
+movimiento_s = 52
+
+[claro]
+bg = "#E9F2F7"
+surface = "#FAFDFF"
+surface_2 = "#DAE8F1"
+mat_bg = "#E2EDF4"
+border = "#628799"
+ink = "#0F1F2B"
+ink_muted = "#334C5A"
+accent = "#0F7460"
+accent_text = "#0A5042"
+ok = "#0E593F"
+warn = "#634A00"
+danger = "#912435"
+
+[oscuro]
+bg = "#060D1C"
+surface = "#0C172B"
+surface_2 = "#15243F"
+mat_bg = "#091223"
+border = "#4C7C96"
+ink = "#EEF8FA"
+ink_muted = "#B4CEDA"
+accent = "#2FBF94"
+accent_text = "#6CEBC4"
+ok = "#6BE3AE"
+warn = "#F5D778"
+danger = "#FFA0A8"

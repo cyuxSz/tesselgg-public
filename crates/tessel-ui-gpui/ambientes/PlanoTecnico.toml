@@ -1,0 +1,35 @@
+formato = 1
+id = "PlanoTecnico"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Blueprint"
+es = "Plano técnico"
+
+[estilo]
+trazo = "liso"
+grosor = 1.0
+esquinas = "rectas"
+sombra = "ninguna"
+textura = "cuadricula"
+textura_pct = 70
+adorno = "cotas"
+fondo = "plano"
+fondo_pct = 90
+movimiento = "quieto"
+movimiento_s = 40
+
+[oscuro]
+bg = "#0A2550"
+surface = "#0F2F63"
+surface_2 = "#173C78"
+mat_bg = "#0C2A59"
+border = "#7FB2DA"
+ink = "#F4FBFF"
+ink_muted = "#C4DDF3"
+accent = "#5CC8F2"
+accent_text = "#9BEAFF"
+ok = "#8FEBC8"
+warn = "#FFE08A"
+danger = "#FFC0BC"

@@ -1,0 +1,49 @@
+formato = 1
+id = "Estandar"
+autor = "TesselGG"
+licencia = "MIT OR Apache-2.0"
+
+[nombre]
+en = "Standard"
+es = "Estándar"
+
+[estilo]
+trazo = "liso"
+grosor = 2.0
+esquinas = "redondas"
+sombra = "dura"
+textura = "ninguna"
+textura_pct = 0
+adorno = "ninguno"
+fondo = "liso"
+fondo_pct = 0
+movimiento = "quieto"
+movimiento_s = 40
+
+[claro]
+bg = "#F5F3FA"
+surface = "#FFFFFF"
+surface_2 = "#EAE6F3"
+mat_bg = "#EFECF6"
+border = "#857CA6"
+ink = "#211C38"
+ink_muted = "#4A4463"
+accent = "#D92C54"
+accent_text = "#9A1739"
+ok = "#135A47"
+warn = "#6A4900"
+danger = "#972130"
+
+[oscuro]
+bg = "#120F1E"
+surface = "#1B172D"
+surface_2 = "#282241"
+mat_bg = "#17132A"
+border = "#736B9A"
+ink = "#F5F3FB"
+ink_muted = "#BDB7D4"
+accent = "#D92C54"
+accent_text = "#FF9DB1"
+ok = "#5CC7A9"
+warn = "#F2B632"
+danger = "#FF9AA4"

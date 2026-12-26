@@ -33,7 +33,8 @@ pub struct SeatAudioChannel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasapiLoopbackPlan {
     IncludeProcessTrees(Vec<u32>),
-    ExcludeProcessNames(Vec<String>),
+    /// Aún no hay ningún juego: no se captura nada.
+    Nothing,
     FullDesktopMix,
 }
 
@@ -103,7 +104,7 @@ impl AudioRoutingPolicy {
                 if !active_game_pids.is_empty() {
                     WasapiLoopbackPlan::IncludeProcessTrees(active_game_pids.to_vec())
                 } else {
-                    WasapiLoopbackPlan::ExcludeProcessNames(self.excluded_exes.clone())
+                    WasapiLoopbackPlan::Nothing
                 }
             }
         }
@@ -124,6 +125,14 @@ mod tests {
             policy.build_loopback_plan(&[1001, 1002]),
             WasapiLoopbackPlan::IncludeProcessTrees(vec![1001, 1002])
         );
+    }
+
+    #[test]
+    fn without_a_game_only_the_desktop_mode_captures() {
+        let mut policy = AudioRoutingPolicy::default();
+        assert_eq!(policy.build_loopback_plan(&[]), WasapiLoopbackPlan::Nothing);
+        policy.capture_mode = AudioCaptureMode::FullDesktop;
+        assert_eq!(policy.build_loopback_plan(&[]), WasapiLoopbackPlan::FullDesktopMix);
     }
 
     #[test]

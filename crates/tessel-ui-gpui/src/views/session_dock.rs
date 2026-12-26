@@ -7,7 +7,7 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::time::Instant;
+use std::{path::PathBuf, time::Instant};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -16,6 +16,8 @@ use crate::{
     state::{AppStores, DockState, DockStyle, GameCardModel, LaunchState},
     views::theme::ThemePalette,
 };
+
+use tessel_core::scanners::GameSource;
 
 use super::{
     color_alpha,
@@ -27,6 +29,9 @@ pub use motion::{
     MultiExpandMotion, SeatsMotion,
 };
 pub(super) use layout::cover_spot;
+pub(super) use widgets::{KB as ICON_KEYBOARD, PAD as ICON_PAD};
+#[cfg(test)]
+pub(super) use widgets::PLAY as ICON_PLAY;
 use widgets::table_shape;
 
 /// Decide si las utilidades (Perfiles, Repetir última) van una por fila para no recortar textos.
@@ -48,6 +53,55 @@ impl LaunchMode {
 
 const MULTI_UNAVAILABLE: &str =
     "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual.";
+
+/// La tienda de la edición que se abre. La del juego puede ser otra, y de ella dependen las
+/// comprobaciones del programa.
+fn edition_source(game: &GameCardModel) -> GameSource {
+    game.editions.first().map_or(game.source, |edition| edition.source)
+}
+
+/// `turno` distingue los avisos de este lanzamiento de los de uno anterior.
+fn launch_command(game: &GameCardModel, turno: u64) -> BackendCommand {
+    let edition = game.editions.first();
+    BackendCommand::LaunchGame {
+        turno,
+        game_id: game.canonical_id.clone(),
+        title: game.title.clone(),
+        source: edition_source(game),
+        install_dir: edition.map(|edition| edition.install_dir.clone()),
+        exe_path: edition.and_then(|edition| edition.exe_path.clone()),
+        steam_app_id: edition.and_then(|edition| edition.steam_app_id),
+        store_id: edition
+            .map(|edition| edition.id.clone())
+            .unwrap_or_else(|| game.canonical_id.clone()),
+    }
+}
+
+/// Carpeta del juego de Battle.net del que no se sabe qué programa abrir: hay que preguntarlo.
+fn needs_program(game: &GameCardModel) -> Option<PathBuf> {
+    let edition = game.editions.first()?;
+    (edition.source == GameSource::BattleNet && edition.exe_path.is_none())
+        .then(|| edition.install_dir.clone())
+}
+
+fn install_command(game: &GameCardModel) -> BackendCommand {
+    let edition = game.editions.first();
+    BackendCommand::InstallGame {
+        game_id: game.canonical_id.clone(),
+        title: game.title.clone(),
+        source: edition_source(game),
+        steam_app_id: edition
+            .and_then(|e| e.steam_app_id)
+            .or_else(|| steam_app_id_for_u7(&game.canonical_id)),
+        store_id: edition.map(|e| e.id.clone()).unwrap_or_else(|| {
+            if game.sample().is_some() {
+                store_id_for_u7(&game.canonical_id).to_owned()
+            } else {
+                game.canonical_id.clone()
+            }
+        }),
+    }
+}
 
 /// Qué hace el botón principal del tablero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +157,11 @@ pub enum LaunchMode {
     CoopStream,
 }
 
+/// Cómo quedan el menú de tipo de lanzamiento y el tablero al volver: se cierra solo lo de encima.
+fn back_from(menu: bool, dock: DockState) -> (bool, DockState) {
+    (false, if menu { dock } else { dock.lower() })
+}
+
 fn area_of(viewport: Size<Pixels>) -> (f32, f32) {
     layout::content_area(viewport.width.into(), viewport.height.into())
 }
@@ -127,12 +186,15 @@ pub(super) fn drop_panel(stores: &AppStores, viewport: Size<Pixels>, cx: &App) -
     )
 }
 
-type LastSession = (u8, u8, LaunchMode, u8, bool);
+/// RAM, hilos, modo de lanzamiento, jugadores, si estaba en grupo y si era el anfitrión.
+type LastSession = (u8, u8, LaunchMode, u8, bool, bool);
 
 pub struct SessionDockView {
     stores: AppStores,
     command_tx: flume::Sender<BackendCommand>,
-    show_profiles: bool,
+    pub(super) show_profiles: bool,
+    /// El asiento al que se le está eligiendo perfil.
+    choosing_seat: Option<usize>,
     show_changes: bool,
     scroll: ScrollHandle,
     pub(super) audio_expanded: bool,
@@ -159,7 +221,6 @@ pub struct SessionDockView {
     /// Adonde vuelve el teclado al cerrar el tablero.
     home_focus: Option<FocusHandle>,
     previous: Option<LastSession>,
-    seat_uses_gamepad: [bool; 8],
     pub role: SessionRole,
     pub launch_mode: LaunchMode,
     pub ram_gb: u8,
@@ -191,6 +252,7 @@ impl SessionDockView {
             stores,
             command_tx,
             show_profiles: false,
+            choosing_seat: None,
             show_changes: false,
             scroll: ScrollHandle::new(),
             audio_expanded: false,
@@ -211,7 +273,6 @@ impl SessionDockView {
             menu_focus: stop(cx),
             home_focus: None,
             previous: None,
-            seat_uses_gamepad: std::array::from_fn(|i| i != 0),
             role: SessionRole::Host,
             launch_mode: LaunchMode::MultiInstance,
             ram_gb: 8,
@@ -223,10 +284,15 @@ impl SessionDockView {
         self.home_focus = Some(focus);
     }
 
+    /// Tras elegir una carta con el mando, lo siguiente es jugar.
+    pub(super) fn focus_play(&self, window: &mut Window, cx: &mut App) {
+        self.play_focus.focus(window, cx);
+    }
+
     fn palette(&self, cx: &Context<Self>) -> ThemePalette {
         let theme = self.stores.theme_atmosphere.read(cx);
 
-        ThemePalette::for_preset(theme.atmosphere.clone(), theme.dark_mode)
+        theme.palette()
     }
 
     /// Al cambiar de juego se olvida lo que era del anterior.
@@ -240,8 +306,21 @@ impl SessionDockView {
             self.last_selected_game_id = current;
             self.menu = false;
             self.show_profiles = false;
+            self.choosing_seat = None;
             self.show_changes = false;
         }
+        cx.notify();
+    }
+
+    /// «Volver» y Escape: cierra el menú abierto o, sin él, baja un nivel el tablero.
+    pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (menu, state) = back_from(self.menu, self.stores.session.read(cx).dock);
+        if self.menu && !menu {
+            // La opción que tenía el foco desaparece con el menú.
+            self.menu_focus.focus(window, cx);
+        }
+        self.menu = menu;
+        self.set_state(state, cx);
         cx.notify();
     }
 
@@ -309,26 +388,25 @@ impl SessionDockView {
             self.set_launch(&game.canonical_id, LaunchState::Failed, message, false, cx);
             return;
         }
-        let edition = game.editions.first();
-
-        let result = self.command_tx.try_send(BackendCommand::LaunchGame {
-            game_id: game.canonical_id.clone(),
-            title: game.title.clone(),
-            source: game.source.clone(),
-            exe_path: edition.and_then(|edition| edition.exe_path.clone()),
-            steam_app_id: edition.and_then(|edition| edition.steam_app_id.clone()),
-            store_id: edition
-                .map(|edition| edition.id.clone())
-                .unwrap_or_else(|| game.canonical_id.clone()),
-        });
+        if let Some(install_dir) = needs_program(game) {
+            self.pick_program(game.clone(), install_dir, cx);
+            return;
+        }
+        let turno = crate::segundo_plano::nuevo_turno(cx);
+        let result = self.command_tx.try_send(launch_command(game, turno));
 
         if result.is_ok() {
+            // Desde aquí los mandos son del juego.
+            self.stores
+                .controller
+                .update(cx, |controller, _| controller.game_launched(turno));
             let s = self.stores.session.read(cx);
             self.previous = Some((
                 self.ram_gb,
                 self.cpu_threads,
                 self.launch_mode,
                 s.player_count,
+                s.multi_mode,
                 s.is_host,
             ));
         }
@@ -340,32 +418,12 @@ impl SessionDockView {
     }
 
     fn install_game(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
-        let edition = game.editions.first();
-        let steam_app_id = edition
-            .and_then(|e| e.steam_app_id)
-            .or_else(|| steam_app_id_for_u7(&game.canonical_id));
-        let store_id = edition
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| {
-                if game.sample().is_some() {
-                    store_id_for_u7(&game.canonical_id).to_owned()
-                } else {
-                    game.canonical_id.clone()
-                }
-            });
-
-        let result = self.command_tx.try_send(BackendCommand::InstallGame {
-            game_id: game.canonical_id.clone(),
-            title: game.title.clone(),
-            source: game.source,
-            steam_app_id,
-            store_id,
-        });
+        let result = self.command_tx.try_send(install_command(game));
 
         let (state, message) = match result {
             Ok(()) => (
                 LaunchState::Pending,
-                format!("Abriendo {} para instalar…", game.source.label()),
+                format!("Abriendo {} para instalar…", edition_source(game).label()),
             ),
             Err(error) => (
                 LaunchState::Failed,
@@ -373,6 +431,48 @@ impl SessionDockView {
             ),
         };
         self.set_launch(&game.canonical_id, state, message, true, cx);
+    }
+
+    /// Pregunta qué programa abre el juego y lo lanza. Solo vale uno de su carpeta.
+    fn pick_program(&mut self, mut game: GameCardModel, install_dir: PathBuf, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir programa".into()),
+        });
+        let id = game.canonical_id.clone();
+        let message = format!("Elige el programa de «{}» en {}", game.title, install_dir.display());
+        self.set_launch(&id, LaunchState::Pending, message, false, cx);
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                let problem = match result {
+                    Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                        Some(exe) if crate::bridge::is_inside(&install_dir, &exe) => {
+                            if let Some(edition) = game.editions.first_mut() {
+                                edition.exe_path = Some(exe);
+                            }
+                            // Se recuerda hasta el próximo escaneo.
+                            this.stores.catalog.update(cx, |catalog, _| {
+                                let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
+                                if let Some(known) = known {
+                                    known.editions.clone_from(&game.editions);
+                                }
+                            });
+                            this.launch_game(&game, cx);
+                            return;
+                        }
+                        Some(_) => format!("Ese programa no está dentro de {}", install_dir.display()),
+                        None => "No se eligió ningún programa".to_owned(),
+                    },
+                    Ok(Err(error)) => format!("No se pudo abrir el selector de archivos: {error}"),
+                    _ => "No se eligió ningún programa".to_owned(),
+                };
+                this.set_launch(&id, LaunchState::Failed, problem, true, cx);
+            });
+        })
+        .detach();
     }
 
     /// Elige una imagen y la usa como carátula del juego.
@@ -396,7 +496,10 @@ impl SessionDockView {
                 }
                 Ok(Err(error)) => {
                     let message = format!("No se pudo abrir el selector de archivos: {error}");
-                    this.set_launch(&game_id, LaunchState::Failed, message, false, cx);
+                    this.stores.session.update(cx, |session, cx| {
+                        session.finish_cover(game_id, Some(message));
+                        cx.notify();
+                    });
                 }
                 _ => {}
             });
@@ -428,15 +531,8 @@ impl SessionDockView {
         });
     }
 
-    fn toggle_seat_device(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(uses_gamepad) = self.seat_uses_gamepad.get_mut(index) {
-            *uses_gamepad = !*uses_gamepad;
-            cx.notify();
-        }
-    }
-
     fn repeat_last(&mut self, cx: &mut Context<Self>) {
-        let Some((ram, cpu, mode, count, host)) = self.previous else {
+        let Some((ram, cpu, mode, count, multi, host)) = self.previous else {
             return;
         };
         self.ram_gb = ram;
@@ -444,7 +540,7 @@ impl SessionDockView {
         self.launch_mode = mode;
         self.toggle_host(host, cx);
         self.stores.session.update(cx, |session, cx| {
-            session.set_player_count(count);
+            session.restore_table(count, multi);
             cx.notify();
         });
     }
@@ -482,6 +578,8 @@ impl Render for SessionDockView {
         let multi = self.stores.session.read(cx).group(max);
         let opened_full = state == DockState::Completo && self.last_view.0 != state;
         self.keep_focus((state, style), window, cx);
+        // Solo existe en grupo: si no se ve, «Volver» no lo cierra.
+        self.menu &= multi;
         self.grip_shows_focus =
             self.grip_focus.is_focused(window) && window.last_input_was_keyboard();
 
@@ -537,11 +635,13 @@ impl Render for SessionDockView {
             .flex()
             .flex_col()
             .opacity(((settled - 0.3) / 0.7).clamp(0., 1.))
+            .child(super::sofa::leaving(!state.is_open()))
             .child(if full {
                 self.render_full(style, target, multi, multi_p, p, cx)
             } else {
                 self.render_small(style, target, multi, p, cx)
-            });
+            })
+            .child(super::sofa::leaving(false));
 
         let shell = div()
             .id("session-dock")
@@ -559,6 +659,7 @@ impl Render for SessionDockView {
                 .border_l_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
+                .child(super::ambiente::panel(p, p.surface, 0.))
                 .child(content)
                 .into_any_element();
         }
@@ -577,10 +678,11 @@ impl Render for SessionDockView {
             ))
         } else {
             shell
-                .rounded(px(18.))
+                .rounded(px(p.radio(super::theme::shape::PANEL)))
                 .border_2()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
+                .child(super::ambiente::panel(p, p.surface, p.radio(super::theme::shape::PANEL)))
         };
         div()
             .absolute()
@@ -592,6 +694,7 @@ impl Render for SessionDockView {
                         .absolute()
                         .inset_0()
                         .occlude()
+                        .child(super::sofa::only_from_here())
                         .bg(color_alpha(0x0A0716, (140. * size * open) as u8))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_state(DockState::Pequeno, cx);
@@ -606,6 +709,80 @@ impl Render for SessionDockView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn going_back_closes_the_menu_before_lowering_the_board() {
+        use DockState::*;
+        assert_eq!(back_from(true, Completo), (false, Completo));
+        assert_eq!(back_from(false, Completo), (false, Pequeno));
+        assert_eq!(back_from(false, Pequeno), (false, Cerrado));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_store_sent_is_the_one_of_the_edition_that_opens() {
+        use std::path::PathBuf;
+        use tessel_core::scanners::DiscoveredGame;
+        let mut game = GameCardModel {
+            canonical_id: "juego".to_owned(),
+            title: "Juego".to_owned(),
+            source: GameSource::Steam,
+            editions: vec![DiscoveredGame {
+                id: "gog-1".to_owned(),
+                title: "Juego".to_owned(),
+                source: GameSource::GogGalaxy,
+                install_dir: PathBuf::from("gog"),
+                exe_path: Some(PathBuf::from("otra/juego.exe")),
+                steam_app_id: None,
+                cover_path: None,
+                cover_url: None,
+            }],
+            preferred_cover: None,
+            thumbnail_path: None,
+            installed: true,
+            multiplayer: None,
+            hours_played: None,
+        };
+        let sources = |game: &GameCardModel| match (launch_command(game, 1), install_command(game)) {
+            (
+                BackendCommand::LaunchGame { source: launch, .. },
+                BackendCommand::InstallGame { source: install, .. },
+            ) => [launch, install],
+            _ => panic!("órdenes cambiadas"),
+        };
+        assert_eq!(sources(&game), [GameSource::GogGalaxy; 2]);
+        // Sin ediciones solo queda la del juego.
+        game.editions.clear();
+        assert_eq!(sources(&game), [GameSource::Steam; 2]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_battlenet_games_without_a_program_ask_for_it() {
+        use tessel_core::scanners::DiscoveredGame;
+        let game = |source, exe: Option<&str>| GameCardModel {
+            canonical_id: "juego".to_owned(),
+            title: "Juego".to_owned(),
+            source,
+            editions: vec![DiscoveredGame {
+                id: "x".to_owned(),
+                title: "Juego".to_owned(),
+                source,
+                install_dir: PathBuf::from("carpeta"),
+                exe_path: exe.map(PathBuf::from),
+                steam_app_id: None,
+                cover_path: None,
+                cover_url: None,
+            }],
+            preferred_cover: None,
+            thumbnail_path: None,
+            installed: true,
+            multiplayer: None,
+            hours_played: None,
+        };
+        assert_eq!(needs_program(&game(GameSource::BattleNet, None)), Some(PathBuf::from("carpeta")));
+        assert_eq!(needs_program(&game(GameSource::BattleNet, Some("carpeta/a.exe"))), None);
+        // Las demás tiendas abren el juego ellas mismas.
+        assert_eq!(needs_program(&game(GameSource::EpicGames, None)), None);
+    }
 
     #[::core::prelude::v1::test]
     fn multiplayer_never_pretends_to_launch() {

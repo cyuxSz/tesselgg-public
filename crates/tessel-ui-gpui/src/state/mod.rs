@@ -1,12 +1,19 @@
+mod mandos;
+
 use std::path::PathBuf;
 
 use gpui_kit::{App, Entity};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 pub use tessel_core::scanners::{DiscoveredGame, GameSource, UnifiedGameEntry};
 
-use crate::teso::Teso;
+pub use mandos::*;
+
+use crate::ambientes::AmbienteId;
+use crate::perfiles::{self, Cambio, PerfilesStore};
+use crate::teso::{Teso, de_asiento};
 use crate::views::{
     filters::FilterCriteria,
+    theme::ThemePalette,
     u7_data::{self, Game},
 };
 
@@ -305,7 +312,10 @@ impl CatalogStore {
 pub struct SeatSlot {
     pub slot: u8,
     pub label: String,
-    pub occupied: bool,
+    /// `None`: asiento libre.
+    pub device: Option<SeatDevice>,
+    /// Alguien dijo que el mando que volvió era otro: el suyo todavía puede llegar.
+    pub reserved: bool,
 }
 
 impl SeatSlot {
@@ -313,7 +323,8 @@ impl SeatSlot {
         Self {
             slot,
             label: format!("P{slot}"),
-            occupied: false,
+            device: None,
+            reserved: false,
         }
     }
 }
@@ -372,8 +383,24 @@ pub struct SessionStore {
     pub player_count: u8,
     pub is_host: bool,
     pub seats: Vec<SeatSlot>,
+    /// Mandos conectados, por hueco.
+    pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
+    /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
+    pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// El mando sin confirmar al que se le está preguntando.
+    pub asking: Option<usize>,
+    /// Esa pregunta ya se vio en pantalla.
+    pub asked: bool,
+    /// Cambia con cada pregunta.
+    pub question_id: u64,
+    /// El último mando sentado que se usó: las indicaciones llevan sus símbolos.
+    pub last_pad: Option<usize>,
+    /// En un mando de Nintendo, enseñar las letras que trae impresas y no las de uno de Xbox.
+    pub swap_abxy: bool,
     pub lan_enabled: bool,
     pub last_launch: Option<LaunchStatus>,
+    /// Juego y motivo por el que no se pudo poner su carátula. No tiene que ver con abrirlo.
+    pub cover_error: Option<(String, String)>,
     /// Aviso general de la app, por ejemplo un archivo de ajustes dañado.
     pub notice: Option<String>,
 }
@@ -386,8 +413,16 @@ impl Default for SessionStore {
             player_count: 1,
             is_host: true,
             seats: (1..=8).map(SeatSlot::new).collect(),
+            pads: Default::default(),
+            unsure: Default::default(),
+            asking: None,
+            asked: false,
+            question_id: 0,
+            last_pad: None,
+            swap_abxy: true,
             lan_enabled: false,
             last_launch: None,
+            cover_error: None,
             notice: None,
         }
     }
@@ -421,10 +456,6 @@ impl SessionStore {
         }
     }
 
-    pub fn connected_pads(&self) -> usize {
-        self.seats.iter().filter(|seat| seat.occupied).count()
-    }
-
     pub fn set_launch(&mut self, game_id: &str, state: LaunchState, message: String, retry: bool) {
         self.last_launch = Some(LaunchStatus {
             game_id: game_id.to_owned(),
@@ -452,8 +483,33 @@ impl SessionStore {
         }
     }
 
+    /// Una carátula buena borra el error de la anterior del mismo juego.
+    pub fn finish_cover(&mut self, game_id: String, error: Option<String>) {
+        match error {
+            Some(error) => self.cover_error = Some((game_id, error)),
+            None => {
+                self.cover_error.take_if(|(failed, _)| *failed == game_id);
+            }
+        }
+    }
+
+    /// Suma un aviso sin tapar el que ya hubiera.
+    pub fn add_notice(&mut self, text: &str) {
+        self.notice = Some(match self.notice.take() {
+            Some(shown) => format!("{shown}\n{text}"),
+            None => text.to_owned(),
+        });
+    }
+
+    /// Vuelve a la mesa del último lanzamiento.
+    pub fn restore_table(&mut self, player_count: u8, multi_mode: bool) {
+        self.set_player_count(player_count);
+        self.multi_mode = multi_mode;
+    }
+
     /// Olvida el resultado de otro juego.
     pub fn clear_launch_unless(&mut self, selected: Option<&str>) {
+        self.cover_error.take_if(|(failed, _)| Some(failed.as_str()) != selected);
         if self.last_launch.as_ref().map(|status| status.game_id.as_str()) != selected {
             self.last_launch = None;
         }
@@ -488,46 +544,6 @@ pub enum GlyphScheme {
     PlayStation,
     Nintendo,
     Generic,
-}
-
-#[derive(Clone, Debug)]
-pub struct ControllerStore {
-    pub active_polling: bool,
-    pub glyph_scheme: GlyphScheme,
-    pub swap_abxy: bool,
-    pub pressed_buttons: Vec<String>,
-    pub selected_button: Option<String>,
-}
-
-impl Default for ControllerStore {
-    fn default() -> Self {
-        Self {
-            active_polling: false,
-            glyph_scheme: GlyphScheme::Xbox,
-            swap_abxy: false,
-            pressed_buttons: Vec::new(),
-            selected_button: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AtmospherePreset {
-    Estandar,
-    #[default]
-    RetroTv,
-    Solarpunk,
-    Cyberpunk,
-    Anime,
-    Vaporwave,
-    FosforoVerde,
-    HoraDorada,
-    PlanoTecnico,
-    Serigrafia,
-    AuroraBoreal,
-    Celuloide,
-    ConsolaPortatil,
-    TintaJaponesa,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,7 +597,28 @@ impl CardWidth {
     }
 }
 
-/// Opacidad (%) y nombre de cada nivel del filtro Retro TV.
+/// Qué hace la ventana cuando el juego lanzado ya está abierto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnLaunch {
+    #[default]
+    Hide,
+    Minimize,
+    Keep,
+}
+
+impl OnLaunch {
+    pub const ALL: [Self; 3] = [Self::Hide, Self::Minimize, Self::Keep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hide => "Esconder junto al reloj",
+            Self::Minimize => "Minimizar",
+            Self::Keep => "Dejar abierta",
+        }
+    }
+}
+
+/// Fuerza (%) y nombre de cada nivel de las líneas de Retro TV.
 pub const RETRO_LEVELS: [(u8, &str); 5] = [
     (0, "Apagado"),
     (10, "Suave"),
@@ -610,6 +647,10 @@ fn retro_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Erro
         .unwrap_or(RETRO_DEFAULT))
 }
 
+fn local_folders<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+    Ok(crate::locales::leer(&serde_json::Value::deserialize(json)?).0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeAtmosphereStore {
@@ -622,10 +663,13 @@ pub struct ThemeAtmosphereStore {
     pub dock_style: DockStyle,
     #[serde(deserialize_with = "known_or_default")]
     pub card_width: CardWidth,
+    /// «Al abrir un juego».
     #[serde(deserialize_with = "known_or_default")]
-    pub atmosphere: AtmospherePreset,
+    pub on_launch: OnLaunch,
+    #[serde(deserialize_with = "known_or_default")]
+    pub atmosphere: AmbienteId,
     pub intensity_pct: u8,
-    /// Opacidad de las líneas de Retro TV; siempre uno de `RETRO_LEVELS`.
+    /// Fuerza de las líneas de Retro TV; siempre uno de `RETRO_LEVELS`.
     #[serde(deserialize_with = "retro_level")]
     pub retro_lines_pct: u8,
     /// «Fondo animado»: deja que el ambiente se mueva. No toca las demás animaciones.
@@ -634,9 +678,18 @@ pub struct ThemeAtmosphereStore {
     #[serde(alias = "static_mode")]
     pub reduce_motion: bool,
     pub fetch_store_covers: bool,
-    /// La mascota del usuario; se guarda como su código para compartir.
+    /// Ya se leyó el aviso de los juegos locales: ver `locales::RESPONSABILIDAD`.
+    pub local_notice_accepted: bool,
+    /// Carpetas de juegos locales. Lo dañado se descarta y lo demás se conserva.
+    #[serde(deserialize_with = "local_folders")]
+    pub local_folders: Vec<String>,
+    /// La mascota de quien juega sin perfil; se guarda como su código para compartir. Con un perfil
+    /// elegido manda la del perfil: ver `AppStores::mi_teso`.
     #[serde(deserialize_with = "known_or_default")]
     pub teso: Teso,
+    /// Mapeo de cada asiento sin perfil. Con un perfil manda el suyo: ver `AppStores::mapeo`.
+    #[serde(deserialize_with = "saved_profiles")]
+    pub seat_profiles: Vec<SeatProfile>,
 }
 
 impl Default for ThemeAtmosphereStore {
@@ -648,20 +701,52 @@ impl Default for ThemeAtmosphereStore {
             collection_style: CollectionStyle::Original,
             dock_style: DockStyle::Mesa,
             card_width: CardWidth::Ancho,
-            atmosphere: AtmospherePreset::RetroTv,
+            on_launch: OnLaunch::Hide,
+            atmosphere: AmbienteId::RETRO_TV,
             intensity_pct: 50,
             retro_lines_pct: RETRO_DEFAULT,
             animated_background: false,
             reduce_motion: false,
             fetch_store_covers: true,
+            local_notice_accepted: false,
+            local_folders: Vec::new(),
             teso: Teso::default(),
+            seat_profiles: Vec::new(),
         }
     }
 }
 
 impl ThemeAtmosphereStore {
+    pub fn seat_profile(&self, seat: usize) -> SeatProfile {
+        self.seat_profiles.get(seat).cloned().unwrap_or_default()
+    }
+
+    pub fn seat_profile_mut(&mut self, seat: usize) -> &mut SeatProfile {
+        if self.seat_profiles.len() <= seat {
+            self.seat_profiles.resize_with(seat + 1, Default::default);
+        }
+        &mut self.seat_profiles[seat]
+    }
+
     pub fn set_intensity(&mut self, intensity_pct: u8) {
         self.intensity_pct = intensity_pct.min(100);
+    }
+
+    /// Colores y estilo del ambiente elegido o, si falta, de Estándar.
+    pub fn palette(&self) -> ThemePalette {
+        let mut palette = ThemePalette::for_preset(&self.atmosphere, self.dark_mode);
+        if self.atmosphere == AmbienteId::RETRO_TV {
+            // Su nivel más fuerte es la textura entera.
+            let (strongest, _) = RETRO_LEVELS[RETRO_LEVELS.len() - 1];
+            let level = u32::from(self.retro_lines_pct) * 100 / u32::from(strongest);
+            palette.estilo.textura_pct = level.min(100) as u8;
+        }
+        palette
+    }
+
+    /// Fuerza del fondo. Retro TV se regula con sus líneas, no con la intensidad.
+    pub fn background_pct(&self) -> u8 {
+        if self.atmosphere == AmbienteId::RETRO_TV { 100 } else { self.intensity_pct }
     }
 
     /// Si el ambiente se queda quieto; `system` es la preferencia del sistema operativo.
@@ -700,6 +785,9 @@ pub struct AppStores {
     pub audio_privacy: Entity<AudioPrivacyStore>,
     pub controller: Entity<ControllerStore>,
     pub theme_atmosphere: Entity<ThemeAtmosphereStore>,
+    pub perfiles: Entity<PerfilesStore>,
+    /// Colecciones guardadas al abrir la app y dónde se guardan.
+    pub collections: std::rc::Rc<crate::collections::Collections>,
     pub nav_section: NavSection,
 }
 
@@ -712,6 +800,125 @@ impl AppStores {
         });
         self.session.update(cx, |session, cx| {
             session.show_dock();
+            cx.notify();
+        });
+    }
+
+    /// Sienta al teclado y ratón, porque el usuario lo eligió. Si no se puede, lo explica.
+    pub fn choose_keyboard(&self, seat: usize, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            if let Err(why) = session.link_keyboard(seat) {
+                session.notice = Some(why);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Contesta por el usuario si el mando que volvió es el de su asiento.
+    pub fn settle_pad(&self, pad: usize, same: bool, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            if session.settle_pad(pad, same) == Link::Full {
+                session.notice = Some(SEATS_FULL.to_owned());
+            }
+            cx.notify();
+        });
+    }
+
+    /// El Teso del usuario: el de su perfil o, si no tiene, el de los ajustes.
+    pub fn mi_teso(&self, cx: &App) -> Teso {
+        let suyo = self.perfiles.read(cx).activo().and_then(perfiles::teso_de);
+        suyo.unwrap_or_else(|| self.theme_atmosphere.read(cx).teso.clone())
+    }
+
+    /// El Teso de cada asiento. Uno sin perfil conserva el de siempre.
+    pub fn tesos(&self, cx: &App) -> [Teso; perfiles::ASIENTOS] {
+        let store = self.perfiles.read(cx);
+        let suyo = |asiento| store.en_asiento(asiento).and_then(perfiles::teso_de);
+        let primero = suyo(0).unwrap_or_else(|| self.theme_atmosphere.read(cx).teso.clone());
+        std::array::from_fn(|i| suyo(i).unwrap_or_else(|| de_asiento(i, &primero).clone()))
+    }
+
+    /// Guarda el Teso en el perfil `id` o, sin él, en el del usuario. Si no hay perfiles porque la
+    /// sesión no los usa, queda en los ajustes. Si falla, no se guardó en ningún lado. Un número es
+    /// el pedido que todavía se está escribiendo: ver `PerfilesStore::como_quedo`.
+    pub fn guardar_teso(
+        &self,
+        id: Option<&str>,
+        teso: Teso,
+        cx: &mut App,
+    ) -> Result<Option<u64>, String> {
+        let store = self.perfiles.read(cx);
+        if let Some(motivo) = store.impedimento() {
+            return Err(motivo.to_owned());
+        }
+        let Some(id) = id.map(str::to_owned).or_else(|| store.activo().map(|p| p.id.clone())) else {
+            self.theme_atmosphere.update(cx, |tema, cx| {
+                if tema.teso != teso {
+                    tema.teso = teso;
+                    cx.notify();
+                }
+            });
+            return Ok(None);
+        };
+        if store.confirmado()
+            && store.perfil(&id).and_then(perfiles::teso_de).as_ref() == Some(&teso)
+        {
+            return Ok(None);
+        }
+        self.perfiles.update(cx, |store, cx| {
+            cx.notify();
+            if store.cambiar(Cambio::Teso(id, teso)) {
+                return Ok(store.pendiente());
+            }
+            Err(store.mensaje.as_ref().map_or_else(|| "No se guardó".to_owned(), |(texto, _)| texto.clone()))
+        })
+    }
+
+    /// Botones cambiados de un asiento: los de su perfil o, sin perfil, los del asiento.
+    pub fn mapeo(&self, asiento: usize, cx: &App) -> SeatProfile {
+        self.perfiles.read(cx).en_asiento(asiento).map_or_else(
+            || self.theme_atmosphere.read(cx).seat_profile(asiento),
+            perfiles::mapeo_de,
+        )
+    }
+
+    pub fn cambiar_mapeo(
+        &self,
+        asiento: usize,
+        teclado: bool,
+        cambio: CambioBoton,
+        cx: &mut App,
+    ) {
+        let store = self.perfiles.read(cx);
+        // Lo que se cambiara ahora en el primer asiento quedaría tapado por su perfil.
+        if store.carga == perfiles::Carga::Cargando {
+            let aviso = store.impedimento().unwrap_or_default().to_owned();
+            return self.session.update(cx, |session, cx| {
+                session.notice = Some(aviso);
+                cx.notify();
+            });
+        }
+        let Some(id) = store.en_asiento(asiento).map(|p| p.id.clone()) else {
+            return self.theme_atmosphere.update(cx, |theme, cx| {
+                cambio.aplicar(theme.seat_profile_mut(asiento).remaps_mut(teclado));
+                cx.notify();
+            });
+        };
+        let error = self.perfiles.update(cx, |store, cx| {
+            cx.notify();
+            if store.cambiar(Cambio::Mapeo { id, teclado, cambio }) { None } else { store.mensaje.clone() }
+        });
+        if let Some((error, _)) = error {
+            self.session.update(cx, |session, cx| {
+                session.notice = Some(error);
+                cx.notify();
+            });
+        }
+    }
+
+    pub fn unlink_seat(&self, seat: usize, cx: &mut App) {
+        self.session.update(cx, |session, cx| {
+            session.unlink(seat);
             cx.notify();
         });
     }
@@ -856,12 +1063,32 @@ mod tests {
         assert!(theme.fetch_store_covers);
         assert_eq!(theme.collection_style, CollectionStyle::Original);
         assert_eq!(theme.intensity_pct, 50);
-        assert_eq!(theme.atmosphere, AtmospherePreset::RetroTv);
+        assert_eq!(theme.atmosphere, AmbienteId::RETRO_TV);
         assert_eq!(theme.dock_style, DockStyle::Mesa);
         assert!(RETRO_LEVELS.contains(&(theme.retro_lines_pct, "Intermedio")));
 
         theme.set_intensity(255);
         assert_eq!(theme.intensity_pct, 100);
+    }
+
+    #[test]
+    fn retro_tv_is_adjusted_only_by_its_lines() {
+        let mut theme = ThemeAtmosphereStore {
+            intensity_pct: 0,
+            ..Default::default()
+        };
+        assert_eq!(theme.background_pct(), 100);
+        let strengths = RETRO_LEVELS.map(|(level, _)| {
+            theme.retro_lines_pct = level;
+            theme.palette().estilo.textura_pct
+        });
+        assert_eq!((strengths[0], strengths[4]), (0, 100));
+        assert!(strengths.is_sorted_by(|a, b| a < b));
+
+        theme.atmosphere = AmbienteId::AURORA_BOREAL;
+        assert_eq!(theme.background_pct(), 0);
+        let plain = ThemePalette::for_preset(&theme.atmosphere, theme.dark_mode);
+        assert_eq!(theme.palette(), plain);
     }
 
     #[test]
@@ -939,6 +1166,36 @@ mod tests {
             catalog.search_query = query.into();
             assert_eq!(catalog.visible_games(0).len(), found, "{query}");
         }
+    }
+
+    #[test]
+    fn cover_errors_are_separate_from_launching() {
+        let mut session = SessionStore::default();
+        session.set_launch("a", LaunchState::Done, "Se lanzó".into(), false);
+        let launched = session.last_launch.clone();
+        session.finish_cover("a".into(), Some("no sirve".into()));
+        assert_eq!(session.last_launch, launched);
+        // La de otro juego no lo borra; la buena del mismo, sí.
+        session.finish_cover("b".into(), None);
+        assert!(session.cover_error.is_some());
+        session.finish_cover("a".into(), None);
+        assert!(session.cover_error.is_none() && session.last_launch == launched);
+
+        session.finish_cover("a".into(), Some("no sirve".into()));
+        session.clear_launch_unless(Some("a"));
+        assert!(session.cover_error.is_some());
+        session.clear_launch_unless(Some("b"));
+        assert!(session.cover_error.is_none());
+    }
+
+    #[test]
+    fn repeating_the_last_table_restores_its_mode() {
+        let mut session = SessionStore::default();
+        session.restore_table(4, true);
+        assert_eq!((session.player_count, session.players(None)), (4, 4));
+        // La última fue de una persona: el modo grupo de ahora no se queda.
+        session.restore_table(1, false);
+        assert!(!session.multi_mode && session.players(None) == 1);
     }
 
     #[test]
