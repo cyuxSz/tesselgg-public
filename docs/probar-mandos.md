@@ -44,6 +44,8 @@ Configuración → Bluetooth y dispositivos → Agregar dispositivo.
 - ☐ Apaga uno y conecta otro distinto o igual: el nuevo no maneja el asiento del que se fue.
 - ☐ El mismo mando por Bluetooth y con el cable puesto: sigue siendo uno.
 - ☐ Abre un juego y vuelve: los botones pulsados dentro del juego no hicieron nada aquí.
+- ☐ Abre uno que se cierre al empezar: unos cinco segundos después los mandos vuelven a manejar TesselGG.
+  Uno que tarda en cargar no los pierde.
 
 ## Si algo falla
 

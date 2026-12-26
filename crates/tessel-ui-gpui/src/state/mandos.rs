@@ -509,6 +509,9 @@ pub struct ControllerStore {
     window_active: bool,
     /// El lanzamiento en curso: los mandos son del juego hasta que se vuelva a esta ventana.
     playing: Option<u64>,
+    /// El lanzamiento que devolvió los mandos porque se cerró al empezar. Si su juego aparece, los
+    /// recupera.
+    returned: Option<u64>,
     /// Cambia cada vez que se deja de leer.
     turn: u64,
 }
@@ -552,6 +555,7 @@ impl ControllerStore {
     pub fn set_window_active(&mut self, active: bool) {
         if active && !self.window_active {
             self.playing = None;
+            self.returned = None;
         }
         self.window_active = active;
         self.sync();
@@ -559,6 +563,7 @@ impl ControllerStore {
 
     pub fn game_launched(&mut self, launch: u64) {
         self.playing = Some(launch);
+        self.returned = None;
         self.sync();
     }
 
@@ -570,15 +575,24 @@ impl ControllerStore {
     }
 
     /// Cambió lo que se sabe del juego de ese lanzamiento. Al terminar, los mandos vuelven, aunque el
-    /// juego nunca le haya quitado el foco a esta ventana.
+    /// juego nunca le haya quitado el foco a esta ventana. También si se cerró al empezar, sin esperar a
+    /// darlo por perdido: si aparece después, vuelven a ser suyos.
     pub(crate) fn game_changed(&mut self, launch: u64, estado: Estado) {
-        if estado.es_final() && self.playing == Some(launch) {
-            self.back_from_game();
+        let ours = self.playing == Some(launch);
+        match estado {
+            Estado::SeCerro if ours => {
+                self.back_from_game();
+                self.returned = Some(launch);
+            }
+            Estado::Jugando if self.returned == Some(launch) => self.game_launched(launch),
+            _ if estado.es_final() && ours => self.back_from_game(),
+            _ => {}
         }
     }
 
     /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {
+        self.returned = None;
         if self.playing.take().is_some() {
             self.sync();
         }
@@ -1391,6 +1405,47 @@ mod tests {
             store.game_changed(2, final_);
             assert!(store.reading(), "{final_:?}");
         }
+    }
+
+    #[test]
+    fn a_game_that_closes_as_it_starts_lends_the_pads_until_it_appears() {
+        let lent = || {
+            let mut store = ControllerStore::default();
+            store.set_window_active(true);
+            store.game_launched(2);
+            store.game_changed(1, Estado::SeCerro);
+            assert!(!store.reading(), "el de antes no dice nada del de ahora");
+            store.game_changed(2, Estado::SeCerro);
+            assert!(store.reading());
+            store
+        };
+        // Era un lanzador: su juego aparece después.
+        let mut store = lent();
+        store.game_changed(1, Estado::Jugando);
+        assert!(store.reading());
+        store.game_changed(2, Estado::Jugando);
+        assert!(!store.reading());
+        store.game_changed(2, Estado::Terminado);
+        assert!(store.reading());
+        // No aparece nunca.
+        let mut store = lent();
+        store.game_changed(2, Estado::NoEmpezo);
+        assert!(store.reading());
+        // El usuario ya volvió a usar esta ventana: son suyos hasta que pierda el foco.
+        let mut store = lent();
+        store.back_from_game();
+        store.game_changed(2, Estado::Jugando);
+        assert!(store.reading());
+        let mut store = lent();
+        store.set_window_active(false);
+        store.set_window_active(true);
+        store.game_changed(2, Estado::Jugando);
+        assert!(store.reading());
+        // Se lanzó otro.
+        let mut store = lent();
+        store.game_launched(3);
+        store.game_changed(2, Estado::SeCerro);
+        assert!(!store.reading());
     }
 
     #[test]
