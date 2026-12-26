@@ -569,8 +569,13 @@ impl ControllerStore {
         }
     }
 
-    /// Cambió lo que se sabe del juego de ese lanzamiento.
-    pub(crate) fn game_changed(&mut self, _launch: u64, _estado: Estado) {}
+    /// Cambió lo que se sabe del juego de ese lanzamiento. Al terminar, los mandos vuelven, aunque el
+    /// juego nunca le haya quitado el foco a esta ventana.
+    pub(crate) fn game_changed(&mut self, launch: u64, estado: Estado) {
+        if estado.es_final() && self.playing == Some(launch) {
+            self.back_from_game();
+        }
+    }
 
     /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {
