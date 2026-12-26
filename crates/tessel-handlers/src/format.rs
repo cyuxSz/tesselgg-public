@@ -216,9 +216,14 @@ impl Handler {
         &self.0.changes
     }
 
+    /// Las opciones como están escritas, sin rellenar.
+    pub fn options(&self) -> &[String] {
+        &self.0.arguments
+    }
+
     /// Las opciones de una copia. Cada una llega entera al juego: nunca pasan por una consola.
     pub fn arguments(&self, seat: &Seat) -> Vec<String> {
-        self.0.arguments.iter().map(|argument| fill(argument, |name| seat.value(name))).collect()
+        seat.fill(&self.0.arguments)
     }
 }
 
@@ -235,6 +240,10 @@ pub struct Seat {
 }
 
 impl Seat {
+    pub(crate) fn fill(&self, options: &[String]) -> Vec<String> {
+        options.iter().map(|option| fill(option, |name| self.value(name))).collect()
+    }
+
     fn value(&self, name: &str) -> Option<String> {
         Some(match name {
             "jugador" => self.player.to_string(),

@@ -32,9 +32,10 @@ pares! {
     pub const CERRAR = ("Close", "Cerrar");
     pub const QUITAR = ("Remove", "Quitar");
     pub const PIDE = ("It asks to:", "Pide poder:");
-    pub const OPCIONES_AUN_NO = (
-        "The app does not pass these options when opening the game yet.",
-        "La app todavía no pasa estas opciones al abrir el juego."
+    pub const OPCIONES = ("Options for each copy", "Opciones de cada copia");
+    pub const OPCIONES_CUANDO = (
+        "Each copy opened in split screen receives them. What is between braces, such as the player number, is filled in for each one.",
+        "Las recibe cada copia que se abre en pantalla dividida. Lo que va entre llaves, como el número de jugador, se rellena en cada una."
     );
     pub const ELIGE_JUEGO = ("Game", "Juego");
     pub const OTRA_CARPETA = ("Another folder…", "Otra carpeta…");
@@ -48,12 +49,12 @@ pares! {
     pub const ARCHIVO_CAMBIA = ("Changes", "Cambia");
     pub const APLICAR = ("Apply", "Aplicar");
     pub const SIN_CAMBIOS = (
-        "There is nothing to change in the files of this game.",
-        "No hay nada que cambiar en los archivos de este juego."
+        "There is nothing to change in this game.",
+        "No hay nada que cambiar en este juego."
     );
     pub const APLICADO = (
-        "Done. The originals are saved: you can undo it whenever you want.",
-        "Listo. Los originales están guardados: puedes deshacerlo cuando quieras."
+        "Done. You can undo it whenever you want.",
+        "Listo. Puedes deshacerlo cuando quieras."
     );
     pub const DESHECHO = ("The game is back as it was.", "El juego volvió a como estaba.");
 }
@@ -100,6 +101,24 @@ pub fn agregado(idioma: Idioma, name: &str) -> String {
     }
 }
 
+/// Las opciones que ya se aceptaron en un juego.
+pub fn opciones_aplicadas(idioma: Idioma, players: u8, options: &[String]) -> String {
+    let options = options.join("  ");
+    match idioma {
+        Idioma::En => format!("In split screen with {players} players: {options}"),
+        Idioma::Es => format!("En pantalla dividida con {players} jugadores: {options}"),
+    }
+}
+
+/// El juego se abrió, pero sin las opciones de su handler.
+pub fn sin_opciones(idioma: Idioma, fallo: &Fallo) -> String {
+    let motivo = self::fallo(idioma, fallo);
+    match idioma {
+        Idioma::En => format!("It opens without the handler options. {motivo}."),
+        Idioma::Es => format!("Se abre sin las opciones del handler. {motivo}."),
+    }
+}
+
 /// Archivos que cambiaron después de aplicar el handler.
 pub fn cambiaron_despues(idioma: Idioma, paths: &[String]) -> String {
     let paths = paths.join(", ");
@@ -142,6 +161,10 @@ fn error_de_juego(idioma: Idioma, error: &ApplyError) -> String {
         AlreadyApplied(id) => format!("The game already has “{id}” applied. Undo it first"),
         NotApplied => "The game has no handler applied".to_owned(),
         ChangedMeanwhile(path) => format!("{path} changed in the meantime. Try again"),
+        OtherPlayers { accepted, now } => {
+            format!("The handler is applied for {accepted} players and now there are {now}")
+        }
+        OtherProgram(path) => format!("The handler is for {path} and the game opens with another program"),
         DamagedBackup => "The backup of this game is damaged: nothing was touched with it".to_owned(),
         Failed { path, error } => format!("{path} failed: {error}"),
         NotRestored(error) => format!(

@@ -424,16 +424,20 @@ fn run_launch_command(
                 steam,
                 exe.is_some_and(Path::exists),
             );
-            let open = || {
-                open_game(&title, &source, install_dir.as_deref(), exe, steam_app_id, &store_id)
+            let open = |opciones: &[String]| {
+                open_game(
+                    &title, &source, install_dir.as_deref(), exe, steam_app_id, &store_id, opciones,
+                )
             };
             let idioma = crate::idioma::actual();
             let opened = match &reparto {
-                None => open().map(|(hijo, message)| (hijo.into_iter().collect(), message)),
+                // Las opciones de un handler son de cada copia: una sola se abre como siempre.
+                None => open(&[]).map(|(hijo, message)| (hijo.into_iter().collect(), message)),
                 Some(reparto) => copias::sin_programa(idioma, &title, source.label(), exe)
                     .and_then(|()| {
                         let pantallas = crate::views::split_editor::connected_screens();
-                        copias::abrir_copias(idioma, &game_id, &title, reparto, pantallas, || match open()? {
+                        let opciones = copias::opciones(idioma, reparto, install_dir.as_deref(), exe);
+                        copias::abrir_copias(idioma, &game_id, &title, reparto, pantallas, opciones, |opciones| match open(opciones)? {
                             (Some(hijo), _) => Ok(hijo),
                             // El programa desapareció entre una copia y otra.
                             (None, _) => Err(crate::idioma::dividida::sin_programa_que_abrir(idioma, &title)),
@@ -953,13 +957,14 @@ fn launch_game(
     steam_app_id: Option<u32>,
     store_id: &str,
 ) -> (bool, String) {
-    match open_game(title, source, install_dir, exe_path, steam_app_id, store_id) {
+    match open_game(title, source, install_dir, exe_path, steam_app_id, store_id, &[]) {
         Ok((_, message)) => (true, message),
         Err(message) => (false, message),
     }
 }
 
-/// Abre el juego. Devuelve su proceso solo si se abrió un programa y no la tienda.
+/// Abre el juego. Devuelve su proceso solo si se abrió un programa y no la tienda. `opciones` solo las
+/// recibe el programa, cada una entera y sin pasar por una consola.
 fn open_game(
     title: &str,
     source: &GameSource,
@@ -967,6 +972,7 @@ fn open_game(
     exe_path: Option<&Path>,
     steam_app_id: Option<u32>,
     store_id: &str,
+    opciones: &[String],
 ) -> Result<(Option<Child>, String), String> {
     let idioma = crate::idioma::actual();
     if let Some(exe) = exe_path {
@@ -997,7 +1003,7 @@ fn open_game(
             let run = pinned.as_ref().map_or(exe, |pinned| &pinned.path);
             validate_executable(exe).and_then(|()| validate_executable(run))?;
             let parent = run.parent().unwrap_or_else(|| Path::new("."));
-            return match Command::new(run).current_dir(parent).spawn() {
+            return match Command::new(run).args(opciones).current_dir(parent).spawn() {
                 Ok(child) => Ok((Some(child), crate::idioma::tablero::bridge_lanzo_ok(idioma, title))),
                 Err(error) => {
                     Err(crate::idioma::tablero::bridge_no_lanzo(idioma, title, &error.to_string()))

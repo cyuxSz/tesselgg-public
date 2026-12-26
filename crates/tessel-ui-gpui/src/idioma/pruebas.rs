@@ -1232,11 +1232,15 @@ fn handler_messages_are_told_in_both_languages() {
     comprobar_ambos("handlers::mas_lineas", |i| handlers::mas_lineas(i, 3), &["3"]);
     comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
     comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
+    comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
+    comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
     let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
     for error in [
         ApplyError::NoProgram(a.into()),
         ApplyError::MissingFile(a.into()),
         ApplyError::AlreadyApplied(a.into()),
+        ApplyError::OtherProgram(a.into()),
         failed(),
         ApplyError::NotRestored(Box::new(failed())),
     ] {
