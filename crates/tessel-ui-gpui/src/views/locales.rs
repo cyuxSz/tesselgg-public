@@ -18,11 +18,11 @@ use super::{
 };
 use crate::{
     bridge::{self, BackendCommand},
-    locales::{RESPONSABILIDAD, aceptar, agregar, quitar, rutas},
+    idioma::{self, Idioma},
+    locales::{aceptar, agregar, quitar, responsabilidad, rutas},
     state::{AppStores, ThemeAtmosphereStore},
 };
 
-const CASILLA: &str = "Lo leí y estoy de acuerdo";
 const PALOMA: &str = r#"<path d="m5 12 5 5 9-10"/>"#;
 const CERRAR: &str = r#"<path d="M5 5l14 14M5 19L19 5"/>"#;
 
@@ -45,6 +45,10 @@ impl Aviso {
     pub(super) fn abrir(&self) {
         self.marcada.set(false);
         self.abierto.set(true);
+    }
+
+    pub(super) fn abierto(&self) -> bool {
+        self.abierto.get()
     }
 
     /// Dice si estaba abierto.
@@ -77,10 +81,12 @@ impl Aviso {
         command_tx: &Sender<BackendCommand>,
         cx: &mut Context<MainWindow>,
     ) -> Div {
+        let idioma = stores.idioma(cx);
         let carpetas = stores.theme_atmosphere.read(cx).local_folders.clone();
         let filas = carpetas.into_iter().enumerate().map(|(i, carpeta)| {
             let (stores, command_tx) = (stores.clone(), command_tx.clone());
-            let ayuda = SharedString::from(format!("Quitar {carpeta} de la lista"));
+            let ayuda = SharedString::from(idioma::biblioteca::local_quitar_carpeta(idioma, &carpeta));
+            let quitar_tip = idioma::biblioteca::LOCAL_QUITAR_LISTA.get(idioma);
             div()
                 .flex()
                 .items_center()
@@ -107,7 +113,7 @@ impl Aviso {
                         .tab_index(0)
                         .hover(move |s| s.border_color(rgb(p.ink_muted)))
                         .focus_visible(move |s| s.border_color(rgb(p.warn)))
-                        .tooltip(|_, cx| hint("Quitar de la lista", cx))
+                        .tooltip(move |_, cx| hint(quitar_tip, cx))
                         .child(line_icon(CERRAR, p.ink_muted, 12))
                         .on_click(move |_, _, cx| {
                             cambiar(&stores, &command_tx, cx, |ajustes| {
@@ -120,18 +126,23 @@ impl Aviso {
         let filas: Vec<_> = filas.collect();
         let (aviso, stores, command_tx) = (self.clone(), stores.clone(), command_tx.clone());
         div().flex().flex_col().gap(px(6.)).children(filas).child(
-            boton(p, "local-folder-add", "Agregar carpeta", false).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    if stores.catalog.read(cx).demo {
-                        say(&stores, "Es una muestra: aquí no se agregan carpetas.".to_owned(), cx);
-                    } else if stores.theme_atmosphere.read(cx).local_notice_accepted {
-                        elegir(&stores, &command_tx, cx);
-                    } else {
-                        aviso.abrir();
-                        cx.notify();
-                    }
-                },
-            )),
+            boton(
+                p,
+                "local-folder-add",
+                idioma::biblioteca::LOCAL_AGREGAR_CARPETA.get(idioma),
+                false,
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if stores.catalog.read(cx).demo {
+                    let idioma = stores.idioma(cx);
+                    say(&stores, idioma::biblioteca::LOCAL_ES_MUESTRA.get(idioma).to_owned(), cx);
+                } else if stores.theme_atmosphere.read(cx).local_notice_accepted {
+                    elegir(&stores, &command_tx, cx);
+                } else {
+                    aviso.abrir();
+                    cx.notify();
+                }
+            })),
         )
     }
 
@@ -154,6 +165,8 @@ impl Aviso {
             foco
         });
         self.foco.replace(Some(foco.clone()));
+        let idioma = stores.idioma(cx);
+        let casilla_texto = idioma::biblioteca::LOCAL_ACEPTO.get(idioma);
         let marcada = self.marcada.get();
         let al_pulsar = |el: Stateful<Div>, cual: Boton, cx: &mut Context<MainWindow>| {
             let (aviso, stores, command_tx) = (self.clone(), stores.clone(), command_tx.clone());
@@ -172,7 +185,11 @@ impl Aviso {
             .id("local-notice-check")
             .sofa()
             .role(Role::CheckBox)
-            .aria_label(if marcada { "Marcada: lo leí y estoy de acuerdo" } else { CASILLA })
+            .aria_label(if marcada {
+                idioma::biblioteca::LOCAL_ACEPTO_MARCADA.get(idioma)
+            } else {
+                casilla_texto
+            })
             .flex()
             .items_center()
             .gap(px(10.))
@@ -198,17 +215,30 @@ impl Aviso {
                     .bg(rgb(if marcada { p.accent } else { p.surface_2 }))
                     .when(marcada, |el| el.child(line_icon(PALOMA, p.on_accent(), 16))),
             )
-            .child(CASILLA);
+            .child(casilla_texto);
         let casilla = al_pulsar(casilla, Boton::Casilla, cx);
-        let cancelar = boton(p, "local-notice-cancel", "Cancelar", false);
+        let cancelar = boton(
+            p,
+            "local-notice-cancel",
+            idioma::biblioteca::CANCELAR.get(idioma),
+            false,
+        );
         let cancelar = al_pulsar(cancelar, Boton::Cancelar, cx);
-        let aceptar = boton(p, "local-notice-accept", "Entiendo, agregar", true).when(!marcada, |el| {
+        let marca_tip = idioma::biblioteca::LOCAL_MARCA_CASILLA.get(idioma);
+        let aceptar = boton(
+            p,
+            "local-notice-accept",
+            idioma::biblioteca::LOCAL_ENTIENDO_AGREGAR.get(idioma),
+            true,
+        )
+        .when(!marcada, |el| {
             el.opacity(0.45)
                 .cursor_not_allowed()
-                .tooltip(|_, cx| hint("Marca antes la casilla", cx))
+                .tooltip(move |_, cx| hint(marca_tip, cx))
         });
         let aceptar = al_pulsar(aceptar, Boton::Aceptar, cx);
         let ancho = (f32::from(window.viewport_size().width) - 28.).clamp(1., 440.);
+        let titulo = idioma::biblioteca::LOCAL_ANTES_DE_AGREGAR.get(idioma);
         Some(
             div()
                 .absolute()
@@ -223,7 +253,7 @@ impl Aviso {
                     div()
                         .id("local-notice")
                         .role(Role::Dialog)
-                        .aria_label("Antes de agregar juegos")
+                        .aria_label(titulo)
                         .tab_group()
                         .relative()
                         .flex()
@@ -244,9 +274,9 @@ impl Aviso {
                                 .text_size(px(20.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight::BOLD)
-                                .child("Antes de agregar juegos"),
+                                .child(titulo),
                         )
-                        .child(RESPONSABILIDAD)
+                        .child(responsabilidad(idioma))
                         .child(casilla)
                         .child(
                             div()
@@ -265,13 +295,17 @@ impl Aviso {
 }
 
 /// Qué es TesselGG y quién responde por los juegos locales. Siempre a la vista.
-pub(super) fn acerca_de(p: ThemePalette) -> Div {
+pub(super) fn acerca_de(p: ThemePalette, idioma: Idioma) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(4.))
-        .child(div().font_weight(FontWeight::BOLD).child("Juegos locales"))
-        .child(div().text_color(rgb(p.ink_muted)).child(RESPONSABILIDAD))
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .child(idioma::biblioteca::LOCAL_JUEGOS_LOCALES.get(idioma)),
+        )
+        .child(div().text_color(rgb(p.ink_muted)).child(responsabilidad(idioma)))
 }
 
 fn boton(p: ThemePalette, id: &'static str, texto: &'static str, lleno: bool) -> Stateful<Div> {
@@ -325,11 +359,12 @@ fn cambiar(
 
 /// Pregunta qué carpeta agregar.
 fn elegir(stores: &AppStores, command_tx: &Sender<BackendCommand>, cx: &mut App) {
+    let idioma = stores.idioma(cx);
     let elegida = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Agregar carpeta de juegos".into()),
+        prompt: Some(idioma::biblioteca::LOCAL_TITULO_SELECTOR.get(idioma).into()),
     });
     let (stores, command_tx) = (stores.clone(), command_tx.clone());
     cx.spawn(async move |cx| {
@@ -337,7 +372,12 @@ fn elegir(stores: &AppStores, command_tx: &Sender<BackendCommand>, cx: &mut App)
             Ok(Ok(Some(rutas))) => rutas.into_iter().next(),
             Ok(Err(error)) => {
                 cx.update(|cx| {
-                    say(&stores, format!("No se pudo abrir el selector de carpetas: {error}"), cx);
+                    let idioma = stores.idioma(cx);
+                    say(
+                        &stores,
+                        idioma::biblioteca::local_selector_error(idioma, &error.to_string()),
+                        cx,
+                    );
                 });
                 None
             }
@@ -353,23 +393,34 @@ fn elegir(stores: &AppStores, command_tx: &Sender<BackendCommand>, cx: &mut App)
         let ruta: PathBuf = carpeta.clone();
         let juegos = cx
             .background_executor()
-            .spawn(async move { tessel_core::scanners::scan_custom_folder(&ruta).len() })
+            .spawn(async move {
+                tessel_core::scanners::try_scan_custom_folder(&ruta)
+                    .map(|juegos| juegos.len())
+                    .map_err(|error| error.to_string())
+            })
             .await;
-        cx.update(|cx| say(&stores, texto_agregada(&carpeta, juegos), cx));
+        cx.update(|cx| {
+            let idioma = stores.idioma(cx);
+            let texto = match juegos {
+                Ok(juegos) => texto_agregada(&carpeta, juegos, idioma),
+                Err(error) => texto_ilegible(&carpeta, &error, idioma),
+            };
+            say(&stores, texto, cx);
+        });
     })
     .detach();
 }
 
-fn texto_agregada(carpeta: &Path, juegos: usize) -> String {
-    let nombre = carpeta.file_name().unwrap_or(carpeta.as_os_str()).to_string_lossy();
-    match juegos {
-        0 => format!(
-            "Se agregó «{nombre}», pero ninguna de las carpetas que contiene tiene un programa. \
-             Elige la carpeta donde están las de tus juegos."
-        ),
-        1 => format!("Se agregó «{nombre}»: 1 juego."),
-        _ => format!("Se agregó «{nombre}»: {juegos} juegos."),
-    }
+fn nombre(carpeta: &Path) -> std::borrow::Cow<'_, str> {
+    carpeta.file_name().unwrap_or(carpeta.as_os_str()).to_string_lossy()
+}
+
+fn texto_agregada(carpeta: &Path, juegos: usize, idioma: Idioma) -> String {
+    idioma::biblioteca::local_carpeta_agregada(idioma, &nombre(carpeta), juegos)
+}
+
+fn texto_ilegible(carpeta: &Path, error: &str, idioma: Idioma) -> String {
+    idioma::biblioteca::local_carpeta_ilegible(idioma, &nombre(carpeta), error)
 }
 
 #[cfg(test)]
@@ -405,10 +456,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn al_agregar_se_dice_cuantos_juegos_hay() {
-        let texto = |juegos| texto_agregada(Path::new("juegos"), juegos);
+        let texto = |juegos| texto_agregada(Path::new("juegos"), juegos, Idioma::Es);
         assert!(texto(0).contains("ninguna de las carpetas"));
         assert!(texto(1).ends_with("1 juego.") && texto(12).ends_with("12 juegos."));
         // Un disco entero no tiene nombre de carpeta.
-        assert!(texto_agregada(Path::new("/"), 1).contains('/'));
+        assert!(texto_agregada(Path::new("/"), 1, Idioma::Es).contains('/'));
     }
 }

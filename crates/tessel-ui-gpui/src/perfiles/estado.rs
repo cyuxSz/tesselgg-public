@@ -6,11 +6,13 @@ use flume::{Receiver, Sender};
 use tessel_core::profiles::{ImportChoice, PlayerProfile, ProfileConflict, ProfileIndex, ProfileStore};
 
 use super::disco::{Cambio, Carpetas, Foto, Mensaje, Pedido, Respaldo, Respuesta, Resultado, arrancar};
-use crate::teso::{LISTOS, Teso};
+use crate::{
+    idioma::{self, Idioma, Par},
+    teso::{LISTOS, Teso},
+};
 
 pub const ASIENTOS: usize = 8;
 const ESPERA_AL_CERRAR: Duration = Duration::from_secs(2);
-const ES_MUESTRA: &str = "Es una muestra: aquí no se guarda ni se abre ningún archivo.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Carga {
@@ -54,9 +56,10 @@ pub struct PerfilesStore {
     /// Lo último que pasó y si fue un error.
     pub mensaje: Option<(String, bool)>,
     /// Un trabajo largo en marcha y cómo se llama.
-    ocupado: Option<(u64, &'static str)>,
+    ocupado: Option<(u64, Par)>,
     /// Dónde están los perfiles, para enseñarlo.
     pub carpeta: Option<PathBuf>,
+    idioma: Idioma,
     muestra: bool,
     tx: Option<Sender<Mensaje>>,
     /// Último pedido enviado y última respuesta recibida.
@@ -81,6 +84,7 @@ impl PerfilesStore {
             mensaje: None,
             ocupado: None,
             carpeta: None,
+            idioma: Idioma::default(),
             muestra: false,
             tx: None,
             turno: 0,
@@ -91,10 +95,14 @@ impl PerfilesStore {
         }
     }
 
+    pub fn set_idioma(&mut self, idioma: Idioma) {
+        self.idioma = idioma;
+    }
+
     /// Empieza a abrirlos en otro hilo. Cada respuesta se entrega con `recibir`.
-    pub fn abrir(carpetas: Carpetas) -> (Self, Option<Receiver<Respuesta>>) {
+    pub fn abrir(carpetas: Carpetas, idioma: Idioma) -> (Self, Option<Receiver<Respuesta>>) {
         let carpeta = Some(carpetas.perfiles.clone());
-        let nuevo = Self { carpeta, ..Self::sin_carpeta() };
+        let nuevo = Self { carpeta, idioma, ..Self::sin_carpeta() };
         match arrancar(carpetas) {
             Ok((tx, rx)) => {
                 let mut nuevo = Self { tx: Some(tx), ..nuevo };
@@ -106,7 +114,7 @@ impl PerfilesStore {
     }
 
     /// Perfiles de muestra; solo con `--demo`.
-    pub fn de_muestra(teso: &Teso) -> Self {
+    pub fn de_muestra(teso: &Teso, idioma: Idioma) -> Self {
         let perfil = |nombre: &str, semilla: u64, teso: &Teso, mando: &str| {
             let mut perfil = PlayerProfile::new(nombre, semilla);
             perfil.id = format!("muestra-{semilla}");
@@ -131,6 +139,7 @@ impl PerfilesStore {
             asientos,
             recuperadas: vec![PathBuf::from("muestra/partida-recuperada/saves")],
             copias: vec![PathBuf::from("muestra/copia-1"), PathBuf::from("muestra/copia-2")],
+            idioma,
             muestra: true,
             ..Self::sin_carpeta()
         }
@@ -151,7 +160,7 @@ impl PerfilesStore {
             "importar" => Some(Dialogo::Importar),
             "conflicto" => {
                 let mut otra = ana.clone();
-                otra.nickname = "Ana (portátil)".to_owned();
+                otra.nickname = idioma::teso::perfil_muestra_portatil(self.idioma, "Ana");
                 otra.set_teso(&LISTOS[3].1.codigo(), |_| true);
                 Some(Dialogo::Conflicto {
                     paquete: PathBuf::from("ana.tesselprofile"),
@@ -208,16 +217,31 @@ impl PerfilesStore {
         self.asientos.iter().position(|suyo| suyo.as_deref() == Some(id))
     }
 
-    pub fn ocupado(&self) -> Option<&'static str> {
-        self.ocupado.map(|(_, que)| que)
+    pub fn asientos(&self) -> &[Option<String>] {
+        &self.asientos
+    }
+
+    /// Los perfiles que tenían los demás asientos la última vez. Al terminar de leerlos se quitan los
+    /// que ya no existan. El primero es siempre el del usuario.
+    pub fn recordar_asientos(&mut self, antes: Vec<Option<String>>) {
+        for (asiento, antes) in self.asientos.iter_mut().zip(antes).skip(1) {
+            *asiento = antes;
+        }
+        if self.lista() {
+            self.revisar_asientos();
+        }
+    }
+
+    pub fn ocupado(&self, idioma: Idioma) -> Option<&'static str> {
+        self.ocupado.map(|(_, que)| que.get(idioma))
     }
 
     /// Por qué no se puede guardar en un perfil ahora mismo, o `None` si se puede.
-    pub fn impedimento(&self) -> Option<&'static str> {
+    pub fn impedimento(&self, idioma: Idioma) -> Option<&'static str> {
         match self.carga {
             Carga::Lista | Carga::SinCarpeta => None,
-            Carga::Cargando => Some("Tus perfiles aún se están abriendo. Inténtalo en un momento."),
-            Carga::Fallo(_) => Some("Tus perfiles no se pudieron abrir. Mira la pestaña Perfiles."),
+            Carga::Cargando => Some(idioma::teso::PERFILES_AUN_ABRIENDO.get(idioma)),
+            Carga::Fallo(_) => Some(idioma::teso::PERFILES_NO_ABRIERON_PESTANA.get(idioma)),
         }
     }
 
@@ -241,23 +265,26 @@ impl PerfilesStore {
 
     fn pedir(&mut self, pedido: Pedido) -> bool {
         if self.muestra {
-            self.mensaje = Some((ES_MUESTRA.to_owned(), false));
+            self.mensaje = Some((idioma::teso::MUESTRA_SIN_GUARDAR.get(self.idioma).to_owned(), false));
             return false;
         }
         let Some(tx) = &self.tx else {
             return false;
         };
-        let enviado = tx.send(Mensaje::Pedido(self.turno + 1, pedido)).is_ok();
+        let enviado = tx.send(Mensaje::Pedido(self.turno + 1, pedido, self.idioma)).is_ok();
         if enviado {
             self.turno += 1;
         } else {
-            self.mensaje = Some(("El guardado de perfiles se detuvo. Reinicia TesselGG.".to_owned(), true));
+            self.mensaje = Some((
+                idioma::teso::GUARDADO_PERFILES_DETENIDO.get(self.idioma).to_owned(),
+                true,
+            ));
         }
         enviado
     }
 
     /// Un trabajo largo: mientras dura no se empieza otro.
-    fn trabajar(&mut self, que: &'static str, pedido: Pedido) {
+    fn trabajar(&mut self, que: Par, pedido: Pedido) {
         if self.ocupado.is_none() && self.pedir(pedido) {
             self.ocupado = Some((self.turno, que));
         }
@@ -275,8 +302,8 @@ impl PerfilesStore {
             return false;
         }
         let mut indice = self.indice.clone();
-        if let Err(error) = cambio.aplicar(&mut indice) {
-            self.mensaje = Some((error.to_string(), true));
+        if let Err(error) = cambio.aplicar(&mut indice, self.idioma) {
+            self.mensaje = Some((idioma::errores::formatear_anyhow(self.idioma, &error), true));
             return false;
         }
         if !self.muestra && !self.pedir(Pedido::Cambiar(cambio)) {
@@ -304,7 +331,7 @@ impl PerfilesStore {
             }
             if let Some(antes) = antes {
                 self.asientos[antes] = None;
-                self.mensaje = Some((format!("Pasó de P{} a P1.", antes + 1), false));
+                self.mensaje = Some((idioma::teso::paso_de_p_a_p1(self.idioma, antes + 1), false));
             }
             self.asientos[0] = Some(id.to_owned());
         }
@@ -343,10 +370,8 @@ impl PerfilesStore {
                 self.indice.active = activo;
             }
             if self.asientos[0].as_ref() == Some(&id) {
-                if let Some(otro) = primero.as_deref().and_then(|suyo| self.asiento_de(suyo)) {
-                    self.asientos[otro] = None;
-                }
-                self.asientos[0] = primero;
+                // Si mientras tanto se sentó en otro lugar, ahí se queda.
+                self.asientos[0] = primero.filter(|suyo| self.asiento_de(suyo).is_none());
             }
         }
         if let Some(asiento) = dejo.filter(|&asiento| self.asientos[asiento].is_none())
@@ -379,7 +404,7 @@ impl PerfilesStore {
     /// Crea uno con un nombre libre y devuelve su identificador.
     pub fn crear(&mut self) -> Option<String> {
         let libre = (self.perfiles().len() + 1..)
-            .map(|n| format!("Jugador {n}"))
+            .map(|n| idioma::teso::jugador_n(self.idioma, n))
             .find(|nombre| self.perfiles().iter().all(|p| p.nickname != *nombre))?;
         let perfil = PlayerProfile::new(libre, self.perfiles().len() as u64);
         let id = perfil.id.clone();
@@ -401,13 +426,13 @@ impl PerfilesStore {
     }
 
     pub fn exportar(&mut self, id: String, destino: PathBuf) {
-        self.trabajar("Exportando…", Pedido::Exportar { id, destino });
+        self.trabajar(idioma::teso::EXPORTANDO, Pedido::Exportar { id, destino });
     }
 
     pub fn importar(&mut self, paquete: PathBuf) {
         self.dialogo = None;
         self.mensaje = None;
-        self.trabajar("Importando…", Pedido::Importar { paquete, eleccion: None });
+        self.trabajar(idioma::teso::IMPORTANDO, Pedido::Importar { paquete, eleccion: None });
     }
 
     /// Acepta el diálogo abierto. En un conflicto hace falta decir qué hacer.
@@ -424,12 +449,17 @@ impl PerfilesStore {
             }
             (Some(Dialogo::Conflicto { paquete, conflicto, .. }), Some(eleccion)) => {
                 let eleccion = Some((eleccion, conflicto));
-                self.trabajar("Importando…", Pedido::Importar { paquete, eleccion });
+                self.trabajar(idioma::teso::IMPORTANDO, Pedido::Importar { paquete, eleccion });
             }
             (Some(Dialogo::Restaurar { id, respaldo }), _) => {
-                self.trabajar("Restaurando…", Pedido::Restaurar { id, archivo: respaldo.archivo });
+                self.trabajar(
+                    idioma::teso::RESTAURANDO,
+                    Pedido::Restaurar { id, archivo: respaldo.archivo },
+                );
             }
-            (Some(Dialogo::Limpiar(copias)), _) => self.trabajar("Limpiando…", Pedido::Limpiar(copias)),
+            (Some(Dialogo::Limpiar(copias)), _) => {
+                self.trabajar(idioma::teso::LIMPIANDO, Pedido::Limpiar(copias));
+            }
             (otro, _) => self.dialogo = otro,
         }
     }
@@ -441,7 +471,10 @@ impl PerfilesStore {
             // De la confirmación se vuelve a la lista.
             Some(Dialogo::Restaurar { id, .. }) => self.ver_respaldos(&id),
             Some(Dialogo::Conflicto { .. }) => {
-                self.mensaje = Some(("Importación cancelada. No se cambió nada.".to_owned(), false));
+                self.mensaje = Some((
+                    idioma::teso::IMPORTACION_CANCELADA.get(self.idioma).to_owned(),
+                    false,
+                ));
             }
             Some(_) => {}
         }
@@ -449,7 +482,7 @@ impl PerfilesStore {
     }
 
     pub fn ya_la_revise(&mut self, partida: PathBuf) {
-        self.trabajar("Guardando…", Pedido::Revisada(partida));
+        self.trabajar(idioma::teso::GUARDANDO, Pedido::Revisada(partida));
     }
 
     // ---- Respuestas ----
@@ -460,7 +493,8 @@ impl PerfilesStore {
         self.recibido = turno;
         self.ocupado.take_if(|(suyo, _)| *suyo == turno);
         // Si después se pidió otro cambio, esta foto todavía no lo tiene.
-        let leido = foto.is_some() && turno == self.turno;
+        let hay_foto = foto.is_some();
+        let leido = hay_foto && turno == self.turno;
         if let Some(Foto { indice, recuperadas, copias }) = foto {
             self.recuperadas = recuperadas;
             self.copias = copias;
@@ -480,17 +514,15 @@ impl PerfilesStore {
                 self.asientos[0] = self.indice.active_profile().map(|p| p.id.clone());
                 if !self.recuperadas.is_empty() {
                     avisos.push(
-                        "Hay una partida recuperada de una importación que no terminó. Mírala en \
-                         Tu Teso › Perfiles."
-                            .to_owned(),
+                        idioma::teso::AVISO_PARTIDA_RECUPERADA.get(self.idioma).to_owned(),
                     );
                 }
                 aviso = (!avisos.is_empty()).then(|| avisos.join("\n"));
             }
             Resultado::NoAbre { error, mut avisos } => {
-                avisos.push(format!(
-                    "No se pudieron abrir tus perfiles: {error}. Mientras tanto se usan los \
-                     ajustes sin perfil. Puedes reintentar en Tu Teso › Perfiles."
+                avisos.push(idioma::teso::perfiles_no_se_pudieron_abrir_aviso(
+                    self.idioma,
+                    &error,
                 ));
                 aviso = Some(avisos.join("\n"));
                 self.carga = Carga::Fallo(error);
@@ -502,7 +534,7 @@ impl PerfilesStore {
             }
             Resultado::Fallo(error) => {
                 // Puede llegar con la pantalla de perfiles cerrada, como al cambiar un mapeo.
-                aviso = Some(format!("Perfiles: {error}"));
+                aviso = Some(idioma::teso::perfiles_prefijo_error(self.idioma, &error));
                 self.fallos.push((turno, error.clone()));
                 self.mensaje = Some((error, true));
                 if let Some(Dialogo::Respaldos { lista: None, .. }) = self.dialogo {
@@ -524,9 +556,13 @@ impl PerfilesStore {
                 }
             }
             Resultado::Importado(perfil) => {
-                self.mensaje = Some((format!("{} se importó.", perfil.nickname), false));
-                if !leido {
-                    // Ya está en disco, aunque no se haya podido volver a leer la lista.
+                self.mensaje = Some((
+                    idioma::teso::perfil_se_importo(self.idioma, &perfil.nickname),
+                    false,
+                ));
+                // Ya está en disco, aunque no se haya podido volver a leer la lista. Con lista, lo que
+                // falta es un cambio posterior de ese mismo perfil: no se tapa con lo importado.
+                if !leido && !(hay_foto && self.perfil(&perfil.id).is_some()) {
                     self.indice.store.upsert(*perfil);
                 }
             }
@@ -566,10 +602,10 @@ impl PerfilesStore {
         let _ = tx.send(Mensaje::Terminar(listo));
         match hecho.recv_timeout(ESPERA_AL_CERRAR) {
             Ok(Some((turno, error))) if turno > self.recibido => {
-                Err(format!("No se guardó un cambio de tus perfiles: {error}"))
+                Err(idioma::teso::cambio_perfil_no_guardado(self.idioma, &error))
             }
             Ok(_) => Ok(()),
-            Err(_) => Err("Aún se están guardando tus perfiles".to_owned()),
+            Err(_) => Err(idioma::teso::PERFILES_AUN_GUARDANDO.get(self.idioma).to_owned()),
         }
     }
 }

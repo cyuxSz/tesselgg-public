@@ -1,7 +1,7 @@
 //! Pinta el estilo de un ambiente: la escena de fondo, la textura y el remate de paneles y barras.
 //! Todo va detrás del contenido y nunca ocupa sitio: no mueve ni tapa nada.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui_kit::*;
 
@@ -10,7 +10,7 @@ use crate::ambientes::{
     Adorno, Fondo, Movimiento, Textura, Trazo,
     contraste::Tintas,
     dibujo::{Capa, LOSETA, MARGEN, Subida, tiene_capa_movil},
-    imagenes::{Clave, pedir, vigente},
+    imagenes::{Clave, guardada, pedir, soltar_escena, vigente},
 };
 
 /// Cuánto se aparta la capa que se mueve; menos que lo que sobresale.
@@ -51,23 +51,61 @@ fn capa(p: ThemePalette, cual: Capa) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let (w, h) = (bounds.size.width.into(), bounds.size.height.into());
-            let pedida = Clave::new(p, cual, w, h, window.scale_factor());
-            if let Some((clave, imagen)) = pedir(pedida) {
-                // Si la ventana creció y aún está la imagen de antes, se agranda para no dejar hueco.
-                let factor = clave.cubrir(&pedida);
-                let entera = Bounds::new(
-                    bounds.origin,
-                    size(
-                        px(clave.ancho as f32 * factor),
-                        px(clave.alto as f32 * factor),
-                    ),
-                );
-                let _ = window.paint_image(entera, entera, nada(), imagen, 0, false);
+            let escala = window.scale_factor();
+            let clave = |cual, area: Bounds<Pixels>| {
+                Clave::new(p, cual, area.size.width.into(), area.size.height.into(), escala)
+            };
+            let pedida = clave(cual, bounds);
+            let lista = pedir(pedida);
+            // Al pasar de quieto a animado, o al revés, se ve lo de antes hasta que está lo nuevo.
+            if cual == Capa::Junta {
+                if lista.is_none() {
+                    for (cual, area) in [(Capa::Fija, bounds), (Capa::Movil, bounds.dilate(px(MARGEN)))] {
+                        let pedida = clave(cual, area);
+                        pintar_capa(guardada(pedida), &pedida, area, window);
+                    }
+                }
+            } else {
+                let junta = clave(Capa::Junta, bounds);
+                if let Some(antes) = guardada(junta) {
+                    if cual == Capa::Fija {
+                        pintar_capa(Some(antes), &junta, bounds, window);
+                    }
+                    return;
+                }
             }
+            pintar_capa(lista, &pedida, bounds, window);
         },
     )
     .size_full()
+}
+
+fn pintar_capa(
+    lista: Option<(Clave, Arc<RenderImage>)>,
+    pedida: &Clave,
+    area: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let Some((clave, imagen)) = lista else { return };
+    // Si la ventana creció y aún está la imagen de antes, se agranda para no dejar hueco.
+    let factor = clave.cubrir(pedida);
+    let lado = |v: u32| px(v as f32 * factor);
+    let entera = Bounds::new(area.origin, size(lado(clave.ancho), lado(clave.alto)));
+    let _ = window.paint_image(entera, entera, nada(), imagen, 0, false);
+}
+
+/// Un fondo sin escena no guarda las imágenes de la que hubo.
+fn sin_escena() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, cx| {
+            for imagen in soltar_escena() {
+                cx.drop_image(imagen, Some(window));
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Qué se pinta de la escena de un ambiente.
@@ -104,7 +142,7 @@ pub fn fondo(p: ThemePalette, intensidad_pct: u8, quieto: bool) -> Div {
     let movimiento = p.estilo.movimiento;
     let raiz = raiz.opacity(opacidad);
     let raiz = match escena(&p, quieto) {
-        Escena::Nada => raiz,
+        Escena::Nada => raiz.child(sin_escena()),
         Escena::Entera(cual) => raiz.child(capa(p, cual)),
         Escena::Animada => {
             let raiz = raiz.child(capa(p, Capa::Fija));
@@ -664,7 +702,7 @@ mod tests {
                 assert_ne!(escena(&p, true), Escena::Animada);
                 let textura = p.estilo.textura_pct;
                 p.estilo.fondo_pct = 0;
-                assert_eq!(escena(&p, false), Escena::Nada, "{}", ambiente.nombre());
+                assert_eq!(escena(&p, false), Escena::Nada, "{}", ambiente.nombre(crate::idioma::Idioma::Es));
                 // La textura es aparte: sigue.
                 assert_eq!(p.estilo.textura_pct, textura);
                 p.estilo.fondo_pct = 1;

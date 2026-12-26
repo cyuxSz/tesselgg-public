@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use rand::Rng;
 
 use super::adornos::ADORNOS;
+use crate::idioma::{self, Par};
 
 /// Cuántos animales se ofrecen, en el orden de `Parte::Especie`: 1 es solo el gato; 5, todos.
 /// Los que no se ofrecen siguen siendo válidos si ya estaban guardados o llegan en un código.
@@ -19,27 +20,27 @@ pub const RANGO_Y: (i16, i16) = (-90, 58);
 pub const RANGO_TAMANO: (i16, i16) = (30, 220);
 pub const RANGO_GIRO: (i16, i16) = (-180, 180);
 
-pub const COLORES: [(u32, &str); 8] = [
-    (0xD92C54, "Rojo"),
-    (0x3E78C9, "Azul"),
-    (0x3AA88A, "Verde"),
-    (0xF2B632, "Amarillo"),
-    (0x6B4FA3, "Violeta"),
-    (0xE07A9B, "Rosa"),
-    (0x2B2547, "Tinta"),
-    (0xF4EDE0, "Crema"),
+pub const COLORES: [(u32, Par); 8] = [
+    (0xD92C54, idioma::teso::COL_ROJO),
+    (0x3E78C9, idioma::teso::COL_AZUL),
+    (0x3AA88A, idioma::teso::COL_VERDE),
+    (0xF2B632, idioma::teso::COL_AMARILLO),
+    (0x6B4FA3, idioma::teso::COL_VIOLETA),
+    (0xE07A9B, idioma::teso::COL_ROSA),
+    (0x2B2547, idioma::teso::COL_TINTA),
+    (0xF4EDE0, idioma::teso::COL_CREMA),
 ];
-pub const PELAJES: [(u32, &str); 10] = [
-    (0xFFFFFF, "Blanco"),
-    (0xF3DCB8, "Crema"),
-    (0xE39A55, "Naranja"),
-    (0xA7A3BA, "Gris"),
-    (0x4A4275, "Noche"),
-    (0xF0A8BF, "Rosa"),
-    (0x9FD8C8, "Menta"),
-    (0x8A5A44, "Café"),
-    (0x9CC4EE, "Cielo"),
-    (0xF4D670, "Limón"),
+pub const PELAJES: [(u32, Par); 10] = [
+    (0xFFFFFF, idioma::teso::COL_BLANCO),
+    (0xF3DCB8, idioma::teso::COL_CREMA),
+    (0xE39A55, idioma::teso::COL_NARANJA),
+    (0xA7A3BA, idioma::teso::COL_GRIS),
+    (0x4A4275, idioma::teso::COL_NOCHE),
+    (0xF0A8BF, idioma::teso::COL_ROSA),
+    (0x9FD8C8, idioma::teso::COL_MENTA),
+    (0x8A5A44, idioma::teso::COL_CAFE),
+    (0x9CC4EE, idioma::teso::COL_CIELO),
+    (0xF4D670, idioma::teso::COL_LIMON),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +81,7 @@ impl Parte {
     ];
 
     /// Los colores posibles si la parte es un color.
-    pub fn colores(self) -> Option<&'static [(u32, &'static str)]> {
+    pub fn colores(self) -> Option<&'static [(u32, Par)]> {
         match self {
             Self::Color | Self::ColorPelo | Self::ColorManchas => Some(&PELAJES),
             Self::ColorFondo => Some(&COLORES),
@@ -89,33 +90,17 @@ impl Parte {
     }
 
     /// Nombres de las formas posibles; vacío si la parte es un color.
-    pub fn formas(self) -> &'static [&'static str] {
+    pub fn formas(self) -> &'static [Par] {
         match self {
-            Self::Especie => &["Gato", "Perro", "Conejo", "Oso", "Zorro"],
-            Self::Pelaje => &["Corto", "Esponjoso", "Rizado", "Pecho claro"],
-            Self::Orejas => &[
-                "Puntiagudas",
-                "Redondas",
-                "Dobladas",
-                "De lince",
-                "Una caída",
-                "Colgantes",
-                "Largas",
-                "Grandes",
-            ],
-            Self::Pelo => &["Sin pelo", "Flequillo", "Mechón", "Cresta", "Rizos", "Melena"],
-            Self::Manchas => {
-                &["Sin manchas", "Antifaz", "Parche", "Rayas", "Mitad", "Lunares", "Lucero"]
-            }
-            Self::OjoIzquierdo | Self::OjoDerecho => &[
-                "Punto", "Brillo", "Feliz", "Dormido", "Serio", "Estrella", "Corazón", "Fiero",
-                "Lente", "Cruz", "Felino", "Mareado",
-            ],
-            Self::Boca => {
-                &["Sencilla", "Sonrisa", "Sorpresa", "Lengua", "Colmillo", "Carcajada", "Dientes"]
-            }
-            Self::Mejillas => &["Lisas", "Bigotes", "Rubor", "Pecas"],
-            Self::Fondo => &["Liso", "Puntos", "Rayos", "Mosaico", "Franjas", "Sol"],
+            Self::Especie => &idioma::teso::NOMBRES_ANIMALES,
+            Self::Pelaje => &idioma::teso::NOMBRES_PELAJE,
+            Self::Orejas => &idioma::teso::NOMBRES_OREJAS,
+            Self::Pelo => &idioma::teso::NOMBRES_PELO,
+            Self::Manchas => &idioma::teso::NOMBRES_MANCHAS,
+            Self::OjoIzquierdo | Self::OjoDerecho => &idioma::teso::NOMBRES_OJOS,
+            Self::Boca => &idioma::teso::NOMBRES_BOCA,
+            Self::Mejillas => &idioma::teso::NOMBRES_MEJILLAS,
+            Self::Fondo => &idioma::teso::NOMBRES_FONDO,
             Self::Color | Self::ColorPelo | Self::ColorManchas | Self::ColorFondo => &[],
         }
     }
@@ -199,8 +184,8 @@ impl Adorno {
     pub fn espejo(&self) -> bool {
         self.espejo
     }
-    pub fn nombre(&self) -> &'static str {
-        ADORNOS[usize::from(self.tipo)].nombre
+    pub fn nombre(&self, idioma: crate::idioma::Idioma) -> &'static str {
+        ADORNOS[usize::from(self.tipo)].nombre.get(idioma)
     }
 
     // Los cambios del editor se quedan en el límite en vez de fallar.
@@ -352,17 +337,17 @@ impl Teso {
 }
 
 /// Seis gatos para elegir; el primero es el predeterminado.
-pub static LISTOS: LazyLock<[(&str, Teso); 6]> = LazyLock::new(|| {
+pub static LISTOS: LazyLock<[(Par, Teso); 6]> = LazyLock::new(|| {
     let adorno = |tipo| vec![Adorno::de_tipo(tipo).expect("adorno conocido")];
     let teso = |partes, adornos| Teso::new(partes, adornos).expect("Teso en rango");
     // especie, pelaje, color, orejas, pelo, su color, manchas, su color, ojos, boca, mejillas, fondo, su color
     [
-        ("Nube", teso([0, 0, 0, 0, 0, 2, 0, 3, 1, 1, 1, 1, 5, 0], vec![])),
-        ("Canela", teso([0, 0, 2, 2, 0, 7, 3, 7, 2, 2, 3, 1, 1, 1], adorno(10))),
-        ("Copo", teso([0, 1, 1, 3, 5, 0, 1, 7, 0, 0, 0, 1, 3, 4], adorno(3))),
-        ("Miel", teso([0, 0, 9, 4, 1, 2, 2, 7, 5, 5, 5, 3, 2, 2], vec![])),
-        ("Brasa", teso([0, 1, 7, 7, 3, 2, 4, 2, 7, 7, 4, 0, 4, 3], vec![])),
-        ("Luna", teso([0, 0, 4, 3, 0, 8, 6, 3, 10, 10, 1, 1, 2, 5], adorno(0))),
+        (idioma::teso::LISTO_NUBE, teso([0, 0, 0, 0, 0, 2, 0, 3, 1, 1, 1, 1, 5, 0], vec![])),
+        (idioma::teso::LISTO_CANELA, teso([0, 0, 2, 2, 0, 7, 3, 7, 2, 2, 3, 1, 1, 1], adorno(10))),
+        (idioma::teso::LISTO_COPO, teso([0, 1, 1, 3, 5, 0, 1, 7, 0, 0, 0, 1, 3, 4], adorno(3))),
+        (idioma::teso::LISTO_MIEL, teso([0, 0, 9, 4, 1, 2, 2, 7, 5, 5, 5, 3, 2, 2], vec![])),
+        (idioma::teso::LISTO_BRASA, teso([0, 1, 7, 7, 3, 2, 4, 2, 7, 7, 4, 0, 4, 3], vec![])),
+        (idioma::teso::LISTO_LUNA, teso([0, 0, 4, 3, 0, 8, 6, 3, 10, 10, 1, 1, 2, 5], adorno(0))),
     ]
 });
 
@@ -478,7 +463,7 @@ mod tests {
 
     #[test]
     fn ready_ones_and_seats_are_clearly_different_cats() {
-        assert_eq!(LISTOS[0].0, "Nube");
+        assert_eq!(LISTOS[0].0.get(crate::idioma::Idioma::Es), "Nube");
         assert_eq!(LISTOS[0].1.partes(), [0, 0, 0, 0, 0, 2, 0, 3, 1, 1, 1, 1, 5, 0]);
         assert!(LISTOS[0].1.adornos().is_empty());
         let gatos: Vec<&Teso> = LISTOS.iter().map(|t| &t.1).chain(EXTRA.iter()).collect();

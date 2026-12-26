@@ -74,13 +74,22 @@ impl CoverMemoryRuntime {
         let drawn = self.listed.max(self.asked.len()).max(self.asked_before);
         (drawn + 16).max(MAX_MEMORY_COVERS)
     }
+
+    /// Si ese juego ya tiene otra miniatura y nadie sigue enseñando esta portada.
+    fn is_replaced(&self, key: &str) -> bool {
+        let other = |(game, path): (&String, &PathBuf)| {
+            let live = memory_cache_key(game, path);
+            live != key && live.split_once("::").map(|(own, _)| own) == key.split_once("::").map(|(own, _)| own)
+        };
+        !self.asked.contains(key) && self.live_thumbnails.iter().any(other)
+    }
 }
 
 /// Lo que pesan como mucho los dibujos guardados que ya no se ven.
 const MAX_VECTOR_BYTES: usize = 16 * 1024 * 1024;
 
 struct RasterMemoryRuntime {
-    /// Los que se han enseñado desde el último dibujo de la biblioteca.
+    /// Los que se han enseñado en este dibujo de la ventana.
     asked: HashSet<String>,
     vector_lru: CoverLruCache<Arc<RenderImage>>,
     pending: HashSet<String>,
@@ -196,7 +205,9 @@ pub fn register_game_thumbnail(game_id: &str, path: PathBuf) {
         rt.failed_decodes.remove(&key);
         // La anterior ya no se enseña.
         if let Some((game, _)) = key.split_once("::") {
-            rt.lru.forget_others(&format!("{game}::"), &key);
+            let own = format!("{game}::");
+            rt.lru.forget_others(&own, &key);
+            rt.asked.retain(|asked| !asked.starts_with(&own) || *asked == key);
         }
         rt.live_thumbnails.insert(game_id.to_owned(), path);
     });
@@ -212,7 +223,8 @@ fn store_cover(cache_key: String, image: Option<Arc<RenderImage>>, keep: bool) {
     COVER_RUNTIME.with_borrow_mut(|rt| {
         rt.pending_decodes.remove(&cache_key);
         match image {
-            Some(_) if !keep => {}
+            // La portada original puede llegar cuando ya se enseña la miniatura.
+            Some(_) if !keep || rt.is_replaced(&cache_key) => {}
             Some(bitmap) => {
                 rt.failed_decodes.remove(&cache_key);
                 rt.arrived_at.insert(cache_key.clone(), Instant::now());
@@ -254,7 +266,7 @@ pub(super) fn reserve_covers(list: CoverList, drawn: usize) {
     RASTER_RUNTIME.with_borrow_mut(|rt| rt.vector_lru.set_capacity(vectors));
 }
 
-/// Empieza un dibujo de la biblioteca: suelta las portadas que ya nadie enseña.
+/// Empieza un dibujo de la ventana, esté o no la biblioteca: suelta las portadas que ya nadie enseña.
 pub(super) fn begin_covers() {
     let room = COVER_RUNTIME.with_borrow_mut(|rt| {
         rt.asked_before = rt.asked.len();
@@ -526,9 +538,9 @@ pub(super) fn badge_frame(id: &'static str, name: &'static str, color: u32) -> S
 }
 
 /// La nube de un juego sin instalar.
-pub fn cloud_badge() -> Stateful<Div> {
+pub fn cloud_badge(idioma: crate::idioma::Idioma) -> Stateful<Div> {
     let id = "badge-cloud";
-    badge_frame(id, "En la nube, sin instalar", 0x4A4270).child(
+    badge_frame(id, crate::idioma::general::EN_LA_NUBE_SIN_INSTALAR.get(idioma), 0x4A4270).child(
         div().size(px(SYMBOL_SIZE as f32)).children(
             shared_symbol(id, || CLOUD_ICON)
                 .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
@@ -537,7 +549,7 @@ pub fn cloud_badge() -> Stateful<Div> {
 }
 
 /// Chip "Nube" con ícono y texto, para la tabla de Detalles.
-pub fn cloud_chip() -> Div {
+pub fn cloud_chip(idioma: crate::idioma::Idioma) -> Div {
     div()
         .flex()
         .items_center()
@@ -552,7 +564,7 @@ pub fn cloud_chip() -> Div {
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .child(line_icon(CLOUD_ICON, 0xF0F4F8, 11))
-        .child("Nube")
+        .child(crate::idioma::general::NUBE.get(idioma))
 }
 
 #[derive(Clone, Debug)]
@@ -1085,7 +1097,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
                     .absolute()
                     .top(px(7.0))
                     .right(px(7.0))
-                    .child(cloud_badge()),
+                    .child(cloud_badge(crate::idioma::actual())),
             );
         }
     }
@@ -1665,6 +1677,30 @@ mod tests {
         assert!((end - SKELETON_OPACITY_MIN).abs() < 0.001);
         assert!((peak - SKELETON_OPACITY_MAX).abs() < 0.001);
         assert!(quarter > start && quarter < peak);
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_original_that_arrives_after_the_thumbnail_is_not_kept() {
+        let image = || {
+            let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+            Some(Arc::new(RenderImage::new(vec![frame])))
+        };
+        let key = |path: &str| memory_cache_key("juego", Path::new(path));
+        let kept = |path| COVER_RUNTIME.with_borrow(|rt| rt.lru.contains_key(&key(path)));
+        // Sin miniatura, la original es lo único que hay.
+        store_cover(key("original.jpg"), image(), true);
+        assert!(kept("original.jpg"));
+        COVER_RUNTIME.with_borrow_mut(|rt| rt.asked.insert(key("original.jpg")));
+        register_game_thumbnail("juego", PathBuf::from("mini.png"));
+        store_cover(key("original.jpg"), image(), true);
+        store_cover(key("mini.png"), image(), true);
+        store_cover(memory_cache_key("otro", Path::new("original.jpg")), image(), true);
+        assert!(!kept("original.jpg") && kept("mini.png"));
+        assert!(COVER_RUNTIME.with_borrow(|rt| rt.lru.len()) == 2);
+        // Si algo la sigue pidiendo, se guarda: si no, se pediría sin fin.
+        COVER_RUNTIME.with_borrow_mut(|rt| rt.asked.insert(key("original.jpg")));
+        store_cover(key("original.jpg"), image(), true);
+        assert!(kept("original.jpg"));
     }
 
     #[::core::prelude::v1::test]

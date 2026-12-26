@@ -40,7 +40,12 @@ impl Tray {
     }
 }
 
-/// Pide que se abra al programa escondido con esa clave. Verdadero si respondió que lo hará.
+#[cfg(not(windows))]
+impl Tray {
+    pub fn notify(&self, _title: &str, _text: &str) {}
+}
+
+/// Pide que se abra al programa escondido con esa clave. Verdadero si ya lo hizo.
 #[cfg(not(windows))]
 pub fn wake(_key: &str) -> bool {
     false
@@ -48,22 +53,26 @@ pub fn wake(_key: &str) -> bool {
 
 #[cfg(windows)]
 mod native {
-    use std::{cell::Cell, io, sync::mpsc, thread, time::Duration};
+    use std::{cell::Cell, io, sync::mpsc, thread, time::{Duration, Instant}};
 
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-        NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
+        Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{HSTRING, PCWSTR, w};
 
     use super::{TrayEvent, TrayTexts};
+    use crate::process_list;
 
     const CLASS: PCWSTR = w!("TesselGG.Bandeja");
     const WM_ICON: u32 = WM_APP + 1;
     const WM_WAKE: u32 = WM_APP + 2;
+    /// Lo manda [`Tray`] al soltarse. Si la ventana se cierra sin él, el ícono se perdió.
+    const WM_RELEASE: u32 = WM_APP + 3;
     /// Respuesta a `WM_WAKE`: distinta de lo que contesta una ventana cualquiera.
     const AWAKE: isize = 0x7E55;
     /// Enter sobre el ícono: `NIN_SELECT | NINF_KEY`.
@@ -75,6 +84,9 @@ mod native {
     const ADD_ATTEMPTS: u32 = 5;
     const ADD_WAIT: Duration = Duration::from_millis(200);
     const CLOSE_WAIT: Duration = Duration::from_secs(2);
+    /// Lo que se espera a que la otra copia se muestre. Si es un vigilante, tiene que abrir la app
+    /// entera: con menos espera se abrirían dos.
+    const WAKE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 25 });
 
     struct State {
         texts: TrayTexts,
@@ -82,6 +94,7 @@ mod native {
         /// Mensaje con el que el Explorador avisa de que volvió a arrancar.
         taskbar_created: u32,
         menu_open: Cell<bool>,
+        released: Cell<bool>,
         on_event: Box<dyn Fn(TrayEvent)>,
     }
 
@@ -110,13 +123,36 @@ mod native {
                 .unwrap_or_else(|_| Err(io::Error::other("el hilo del ícono se detuvo")))?;
             Ok(Self { window, closed })
         }
+
+        /// Enseña un aviso junto al reloj, sin quitarle el foco a nadie. No espera al Explorador.
+        pub fn notify(&self, title: &str, text: &str) {
+            // Los datos no se pueden mandar a otro hilo: se arman allí.
+            let (window, title, text) = (self.window, title.to_owned(), text.to_owned());
+            let _ = thread::Builder::new().name("tessel-aviso".to_owned()).spawn(move || {
+                let mut data = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(window as _),
+                    uID: ICON_ID,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: NIIF_WARNING,
+                    ..Default::default()
+                };
+                copy_text(&mut data.szInfoTitle, &title);
+                copy_text(&mut data.szInfo, &text);
+                // SAFETY: `data` está completa y vive durante la llamada; si el ícono ya no está,
+                // Windows devuelve un error.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                }
+            });
+        }
     }
 
     impl Drop for Tray {
         fn drop(&mut self) {
             // SAFETY: si la ventana ya no existe, Windows devuelve un error.
             let posted = unsafe {
-                PostMessageW(Some(HWND(self.window as _)), WM_CLOSE, WPARAM(0), LPARAM(0))
+                PostMessageW(Some(HWND(self.window as _)), WM_RELEASE, WPARAM(0), LPARAM(0))
             };
             if posted.is_ok() {
                 // Con el Explorador colgado no se espera para siempre.
@@ -125,7 +161,8 @@ mod native {
         }
     }
 
-    /// Pide que se abra al programa escondido con esa clave. Verdadero si respondió que lo hará.
+    /// Pide que se abra a la otra copia de este programa escondida con esa clave, y espera a que lo
+    /// haga: entonces quita su ícono. Verdadero si lo hizo; si no, hay que abrir esta copia.
     pub fn wake(key: &str) -> bool {
         // SAFETY: las cadenas viven durante la llamada; `answer` y `pid` son locales.
         unsafe {
@@ -134,6 +171,11 @@ mod native {
             };
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
+            // Cualquier programa puede usar ese nombre de ventana: solo vale otra copia de este.
+            let own = process_list::path(std::process::id());
+            if own.is_none() || process_list::path(pid) != own {
+                return false;
+            }
             // El usuario acaba de abrir esta copia: le cede a la otra el permiso de ponerse delante.
             let _ = AllowSetForegroundWindow(pid);
             let mut answer = 0;
@@ -146,8 +188,20 @@ mod native {
                 2000,
                 Some(&mut answer),
             );
-            answer as isize == AWAKE
+            if answer as isize != AWAKE {
+                return false;
+            }
         }
+        // Que recibiera el aviso no quiere decir que la ventana haya vuelto.
+        let limit = Instant::now() + WAKE_WAIT;
+        // SAFETY: las cadenas viven durante la llamada.
+        while unsafe { FindWindowW(CLASS, &HSTRING::from(key)) }.is_ok() {
+            if Instant::now() >= limit {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     fn icon_data(window: HWND, state: &State) -> NOTIFYICONDATAW {
@@ -161,11 +215,16 @@ mod native {
             Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
             ..Default::default()
         };
-        let room = data.szTip.len() - 1;
-        for (to, from) in data.szTip[..room].iter_mut().zip(state.texts.tip.encode_utf16()) {
+        copy_text(&mut data.szTip, state.texts.tip);
+        data
+    }
+
+    /// Copia lo que quepa y deja el cero del final.
+    fn copy_text(room: &mut [u16], text: &str) {
+        let last = room.len() - 1;
+        for (to, from) in room[..last].iter_mut().zip(text.encode_utf16()) {
             *to = from;
         }
-        data
     }
 
     fn add_icon(window: HWND, state: &State) -> bool {
@@ -250,17 +309,25 @@ mod native {
                 (state.on_event)(TrayEvent::Open);
                 LRESULT(AWAKE)
             }
-            WM_CLOSE => {
-                // SAFETY: la ventana y el ícono son de este hilo.
+            WM_RELEASE => {
+                state.released.set(true);
+                // SAFETY: la ventana es de este hilo. Sin su nombre nadie la encuentra ya, aunque el
+                // Explorador tarde en quitar el ícono.
                 unsafe {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window, state));
+                    let _ = SetWindowTextW(window, w!(""));
                     let _ = DestroyWindow(window);
                 }
                 LRESULT(0)
             }
             WM_DESTROY => {
-                // SAFETY: termina el ciclo de mensajes de este hilo.
-                unsafe { PostQuitMessage(0) };
+                if !state.released.get() {
+                    (state.on_event)(TrayEvent::Lost);
+                }
+                // SAFETY: la ventana y el ícono son de este hilo; termina su ciclo de mensajes.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window, state));
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             _ if message == state.taskbar_created => {
@@ -344,6 +411,7 @@ mod native {
                 icon,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 menu_open: Cell::new(false),
+                released: Cell::new(false),
                 on_event,
             });
             // Con el programa como administrador, el aviso del Explorador se perdería.
@@ -351,7 +419,7 @@ mod native {
             if add_icon(window, &state) {
                 SetWindowLongPtrW(window, GWLP_USERDATA, &raw const *state as isize);
                 if ready.send(Ok(window.0 as isize)).is_err() {
-                    let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(window), WM_RELEASE, WPARAM(0), LPARAM(0));
                 }
                 let mut message = MSG::default();
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -391,7 +459,8 @@ mod native {
                 return;
             };
             assert!(!wake(&format!("{key}-otra")));
-            assert!(wake(&key));
+            // Recibe el aviso pero no se muestra: quien llama abre su propia ventana.
+            assert!(!wake(&key));
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Open));
 
             // Un reinicio del Explorador lo vuelve a crear en lugar de darlo por perdido.
@@ -405,9 +474,32 @@ mod native {
                 }
             }
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TrayEvent::Open; 2]);
+            // Al mostrarse suelta el ícono, y eso es lo que se espera.
+            let restores = thread::spawn(move || {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Open));
+                drop(tray);
+                // Soltarlo no es perderlo.
+                assert!(!rx.try_iter().any(|event| event == TrayEvent::Lost));
+            });
             assert!(wake(&key));
-            drop(tray);
+            restores.join().unwrap();
             assert!(!wake(&key));
+        }
+
+        #[test]
+        fn an_icon_closed_by_someone_else_is_reported_as_lost() {
+            let key = format!("prueba-perdida-{}", std::process::id());
+            let (tx, rx) = mpsc::channel();
+            let Ok(tray) = Tray::show(&key, TEXTS, move |event| {
+                let _ = tx.send(event);
+            }) else {
+                eprintln!("sin barra de tareas: no se pudo probar el ícono");
+                return;
+            };
+            let window = HWND(tray.window as _);
+            unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Lost));
+            drop(tray);
         }
     }
 }

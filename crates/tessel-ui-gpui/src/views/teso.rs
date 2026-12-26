@@ -7,6 +7,7 @@ use std::{cell::Cell, rc::Rc};
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
+    idioma::{Idioma, Par, tablero, teso as i18n},
     state::AppStores,
     teso::{
         adornos::ADORNOS,
@@ -28,11 +29,9 @@ use super::{
 
 pub(crate) use perfiles::DIALOGOS;
 
-const TITULO: &str = "Tu Teso";
 /// Por debajo de este tamaño las patas y el mando no se distinguen: se enseña solo el busto.
 const MIN_CON_MANDO: f32 = 40.;
 const RANURA_LIENZO: u32 = 0;
-const LLENO: &str = "Ya tiene 12 adornos: quita uno para añadir otro.";
 
 fn imagen(dibujo: Dibujo, size: f32, ranura: Option<u32>) -> Div {
     // Al doble, como el resto de dibujos, para pantallas densas.
@@ -89,7 +88,7 @@ pub(crate) const PESTANAS: [&str; Pestana::TODAS.len()] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pestana {
-    Partes(&'static str, &'static [Parte]),
+    Partes(Par, &'static [Parte]),
     Adornos,
     Listos,
 }
@@ -98,50 +97,50 @@ impl Pestana {
     const TODAS: [Self; 10] = [
         Self::Listos,
         Self::orejas(ANIMALES_OFRECIDOS),
-        Self::Partes("Pelaje", &[Parte::Color, Parte::Pelaje]),
-        Self::Partes("Pelo", &[Parte::ColorPelo, Parte::Pelo]),
-        Self::Partes("Manchas", &[Parte::ColorManchas, Parte::Manchas]),
-        Self::Partes("Ojos", &[Parte::OjoIzquierdo, Parte::OjoDerecho]),
-        Self::Partes("Boca", &[Parte::Boca]),
-        Self::Partes("Mejillas", &[Parte::Mejillas]),
-        Self::Partes("Fondo", &[Parte::ColorFondo, Parte::Fondo]),
+        Self::Partes(i18n::TAB_PELAJE, &[Parte::Color, Parte::Pelaje]),
+        Self::Partes(i18n::TAB_PELO, &[Parte::ColorPelo, Parte::Pelo]),
+        Self::Partes(i18n::TAB_MANCHAS, &[Parte::ColorManchas, Parte::Manchas]),
+        Self::Partes(i18n::TAB_OJOS, &[Parte::OjoIzquierdo, Parte::OjoDerecho]),
+        Self::Partes(i18n::TAB_BOCA, &[Parte::Boca]),
+        Self::Partes(i18n::TAB_MEJILLAS, &[Parte::Mejillas]),
+        Self::Partes(i18n::TAB_FONDO, &[Parte::ColorFondo, Parte::Fondo]),
         Self::Adornos,
     ];
 
     /// Con un solo animal no hay nada que elegir: quedan las orejas.
     const fn orejas(animales: u8) -> Self {
         if animales > 1 {
-            Self::Partes("Animal", &[Parte::Especie, Parte::Orejas])
+            Self::Partes(i18n::TAB_ANIMAL, &[Parte::Especie, Parte::Orejas])
         } else {
-            Self::Partes("Orejas", &[Parte::Orejas])
+            Self::Partes(i18n::TAB_OREJAS, &[Parte::Orejas])
         }
     }
 
-    fn nombre(self) -> &'static str {
+    fn nombre(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::Partes(nombre, _) => nombre,
-            Self::Adornos => "Adornos",
-            Self::Listos => "Listos",
+            Self::Partes(nombre, _) => nombre.get(idioma),
+            Self::Adornos => i18n::TAB_ADORNOS.get(idioma),
+            Self::Listos => i18n::TAB_LISTOS.get(idioma),
         }
     }
 }
 
-fn titulo_de(parte: Parte) -> &'static str {
+fn titulo_de(parte: Parte, idioma: Idioma) -> &'static str {
     match parte {
-        Parte::Especie => "Animal",
-        Parte::Pelaje => "Tipo de pelaje",
-        Parte::Color => "Color del pelaje",
-        Parte::Orejas => "Orejas",
-        Parte::Pelo => "Peinado",
-        Parte::ColorPelo => "Color del pelo",
-        Parte::Manchas => "Manchas",
-        Parte::ColorManchas => "Color de las manchas",
-        Parte::OjoIzquierdo => "Ojo izquierdo",
-        Parte::OjoDerecho => "Ojo derecho",
-        Parte::Boca => "Boca",
-        Parte::Mejillas => "Mejillas",
-        Parte::Fondo => "Dibujo del fondo",
-        Parte::ColorFondo => "Color del fondo",
+        Parte::Especie => i18n::PARTE_ANIMAL.get(idioma),
+        Parte::Pelaje => i18n::PARTE_TIPO_PELAJE.get(idioma),
+        Parte::Color => i18n::PARTE_COLOR_PELAJE.get(idioma),
+        Parte::Orejas => i18n::PARTE_OREJAS.get(idioma),
+        Parte::Pelo => i18n::PARTE_PEINADO.get(idioma),
+        Parte::ColorPelo => i18n::PARTE_COLOR_PELO.get(idioma),
+        Parte::Manchas => i18n::PARTE_MANCHAS.get(idioma),
+        Parte::ColorManchas => i18n::PARTE_COLOR_MANCHAS.get(idioma),
+        Parte::OjoIzquierdo => i18n::PARTE_OJO_IZQ.get(idioma),
+        Parte::OjoDerecho => i18n::PARTE_OJO_DER.get(idioma),
+        Parte::Boca => i18n::PARTE_BOCA.get(idioma),
+        Parte::Mejillas => i18n::PARTE_MEJILLAS.get(idioma),
+        Parte::Fondo => i18n::PARTE_DIBUJO_FONDO.get(idioma),
+        Parte::ColorFondo => i18n::PARTE_COLOR_FONDO.get(idioma),
     }
 }
 
@@ -251,6 +250,8 @@ impl TesoView {
     /// Botón de la barra lateral.
     pub fn boton(vista: &Entity<Self>, p: ThemePalette, cx: &App) -> Stateful<Div> {
         let este = vista.read(cx);
+        let idioma = este.stores.idioma(cx);
+        let tip = i18n::TU_TESO.get(idioma);
         let abierto = matches!(este.modo, Modo::Editor | Modo::Perfiles);
         let teso = &este.stores.mi_teso(cx);
         let vista = vista.clone();
@@ -265,7 +266,7 @@ impl TesoView {
             .tab_index(0)
             .hover(move |s| s.border_color(rgb(p.ink_muted)))
             .focus_visible(move |s| s.border_color(rgb(p.warn)))
-            .tooltip(|_, cx| super::theme::hint(TITULO, cx))
+            .tooltip(move |_, cx| super::theme::hint(tip, cx))
             .child(retrato(teso, Vista::Busto, 42., None))
             .on_click(move |_, _, cx| vista.update(cx, |este, cx| este.abrir(cx)))
     }
@@ -292,7 +293,9 @@ impl TesoView {
     fn seguir_perfil(&mut self, cx: &App) {
         let activo = self.stores.perfiles.read(cx).activo().map(|p| &p.id);
         let mismo = activo == self.editando.as_ref();
-        if !self.editor.cambiado()
+        // Mientras se guarda no se sabe todavía contra qué comparar: se mira al terminar.
+        if self.guardando.is_none()
+            && !self.editor.cambiado()
             && !self.editor.en_gesto()
             && perfiles::otro_teso(self.editor.actual(), &self.stores.mi_teso(cx), mismo)
         {
@@ -318,6 +321,11 @@ impl TesoView {
     /// Distinto en cada una de sus pantallas.
     pub(super) fn pantalla(&self) -> u8 {
         self.modo as u8
+    }
+
+    /// Hay algo que se perdería al cerrar la app.
+    pub(super) fn a_medias(&self) -> bool {
+        self.abierto() || self.sin_guardar || self.guardando.is_some()
     }
 
     pub(super) fn abierto(&self) -> bool {
@@ -350,6 +358,7 @@ impl TesoView {
         {
             return;
         }
+        let idioma = self.stores.idioma(cx);
         match self
             .stores
             .guardar_teso(self.editando.as_deref(), teso.clone(), cx)
@@ -357,7 +366,7 @@ impl TesoView {
             Ok(None) => self.cerrar(window, cx),
             Ok(Some(turno)) => {
                 self.guardando = Some((turno, teso));
-                self.aviso = Some(("Guardando…".to_owned(), false));
+                self.aviso = Some((i18n::GUARDANDO.get(idioma).to_owned(), false));
                 cx.notify();
             }
             Err(motivo) => {
@@ -380,12 +389,17 @@ impl TesoView {
             return;
         };
         match resultado {
-            // Lo que se cambió mientras se guardaba todavía no está guardado.
-            Ok(()) if *self.editor.actual() != teso => self.aviso = None,
-            Ok(()) => self.guardado = self.modo == Modo::Editor,
+            Ok(()) => {
+                self.editor.marcar_guardado(teso);
+                self.aviso = None;
+                // Lo que se cambió mientras se guardaba todavía no está guardado, y en «Perfiles» no
+                // hay editor que cerrar.
+                self.guardado = self.modo == Modo::Editor && !self.editor.cambiado();
+            }
             Err(error) => {
+                let idioma = self.stores.idioma(cx);
                 self.sin_guardar = true;
-                self.aviso = Some((format!("No se guardó: {error}. Tu Teso sigue aquí."), true));
+                self.aviso = Some((i18n::teso_no_se_guardo(idioma, &error), true));
             }
         }
     }
@@ -404,7 +418,8 @@ impl TesoView {
 
     fn sumar(&mut self, cx: &mut Context<Self>, cambio: impl FnOnce(&mut Editor) -> bool) {
         if !self.editar(cx, cambio) {
-            self.aviso = Some((LLENO.to_owned(), true));
+            let idioma = self.stores.idioma(cx);
+            self.aviso = Some((i18n::LIMITE_ADORNOS.get(idioma).to_owned(), true));
         }
     }
 
@@ -413,12 +428,14 @@ impl TesoView {
     }
 
     fn copiar(&mut self, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(self.editor.actual().codigo()));
-        self.aviso = Some(("Código copiado.".to_owned(), false));
+        self.aviso = Some((i18n::CODIGO_COPIADO.get(idioma).to_owned(), false));
         cx.notify();
     }
 
     fn pegar(&mut self, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let texto = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -426,9 +443,9 @@ impl TesoView {
         self.aviso = Some(match Teso::desde_codigo(&texto) {
             Ok(teso) => {
                 self.editar(cx, |e| e.poner(teso));
-                ("Teso cargado del código.".to_owned(), false)
+                (i18n::TESO_CARGADO_CODIGO.get(idioma).to_owned(), false)
             }
-            Err(error) => (error.to_string(), true),
+            Err(error) => (error.mensaje(idioma), true),
         });
         cx.notify();
     }
@@ -607,6 +624,7 @@ impl TesoView {
     }
 
     fn formas(&self, p: ThemePalette, parte: Parte, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let teso = self.editor.actual();
         let base = teso.sin_adornos();
         let actual = teso.parte(parte);
@@ -616,7 +634,7 @@ impl TesoView {
             let ranura = 1 + parte as u32 * 32 + i as u32;
             let dibujo = retrato(&base.con(parte, valor), Vista::Busto, 64., Some(ranura));
             let id = SharedString::from(format!("teso-{parte:?}-{i}"));
-            self.ficha(p, id, actual == valor, dibujo, nombre)
+            self.ficha(p, id, actual == valor, dibujo, nombre.get(idioma))
                 .on_click(cx.listener(move |este, _, _, cx| {
                     este.editar(cx, |e| e.cambiar_parte(parte, valor));
                 }))
@@ -627,13 +645,15 @@ impl TesoView {
         &self,
         p: ThemePalette,
         id: &'static str,
-        colores: &'static [(u32, &'static str)],
+        colores: &'static [(u32, Par)],
         actual: u8,
         cx: &mut Context<Self>,
         hacer: impl Fn(&mut Editor, u8) + Copy + 'static,
     ) -> Div {
+        let idioma = self.stores.idioma(cx);
         let botones = colores.iter().enumerate().map(|(i, &(color, nombre))| {
             let elegido = usize::from(actual) == i;
+            let tip = nombre.get(idioma);
             div()
                 .id((id, i))
                 .sofa()
@@ -645,7 +665,7 @@ impl TesoView {
                 .tab_index(0)
                 .hover(move |s| s.border_color(rgb(p.ink_muted)))
                 .focus_visible(move |s| s.border_color(rgb(p.warn)))
-                .tooltip(move |_, cx| super::theme::hint(nombre, cx))
+                .tooltip(move |_, cx| super::theme::hint(tip, cx))
                 .child(
                     div()
                         .size(px(22.))
@@ -662,15 +682,22 @@ impl TesoView {
     }
 
     fn panel(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let mut panel = columna().gap(px(10.));
         match self.pestana {
             Pestana::Partes(_, partes) => {
                 for &parte in partes {
-                    panel = panel.child(rotulo(p, titulo_de(parte)));
+                    panel = panel.child(rotulo(p, titulo_de(parte, idioma)));
                     panel = panel.child(match parte.colores() {
                         Some(colores) => {
                             let actual = self.editor.actual().parte(parte);
-                            self.colores(p, titulo_de(parte), colores, actual, cx, move |e, v| {
+                            let id = match parte {
+                                Parte::Color => "teso-col-pelaje",
+                                Parte::ColorPelo => "teso-col-pelo",
+                                Parte::ColorManchas => "teso-col-manchas",
+                                _ => "teso-col-fondo",
+                            };
+                            self.colores(p, id, colores, actual, cx, move |e, v| {
                                 e.cambiar_parte(parte, v)
                             })
                         }
@@ -679,17 +706,19 @@ impl TesoView {
                 }
                 panel
             }
-            Pestana::Listos => panel.child(rotulo(p, "Elige uno y cámbialo a tu gusto")).child(
-                rejilla().children(LISTOS.iter().enumerate().map(|(i, (nombre, teso))| {
-                    let elegido = self.editor.actual() == teso;
-                    let dibujo = retrato(teso, Vista::Busto, 96., None);
-                    self.ficha(p, ("teso-listo", i), elegido, dibujo, nombre)
-                        .w(px(118.))
-                        .on_click(cx.listener(move |este, _, _, cx| {
-                            este.editar(cx, |e| e.poner(LISTOS[i].1.clone()));
-                        }))
-                })),
-            ),
+            Pestana::Listos => panel
+                .child(rotulo(p, i18n::ELIGE_UNO_Y_CAMBIALO.get(idioma)))
+                .child(
+                    rejilla().children(LISTOS.iter().enumerate().map(|(i, (nombre, teso))| {
+                        let elegido = self.editor.actual() == teso;
+                        let dibujo = retrato(teso, Vista::Busto, 96., None);
+                        self.ficha(p, ("teso-listo", i), elegido, dibujo, nombre.get(idioma))
+                            .w(px(118.))
+                            .on_click(cx.listener(move |este, _, _, cx| {
+                                este.editar(cx, |e| e.poner(LISTOS[i].1.clone()));
+                            }))
+                    })),
+                ),
             Pestana::Adornos => {
                 let puestos = self.editor.actual().adornos();
                 let elegido = self.editor.elegido();
@@ -697,23 +726,20 @@ impl TesoView {
                     .when(!puestos.is_empty(), |el| {
                         el.child(rotulo(
                             p,
-                            format!("En tu Teso ({} de {MAX_ADORNOS})", puestos.len()),
+                            i18n::en_tu_teso(idioma, puestos.len(), MAX_ADORNOS),
                         ))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(
                             puestos.iter().enumerate().map(|(i, adorno)| {
                                 boton(p, ("teso-puesto", i))
                                     .when(elegido == Some(i), |el| marcado(el, p))
-                                    .child(adorno.nombre())
+                                    .child(adorno.nombre(idioma))
                                     .on_click(cx.listener(move |este, _, _, cx| {
                                         este.editar(cx, |e| e.elegir(Some(i)));
                                     }))
                             }),
                         ))
                     })
-                    .child(rotulo(
-                        p,
-                        "Añade uno y arrástralo donde quieras sobre tu Teso",
-                    ))
+                    .child(rotulo(p, i18n::ANADE_Y_ARRASTRA.get(idioma)))
                     .child(rejilla().children(ADORNOS.iter().enumerate().map(|(i, info)| {
                         // Sobre crema se ven todos los contornos, también en temas oscuros.
                         let dibujo = div()
@@ -721,7 +747,7 @@ impl TesoView {
                             .rounded(px(p.radio(14.)))
                             .bg(rgb(COLORES[7].0))
                             .child(imagen(Dibujo::Adorno(i as u8), 52., None));
-                        self.ficha(p, ("teso-adorno", i), false, dibujo, info.nombre)
+                        self.ficha(p, ("teso-adorno", i), false, dibujo, info.nombre.get(idioma))
                             .on_click(cx.listener(move |este, _, _, cx| {
                                 if let Some(adorno) = Adorno::de_tipo(i as u8) {
                                     este.sumar(cx, |e| e.agregar(adorno));
@@ -739,9 +765,10 @@ impl TesoView {
         valor: i16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let idioma = self.stores.idioma(cx);
         let (id, texto, rango, unidad, arrastre) = [
-            ("teso-tamano", "Tamaño", RANGO_TAMANO, "%", Arrastre::Tamano),
-            ("teso-giro", "Giro", RANGO_GIRO, "°", Arrastre::Giro),
+            ("teso-tamano", i18n::TAMANO.get(idioma), RANGO_TAMANO, "%", Arrastre::Tamano),
+            ("teso-giro", i18n::GIRO.get(idioma), RANGO_GIRO, "°", Arrastre::Giro),
         ][cual];
         let medida = self.barras[cual].clone();
         let parte = f32::from(valor - rango.0) / f32::from(rango.1 - rango.0);
@@ -824,6 +851,7 @@ impl TesoView {
 
     /// Ajustes del adorno elegido.
     fn ajustes(&self, p: ThemePalette, cx: &mut Context<Self>) -> Option<Div> {
+        let idioma = self.stores.idioma(cx);
         let adorno = *self.editor.adorno_elegido()?;
         let fila = || div().flex().gap(px(6.));
         Some(
@@ -831,7 +859,7 @@ impl TesoView {
                 .child(
                     div()
                         .font_weight(FontWeight::BOLD)
-                        .child(adorno.nombre()),
+                        .child(adorno.nombre(idioma)),
                 )
                 .child(self.barra(p, 0, adorno.tamano(), cx))
                 .child(self.barra(p, 1, adorno.giro(), cx))
@@ -845,19 +873,19 @@ impl TesoView {
                 ))
                 .child(
                     fila()
-                        .child(self.accion(p, "teso-voltear", "Voltear", true, cx, |este, _, cx| {
+                        .child(self.accion(p, "teso-voltear", i18n::VOLTEAR.get(idioma), true, cx, |este, _, cx| {
                             este.editar(cx, |e| e.cambiar_adorno(Adorno::voltear))
                         }))
-                        .child(self.accion(p, "teso-frente", "Al frente", true, cx, |este, _, cx| {
+                        .child(self.accion(p, "teso-frente", i18n::AL_FRENTE.get(idioma), true, cx, |este, _, cx| {
                             este.editar(cx, Editor::al_frente)
                         })),
                 )
                 .child(
                     fila()
-                        .child(self.accion(p, "teso-duplicar", "Duplicar", true, cx, |este, _, cx| {
+                        .child(self.accion(p, "teso-duplicar", i18n::DUPLICAR.get(idioma), true, cx, |este, _, cx| {
                             este.sumar(cx, Editor::duplicar)
                         }))
-                        .child(self.accion(p, "teso-quitar", "Quitar", true, cx, |este, _, cx| {
+                        .child(self.accion(p, "teso-quitar", i18n::QUITAR.get(idioma), true, cx, |este, _, cx| {
                             este.editar(cx, Editor::quitar)
                         })),
                 )
@@ -866,17 +894,15 @@ impl TesoView {
                         .text_size(px(11.5))
                         .line_height(px(15.))
                         .text_color(rgb(p.ink_muted))
-                        .child(
-                            "Teclas: flechas mueven, + y − cambian el tamaño, R gira, \
-                             V voltea, F al frente, D duplica, Supr quita y Av Pág pasa a otro.",
-                        ),
+                        .child(i18n::AYUDA_TECLAS_ADORNOS.get(idioma)),
                 ),
         )
     }
 
     fn compartir(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         caja(p)
-            .child(rotulo(p, "Código para compartir"))
+            .child(rotulo(p, i18n::CODIGO_PARA_COMPARTIR.get(idioma)))
             .child(
                 div()
                     .px(px(8.))
@@ -891,10 +917,10 @@ impl TesoView {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(self.accion(p, "teso-copiar", "Copiar", true, cx, |este, _, cx| {
+                    .child(self.accion(p, "teso-copiar", i18n::COPIAR.get(idioma), true, cx, |este, _, cx| {
                         este.copiar(cx)
                     }))
-                    .child(self.accion(p, "teso-pegar", "Pegar", true, cx, |este, _, cx| {
+                    .child(self.accion(p, "teso-pegar", i18n::PEGAR.get(idioma), true, cx, |este, _, cx| {
                         este.pegar(cx)
                     })),
             )
@@ -920,6 +946,7 @@ impl TesoView {
     }
 
     fn editor(&self, p: ThemePalette, area: Size<Pixels>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         let ancho = f32::from(area.width).min(984.) - 24.;
         let alto = f32::from(area.height).min(784.) - 24.;
         let angosto = ancho < 660.;
@@ -930,20 +957,22 @@ impl TesoView {
         let historial = div()
             .flex()
             .gap(px(6.))
-            .child(self.accion(p, "teso-deshacer", "Deshacer", atras, cx, |este, _, cx| {
+            .child(self.accion(p, "teso-deshacer", i18n::DESHACER.get(idioma), atras, cx, |este, _, cx| {
                 este.editar(cx, Editor::deshacer)
             }))
-            .child(self.accion(p, "teso-rehacer", "Rehacer", adelante, cx, |este, _, cx| {
+            .child(self.accion(p, "teso-rehacer", i18n::REHACER.get(idioma), adelante, cx, |este, _, cx| {
                 este.editar(cx, Editor::rehacer)
             }));
         let suerte = div()
             .flex()
             .gap(px(6.))
-            .child(self.accion(p, "teso-azar", "Al azar", true, cx, |este, _, cx| este.azar(cx)))
+            .child(self.accion(p, "teso-azar", i18n::AL_AZAR.get(idioma), true, cx, |este, _, cx| {
+                este.azar(cx)
+            }))
             .child(self.accion(
                 p,
                 "teso-restablecer",
-                "Restablecer",
+                i18n::RESTABLECER.get(idioma),
                 cambiado,
                 cx,
                 |este, _, cx| este.editar(cx, Editor::restablecer),
@@ -977,7 +1006,7 @@ impl TesoView {
             Pestana::TODAS.into_iter().enumerate().map(|(i, pestana)| {
                 boton(p, ("teso-pestana", i))
                     .when(self.pestana == pestana, |el| marcado(el, p))
-                    .child(pestana.nombre())
+                    .child(pestana.nombre(idioma))
                     .on_click(cx.listener(move |este, _, _, cx| {
                         este.pestana = pestana;
                         este.scroll.set_offset(Default::default());
@@ -1011,7 +1040,7 @@ impl TesoView {
                 .text_color(rgb(if *error { p.danger } else { p.ok }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(if *error {
-                    format!("Error: {texto}")
+                    tablero::error_con_mensaje(idioma, texto)
                 } else {
                     texto.clone()
                 })
@@ -1024,7 +1053,7 @@ impl TesoView {
             .child(
                 boton(p, "teso-cancelar")
                     .px(px(16.))
-                    .child("Cancelar")
+                    .child(i18n::CANCELAR.get(idioma))
                     .on_click(cx.listener(|este, _, window, cx| este.cerrar(window, cx))),
             )
             .child(
@@ -1033,7 +1062,7 @@ impl TesoView {
                     .bg(rgb(0xD92C54))
                     .border_color(color_alpha(0xFFFFFF, 215))
                     .text_color(rgb(0xFFFFFF))
-                    .child("Guardar")
+                    .child(i18n::GUARDAR.get(idioma))
                     .on_click(cx.listener(|este, _, window, cx| este.guardar(window, cx))),
             );
         ventana(p, ancho, alto)
@@ -1052,12 +1081,13 @@ impl TesoView {
 
     /// Todos los animales, mandos y tamaños juntos, para revisarlos de un vistazo.
     fn hoja(&self, p: ThemePalette, area: Size<Pixels>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         let animales = |vista: Vista, size: f32| {
             ANIMALES
                 .iter()
                 .map(move |teso| retrato(teso, vista, size, None))
         };
-        let mut hoja = columna().gap(px(12.)).child(rotulo(p, "Listos")).child(
+        let mut hoja = columna().gap(px(12.)).child(rotulo(p, i18n::TAB_LISTOS.get(idioma))).child(
             rejilla().children(
                 LISTOS
                     .iter()
@@ -1066,12 +1096,12 @@ impl TesoView {
         );
         for size in [24., 48., 96., 256.] {
             hoja = hoja
-                .child(rotulo(p, format!("Animales a {size} px")))
+                .child(rotulo(p, i18n::animales_a_px(idioma, size as u32)))
                 .child(rejilla().children(animales(Vista::Busto, size)));
         }
         for mando in Mando::TODOS {
             hoja = hoja
-                .child(rotulo(p, mando.nombre()))
+                .child(rotulo(p, mando.nombre(idioma)))
                 .child(rejilla().children(animales(Vista::Mando(mando), 120.)))
                 .child(
                     rejilla().items_end().children(
@@ -1082,7 +1112,7 @@ impl TesoView {
                 );
         }
         hoja = hoja
-            .child(rotulo(p, "Los ocho asientos"))
+            .child(rotulo(p, i18n::LOS_OCHO_ASIENTOS.get(idioma)))
             .child(rejilla().children(
                 (0..8).map(|i| asiento(i, 72., de_asiento(i, &LISTOS[0].1), Some(Mando::TODOS[i % 6]))),
             ));
@@ -1092,12 +1122,12 @@ impl TesoView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(titulo("Hoja de Tesos"))
+                    .child(titulo(i18n::HOJA_DE_TESOS.get(idioma)))
                     .child(
                         boton(p, "teso-hoja-cerrar")
                             .mr(px(140.))
                             .child(line_icon(r#"<path d="M5 5l14 14M5 19L19 5"/>"#, p.ink, 14))
-                            .child("Cerrar")
+                            .child(i18n::CERRAR.get(idioma))
                             .on_click(cx.listener(|este, _, window, cx| este.cerrar(window, cx))),
                     ),
             )
@@ -1288,10 +1318,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn the_animal_tab_only_appears_when_there_is_a_choice() {
-        assert_eq!(Pestana::orejas(1), Pestana::Partes("Orejas", &[Parte::Orejas]));
+        assert_eq!(Pestana::orejas(1), Pestana::Partes(i18n::TAB_OREJAS, &[Parte::Orejas]));
         for animales in 2..=5 {
             let pestana = Pestana::orejas(animales);
-            assert_eq!(pestana, Pestana::Partes("Animal", &[Parte::Especie, Parte::Orejas]));
+            assert_eq!(
+                pestana,
+                Pestana::Partes(i18n::TAB_ANIMAL, &[Parte::Especie, Parte::Orejas])
+            );
         }
         assert_eq!(Pestana::TODAS[1], Pestana::orejas(ANIMALES_OFRECIDOS));
     }
