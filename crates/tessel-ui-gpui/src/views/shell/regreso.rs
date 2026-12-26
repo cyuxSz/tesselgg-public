@@ -209,7 +209,7 @@ struct LugarAudio {
 
 impl MainWindow {
     /// Todo lo que hace falta para volver aquí. `None` si hay algo a medias que se perdería: un editor o
-    /// un menú abiertos, un nombre sin guardar o un trabajo en marcha.
+    /// un menú abiertos, un nombre sin guardar, un trabajo en marcha o una sala.
     pub fn lugar(&self, cx: &App) -> Option<Lugar> {
         let (catalogo, sesion) = (self.stores.catalog.read(cx), self.stores.session.read(cx));
         let perfiles = self.stores.perfiles.read(cx);
@@ -224,7 +224,8 @@ impl MainWindow {
             || self.filters_popover.read(cx).open
             || perfiles.ocupado(self.stores.idioma(cx)).is_some()
             || perfiles.dialogo.is_some()
-            || sesion.asking.is_some();
+            || sesion.asking.is_some()
+            || self.sections.read(cx).en_sala();
         if a_medias {
             return None;
         }

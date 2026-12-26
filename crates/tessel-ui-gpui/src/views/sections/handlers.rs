@@ -427,7 +427,7 @@ impl SectionsView {
         self.boton_si(!self.handlers.ocupado, id, texto, principal, cx, pulsar)
     }
 
-    fn boton_si(
+    pub(super) fn boton_si(
         &self,
         listo: bool,
         id: impl Into<ElementId>,
@@ -444,7 +444,7 @@ impl SectionsView {
             .when(listo, |el| el.on_click(cx.listener(move |this, _, _, cx| pulsar(this, cx))))
     }
 
-    fn texto(&self, texto: impl Into<SharedString>, color: u32) -> Div {
+    pub(super) fn texto(&self, texto: impl Into<SharedString>, color: u32) -> Div {
         div()
             .min_w(px(0.))
             .text_size(px(12.5))
@@ -453,7 +453,7 @@ impl SectionsView {
             .child(texto.into())
     }
 
-    fn titulo(&self, texto: impl Into<SharedString>, lado: f32) -> Div {
+    pub(super) fn titulo(&self, texto: impl Into<SharedString>, lado: f32) -> Div {
         div()
             .min_w(px(0.))
             .text_size(px(lado))
@@ -462,7 +462,7 @@ impl SectionsView {
             .child(texto.into())
     }
 
-    fn tarjeta(&self) -> Div {
+    pub(super) fn tarjeta(&self) -> Div {
         self.panel().relative().flex().flex_col().w_full().p(px(16.)).gap(px(10.))
     }
 

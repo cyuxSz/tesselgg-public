@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, secciones, tablero, teso,
+    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, sala, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
@@ -42,6 +42,7 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
         ("dividida", dividida::TODOS_PARES),
         ("handlers", handlers::TODOS_PARES),
         ("mandos", mandos::TODOS_PARES),
+        ("sala", sala::TODOS_PARES),
         ("secciones", secciones::TODOS_PARES),
         ("tablero", tablero::TODOS_PARES),
         ("teso", teso::TODOS_PARES),
@@ -1279,4 +1280,27 @@ fn handler_messages_are_told_in_both_languages() {
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
     let rejected = Handler::parse(&roto).unwrap_err();
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Rechazado(rejected.clone())), &["version: ", "\n"]);
+}
+
+#[test]
+fn los_textos_de_la_sala_estan_en_los_dos_idiomas() {
+    use tessel_net::room::{End, RoomError};
+    let a = "__PARAM_A__";
+    comprobar_ambos("sala::sala_de", |i| sala::sala_de(i, a), &[a]);
+    comprobar_ambos("sala::cuantos", |i| sala::cuantos(i, 3, 8), &["3", "8"]);
+    for fin in [End::Closed, End::Lost] {
+        comprobar_ambos("sala::fin", |i| sala::fin(i, fin).to_owned(), &[]);
+    }
+    for error in [
+        RoomError::BadCode,
+        RoomError::NotLocal,
+        RoomError::Unreachable,
+        RoomError::Refused,
+        RoomError::Full,
+        RoomError::OtherVersion,
+    ] {
+        comprobar_ambos("sala::fallo", |i| sala::fallo(i, &error), &[]);
+        assert_ne!(sala::fallo(Idioma::En, &error), sala::fallo(Idioma::Es, &error));
+    }
+    comprobar_ambos("sala::fallo", |i| sala::fallo(i, &RoomError::Failed(a.into())), &[a]);
 }

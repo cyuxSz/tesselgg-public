@@ -1006,12 +1006,14 @@ mod tests {
     fn startup_views_work_with_and_without_demo() {
         for (name, section) in [
             ("mods", NavSection::Mods),
-            ("amigos", NavSection::Amigos),
             ("doctor", NavSection::Doctor),
         ] {
             let view = StartupView::from_name(name);
             assert_eq!(view.nav_section(true), section);
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
+        }
+        for demo in [false, true] {
+            assert_eq!(StartupView::from_name("amigos").nav_section(demo), NavSection::Amigos);
         }
         let handlers = StartupView::from_name("handlers");
         assert_eq!(handlers.nav_section(false), NavSection::Handlers);
@@ -1021,7 +1023,7 @@ mod tests {
         let add = StartupView::from_name("amigos-agregar");
         assert_eq!(add, StartupView::AmigosAgregar);
         assert_eq!(add.nav_section(true), NavSection::Amigos);
-        assert_eq!(add.nav_section(false), NavSection::Bibliotecas);
+        assert_eq!(add.nav_section(false), NavSection::Amigos);
         let picker = StartupView::from_name("ajustes-ambientes");
         assert_eq!(picker, StartupView::AjustesAmbientes);
         assert!(!picker.overrides_theme());
