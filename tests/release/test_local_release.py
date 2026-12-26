@@ -31,6 +31,7 @@ class LocalTools(unittest.TestCase):
                        env=self.env, check=True, capture_output=True)
         self.exe = self.root / "tesselgg.exe"
         self.exe.write_bytes(b"Synthetic packaging bytes; never execute.\n")
+        (self.root / "LICENSE").write_bytes(b"Synthetic licence text\n")
         (self.root / "private-canary.txt").write_text("must not be included", encoding="utf-8")
 
     def run_script(self, name, *args):
@@ -38,9 +39,20 @@ class LocalTools(unittest.TestCase):
                                "-File", str(SCRIPTS / name), *map(str, args)],
                               cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
 
-    def pack(self, exe=None, out="out"):
+    def pack(self, exe=None, out="out", *more):
         return self.run_script("package_release.ps1", "-Executable", exe or self.exe,
-                               "-Workspace", self.root, "-OutputDirectory", self.root / out)
+                               "-Workspace", self.root, "-OutputDirectory", self.root / out, *more)
+
+    def test_a_fork_names_its_own_source(self):
+        url = "https://example.org/fork/tree/v1.2.3"
+        result = self.pack(None, "fork", "-SourceUrl", url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(result.stdout.strip()) as z:
+            source = z.read("SOURCE.txt").decode("utf-8")
+        self.assertIn(f"Source code of this version: {url}\n", source)
+        self.assertNotIn("tesselgg-public", source)
+        for bad in ("aqui", "http://example.org/fork", "https://", "https://example.org:abc/fork"):
+            self.assertNotEqual(self.pack(None, "bad", "-SourceUrl", bad).returncode, 0, bad)
 
     def test_archive_identity_member_and_reproducibility(self):
         archives = []
@@ -50,9 +62,13 @@ class LocalTools(unittest.TestCase):
             target = self.root / dirname / "TesselGG-v1.2.3-rc.1+build.4-Windows-Binary.zip"
             self.assertEqual(Path(result.stdout.strip()), target)
             with zipfile.ZipFile(target) as z:
-                self.assertEqual(z.namelist(), ["tesselgg.exe"])
+                self.assertEqual(z.namelist(), ["tesselgg.exe", "LICENSE", "SOURCE.txt"])
                 self.assertEqual(z.read("tesselgg.exe"), self.exe.read_bytes())
-                self.assertEqual(z.getinfo("tesselgg.exe").date_time, (2000, 1, 1, 0, 0, 0))
+                self.assertEqual(z.read("LICENSE"), (self.root / "LICENSE").read_bytes())
+                source = z.read("SOURCE.txt").decode("utf-8")
+                self.assertIn("GPL-3.0-or-later", source)
+                self.assertIn("/tesselgg-public/tree/v1.2.3-rc.1+build.4\n", source)
+                self.assertEqual({i.date_time for i in z.infolist()}, {(2000, 1, 1, 0, 0, 0)})
             archives.append(target.read_bytes())
         self.assertEqual(*archives)
 
@@ -68,6 +84,21 @@ class LocalTools(unittest.TestCase):
         (self.root / "Cargo.lock").unlink()
         self.assertNotEqual(self.pack().returncode, 0)
         self.assertFalse((self.root / "out").exists())
+
+    def test_missing_licence_fails_before_any_output(self):
+        (self.root / "LICENSE").unlink()
+        self.assertNotEqual(self.pack().returncode, 0)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_linked_licence_fails_before_any_output(self):
+        licence = self.root / "LICENSE"
+        licence.unlink()
+        try:
+            licence.symlink_to(self.root / "private-canary.txt")
+        except OSError:
+            self.skipTest("this account cannot create symbolic links")
+        self.assertNotEqual(self.pack(out="linked").returncode, 0)
+        self.assertFalse((self.root / "linked").exists())
 
     def test_unrelated_input_refused(self):
         self.assertNotEqual(self.pack(self.root / "private-canary.txt").returncode, 0)

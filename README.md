@@ -1,69 +1,134 @@
+<div align="center">
+
+<img src="docs/assets/logo.png" alt="TesselGG logo: a winking cat on a playing card" width="180" />
+
 # TesselGG
 
-Lanzador nativo en Rust (`eframe` / `egui`) para sesiones de juego cooperativo local, pantalla dividida, gestión segura de perfiles y compatibilidad por asiento en Windows.
+**A game launcher for playing together on the same PC.**
 
-## Arquitectura del workspace
+One library for all your games. A seat, a controller and a piece of the screen for each player.
 
-| Crate | Responsabilidad |
+![Status: in development](https://img.shields.io/badge/status-in%20development-d92c54?style=flat-square&labelColor=1c182b)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-3e78c9?style=flat-square&labelColor=1c182b)
+[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-f2b632?style=flat-square&labelColor=1c182b&logo=rust&logoColor=white)](Cargo.toml)
+![Languages: English and Spanish](https://img.shields.io/badge/app-English%20%2B%20Espa%C3%B1ol-6b5f9e?style=flat-square&labelColor=1c182b)
+
+<sub>**English** · [Español](docs/readme/README_es.md)</sub>
+
+<p>
+  <a href="#preview">Preview</a> ·
+  <a href="#in-development">What it does</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#what-main-holds-today">What is in <code>main</code></a>
+</p>
+
+<img src="docs/assets/banner.png" alt="TesselGG: a cat holding a hand of cards with a golden one in the middle, and the slogan Your games. Your people." width="960" />
+
+</div>
+
+---
+
+## Why TesselGG
+
+Playing on the same couch should be easy. In practice you open several launchers, fight with controllers and move windows by hand.
+
+TesselGG wants to put that in one place: pick a game, sit everyone down and play.
+
+> [!NOTE]
+> The app is in development and has no release yet. It lives in the [open pull requests](https://github.com/cyuxSz/tesselgg-public/pulls). The `main` branch holds only part of the source code.
+
+## Preview
+
+<div align="center">
+  <img src="docs/assets/ui-board.png" alt="TesselGG board with a game picked, four seats and a split screen for four players" width="960" />
+  <br />
+  <sub>Real capture of the version in development: a game on the board, four seats and the screen split in four. The games are made up for the example.</sub>
+</div>
+
+## In development
+
+This is what the version under review does today. It is not in `main` yet.
+
+- **One library.** Finds your installed games from Steam, GOG, Epic and Battle.net, plus the folders you choose.
+- **Split screen.** Opens one copy of the game per player and moves each window to its place. You arrange the screens by dragging. Some games do not allow more than one copy.
+- **Controllers per seat.** Press a button to take a seat. Made for Xbox, PlayStation and Nintendo controllers.
+- **Handlers.** Small text files that prepare a game for several players. You see every change first, and you can undo it.
+- **Same-network room.** Share a code and see who is in. It only gathers players for now: it does not share the game yet.
+- **Make it yours.** Player profiles, a cat avatar for each player, and 14 visual themes that you can copy and edit.
+
+<div align="center">
+  <img src="docs/assets/ui-library.png" alt="Library with games from a folder and one collection per store" width="470" />
+  <img src="docs/assets/ui-split.png" alt="Arranging four players on the screen" width="470" />
+  <img src="docs/assets/ui-handlers.png" alt="A handler showing every change before applying it" width="470" />
+  <img src="docs/assets/ui-room.png" alt="A same-network room with two people in it" width="470" />
+  <br />
+  <sub>The library, the screen layout, a handler with its changes in view, and a room with two people. Real captures of the version in development.</sub>
+</div>
+
+**Still missing:** testing with physical controllers and with real games in split screen.
+
+## How it works
+
+<div align="center">
+  <img src="docs/assets/four-seats.png" alt="Four cats with controllers, one screen split in four" width="960" />
+</div>
+
+```mermaid
+flowchart LR
+  A["Your stores and folders"] --> B["Library"]
+  B --> C["Pick a game"]
+  C --> D["Seat the players"]
+  D --> E["Arrange the screens"]
+  E --> F["One copy per player"]
+```
+
+TesselGG does not include, download or check games. You choose what to add, and you need the right to use it.
+
+**Your data.** Profiles stay on your PC, in `%APPDATA%\TesselGG` on Windows. In portable mode they live in `TesselGG_Data`, next to the app; turn it on with a `tesselgg.portable` file or the `--portable` option. On Unix, profiles left in the temporary folder by older versions are copied once, if only your account could change them. On Windows the app tells you where they are. The originals are always kept.
+
+## Try it
+
+There is no installer yet. To build the version in development on Windows you need Git, stable Rust, the MSVC Build Tools and CMake. Use a short folder path, because CMake can fail with very long ones.
+
+```powershell
+git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
+cd C:\tesselgg
+git fetch origin pull/62/head
+git switch --detach FETCH_HEAD
+cargo run --release -p tessel-ui-gpui
+```
+
+The first build can take close to half an hour.
+
+## What `main` holds today
+
+A selection of the source code, to read. **It does not build**, because some modules and the app's entry point are not there yet.
+
+| Folder | What is inside |
 |---|---|
-| `crates/tessel-cli` | Binario de escritorio `tesselgg` (`eframe`/`egui`), diálogo nativo de archivos (`rfd`) y puntos de comprobación CLI. |
-| `crates/tessel-core` | Perfiles y respaldo/recuperación transaccional de importaciones ZIP, evaluador de jugabilidad local (`playability`), inventario local, parser de manifiestos Steam `.acf` en solo lectura y utilidades de validación segura. |
-| `crates/tessel-ui` | Componentes de interfaz (`tactile_deck`, `seat_dock`, `playability`, `theme`, `cover_cache`, `focus_nav`). |
-| `crates/tessel-net` | Consentimiento explícito y revocable para descubrimiento LAN (`lan_consent`), estructuras de amigos/invitaciones y protocolo de entrada. |
-| `crates/tessel-win32-ffi` | Frontera nativa de Windows (geometría DPI/monitores, objetos Job, afinidad CPU Sets, validación de unidades locales y utilidades de ventana). |
-| `crates/tessel-handlers` | Compatibilidad y carga declarativa de handlers. |
-| `crates/tessel-input` | Perfiles y asignación de mandos. |
-| `crates/tessel-platform` | Detección de capacidades de plataforma. |
-| `crates/tessel-web-guest` | Cliente ligero para invitados web. |
+| `crates/tessel-core` | Player profiles, saves, game library and settings |
+| `crates/tessel-handlers` | Reading handler files |
+| `crates/tessel-input` | Controller profiles |
+| `crates/tessel-net` | Friends and remote input |
+| `crates/tessel-platform` | What each operating system can do |
+| `crates/tessel-ui` | Interface pieces |
+| `crates/tessel-web-guest` | A touch page for guests |
+| `crates/tessel-win32-ffi` | Windows: screens, windows, sound and processes |
+| `tools/release-checks` | Checks for publishing a version |
 
-## Seguridad y privacidad por diseño
+## License
 
-- **LAN apagada por defecto:** el descubrimiento en red local exige consentimiento explícito por sesión y puede revocarse al instante sin heredarse entre sesiones.
-- **Importación transaccional de perfiles:** las importaciones `.tesselprofile`/`.zip` validan límites y rutas antes de extraer, crean respaldo previo y ejecutan recuperación automática al iniciar si una importación previa se interrumpió.
-- **Datos del usuario:** los perfiles se guardan en `%APPDATA%\TesselGG\profiles` en Windows. En Linux y macOS cada programa usa su carpeta: la aplicación `tesselgg-gpui`, `$XDG_DATA_HOME/tesselgg/profiles` en Linux (en minúsculas; sin esa variable, `~/.local/share/tesselgg/profiles`) y `~/Library/Application Support/TesselGG/profiles` en macOS, donde no mira `XDG_DATA_HOME`; la herramienta `tesselgg`, `$XDG_DATA_HOME/TesselGG/profiles` (si esa variable no es una ruta absoluta, `~/.local/share/TesselGG/profiles`). En modo portable van en `TesselGG_Data`, junto al ejecutable: basta con el archivo `tesselgg.portable`; la opción `--portable` sola únicamente vale para `tesselgg`. En Unix, los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez si solo tu cuenta pudo modificarlos. En Windows no se copian: la aplicación avisa de dónde están. El original siempre se conserva.
-- **Volver a una versión anterior:** si una importación se interrumpió, abre primero TesselGG con la versión nueva y espera a que termine la recuperación. Solo después usa una versión anterior con esa carpeta: las anteriores no conocen la importación a medias y podrían mezclar o tapar partidas.
-- **Lectura explícita de manifiestos Steam:** el selector `.acf` opera únicamente sobre el archivo elegido por el usuario en una unidad local, en modo solo lectura, sin escanear bibliotecas completas ni ejecutar juegos.
-- **Sin intervención no autorizada:** el lanzador respeta sistemas anti-cheat detectados y no incluye mecanismos de inyección ni modificación de procesos ajenos.
+TesselGG is free software, in three layers:
 
-## Compilación y pruebas en Windows
+| Part | License |
+|---|---|
+| App and engine: everything not listed below | [GPL-3.0 or later](LICENSE) |
+| `crates/tessel-handlers`, plus the sample themes, handlers and mods we publish | [MIT](crates/tessel-handlers/LICENSE-MIT) or [Apache-2.0](crates/tessel-handlers/LICENSE-APACHE), your choice |
+| Name, logos and the cat in the logo | [Trademark rules](TRADEMARKS.md) |
 
-Requisitos: Rust estable (`x86_64-pc-windows-msvc`), MSVC Build Tools y CMake (para compilar SDL3).
+You can use, change and share the app. If you share a changed version, you must offer its code under the same GPL and use another name and look. Anything released before this change keeps the license it came with.
 
-SDL3 lee los mandos en `tesselgg-gpui` y va dentro del ejecutable, sin DLL. Medido en una compilación `--release` limpia, el ejecutable pasó de 23,1 a 25,8 MiB (+2,7 MiB, 12 %) con el soporte nativo de mandos. Compilar solo SDL3 y lo que necesita tarda unos 2 min 35 s; en la compilación completa (25 a 29 min en el mismo equipo) la diferencia se pierde entre una vez y otra. En Windows, usa una carpeta de ruta corta: con una muy larga, CMake no puede configurar SDL3.
+The app includes the Chakra Petch typeface, under the [SIL OFL 1.1 license](crates/tessel-ui-gpui/assets/fonts/ChakraPetch-OFL.txt).
 
-```powershell
-# Ejecutar pruebas unitarias y de integración del lanzador
-cargo test -p tessel-core -p tessel-net -p tessel-win32-ffi -p tessel-ui -p tessel-cli
-
-# Compilar la aplicación de escritorio (tesselgg-gpui, con soporte de mandos)
-cargo build -p tessel-ui-gpui
-
-# Compilar la herramienta de línea de comandos (tesselgg)
-cargo build -p tessel-cli
-```
-
-Comprobaciones rápidas desde línea de comandos:
-
-```powershell
-# Verificar recuperación de perfiles en un directorio aislado
-.\target\debug\tesselgg.exe --check-profiles-dir C:\ruta\aislada\perfiles
-
-# Abrir el selector nativo de manifiesto Steam (.acf) en solo lectura
-.\target\debug\tesselgg.exe --select-steam-manifest
-```
-
-## Juegos locales
-
-Tú eliges qué juegos agregas. Asegúrate de tener derecho a usarlos. TesselGG no incluye, descarga ni verifica juegos, y usarlos es bajo tu responsabilidad.
-
-En Ajustes > Juegos locales puedes agregar una carpeta: cada subcarpeta con un programa aparece como un juego. Quitarla de la lista no borra nada del disco.
-
-## Ambientes propios
-
-Los colores, texturas y fondos de la app son archivos de texto que cualquiera puede crear, sin compilar: [guía de ambientes](docs/ambientes.md).
-
-## Licencia
-
-Distribuido bajo doble licencia `MIT OR Apache-2.0`.
-
-La app incluye la tipografía Chakra Petch, con [licencia SIL OFL 1.1](crates/tessel-ui-gpui/assets/fonts/ChakraPetch-OFL.txt).
+Want to help? Start with the [contributing guide](CONTRIBUTING.md).
