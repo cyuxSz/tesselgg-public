@@ -544,6 +544,13 @@ impl SectionsView {
         })
     }
 
+    /// El nombre y la versión de lo aplicado. Si ese handler ya se quitó, solo queda su id.
+    fn nombre_aplicado(&self, aplicado: &Applied) -> String {
+        let suyo = self.handlers.lista.handlers.iter().find(|handler| handler.id() == aplicado.handler);
+        let nombre = suyo.map_or(aplicado.handler.as_str(), |handler| nombre(handler, self.idioma));
+        format!("{nombre} · v{}", aplicado.version)
+    }
+
     fn render_aplicado(&self, i: usize, dir: &Path, aplicado: &Applied, cx: &mut Context<Self>) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
         let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
@@ -555,7 +562,7 @@ impl SectionsView {
         };
         let root = dir.to_path_buf();
         self.tarjeta()
-            .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
+            .child(self.titulo(self.nombre_aplicado(aplicado), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
             .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
             .when(aplicado.incomplete, |el| el.child(self.texto(i18n::INCOMPLETO.get(idioma), p.warn)))
@@ -580,7 +587,7 @@ impl SectionsView {
     fn render_lejos(&self, i: usize, lejos: &Lejos, cx: &mut Context<Self>) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
         let respaldo = &lejos.respaldo;
-        let Applied { handler, version, paths, .. } = &respaldo.applied;
+        let paths = &respaldo.applied.paths;
         let a_mano = (self.handlers.a_mano.as_ref())
             .filter(|(backup, candidata)| {
                 *backup == respaldo.backup && !lejos.candidatas.iter().any(|otra| otra.root == candidata.root)
@@ -604,7 +611,7 @@ impl SectionsView {
             })
         };
         self.tarjeta()
-            .child(self.titulo(format!("{handler} · v{version}"), 15.))
+            .child(self.titulo(self.nombre_aplicado(&respaldo.applied), 15.))
             .child(self.texto(i18n::lejos(idioma, &legible(&respaldo.root), &legible(&respaldo.backup)), p.warn))
             .when(!paths.is_empty(), |el| el.child(self.texto(paths.join(" · "), p.ink)))
             .when_some(cuantas, |el, texto| el.child(self.texto(texto.get(idioma), p.ink)))
@@ -952,6 +959,10 @@ mod tests {
             assert!(matches!(view.handlers.nota, Some(Nota::Aplicado)));
             let (root, aplicado) = &view.handlers.lista.aplicados[0];
             assert_eq!(aplicado.launch.as_ref().unwrap().players, 3);
+            let nombre = nombre(&handler, view.idioma);
+            assert_eq!(view.nombre_aplicado(aplicado), format!("{nombre} · v1.0.0"));
+            let otro = Applied { handler: "ya-quitado".into(), ..aplicado.clone() };
+            assert_eq!(view.nombre_aplicado(&otro), "ya-quitado · v1.0.0");
             root.clone()
         });
         fs::write(&red, "del juego").unwrap();

@@ -6,6 +6,8 @@ pub mod store_icons;
 pub(crate) mod thumbnails;
 
 mod copias;
+#[cfg(all(test, windows))]
+mod de_punta_a_punta;
 
 pub use copias::Reparto;
 
