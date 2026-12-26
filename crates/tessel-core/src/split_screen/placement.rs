@@ -65,14 +65,26 @@ pub struct Placement {
     status: Status,
     current: Option<Current>,
     total: u8,
+    /// Cuándo se vio su primera ventana.
+    seen_since: Option<Duration>,
     gone_since: Option<Duration>,
+    ended: bool,
     /// Su zona sigue dentro de una pantalla.
     on_screen: bool,
 }
 
 impl Placement {
     pub fn new(zone: Rect) -> Self {
-        Self { zone, status: Status::Waiting, current: None, total: 0, gone_since: None, on_screen: true }
+        Self {
+            zone,
+            status: Status::Waiting,
+            current: None,
+            total: 0,
+            seen_since: None,
+            gone_since: None,
+            ended: false,
+            on_screen: true,
+        }
     }
 
     pub fn zone(&self) -> Rect {
@@ -90,13 +102,13 @@ impl Placement {
 
     /// La copia ya no existe: no hay nada más que mirar.
     pub fn ended(&self) -> bool {
-        self.status == Status::Closed
+        self.ended
     }
 
     /// Apunta lo visto a esa hora, contada desde que se abrió el juego. Verdadero si hay que mover
     /// ahora la ventana a su zona.
     pub fn look(&mut self, seen: Seen, at: Duration) -> bool {
-        if self.status == Status::Closed {
+        if self.ended {
             return false;
         }
         let (id, rect) = match seen {
@@ -109,13 +121,21 @@ impl Placement {
                 return false;
             }
             Seen::Gone => {
-                if at.saturating_sub(*self.gone_since.get_or_insert(at)) >= GONE {
-                    self.status = Status::Closed;
+                let gone = *self.gone_since.get_or_insert(at);
+                // Después de `LIMIT` ya no se vuelve a mirar: o se dice ahora o no se dice.
+                if at.saturating_sub(gone) >= GONE || at >= LIMIT {
+                    self.ended = true;
+                    // Con la ventana un rato a la vista, la cerró quien jugaba.
+                    let played = self.seen_since.is_some_and(|first| gone.saturating_sub(first) >= SETTLED);
+                    if !played || self.status == Status::Waiting {
+                        self.status = Status::Closed;
+                    }
                 }
                 return false;
             }
         };
         self.gone_since = None;
+        self.seen_since.get_or_insert(at);
         if self.current.is_none_or(|current| current.id != id) {
             self.current = Some(Current { id, tries: 0, fits_since: None });
             self.status = Status::Waiting;
