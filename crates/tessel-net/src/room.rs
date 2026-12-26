@@ -44,7 +44,7 @@ const WRITE: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(50);
 
 const SECRET: usize = 10;
-type Secret = [u8; SECRET];
+pub(crate) type Secret = [u8; SECRET];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomError {
@@ -119,9 +119,9 @@ enum Message {
 // ---- Código de invitación
 
 /// Sin I, L, O ni U: se confunden al dictarlo.
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-fn encode(address: SocketAddrV4, secret: &Secret) -> String {
+pub(crate) fn encode(address: SocketAddrV4, secret: &Secret) -> String {
     let mut raw = [0; 16];
     raw[..4].copy_from_slice(&address.ip().octets());
     raw[4..6].copy_from_slice(&address.port().to_be_bytes());
@@ -133,21 +133,28 @@ fn encode(address: SocketAddrV4, secret: &Secret) -> String {
     groups.join("-")
 }
 
-fn decode(code: &str) -> Result<(SocketAddrV4, Secret)> {
-    let mut bits: u128 = 0;
-    let mut letters = 0;
-    for letter in code.bytes().filter(|letter| *letter != b'-' && !letter.is_ascii_whitespace()) {
+/// Lo que vale cada letra de un código, con las que se confunden ya resueltas. `None` si no es de código.
+pub(crate) fn values(code: &str) -> impl Iterator<Item = Option<u8>> + '_ {
+    code.bytes().filter(|letter| *letter != b'-' && !letter.is_ascii_whitespace()).map(|letter| {
         let letter = match letter.to_ascii_uppercase() {
             b'O' => b'0',
             b'I' | b'L' => b'1',
             letter => letter,
         };
-        let value = ALPHABET.iter().position(|known| *known == letter).ok_or(RoomError::BadCode)?;
+        ALPHABET.iter().position(|known| *known == letter).map(|value| value as u8)
+    })
+}
+
+pub(crate) fn decode(code: &str) -> Result<(SocketAddrV4, Secret)> {
+    let mut bits: u128 = 0;
+    let mut letters = 0;
+    for value in values(code) {
+        let value = value.ok_or(RoomError::BadCode)?;
         letters += 1;
         if letters > 26 || (letters == 1 && value > 7) {
             return Err(RoomError::BadCode);
         }
-        bits = bits << 5 | value as u128;
+        bits = bits << 5 | u128::from(value);
     }
     if letters != 26 {
         return Err(RoomError::BadCode);
@@ -302,13 +309,13 @@ fn channel(mut stream: TcpStream, secret: &Secret, hosting: bool) -> Option<(Rea
 }
 
 /// Lo que llega de fuera se enseña en pantalla: sin saltos ni símbolos de control, y corto.
-fn clean(name: &str) -> String {
+pub(crate) fn clean(name: &str) -> String {
     let visible = name.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
     let name: String = visible.collect::<String>().trim().chars().take(MAX_NAME).collect();
     if name.is_empty() { "?".to_owned() } else { name }
 }
 
-fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -526,6 +533,8 @@ pub struct Guest {
     secret: Secret,
     seen: Arc<Mutex<Seen>>,
     writer: Arc<Mutex<Writer>>,
+    /// Por dónde se llega, si la sala es de un amigo que no está en esta red.
+    pub(crate) tunnel: Option<crate::online::Tunnel>,
 }
 
 impl Guest {
@@ -541,7 +550,7 @@ impl Guest {
             Some(Message::OtherVersion) => return Err(RoomError::OtherVersion),
             _ => return Err(RoomError::Refused),
         };
-        let guest = Self { seat, pass, address, secret, seen: Arc::default(), writer: Arc::new(Mutex::new(writer)) };
+        let guest = Self { seat, pass, address, secret, seen: Arc::default(), writer: Arc::new(Mutex::new(writer)), tunnel: None };
         let (seen, writer) = (guest.seen.clone(), guest.writer.clone());
         thread::Builder::new()
             .name("tessel-sala".into())
