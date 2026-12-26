@@ -10,6 +10,7 @@ use tessel_input::{
 
 use super::SessionStore;
 use crate::idioma::{self, Idioma};
+use crate::segundo_plano::Estado;
 use crate::teso::Mando;
 
 /// Lo que se le dice al usuario. `None`: ya se ve en la sección Mandos.
@@ -186,6 +187,30 @@ impl SessionStore {
         true
     }
 
+    /// `pad` no es el de `seat`, y a otro mando sin confirmar se le iba a preguntar por un asiento que
+    /// podría ser el suyo: cambian de pregunta. Pasa al volver de un juego con dos mandos iguales que el
+    /// sistema da en otro orden. Verdadero si cambiaron.
+    fn trade_doubts(&mut self, pad: usize, kind: DeviceKind, seat: usize) -> bool {
+        let refused = |pad: usize, seat: usize| {
+            1_u32.checked_shl(seat as u32).is_none_or(|bit| self.refused[pad] & bit != 0)
+        };
+        let found = self.seats.iter().enumerate().find_map(|(i, other)| {
+            let device = other.device.filter(|device| other.reserved && device.kind == kind)?;
+            let theirs = device.pad.filter(|&theirs| theirs != pad && self.unsure[theirs])?;
+            (i != seat && !refused(pad, i) && !refused(theirs, seat)).then_some((i, theirs))
+        });
+        let Some((other, theirs)) = found else { return false };
+        for (seat, pad) in [(other, pad), (seat, theirs)] {
+            if let Some(device) = &mut self.seats[seat].device {
+                device.pad = Some(pad);
+            }
+        }
+        self.unsure[pad] = true;
+        // Lo que se le estaba preguntando era por el otro asiento.
+        self.dismiss_question(theirs);
+        true
+    }
+
     /// Se fue un mando. El asiento lo espera.
     pub fn pad_gone(&mut self, pad: usize) {
         if let Some(slot) = self.pads.get_mut(pad) {
@@ -337,7 +362,7 @@ impl SessionStore {
                     device.pad = None;
                 }
                 self.refused[pad] |= 1_u32.checked_shl(seat as u32).unwrap_or(0);
-                if self.ask_reserved(pad, kind) {
+                if self.ask_reserved(pad, kind) || self.trade_doubts(pad, kind, seat) {
                     return None;
                 }
             }
@@ -540,6 +565,14 @@ impl ControllerStore {
     /// Ese lanzamiento falló. Si ya hay otro en curso, los mandos siguen siendo del otro.
     pub fn launch_failed(&mut self, launch: u64) {
         if self.playing == Some(launch) {
+            self.back_from_game();
+        }
+    }
+
+    /// Cambió lo que se sabe del juego de ese lanzamiento. Al terminar, los mandos vuelven, aunque el
+    /// juego nunca le haya quitado el foco a esta ventana.
+    pub(crate) fn game_changed(&mut self, launch: u64, estado: Estado) {
+        if estado.es_final() && self.playing == Some(launch) {
             self.back_from_game();
         }
     }
@@ -1339,6 +1372,25 @@ mod tests {
         let turn = store.turn();
         store.launch_failed(2);
         assert_eq!(store.turn(), turn);
+    }
+
+    #[test]
+    fn a_game_that_ends_or_never_starts_gives_the_pads_back() {
+        // Se cerró antes de quitarle el foco a esta ventana: sin esto solo la despierta el ratón.
+        for final_ in [Estado::Terminado, Estado::NoEmpezo] {
+            let mut store = ControllerStore::default();
+            store.set_window_active(true);
+            store.game_launched(2);
+            for sigue in [Estado::Esperando, Estado::Jugando, Estado::Desconocido] {
+                store.game_changed(2, sigue);
+                assert!(!store.reading(), "{sigue:?}");
+            }
+            // El de antes no dice nada del de ahora.
+            store.game_changed(1, final_);
+            assert!(!store.reading());
+            store.game_changed(2, final_);
+            assert!(store.reading(), "{final_:?}");
+        }
     }
 
     #[test]
