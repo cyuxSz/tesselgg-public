@@ -17,13 +17,16 @@ pub fn compensate_dwm_margins(desired: DisplayRect, m: DwmFrameMargins) -> Displ
 
 pub fn logical_to_physical_px(logical: i32, monitor_dpi: u32) -> i32 {
     let dpi = monitor_dpi.clamp(96, 480) as i64;
-    ((logical as i64 * dpi) + 48) / 96
+    // Mantén la aritmética y el redondeo existentes; al volver a i32, no desbordar ni envolver.
+    let fisicos = ((i64::from(logical) * dpi) + 48) / 96;
+    fisicos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 #[cfg(windows)]
 pub fn apply_dpi_compensated_borderless(target_pid: u32, desired: DisplayRect) -> bool {
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::core::BOOL;
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -32,10 +35,12 @@ pub fn apply_dpi_compensated_borderless(target_pid: u32, desired: DisplayRect) -
     };
     struct F { pid: u32, hwnd: Option<HWND> }
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        let f = &mut *(lp.0 as *mut F);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == f.pid && IsWindowVisible(hwnd).as_bool() { f.hwnd = Some(hwnd); return BOOL(0); }
+        unsafe {
+            let f = &mut *(lp.0 as *mut F);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == f.pid && IsWindowVisible(hwnd).as_bool() { f.hwnd = Some(hwnd); return BOOL(0); }
+        }
         BOOL(1)
     }
     let mut f = F { pid: target_pid, hwnd: None };
@@ -56,3 +61,24 @@ pub fn apply_dpi_compensated_borderless(target_pid: u32, desired: DisplayRect) -
 }
 #[cfg(not(windows))]
 pub fn apply_dpi_compensated_borderless(_target_pid: u32, _desired: DisplayRect) -> bool { true }
+
+#[cfg(test)]
+mod tests {
+    use super::logical_to_physical_px;
+
+    #[test]
+    fn escala_con_limites_de_dpi_y_redondeo_original() {
+        assert_eq!(logical_to_physical_px(100, 0), 100);
+        assert_eq!(logical_to_physical_px(1, 144), 2);
+        assert_eq!(logical_to_physical_px(100, 144), 150);
+        assert_eq!(logical_to_physical_px(-100, 144), -149);
+        assert_eq!(logical_to_physical_px(100, u32::MAX), 500);
+    }
+
+    #[test]
+    fn convierte_extremos_sin_wrap_ni_panico() {
+        assert_eq!(logical_to_physical_px(i32::MAX, 480), i32::MAX);
+        assert_eq!(logical_to_physical_px(i32::MIN, 480), i32::MIN);
+        assert_eq!(logical_to_physical_px(0, 480), 0);
+    }
+}

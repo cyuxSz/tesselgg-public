@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
+use crate::playability::draw_seat_readiness;
 use crate::theme::ApplePalette;
+use tessel_core::playability::Readiness;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Stroke, StrokeKind, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,9 +26,18 @@ pub fn draw_seat_dock(ui: &mut egui::Ui, p: ApplePalette, seats: &[SeatTileInfo;
         for s in seats {
             let col = SEAT_COLS[(s.seat_index as usize) % 4];
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(cw, 66.0), egui::Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::accesskit::Role::Button,
+                    ui.is_enabled(),
+                    format!("P{}: {}. {}", s.seat_index + 1, s.player_name, s.device_label),
+                )
+            });
             let pt = ui.painter();
             pt.rect_filled(rect, CornerRadius::same(14), if s.occupied { p.card } else { p.canvas });
-            pt.rect_stroke(rect, CornerRadius::same(14), Stroke::new(if s.input_pulse_active { 2.0 } else { 1.0 }, if s.occupied { col } else { p.border }), StrokeKind::Inside);
+            let outline = if resp.has_focus() { p.accent } else if s.occupied { col } else { p.border };
+            let width = if s.input_pulse_active || resp.has_focus() { 2.0 } else { 1.0 };
+            pt.rect_stroke(rect, CornerRadius::same(14), Stroke::new(width, outline), StrokeKind::Inside);
             let c = Pos2::new(rect.left() + 20.0, rect.top() + 22.0);
             pt.circle_filled(c, 10.0, if s.occupied { col } else { p.border });
             pt.text(c, Align2::CENTER_CENTER, format!("P{}", s.seat_index + 1), FontId::proportional(10.0), Color32::WHITE);
@@ -37,5 +48,18 @@ pub fn draw_seat_dock(ui: &mut egui::Ui, p: ApplePalette, seats: &[SeatTileInfo;
             if resp.clicked() { clicked = Some(s.seat_index); }
         }
     });
+    clicked
+}
+
+/// Renders a local setup issue beneath the existing seat controls, without changing what a
+/// click on a seat does. Call with the selected edition's assessment, not a catalog-wide result.
+pub fn draw_seat_dock_with_readiness(
+    ui: &mut egui::Ui,
+    p: ApplePalette,
+    seats: &[SeatTileInfo; 4],
+    readiness: &Readiness,
+) -> Option<u8> {
+    let clicked = draw_seat_dock(ui, p, seats);
+    draw_seat_readiness(ui, readiness);
     clicked
 }

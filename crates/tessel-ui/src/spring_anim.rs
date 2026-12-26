@@ -31,7 +31,7 @@ impl ToastQueue {
         let dt = ctx.input(|i| i.unstable_dt);
         self.items.retain(|t| t.created_at.elapsed() < t.ttl);
         if self.items.is_empty() { return; }
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tessel_toast")));
         let (cw, ch, gap) = (320.0_f32.min(screen.width() - 32.0), 54.0, 8.0);
         for (idx, item) in self.items.iter_mut().rev().enumerate() {

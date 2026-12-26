@@ -1,11 +1,23 @@
 #![forbid(unsafe_code)]
-use crate::services::TailscaleState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use tessel_core::handler::SessionMode;
 use tessel_core::room_validation::{current_unix_secs, validate_room_code_raw, validate_room_fields, DEFAULT_ROOM_TTL_SECS};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscalePeer {
+    pub ip: String,
+    pub online: bool,
+    pub relay: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleState {
+    #[serde(default)]
+    pub peers: Vec<TailscalePeer>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FriendEntry { pub id: String, pub nickname: String, pub tailscale_ip: String, pub steam_id: u64, #[serde(default)] pub mac_address: String }

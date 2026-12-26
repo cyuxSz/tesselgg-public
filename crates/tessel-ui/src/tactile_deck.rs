@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 use crate::cover_cache::CoverTextureCache;
 use crate::deck_filters::{format_playtime_badge, DeckGameItem};
+use crate::playability::draw_game_readiness;
 use crate::spring_anim::Spring1D;
 use crate::theme::ApplePalette;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use std::collections::HashMap;
+use tessel_core::playability::Readiness;
 use tessel_core::scanners::GameSource;
 
 pub fn source_color(s: GameSource) -> Color32 {
@@ -43,7 +45,35 @@ impl DeckCardMotionMap {
 }
 
 pub fn draw_tactile_deck_card(ui: &mut egui::Ui, p: ApplePalette, item: &DeckGameItem, selected: bool, focused: bool, cache: &mut CoverTextureCache, motion: &mut DeckCardMotionMap) -> bool {
-    let (alloc, resp) = ui.allocate_exact_size(Vec2::new(216.0, 238.0), egui::Sense::click());
+    draw_tactile_deck_card_with_readiness(ui, p, item, (selected, focused), cache, motion, None)
+}
+
+/// The optional assessment is for this game's edition and active local mode, not a launch gate.
+pub fn draw_tactile_deck_card_with_readiness(
+    ui: &mut egui::Ui,
+    p: ApplePalette,
+    item: &DeckGameItem,
+    (selected, focused): (bool, bool),
+    cache: &mut CoverTextureCache,
+    motion: &mut DeckCardMotionMap,
+    readiness: Option<&Readiness>,
+) -> bool {
+    ui.push_id(&item.id, |ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(CARD_WIDTH);
+            let clicked = draw_card(ui, p, item, selected, focused, cache, motion);
+            draw_game_readiness(ui, readiness);
+            clicked
+        }).inner
+    }).inner
+}
+
+const CARD_WIDTH: f32 = 216.0;
+
+fn draw_card(ui: &mut egui::Ui, p: ApplePalette, item: &DeckGameItem, selected: bool, focused: bool, cache: &mut CoverTextureCache, motion: &mut DeckCardMotionMap) -> bool {
+    let (alloc, resp) = ui.allocate_exact_size(Vec2::new(CARD_WIDTH, 214.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), &item.title));
+    let focused = focused || resp.has_focus();
     let lift = motion.step(ui.ctx(), &item.id, resp.hovered() || focused);
     let rect = alloc.translate(Vec2::new(0.0, -3.5 * lift));
     let painter = ui.painter(); let accent = source_color(item.source);
