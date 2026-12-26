@@ -244,6 +244,49 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_not_sent_to_a_screen_that_is_gone() {
+        let screen = |x, w, h| Monitor { id: "a".to_owned(), x, y: 0, w, h, primary: x == 0 };
+        assert!(on_a_screen(ZONE, &[screen(-1920, 1920, 1080), screen(0, 1920, 1080)]));
+        // Se desconectó, o el juego cambió su tamaño.
+        assert!(!on_a_screen(ZONE, &[]) && !on_a_screen(ZONE, &[screen(0, 1280, 720)]));
+        // Entre dos pantallas no cabe entera en ninguna.
+        assert!(!on_a_screen(ZONE, &[screen(0, 1000, 1080), screen(1000, 1000, 1080)]));
+
+        let mut one = Placement::new(ZONE);
+        one.set_screen(false);
+        assert_eq!(watch(&mut one, 0..30, |_| window(1, ELSEWHERE)), 0);
+        assert_eq!(one.status(), Status::NoScreen);
+        // Esperar a la pantalla no gasta intentos: al volver, se acomoda.
+        one.set_screen(true);
+        assert!(one.look(window(1, ELSEWHERE), Duration::from_secs(30)));
+        assert!(!one.look(window(1, ZONE), Duration::from_secs(31)));
+        assert_eq!(one.status(), Status::Placed);
+    }
+
+    #[test]
+    fn quitting_the_game_is_not_a_copy_that_was_not_allowed() {
+        // Se jugó un rato y se cerró antes de que se dejara de mirar.
+        let mut played = Placement::new(ZONE);
+        watch(&mut played, 0..60, |_| window(1, ZONE));
+        watch(&mut played, 60..70, |_| Seen::Gone);
+        assert_eq!((played.status(), played.ended()), (Status::Placed, true));
+        // Una que se cierra nada más abrir sí se dice.
+        let mut refused = Placement::new(ZONE);
+        watch(&mut refused, 0..5, |_| window(1, ZONE));
+        watch(&mut refused, 5..15, |_| Seen::Gone);
+        assert_eq!((refused.status(), refused.ended()), (Status::Closed, true));
+    }
+
+    #[test]
+    fn a_copy_that_closes_at_the_last_moment_is_told() {
+        let mut late = Placement::new(ZONE);
+        watch(&mut late, 0..118, |_| Seen::NoWindow);
+        // Después de LIMIT ya no se vuelve a mirar.
+        watch(&mut late, 118..121, |_| Seen::Gone);
+        assert_eq!(late.status(), Status::Closed);
+    }
+
+    #[test]
     fn players_are_grouped_by_their_problem() {
         use Status::{Closed, Missing, Placed, Waiting};
         assert_eq!(problems(&[Placed, Waiting]), None);
