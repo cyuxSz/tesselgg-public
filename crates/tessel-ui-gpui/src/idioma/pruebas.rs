@@ -838,6 +838,13 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         &[a, b],
     );
     comprobar_ambos(
+        "errores::aviso_apertura_dividida(SomeDamaged)",
+        |i| {
+            errores::aviso_apertura_dividida(i, &SplitOpenNotice::SomeDamaged(damaged.clone()))
+        },
+        &[a, b],
+    );
+    comprobar_ambos(
         "errores::aviso_apertura_dividida(ReadFailed)",
         |i| {
             errores::aviso_apertura_dividida(
