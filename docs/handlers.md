@@ -6,18 +6,28 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 
 1. En **Handlers**, pulsa **Agregar handler…** y elige su archivo `.toml`. La aplicación no descarga handlers.
 2. Lee qué permisos pide y pulsa **Usar en un juego**.
-3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo.
+3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo y las opciones que recibirá cada copia.
 4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
 
 Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan.
 
-> Por ahora la aplicación aplica los cambios a archivos, pero todavía no pasa las opciones al abrir el juego.
+### Cuándo se pasan las opciones
+
+Al abrir el juego en **pantalla dividida**, cada copia recibe las suyas. Son las que se enseñaron al aplicar el handler: cambiar o quitar después su archivo `.toml` no las cambia, y al deshacer dejan de pasarse.
+
+El juego se abre sin ellas, y la aplicación lo dice, si:
+
+- van a jugar más o menos personas que cuando se aplicó;
+- el juego se abre con otro programa que el de `programa`;
+- el juego tiene ahora un antitrampas.
+
+Una sola copia se abre siempre como si no hubiera handler. Los archivos que cambió siguen cambiados hasta deshacerlo.
 
 ## Lo que puede hacer
 
 | Permiso | Qué permite |
 |---|---|
-| `opciones` | Pasar opciones al abrir cada copia del juego. |
+| `opciones` | Pasar opciones al abrir cada copia del juego en pantalla dividida. |
 | `cambiar-archivos` | Cambiar archivos de configuración que ya existen. |
 | `crear-archivos` | Crear archivos de configuración nuevos. |
 

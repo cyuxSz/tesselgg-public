@@ -20,7 +20,7 @@ use tessel_core::{
     store_paths::is_network_path,
 };
 
-use crate::format::{FileChange, Handler, shared_text};
+use crate::format::{FileChange, Handler, Seat, shared_text};
 
 /// Lo que puede medir un archivo de configuración que se cambia.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -44,12 +44,43 @@ pub struct Plan {
     handler: String,
     version: String,
     steps: Vec<Step>,
+    launch: Option<Launch>,
+}
+
+/// Las opciones que se aceptaron para abrir un juego. Se guardan con el respaldo: cambiar o quitar
+/// después el archivo del handler no cambia lo que se aceptó.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    /// El único programa que las recibe, desde la carpeta del juego.
+    program: String,
+    /// Para cuántos jugadores se aceptaron.
+    pub players: u8,
+    /// Sin rellenar.
+    pub options: Vec<String>,
+}
+
+impl Launch {
+    /// Las de una copia.
+    pub fn arguments(&self, seat: &Seat) -> Vec<String> {
+        seat.fill(&self.options)
+    }
 }
 
 impl Plan {
     /// Vacío si no hace falta tocar ningún archivo.
     pub fn steps(&self) -> &[Step] {
         &self.steps
+    }
+
+    /// Las opciones que recibirá cada copia, sin rellenar.
+    pub fn options(&self) -> &[String] {
+        self.launch.as_ref().map(|launch| launch.options.as_slice()).unwrap_or_default()
+    }
+
+    /// Ni archivos ni opciones.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty() && self.launch.is_none()
     }
 }
 
@@ -59,6 +90,7 @@ pub struct Applied {
     pub handler: String,
     pub version: String,
     pub paths: Vec<String>,
+    pub launch: Option<Launch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +114,10 @@ pub enum ApplyError {
     NotApplied,
     /// Cambió entre que se enseñó el plan y se aceptó.
     ChangedMeanwhile(String),
+    /// Las opciones se aceptaron para `accepted` jugadores y ahora son `now`.
+    OtherPlayers { accepted: u8, now: u8 },
+    /// Las opciones son para este programa y se abre otro.
+    OtherProgram(String),
     DamagedBackup,
     Failed { path: String, error: String },
     /// Falló y además no se pudo devolver todo: el respaldo sigue guardado.
@@ -105,6 +141,10 @@ impl fmt::Display for ApplyError {
             Self::AlreadyApplied(id) => write!(f, "El juego ya tiene aplicado «{id}». Deshazlo primero"),
             Self::NotApplied => f.write_str("El juego no tiene ningún handler aplicado"),
             Self::ChangedMeanwhile(path) => write!(f, "{path} cambió mientras tanto. Inténtalo otra vez"),
+            Self::OtherPlayers { accepted, now } => {
+                write!(f, "El handler está aplicado para {accepted} jugadores y ahora son {now}")
+            }
+            Self::OtherProgram(path) => write!(f, "El handler es para {path} y el juego se abre con otro programa"),
             Self::DamagedBackup => f.write_str("El respaldo del juego está dañado: no se tocó nada con él"),
             Self::Failed { path, error } => write!(f, "No se pudo con {path}: {error}"),
             Self::NotRestored(error) => write!(f, "{error}. No todo volvió a como estaba: falta deshacer"),
@@ -228,6 +268,11 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
         steps,
+        launch: (!handler.options().is_empty()).then(|| Launch {
+            program: handler.program().to_owned(),
+            players,
+            options: handler.options().to_vec(),
+        }),
     })
 }
 
@@ -319,6 +364,8 @@ struct Journal {
     version: String,
     /// Carpetas que no existían, de fuera hacia dentro.
     folders: Vec<String>,
+    /// Ausente si no pasa opciones o si ya se empezó a deshacer.
+    launch: Option<Launch>,
     files: Vec<Entry>,
 }
 
@@ -372,10 +419,34 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
         handler: journal.handler,
         version: journal.version,
         paths: journal.files.into_iter().map(|entry| entry.path).collect(),
+        launch: journal.launch,
     }))
 }
 
-//// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
+/// Las opciones aceptadas para abrir `exe` con esos jugadores. `None` si el juego no tiene ninguna. Se
+/// comprueba otra vez al abrir: el juego pudo cambiar desde que se aplicó el handler.
+pub fn launch_options(game_dir: &Path, store: &Path, exe: &Path, players: u8) -> Result<Option<Launch>> {
+    // En una carpeta que no está o está en la red no se aplica nada.
+    let Ok(root) = game_root(game_dir) else { return Ok(None) };
+    let Some(launch) = load(&backup_dir(store, &root), &root)?.and_then(|journal| journal.launch) else {
+        return Ok(None);
+    };
+    let program = inside(&root, &launch.program)?;
+    let same = match (program.canonicalize(), exe.canonicalize()) {
+        (Ok(program), Ok(exe)) => program == exe,
+        _ => false,
+    };
+    if !same {
+        return Err(ApplyError::OtherProgram(launch.program));
+    }
+    if launch.players != players {
+        return Err(ApplyError::OtherPlayers { accepted: launch.players, now: players });
+    }
+    refuse_anticheat(&root, &program)?;
+    Ok(Some(launch))
+}
+
+/// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
 pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     let entries = match fs::read_dir(store) {
         Ok(entries) => entries,
@@ -415,7 +486,7 @@ fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
 /// Aplica lo que se enseñó en el plan. `store` es una carpeta de la aplicación, fuera del juego. Si algo
 /// falla, el juego vuelve a como estaba.
 pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
-    if plan.steps.is_empty() {
+    if plan.is_empty() {
         return Ok(());
     }
     let dir = backup_dir(store, &plan.root);
@@ -446,6 +517,7 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
         handler: plan.handler.clone(),
         version: plan.version.clone(),
         folders: missing_folders(plan)?,
+        launch: plan.launch.clone(),
         files,
     };
     let file = dir.join(JOURNAL);
@@ -493,6 +565,11 @@ pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String
 }
 
 fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
+    // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
+    if journal.launch.take().is_some() {
+        let file = dir.join(JOURNAL);
+        save_toml(&file, &journal).map_err(not_saved(&file))?;
+    }
     // Primero se comprueba que todos los originales están enteros.
     let mut originals = Vec::with_capacity(journal.files.len());
     for entry in &journal.files {
@@ -729,6 +806,72 @@ mod tests {
         table.is_original();
         fs::remove_file(table.game().join("bin/juego.exe")).unwrap();
         assert_eq!(table.plan(), Err(ApplyError::NoProgram("bin/juego.exe".into())));
+    }
+
+    #[test]
+    fn only_the_accepted_options_reach_the_game() {
+        let table = Table::new();
+        let (game, store, exe) = (table.game(), table.store(), table.game().join("bin/juego.exe"));
+        let options = |players| launch_options(&game, &store, &exe, players);
+        assert_eq!(options(4), Ok(None));
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let launch = options(4).unwrap().unwrap();
+        let seat = |player| Seat { player, players: 4, width: 960, height: 540, x: 0, y: 0 };
+        assert_eq!(launch.arguments(&seat(1)), ["-player=1"]);
+        assert_eq!(launch.arguments(&seat(4)), ["-player=4"]);
+        assert_eq!(options(2), Err(ApplyError::OtherPlayers { accepted: 4, now: 2 }));
+
+        // Otro programa del mismo juego no las recibe.
+        fs::write(game.join("bin/otro.exe"), b"exe").unwrap();
+        assert_eq!(
+            launch_options(&game, &store, &game.join("bin/otro.exe"), 4),
+            Err(ApplyError::OtherProgram("bin/juego.exe".into()))
+        );
+        // Un antitrampas que llegó después, tampoco.
+        fs::create_dir(game.join("EasyAntiCheat")).unwrap();
+        assert_eq!(options(4), Err(ApplyError::AntiCheat("EasyAntiCheat")));
+        fs::remove_dir(game.join("EasyAntiCheat")).unwrap();
+
+        // Al deshacer dejan de pasarse, aunque quede un archivo pendiente.
+        table.put("config/red.cfg", "lo guardó el juego");
+        assert_eq!(undo(&game, &store, false).unwrap(), ["config/red.cfg"]);
+        assert_eq!(options(4), Ok(None));
+        assert!(undo(&game, &store, true).unwrap().is_empty());
+        table.is_original();
+    }
+
+    #[test]
+    fn a_handler_with_only_options_is_applied_and_undone() {
+        let table = Table::new();
+        let raw = include_str!("../ejemplos/opciones-por-jugador.toml");
+        let handler = Handler::parse(&raw.replace("\"juego.exe\"", "\"bin/juego.exe\"")).unwrap();
+        let ready = plan(&handler, &table.game(), 2).unwrap();
+        assert!(ready.steps().is_empty() && !ready.is_empty());
+        assert_eq!(ready.options(), handler.options());
+        apply(&ready, &table.store()).unwrap();
+        let found = applied(&table.game(), &table.store()).unwrap().unwrap();
+        assert!(found.paths.is_empty());
+        assert_eq!(found.launch.unwrap().options, handler.options());
+        assert!(matches!(apply(&ready, &table.store()), Err(ApplyError::AlreadyApplied(_))));
+        assert!(undo(&table.game(), &table.store(), false).unwrap().is_empty());
+        assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        table.is_original();
+    }
+
+    #[test]
+    fn a_backup_from_before_the_options_can_still_be_undone() {
+        let table = Table::new();
+        let raw = SETUP.replace("\r\n", "\n");
+        let raw = raw.replace("[\"opciones\", ", "[").replace("argumentos = [\"-player={jugador}\"]\n", "");
+        let handler = Handler::parse(&raw).unwrap();
+        apply(&plan(&handler, &table.game(), 2).unwrap(), &table.store()).unwrap();
+        let root = table.game().canonicalize().unwrap();
+        let journal = fs::read_to_string(backup_dir(&table.store(), &root).join(JOURNAL)).unwrap();
+        assert!(!journal.contains("launch"));
+        let exe = table.game().join("bin/juego.exe");
+        assert_eq!(launch_options(&table.game(), &table.store(), &exe, 2), Ok(None));
+        assert!(undo(&table.game(), &table.store(), false).unwrap().is_empty());
+        table.is_original();
     }
 
     #[test]

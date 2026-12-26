@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{prelude::FluentBuilder, *};
 use tessel_handlers::{
     apply::{Applied, Plan, apply, plan, undo},
-    format::{Handler, Permission},
+    format::Handler,
 };
 
 use super::{SectionsView, shape};
@@ -252,7 +252,7 @@ impl SectionsView {
         let (handler, jugadores) = (elegido.handler.clone(), elegido.jugadores);
         let tarea = move || plan(&handler, &juego, jugadores).map(|plan| (cambios(&plan), plan));
         self.en_fondo(cx, tarea, |this, hecho, _| match hecho {
-            Ok((cambios, _)) if cambios.is_empty() => this.handlers.nota = Some(Nota::SinCambios),
+            Ok((_, plan)) if plan.is_empty() => this.handlers.nota = Some(Nota::SinCambios),
             Ok((cambios, plan)) => {
                 if let Some(elegido) = &mut this.handlers.elegido {
                     elegido.plan = Some((plan, cambios));
@@ -428,7 +428,10 @@ impl SectionsView {
         self.tarjeta()
             .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
-            .child(self.texto(aplicado.paths.join(" · "), p.ink))
+            .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
+            .when_some(aplicado.launch.as_ref(), |el, launch| {
+                el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
+            })
             .when_some(pendientes, |el, (_, paths)| {
                 el.child(self.texto(i18n::cambiaron_despues(idioma, paths), p.warn))
             })
@@ -491,9 +494,6 @@ impl SectionsView {
                     .child(self.texto(i18n::PIDE.get(idioma), p.ink_muted))
                     .children(filas),
             )
-            .when(permisos.contains(&Permission::Options), |el| {
-                el.child(self.texto(i18n::OPCIONES_AUN_NO.get(idioma), p.warn))
-            })
             .child(div().flex().flex_wrap().gap(px(9.)).child(usar).child(quitar))
             .when_some(abierto, |el, elegido| el.child(self.render_elegido(elegido, cx)))
     }
@@ -562,14 +562,30 @@ impl SectionsView {
             )
             .child(div().flex().child(ver))
             .children(self.render_nota())
-            .when_some(elegido.plan.as_ref(), |el, (_, cambios)| {
+            .when_some(elegido.plan.as_ref(), |el, (plan, cambios)| {
                 let aplicar = self.boton("handlers-apply", i18n::APLICAR.get(idioma), true, cx, |this, cx| {
                     this.aplicar_handler(cx)
                 });
                 el.child(self.titulo(i18n::CAMBIOS.get(idioma), 14.))
                     .children(cambios.iter().map(|cambio| self.render_cambio(cambio)))
+                    .when(!plan.options().is_empty(), |el| el.child(self.render_opciones(plan.options())))
                     .child(div().flex().child(aplicar))
             })
+    }
+
+    /// Las opciones que recibirá cada copia, tal como están escritas.
+    fn render_opciones(&self, opciones: &[String]) -> Div {
+        let (idioma, p) = (self.idioma, self.palette);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(11.))
+            .rounded(px(p.radio(shape::CONTROL)))
+            .bg(rgb(p.surface_2))
+            .child(self.titulo(i18n::OPCIONES.get(idioma), 13.))
+            .children(opciones.iter().map(|opcion| self.texto(opcion.clone(), p.ok)))
+            .child(self.texto(i18n::OPCIONES_CUANDO.get(idioma), p.ink_muted))
     }
 
     fn render_cambio(&self, cambio: &Cambio) -> Div {
@@ -649,6 +665,8 @@ mod tests {
             let (_, cambios) = view.handlers.elegido.as_ref().unwrap().plan.as_ref().unwrap();
             assert_eq!(cambios.len(), 3);
             assert!(cambios[2].nuevo);
+            let (plan, _) = view.handlers.elegido.as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(plan.options(), ["-player={jugador}"]);
         });
         // Con otro número de jugadores hay que volver a verlos.
         paso(cx, &|view, cx| view.cambiar_jugadores(true, cx));
@@ -660,7 +678,9 @@ mod tests {
         // El juego cambia uno después: no se pisa hasta que se pide.
         let root = view.read_with(cx, |view, _| {
             assert!(matches!(view.handlers.nota, Some(Nota::Aplicado)));
-            view.handlers.lista.aplicados[0].0.clone()
+            let (root, aplicado) = &view.handlers.lista.aplicados[0];
+            assert_eq!(aplicado.launch.as_ref().unwrap().players, 3);
+            root.clone()
         });
         fs::write(&red, "del juego").unwrap();
         paso(cx, &|view, cx| view.deshacer_handler(root.clone(), false, cx));

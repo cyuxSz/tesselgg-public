@@ -4,7 +4,7 @@
 use std::{fs, path::Path, process::Command};
 
 use tessel_handlers::{
-    apply::{applied, apply, plan, undo},
+    apply::{applied, apply, launch_options, plan, undo},
     format::{Handler, Seat},
 };
 
@@ -52,10 +52,11 @@ fn a_game_opens_with_the_handler_and_goes_back_to_normal(exe: &Path) {
     assert_eq!(open(&[]), normal);
 
     apply(&plan(&handler, &game, 2).unwrap(), &store).unwrap();
+    let launch = launch_options(&game, &store, &game.join(handler.program()), 2).unwrap().unwrap();
     for player in 1..=2 {
         let seat = Seat { player, players: 2, width: 960, height: 1080, x: 0, y: 0 };
         assert_eq!(
-            open(&handler.arguments(&seat)),
+            open(&launch.arguments(&seat)),
             format!("completa 0 caben 2 mesa 2 opciones -player={player}")
         );
     }
