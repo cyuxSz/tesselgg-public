@@ -3,7 +3,7 @@ use crate::authorized_backup::ordinary;
 use crate::profiles::ProfileError;
 use crate::reason::Because;
 use crate::safe_store::{publish, save_toml};
-use crate::zip_guard::ZipExtractPolicy;
+use crate::zip_guard::{ZipExtractPolicy, ZipPaths};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -77,16 +77,26 @@ pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
     create_rollback_snapshot_in(pdir, pdir, false)
 }
 
+fn check_saves(files: &[SaveFile], policy: ZipExtractPolicy, reserved: usize) -> Result<()> {
+    policy.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), reserved)?;
+    let mut paths = ZipPaths::default();
+    for file in files {
+        paths.add(Path::new(&file.rel), false)
+            .because_with(|| ProfileError::SaveNameUnsupported(file.path.clone()))?;
+    }
+    paths.check_parents()
+}
+
 /// Con `keep_empty`, no tener partidas también es un estado al que se puede volver.
 pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path, keep_empty: bool) -> Result<Option<PathBuf>> {
     let saves = pdir.join("saves");
     let files = list_saves(&saves)?;
     if files.is_empty() && !keep_empty { return Ok(None); }
     // Un respaldo que después no se pudiera restaurar no protege nada. Se comprueba antes de leer.
-    ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), 0)?;
+    check_saves(&files, ZipExtractPolicy::LOCAL_ROLLBACK, 0)?;
 
-    // Two imports in the same second must not replace the earlier recovery point.
-    let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", unix_now(), rand::random::<u64>()));
+    let order = crate::profiles::next_snapshot_order(pdir)?;
+    let zpath = output_dir.join(format!("rollback_{}_{order}_{:016x}.zip", unix_now(), rand::random::<u64>()));
     let file = File::create_new(&zpath)?;
     if let Err(error) = write_rollback(file, &files) {
         let _ = fs::remove_file(&zpath);
@@ -126,7 +136,7 @@ const BUNDLE_METADATA_ENTRIES: usize = 2;
 /// mantiene el bloqueo de importación.
 pub(crate) fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
     let files = list_saves(&pdir.join("saves"))?;
-    ZipExtractPolicy::PROFILE_STRICT.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), BUNDLE_METADATA_ENTRIES)?;
+    check_saves(&files, ZipExtractPolicy::PROFILE_STRICT, BUNDLE_METADATA_ENTRIES)?;
     publish(out, replace, |file| {
         let mut manifest = SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files: BTreeMap::new() };
         let mut zip = ZipWriter::new(file);

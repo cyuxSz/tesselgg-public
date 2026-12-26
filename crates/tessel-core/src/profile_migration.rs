@@ -160,7 +160,35 @@ fn is_ours(path: &Path, whole: bool) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     // Un archivo recién creado pertenece a la cuenta actual.
     let uid = tempfile::tempfile()?.metadata()?.uid();
-    Ok(only_written_by(path, uid, whole)?)
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute.parent().because(MigrationError::NoParentDir)?;
+    Ok(trusted_parents(parent, uid, 40)? && only_written_by(&absolute, uid, whole)?)
+}
+
+// De arriba abajo: en una carpeta compartida con bit pegajoso también importa el dueño de cada hijo.
+#[cfg(unix)]
+fn trusted_parents(path: &Path, uid: u32, links: usize) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current)?;
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Ok(false);
+        }
+        if meta.is_symlink() {
+            // En macOS /var y /tmp suelen ser enlaces del sistema.
+            let target = fs::read_link(&current)?;
+            current.pop();
+            current.push(target);
+            if links == 0 || !trusted_parents(&current, uid, links - 1)? {
+                return Ok(false);
+            }
+        } else if !meta.is_dir() || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // En Windows el propietario y los permisos no se pueden consultar sin `unsafe`: nunca se da por propia.
@@ -349,7 +377,7 @@ mod tests {
         fs::write(old.join("cover-cache/a.webp"), b"miniatura")?;
         fs::write(old.join(IMPORT_LOCK), b"")?;
         #[cfg(unix)]
-        make_private(&old)?;
+        make_private(dir.path())?;
         Ok(Fixture { _dir: dir, old, new })
     }
 
@@ -424,6 +452,23 @@ mod tests {
         assert!(!f.new.exists());
         drop(held);
         assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_antepasado_compartido_necesita_bit_pegajoso() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture()?;
+        let parent = f.old.parent().unwrap();
+        for dir in [parent, parent.parent().unwrap()] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o770))?;
+            assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Untrusted);
+            assert!(!f.new.exists());
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o1777))?;
+        }
+        assert_eq!(migrate(&f.old, &f.new)?, LegacyMigration::Copied);
+        assert_eq!(fs::read(f.new.join(SLOT))?, b"partida");
         Ok(())
     }
 

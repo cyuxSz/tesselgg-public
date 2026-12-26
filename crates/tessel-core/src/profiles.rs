@@ -739,6 +739,18 @@ fn read_bundle(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Bajo el bloqueo de importación, incluso si el ZIP se escribe primero en otra carpeta.
+pub(crate) fn next_snapshot_order(pdir: &Path) -> Result<u64> {
+    let mut last = 0;
+    for entry in fs::read_dir(pdir)? {
+        let entry = entry?;
+        if let Some((order, _)) = entry.file_name().to_str().and_then(import_tx::snapshot_key) {
+            if entry.file_type()?.is_file() { last = last.max(order); }
+        }
+    }
+    last.checked_add(1).because(ProfileError::BackupNameExists)
+}
+
 /// Respaldos previos a importaciones o restauraciones, del más reciente al más antiguo.
 pub fn list_rollbacks(profiles_dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
     validate_profile_id(id)?;
@@ -751,10 +763,10 @@ pub fn list_rollbacks(profiles_dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let Some(time) = entry.file_name().to_str().and_then(import_tx::snapshot_time) else { continue };
+        let Some(key) = entry.file_name().to_str().and_then(import_tx::snapshot_key) else { continue };
         if !import_tx::ordinary(&entry.path(), false).unwrap_or(false) { continue; }
-        // Dos respaldos del mismo segundo se ordenan por la fecha del archivo.
-        found.push((time, entry.metadata()?.modified()?, entry.path()));
+        // Para los antiguos del mismo segundo solo queda la fecha del archivo.
+        found.push((key, entry.metadata()?.modified()?, entry.path()));
     }
     found.sort_by(|a, b| b.cmp(a));
     Ok(found.into_iter().map(|(_, _, path)| path).collect())
