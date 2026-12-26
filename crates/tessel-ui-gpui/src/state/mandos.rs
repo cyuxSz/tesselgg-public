@@ -10,6 +10,7 @@ use tessel_input::{
 
 use super::SessionStore;
 use crate::idioma::{self, Idioma};
+use crate::segundo_plano::Estado;
 use crate::teso::Mando;
 
 /// Lo que se le dice al usuario. `None`: ya se ve en la sección Mandos.
@@ -543,6 +544,9 @@ impl ControllerStore {
             self.back_from_game();
         }
     }
+
+    /// Cambió lo que se sabe del juego de ese lanzamiento.
+    pub(crate) fn game_changed(&mut self, _launch: u64, _estado: Estado) {}
 
     /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {
@@ -1339,6 +1343,25 @@ mod tests {
         let turn = store.turn();
         store.launch_failed(2);
         assert_eq!(store.turn(), turn);
+    }
+
+    #[test]
+    fn a_game_that_ends_or_never_starts_gives_the_pads_back() {
+        // Se cerró antes de quitarle el foco a esta ventana: sin esto solo la despierta el ratón.
+        for final_ in [Estado::Terminado, Estado::NoEmpezo] {
+            let mut store = ControllerStore::default();
+            store.set_window_active(true);
+            store.game_launched(2);
+            for sigue in [Estado::Esperando, Estado::Jugando, Estado::Desconocido] {
+                store.game_changed(2, sigue);
+                assert!(!store.reading(), "{sigue:?}");
+            }
+            // El de antes no dice nada del de ahora.
+            store.game_changed(1, final_);
+            assert!(!store.reading());
+            store.game_changed(2, final_);
+            assert!(store.reading(), "{final_:?}");
+        }
     }
 
     #[test]

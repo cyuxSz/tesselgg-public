@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::Rect;
+use super::{Monitor, Rect};
 
 /// Hasta cuándo se atienden las ventanas, desde que se abrió el juego.
 pub const LIMIT: Duration = Duration::from_secs(120);
@@ -40,6 +40,8 @@ pub enum Status {
     Moved,
     /// La copia se cerró antes de acomodarla.
     Closed,
+    /// La pantalla de su zona ya no está o cambió de tamaño: se queda donde está.
+    NoScreen,
 }
 
 impl Status {
@@ -77,6 +79,14 @@ impl Placement {
 
     pub fn status(&self) -> Status {
         self.status
+    }
+
+    /// Si la zona sigue dentro de una pantalla. Hay que decirlo antes de cada mirada.
+    pub fn set_screen(&mut self, _here: bool) {}
+
+    /// La copia ya no existe: no hay nada más que mirar.
+    pub fn ended(&self) -> bool {
+        self.status == Status::Closed
     }
 
     /// Apunta lo visto a esa hora, contada desde que se abrió el juego. Verdadero si hay que mover
@@ -131,6 +141,14 @@ impl Placement {
     }
 }
 
+/// Si esa zona, en píxeles del escritorio, cabe entera en una de esas pantallas.
+pub fn on_a_screen(zone: Rect, screens: &[Monitor]) -> bool {
+    let within = |start: i32, len: i32, from: i32, size: i32| {
+        start >= from && i64::from(start) + i64::from(len) <= i64::from(from) + i64::from(size)
+    };
+    screens.iter().any(|m| within(zone.x, zone.w, m.x, m.w) && within(zone.y, zone.h, m.y, m.h))
+}
+
 fn fits(rect: Rect, zone: Rect) -> bool {
     let near = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() <= i64::from(SLACK);
     near(rect.x, zone.x) && near(rect.y, zone.y) && near(rect.w, zone.w) && near(rect.h, zone.h)
@@ -146,7 +164,8 @@ pub fn problems(statuses: &[Status]) -> Option<Vec<(Status, Vec<usize>)>> {
         let players: Vec<_> = (0..).zip(statuses).filter(|(_, own)| **own == wanted).map(|(at, _)| at).collect();
         (!players.is_empty()).then_some((wanted, players))
     };
-    Some([Status::Missing, Status::Closed, Status::Refused, Status::Moved].into_iter().filter_map(of).collect())
+    let order = [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved];
+    Some(order.into_iter().filter_map(of).collect())
 }
 
 #[cfg(test)]

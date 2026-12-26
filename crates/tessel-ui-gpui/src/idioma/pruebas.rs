@@ -958,7 +958,7 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
 fn split_screen_launches_are_told_in_both_languages() {
     use tessel_core::split_screen::placement::Status;
     let cada = |nombre, f: &dyn Fn(Idioma) -> String, parametros: &[&str]| comprobar_ambos(nombre, f, parametros);
-    for estado in [Status::Missing, Status::Closed, Status::Refused, Status::Moved] {
+    for estado in [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved] {
         let problemas = [(estado, vec![0, 1, 3])];
         cada("ventanas", &|i| dividida::ventanas_con_problema(i, &problemas), &["1, 2", "4"]);
     }
