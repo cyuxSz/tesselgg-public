@@ -23,6 +23,8 @@ La pantalla enseña la carpeta de antes, la de ahora y cómo está cada archivo.
 
 No se une una carpeta en la que nada dice que sea el mismo juego. Pasa si el handler cambiaba un solo archivo y el juego lo volvió a guardar: entonces hay que devolver la carpeta a su sitio.
 
+Si desinstalaste el juego, **Quitar este respaldo…** borra sus originales después de confirmarlo. No van a la papelera. No se ofrece si el juego aparece en tu biblioteca o si no está ni la carpeta donde estaba, porque su disco puede estar desconectado.
+
 Si un respaldo se daña, la pantalla dice en qué carpeta está: ahí pueden seguir los originales.
 
 ### Cuándo se pasan las opciones
