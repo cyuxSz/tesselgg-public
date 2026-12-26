@@ -502,13 +502,18 @@ impl SectionsView {
         let (idioma, p) = (self.idioma, self.palette);
         let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
         let todo = pendientes.is_some();
-        let texto = if todo { i18n::DESHACER_TODO } else { i18n::DESHACER };
+        let texto = match (todo, aplicado.undoing) {
+            (true, _) => i18n::DESHACER_TODO,
+            (_, true) => i18n::TERMINAR_DE_DESHACER,
+            _ => i18n::DESHACER,
+        };
         let root = dir.to_path_buf();
         self.tarjeta()
             .child(self.titulo(format!("{} · v{}", aplicado.handler, aplicado.version), 15.))
             .child(self.texto(legible(dir), p.ink_muted))
             .when(!aplicado.paths.is_empty(), |el| el.child(self.texto(aplicado.paths.join(" · "), p.ink)))
             .when(aplicado.incomplete, |el| el.child(self.texto(i18n::INCOMPLETO.get(idioma), p.warn)))
+            .when(aplicado.undoing, |el| el.child(self.texto(i18n::DESHACER_A_MEDIAS.get(idioma), p.warn)))
             // Mientras esté a medias no se pasan.
             .when_some(aplicado.launch.as_ref().filter(|_| !aplicado.incomplete), |el, launch| {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))

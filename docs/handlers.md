@@ -9,7 +9,7 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo y las opciones que recibirá cada copia.
 4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
 
-Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
+Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Si deshacer se corta a la mitad, la pantalla lo dice y **Terminar de deshacer** devuelve lo que falta. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
 
 ### Si mueves el juego
 

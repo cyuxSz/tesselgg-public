@@ -81,6 +81,11 @@ pares! {
         "It was cut off before finishing: the game may have only some of the changes. Undo it, and apply it again if you want.",
         "Se cortó antes de terminar: el juego puede tener solo una parte de los cambios. Deshazlo y, si quieres, aplícalo otra vez."
     );
+    pub const DESHACER_A_MEDIAS = (
+        "Undoing was cut off before finishing: some files are back and others are not. You can finish it, and what changed since then will not be overwritten without asking.",
+        "Deshacer se cortó antes de terminar: unos archivos ya volvieron y otros no. Puedes terminarlo, y lo que haya cambiado desde entonces no se pisa sin preguntar."
+    );
+    pub const TERMINAR_DE_DESHACER = ("Finish undoing", "Terminar de deshacer");
     pub const APLICADO = (
         "Done. You can undo it whenever you want.",
         "Listo. Puedes deshacerlo cuando quieras."
