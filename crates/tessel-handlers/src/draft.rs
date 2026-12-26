@@ -187,7 +187,8 @@ pub struct Draft {
 
 /// Un nombre como identificador: «El Juego 2» queda `el-juego-2`.
 fn id_of(name: &str) -> String {
-    let plain = name.to_lowercase().chars().map(|c| match c {
+    let lower = name.to_lowercase();
+    let plain = lower.chars().map(|c| match c {
         'á' | 'à' | 'ä' | 'â' => 'a',
         'é' | 'è' | 'ë' | 'ê' => 'e',
         'í' | 'ì' | 'ï' | 'î' => 'i',
