@@ -537,6 +537,15 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         );
     }
     comprobar_ambos("tablero::error_con_mensaje", |i| tablero::error_con_mensaje(i, a), &[a]);
+    for asientos in [&[1][..], &[1, 2], &[0, 1, 2]] {
+        comprobar_ambos(
+            "tablero::jugadores_sin_mando",
+            |i| tablero::jugadores_sin_mando(i, asientos),
+            &["P2"],
+        );
+    }
+    assert!(tablero::jugadores_sin_mando(Idioma::Es, &[0, 1, 2]).starts_with("P1, P2 y P3 no tienen"));
+    assert!(tablero::jugadores_sin_mando(Idioma::En, &[3]).starts_with("P4 has no"));
     comprobar_ambos("tablero::no_se_pudo_lanzar", |i| tablero::no_se_pudo_lanzar(i, a), &[a]);
     comprobar_ambos(
         "tablero::abriendo_tienda_instalar",
@@ -838,6 +847,13 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         &[a, b],
     );
     comprobar_ambos(
+        "errores::aviso_apertura_dividida(SomeDamaged)",
+        |i| {
+            errores::aviso_apertura_dividida(i, &SplitOpenNotice::SomeDamaged(damaged.clone()))
+        },
+        &[a, b],
+    );
+    comprobar_ambos(
         "errores::aviso_apertura_dividida(ReadFailed)",
         |i| {
             errores::aviso_apertura_dividida(
@@ -958,7 +974,7 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
 fn split_screen_launches_are_told_in_both_languages() {
     use tessel_core::split_screen::placement::Status;
     let cada = |nombre, f: &dyn Fn(Idioma) -> String, parametros: &[&str]| comprobar_ambos(nombre, f, parametros);
-    for estado in [Status::Missing, Status::Closed, Status::Refused, Status::Moved] {
+    for estado in [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved] {
         let problemas = [(estado, vec![0, 1, 3])];
         cada("ventanas", &|i| dividida::ventanas_con_problema(i, &problemas), &["1, 2", "4"]);
     }

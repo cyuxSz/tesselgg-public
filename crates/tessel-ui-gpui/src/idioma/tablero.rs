@@ -84,6 +84,7 @@ pares! {
     pub const LISTO = ("Ready", "Listo");
     pub const LISTO_PARA_JUGAR = ("Ready to play", "Listo para jugar");
     pub const REINTENTAR = ("Retry", "Reintentar");
+    pub const ABRIR_IGUAL = ("Open anyway", "Abrir de todos modos");
     pub const JUGADORES = ("Players", "Jugadores");
     pub const PERFILES = ("Profiles", "Perfiles");
     pub const SESION_SIN_PERFILES = (
@@ -231,6 +232,36 @@ pub fn error_con_mensaje(idioma: Idioma, message: &str) -> String {
     match idioma {
         Idioma::En => format!("Error: {message}"),
         Idioma::Es => format!("Error: {message}"),
+    }
+}
+
+/// Antes de abrir una copia por jugador. El primer asiento es el 0.
+pub fn jugadores_sin_mando(idioma: Idioma, asientos: &[usize]) -> String {
+    let nombres: Vec<_> = asientos.iter().map(|asiento| format!("P{}", asiento + 1)).collect();
+    let quien = match nombres.split_last() {
+        None => String::new(),
+        Some((uno, [])) => uno.clone(),
+        Some((ultimo, otros)) => {
+            let y = match idioma {
+                Idioma::En => "and",
+                Idioma::Es => "y",
+            };
+            format!("{} {y} {ultimo}", otros.join(", "))
+        }
+    };
+    match (idioma, asientos.len()) {
+        (Idioma::En, 0 | 1) => format!(
+            "{quien} has no controller connected. Press Play again to open the game anyway, for example if someone uses the keyboard."
+        ),
+        (Idioma::En, _) => format!(
+            "{quien} have no controller connected. Press Play again to open the game anyway, for example if someone uses the keyboard."
+        ),
+        (Idioma::Es, 0 | 1) => format!(
+            "{quien} no tiene un mando conectado. Pulsa Jugar otra vez para abrir el juego de todos modos, por ejemplo si alguien usa el teclado."
+        ),
+        (Idioma::Es, _) => format!(
+            "{quien} no tienen un mando conectado. Pulsa Jugar otra vez para abrir el juego de todos modos, por ejemplo si alguien usa el teclado."
+        ),
     }
 }
 

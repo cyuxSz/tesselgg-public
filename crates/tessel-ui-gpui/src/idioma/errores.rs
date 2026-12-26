@@ -61,6 +61,14 @@ pub fn aviso_migracion(idioma: Idioma, notice: &MigrationNotice) -> String {
 pub fn aviso_apertura_dividida(idioma: Idioma, notice: &SplitOpenNotice) -> String {
     match (idioma, notice) {
         (_, SplitOpenNotice::Damaged(damaged)) => archivo_danado(idioma, damaged),
+        (Idioma::En, SplitOpenNotice::SomeDamaged(damaged)) => format!(
+            "{} Only the damaged layouts were lost; the rest are still there.",
+            archivo_danado(idioma, damaged)
+        ),
+        (Idioma::Es, SplitOpenNotice::SomeDamaged(damaged)) => format!(
+            "{} Solo se perdieron los acomodos dañados; los demás siguen.",
+            archivo_danado(idioma, damaged)
+        ),
         (Idioma::En, SplitOpenNotice::ReadFailed(error)) => {
             format!("Could not read Split screen layouts: {}", formatear_anyhow(idioma, error))
         }

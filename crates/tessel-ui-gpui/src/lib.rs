@@ -705,6 +705,10 @@ pub fn run_app() {
                             });
                         }
                         bridge::BackendEvent::Partida { turno, estado, rastro } => {
+                            controller.update(app, |controller, cx| {
+                                controller.game_changed(turno, estado);
+                                cx.notify();
+                            });
                             let on_launch = theme_for_games.read(app).on_launch;
                             segundo_plano::aviso(turno, estado, rastro, on_launch, app);
                         }
