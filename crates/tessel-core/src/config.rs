@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 use crate::handler::SessionMode;
 use crate::resources::ResourceAllocation;
+use crate::safe_store::{load_toml, save_toml, Loaded};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -16,6 +17,6 @@ impl Default for AppConfig {
     }
 }
 impl AppConfig {
-    pub fn load(file: &Path) -> Self { fs::read_to_string(file).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-    pub fn save(&self, file: &Path) { if let Ok(s) = toml::to_string_pretty(self) { let _ = fs::write(file, s); } }
+    pub fn load(file: &Path) -> Result<Loaded<Self>> { load_toml(file) }
+    pub fn save(&self, file: &Path) -> Result<()> { save_toml(file, self) }
 }

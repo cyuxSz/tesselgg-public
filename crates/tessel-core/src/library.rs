@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use crate::handler::{GameHandler, SessionMode, SpanOrientation};
+use crate::safe_store::{load_toml, save_toml, Loaded};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -10,8 +10,8 @@ pub struct LibraryEntry { pub id: String, pub title: String, pub exe_path: PathB
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GameLibrary { #[serde(default)] pub entries: Vec<LibraryEntry> }
 impl GameLibrary {
-    pub fn load(file: &Path) -> Self { fs::read_to_string(file).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
-    pub fn save(&self, file: &Path) -> Result<()> { fs::write(file, toml::to_string_pretty(self)?)?; Ok(()) }
+    pub fn load(file: &Path) -> Result<Loaded<Self>> { load_toml(file) }
+    pub fn save(&self, file: &Path) -> Result<()> { save_toml(file, self) }
 }
 pub fn suggest_handler_for_exe(exe: &Path, handlers: &[GameHandler]) -> Option<usize> {
     let f = exe.file_name()?.to_str()?; handlers.iter().position(|h| h.launch.executable_name.eq_ignore_ascii_case(f))

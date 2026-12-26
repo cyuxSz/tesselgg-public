@@ -85,6 +85,8 @@ flowchart LR
 
 TesselGG no incluye, descarga ni revisa juegos. Tú eliges qué agregar, y necesitas tener derecho a usarlo.
 
+**Tus datos.** Los perfiles se quedan en tu PC, en `%APPDATA%\TesselGG\profiles` en Windows y en `$XDG_DATA_HOME/TesselGG/profiles` en Linux. En modo portable van en `TesselGG_Data`, junto a la app; se activa con un archivo `tesselgg.portable` o la opción `--portable`. En Unix, los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez, si solo tu cuenta pudo modificarlos. En Windows, la app avisa de dónde están. El original siempre se conserva.
+
 ## Pruébalo
 
 Todavía no hay instalador. Para compilar la versión en desarrollo en Windows necesitas Git, Rust estable, las MSVC Build Tools y CMake. Usa una carpeta de ruta corta, porque CMake puede fallar con una muy larga.

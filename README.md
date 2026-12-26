@@ -85,6 +85,8 @@ flowchart LR
 
 TesselGG does not include, download or check games. You choose what to add, and you need the right to use it.
 
+**Your data.** Profiles stay on your PC, in `%APPDATA%\TesselGG\profiles` on Windows and in `$XDG_DATA_HOME/TesselGG/profiles` on Linux. In portable mode they live in `TesselGG_Data`, next to the app; turn it on with a `tesselgg.portable` file or the `--portable` option. On Unix, profiles left in the temporary folder by older versions are copied once, if only your account could change them. On Windows the app tells you where they are. The originals are always kept.
+
 ## Try it
 
 There is no installer yet. To build the version in development on Windows you need Git, stable Rust, the MSVC Build Tools and CMake. Use a short folder path, because CMake can fail with very long ones.
