@@ -66,11 +66,13 @@ pub struct Placement {
     current: Option<Current>,
     total: u8,
     gone_since: Option<Duration>,
+    /// Su zona sigue dentro de una pantalla.
+    on_screen: bool,
 }
 
 impl Placement {
     pub fn new(zone: Rect) -> Self {
-        Self { zone, status: Status::Waiting, current: None, total: 0, gone_since: None }
+        Self { zone, status: Status::Waiting, current: None, total: 0, gone_since: None, on_screen: true }
     }
 
     pub fn zone(&self) -> Rect {
@@ -82,7 +84,9 @@ impl Placement {
     }
 
     /// Si la zona sigue dentro de una pantalla. Hay que decirlo antes de cada mirada.
-    pub fn set_screen(&mut self, _here: bool) {}
+    pub fn set_screen(&mut self, here: bool) {
+        self.on_screen = here;
+    }
 
     /// La copia ya no existe: no hay nada más que mirar.
     pub fn ended(&self) -> bool {
@@ -128,6 +132,11 @@ impl Placement {
         }
         if current.fits_since.take().is_some_and(|since| at.saturating_sub(since) >= SETTLED) {
             self.status = Status::Moved;
+            return false;
+        }
+        if !self.on_screen {
+            // Ahí no se vería. No gasta intentos: la pantalla puede volver.
+            self.status = Status::NoScreen;
             return false;
         }
         if at >= LIMIT || current.tries >= TRIES || self.total >= TOTAL_TRIES {
