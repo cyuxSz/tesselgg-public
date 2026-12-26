@@ -328,6 +328,8 @@ pub enum Reason {
     Unused(Permission),
     /// Un archivo que se crea no puede tener otro cambio.
     CreatedTwice,
+    /// Otro paso usa este archivo como carpeta, o al revés.
+    FileAsFolder,
 }
 
 impl fmt::Display for Reason {
@@ -347,6 +349,7 @@ impl fmt::Display for Reason {
             Self::Undeclared(permission) => write!(f, "falta declarar «{}»", permission.key()),
             Self::Unused(permission) => write!(f, "«{}» no hace falta", permission.key()),
             Self::CreatedTwice => f.write_str("crea un archivo que también cambia o crea en otro paso"),
+            Self::FileAsFolder => f.write_str("usa como carpeta un archivo de otro paso"),
         }
     }
 }
@@ -526,6 +529,15 @@ fn check_changes(raw: &Raw, check: &mut Check) {
         let created = |change: &FileChange| matches!(change, FileChange::Create { .. });
         if raw.changes[..i].iter().any(|other| same(other) && (created(other) || created(change))) {
             check.add(&at("ruta"), Reason::CreatedTwice);
+        }
+        // Aplicarlo dejaría una carpeta donde va el archivo, y deshacerlo no podría quitarla.
+        let within = |file: &str, folder: &str| {
+            file.to_lowercase().strip_prefix(&folder.to_lowercase()).is_some_and(|rest| rest.starts_with('/'))
+        };
+        let crossed =
+            |other: &FileChange| within(other.path(), change.path()) || within(change.path(), other.path());
+        if raw.changes[..i].iter().any(crossed) {
+            check.add(&at("ruta"), Reason::FileAsFolder);
         }
         match change {
             FileChange::Create { text, .. } => {

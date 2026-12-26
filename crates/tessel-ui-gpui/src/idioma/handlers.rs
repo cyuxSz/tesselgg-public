@@ -206,5 +206,6 @@ fn razon(reason: &Reason) -> String {
         Reason::Undeclared(permission) => format!("“{}” has to be declared", permission.key()),
         Reason::Unused(permission) => format!("“{}” is not needed", permission.key()),
         Reason::CreatedTwice => "creates a file that another step also changes or creates".to_owned(),
+        Reason::FileAsFolder => "uses a file of another step as a folder".to_owned(),
     }
 }
