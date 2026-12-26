@@ -120,9 +120,9 @@ fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.to_string() }
 }
 
-/// Lo mismo para los errores que traen su causa debajo.
+/// Lo mismo para los errores que traen su causa debajo: de esos, la causa.
 fn not_saved(path: &Path) -> impl Fn(anyhow::Error) -> ApplyError {
-    move |error| ApplyError::Failed { path: path.display().to_string(), error: format!("{error:#}") }
+    move |error| ApplyError::Failed { path: path.display().to_string(), error: error.root_cause().to_string() }
 }
 
 fn game_root(dir: &Path) -> Result<PathBuf> {
@@ -375,6 +375,29 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
     }))
 }
 
+//// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
+pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
+    let entries = match fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(store)(error)),
+    };
+    let mut all = Vec::new();
+    for dir in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+        // Uno dañado no impide ver los demás: sale al intentar deshacerlo.
+        let raw = fs::read_to_string(dir.join(JOURNAL)).ok();
+        let Some(journal) = raw.and_then(|raw| toml::from_str::<Journal>(&raw).ok()) else { continue };
+        let root = PathBuf::from(&journal.root);
+        if backup_dir(store, &root) == dir
+            && let Ok(Some(found)) = applied(&root, store)
+        {
+            all.push((root, found));
+        }
+    }
+    all.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(all)
+}
+
 /// Carpetas que faltan para poder crear los archivos del plan.
 fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
     let mut missing: Vec<String> = Vec::new();
@@ -592,6 +615,10 @@ mod tests {
         assert_eq!(table.get("config/tessel.txt").unwrap(), "jugadores=4\n");
         let found = applied(&table.game(), &table.store()).unwrap().unwrap();
         assert_eq!((found.handler.as_str(), found.paths.len()), ("configuracion-local", 3));
+        let all = all_applied(&table.store()).unwrap();
+        assert_eq!(all, [(table.game().canonicalize().unwrap(), found.clone())]);
+        // Con la carpeta que da la lista también se deshace.
+        assert_eq!(applied(&all[0].0, &table.store()), Ok(Some(found.clone())));
         assert_eq!(apply(&plan, &table.store()), Err(ApplyError::AlreadyApplied(found.handler)));
 
         assert!(undo(&table.game(), &table.store(), false).unwrap().is_empty());

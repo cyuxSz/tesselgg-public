@@ -197,6 +197,11 @@ impl Handler {
         &self.0.game.program
     }
 
+    /// De cuántos a cuántos jugadores.
+    pub fn players(&self) -> [u8; 2] {
+        self.0.game.players
+    }
+
     pub fn allows(&self, players: u8) -> bool {
         let [least, most] = self.0.game.players;
         (least..=most).contains(&players)

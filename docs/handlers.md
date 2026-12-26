@@ -2,7 +2,16 @@
 
 Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es un solo archivo de texto, `.toml`: no lleva programas, scripts ni descargas.
 
-> Por ahora la aplicación comprueba el formato, pero todavía no tiene una pantalla para usar handlers.
+## Usar uno
+
+1. En **Handlers**, pulsa **Agregar handler…** y elige su archivo `.toml`. La aplicación no descarga handlers.
+2. Lee qué permisos pide y pulsa **Usar en un juego**.
+3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo.
+4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
+
+Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan.
+
+> Por ahora la aplicación aplica los cambios a archivos, pero todavía no pasa las opciones al abrir el juego.
 
 ## Lo que puede hacer
 

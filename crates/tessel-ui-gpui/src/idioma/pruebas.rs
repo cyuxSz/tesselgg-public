@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, dividida, errores, general, mandos, secciones, tablero, teso,
+    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
@@ -40,6 +40,7 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
         ("ajustes", ajustes::TODOS_PARES),
         ("biblioteca", biblioteca::TODOS_PARES),
         ("dividida", dividida::TODOS_PARES),
+        ("handlers", handlers::TODOS_PARES),
         ("mandos", mandos::TODOS_PARES),
         ("secciones", secciones::TODOS_PARES),
         ("tablero", tablero::TODOS_PARES),
@@ -1212,4 +1213,38 @@ fn sin_cadenas_visibles_en_espanol_fuera_de_idioma() {
         "Quedan cadenas visibles en español fuera de idioma/:\n{}",
         hallazgos.join("\n")
     );
+}
+
+#[test]
+fn handler_messages_are_told_in_both_languages() {
+    use crate::handlers::Fallo;
+    use tessel_handlers::{
+        apply::ApplyError,
+        format::{Handler, Permission},
+    };
+
+    let a = "__PARAM_A__";
+    for permission in [Permission::Options, Permission::ChangeFiles, Permission::CreateFiles] {
+        comprobar_ambos("handlers::permiso", |i| handlers::permiso(i, permission).to_owned(), &[]);
+    }
+    comprobar_ambos("handlers::ficha", |i| handlers::ficha(i, "1.2.3", a, "CC0", [2, 8]), &["1.2.3", a, "CC0", "2–8"]);
+    comprobar_ambos("handlers::ningun_juego", |i| handlers::ningun_juego(i, a), &[a]);
+    comprobar_ambos("handlers::mas_lineas", |i| handlers::mas_lineas(i, 3), &["3"]);
+    comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
+    comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
+    let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
+    for error in [
+        ApplyError::NoProgram(a.into()),
+        ApplyError::MissingFile(a.into()),
+        ApplyError::AlreadyApplied(a.into()),
+        failed(),
+        ApplyError::NotRestored(Box::new(failed())),
+    ] {
+        comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(error.clone())), &[a]);
+    }
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
+    let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
+    let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
+    let rejected = Handler::parse(&roto).unwrap_err();
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Rechazado(rejected.clone())), &["version: ", "\n"]);
 }
