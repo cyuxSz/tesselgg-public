@@ -17,7 +17,7 @@ impl SaveDeltaSet { pub fn changed_paths(&self) -> Vec<String> { let mut o = sel
 
 pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveManifest> {
     let mut files = BTreeMap::new();
-    if saves_dir.exists() { walk_m(saves_dir, saves_dir, &mut files)?; }
+    if saves_dir.try_exists()? { walk_m(saves_dir, saves_dir, &mut files)?; }
     Ok(SaveManifest { profile_id: profile_id.into(), generated_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), files })
 }
 fn walk_m(root: &Path, cur: &Path, out: &mut BTreeMap<String, SaveFileRecord>) -> Result<()> {
@@ -43,13 +43,33 @@ pub fn compute_save_delta(cur: &SaveManifest, base: &SaveManifest) -> SaveDeltaS
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
 pub fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { fs::create_dir_all(pdir)?; fs::write(pdir.join("last_synced_manifest.toml"), toml::to_string_pretty(m)?)?; Ok(()) }
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
-    let saves = pdir.join("saves"); if !saves.exists() { return Ok(None); }
-    let m = scan_saves_manifest("rollback", &saves)?; if m.files.is_empty() { return Ok(None); }
-    let zpath = pdir.join(format!("rollback_{}.zip", m.generated_at_unix));
-    let mut zip = ZipWriter::new(File::create(&zpath)?);
+    create_rollback_snapshot_in(pdir, pdir)
+}
+
+pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path) -> Result<Option<PathBuf>> {
+    let saves = pdir.join("saves");
+    let m = scan_saves_manifest("rollback", &saves)?;
+    if m.files.is_empty() { return Ok(None); }
+
+    // Two imports in the same second must not replace the earlier recovery point.
+    let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", m.generated_at_unix, rand::random::<u64>()));
+    let file = File::create_new(&zpath)?;
+    if let Err(error) = write_rollback(file, &saves, &m) {
+        let _ = fs::remove_file(&zpath);
+        return Err(error);
+    }
+    Ok(Some(zpath))
+}
+
+fn write_rollback(file: File, saves: &Path, manifest: &SaveManifest) -> Result<()> {
+    let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for rel in m.files.keys() { zip.start_file(format!("saves/{rel}"), opts)?; zip.write_all(&fs::read(saves.join(rel))?)?; }
-    zip.finish()?; Ok(Some(zpath))
+    for rel in manifest.files.keys() {
+        zip.start_file(format!("saves/{rel}"), opts)?;
+        zip.write_all(&fs::read(saves.join(rel))?)?;
+    }
+    zip.finish()?.sync_all()?;
+    Ok(())
 }
 pub fn write_delta_bundle(pdir: &Path, profile_toml: &str, cur: &SaveManifest, delta: &SaveDeltaSet, force_full: bool, out: &Path) -> Result<usize> {
     let saves = pdir.join("saves");
