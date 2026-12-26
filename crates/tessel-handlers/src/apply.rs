@@ -41,6 +41,8 @@ pub struct Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     root: PathBuf,
+    /// El id del juego en su tienda.
+    game: Option<String>,
     handler: String,
     version: String,
     steps: Vec<Step>,
@@ -65,9 +67,18 @@ impl Launch {
     pub fn arguments(&self, seat: &Seat) -> Vec<String> {
         seat.fill(&self.options)
     }
+
+    pub(crate) fn is_in(&self, root: &Path) -> bool {
+        inside(root, &self.program).is_ok_and(|program| program.is_file())
+    }
 }
 
 impl Plan {
+    /// Guarda qué juego es en su tienda, para reconocerlo si se mueve.
+    pub fn of_game(self, id: Option<String>) -> Self {
+        Self { game: id, ..self }
+    }
+
     /// Vacío si no hace falta tocar ningún archivo.
     pub fn steps(&self) -> &[Step] {
         &self.steps
@@ -130,6 +141,8 @@ pub enum ApplyError {
     OtherPlayers { accepted: u8, now: u8 },
     /// Las opciones son para este programa y se abre otro.
     OtherProgram(String),
+    /// Nada en la carpeta dice que sea el juego del respaldo.
+    NotThisGame,
     /// Aplicarlo se cortó a la mitad.
     Incomplete(String),
     DamagedBackup,
@@ -159,6 +172,9 @@ impl fmt::Display for ApplyError {
                 write!(f, "El handler está aplicado para {accepted} jugadores y ahora son {now}")
             }
             Self::OtherProgram(path) => write!(f, "El handler es para {path} y el juego se abre con otro programa"),
+            Self::NotThisGame => f.write_str(
+                "En esa carpeta no se reconoce ningún archivo que haya cambiado el handler: puede ser otro juego",
+            ),
             Self::Incomplete(id) => write!(f, "«{id}» se quedó a medias. Deshazlo y aplícalo otra vez"),
             Self::DamagedBackup => f.write_str("El respaldo del juego está dañado: no se tocó nada con él"),
             Self::Failed { path, error } => write!(f, "No se pudo con {path}: {error}"),
@@ -169,7 +185,7 @@ impl fmt::Display for ApplyError {
 
 impl std::error::Error for ApplyError {}
 
-type Result<T> = std::result::Result<T, ApplyError>;
+pub(crate) type Result<T> = std::result::Result<T, ApplyError>;
 
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.to_string() }
@@ -180,7 +196,7 @@ fn not_saved(path: &Path) -> impl Fn(anyhow::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.root_cause().to_string() }
 }
 
-fn game_root(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn game_root(dir: &Path) -> Result<PathBuf> {
     if is_network_path(dir) {
         return Err(ApplyError::NetworkFolder);
     }
@@ -194,7 +210,7 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf> {
 }
 
 /// `None` si no existe.
-fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let file = inside(root, path)?;
     let found = match fs::File::open(&file) {
         Ok(found) => found,
@@ -284,6 +300,7 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
     }
     Ok(Plan {
         root,
+        game: None,
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
         steps,
@@ -375,11 +392,15 @@ fn set(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
 }
 
 /// Lo que hace falta para deshacer. Se guarda antes de tocar el juego.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Journal {
-    root: String,
-    handler: String,
+pub(crate) struct Journal {
+    pub(crate) root: String,
+    /// El id del juego en su tienda. Ausente en los juegos locales y en los respaldos de antes.
+    pub(crate) game: Option<String>,
+    /// De qué carpeta viene, solo mientras pasa a la nueva: la copia de antes todavía no se borró.
+    pub(crate) moved_from: Option<String>,
+    pub(crate) handler: String,
     version: String,
     /// Desde antes de tocar el juego hasta terminar. Solo se escribe si es cierto: los respaldos
     /// terminados y los de antes no lo llevan.
@@ -389,35 +410,35 @@ struct Journal {
     folders: Vec<String>,
     /// Ausente si no pasa opciones o si ya se empezó a deshacer.
     launch: Option<Launch>,
-    files: Vec<Entry>,
+    pub(crate) files: Vec<Entry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
-    path: String,
+pub(crate) struct Entry {
+    pub(crate) path: String,
     /// Huella del original, que está en el archivo `backup`. Ausente si no existía.
-    before: Option<String>,
-    after: String,
-    backup: String,
+    pub(crate) before: Option<String>,
+    pub(crate) after: String,
+    pub(crate) backup: String,
 }
 
-fn hash(raw: &[u8]) -> String {
+pub(crate) fn hash(raw: &[u8]) -> String {
     Sha256::digest(raw).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// La carpeta de respaldo de un juego: la misma mientras no se mueva.
-fn backup_dir(store: &Path, root: &Path) -> PathBuf {
+pub(crate) fn backup_dir(store: &Path, root: &Path) -> PathBuf {
     store.join(&hash(root.to_string_lossy().as_bytes())[..32])
 }
 
-fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
+pub(crate) fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
     let path = dir.with_extension("lock");
     fs::create_dir_all(store).map_err(failed(store))?;
     lock_file(&path, LOCK_WAIT).map_err(failed(&path))
 }
 
-fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
+pub(crate) fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
     let file = dir.join(JOURNAL);
     let raw = match fs::read(&file) {
         Ok(raw) => raw,
@@ -569,7 +590,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
-    refuse_shared_files(plan, store)?;
+    refuse_files_of_others(&plan.root, plan.steps.iter().map(|step| step.path.as_str()), store, &[])?;
     refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
@@ -590,6 +611,8 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     }
     let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
+        game: plan.game.clone(),
+        moved_from: None,
         handler: plan.handler.clone(),
         version: plan.version.clone(),
         incomplete: !plan.steps.is_empty(),
@@ -597,8 +620,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         launch: plan.launch.clone(),
         files,
     };
-    let file = dir.join(JOURNAL);
-    save_toml(&file, &journal).map_err(not_saved(&file))?;
+    save(&dir, &journal)?;
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
     let result = plan.steps.iter().try_for_each(|step| {
@@ -617,7 +639,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
             return Ok(());
         }
         journal.incomplete = false;
-        save_toml(&file, &journal).map_err(not_saved(&file))
+        save(&dir, &journal)
     });
     let Err(error) = result else { return Ok(()) };
     journal.incomplete = true;
@@ -629,17 +651,23 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
 
 /// El mismo archivo se puede alcanzar eligiendo la carpeta del juego o una de fuera, cada una con su
 /// respaldo. El segundo guardaría como original lo que dejó el primero.
-fn refuse_shared_files(plan: &Plan, store: &Path) -> Result<()> {
+/// `own` son las carpetas de respaldo que no cuentan como ajenas.
+pub(crate) fn refuse_files_of_others<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+    store: &Path,
+    own: &[&Path],
+) -> Result<()> {
     let place = |root: &Path, path: &str| {
         let file = root.join(path).to_string_lossy().into_owned();
         if cfg!(windows) { file.replace('\\', "/").to_lowercase() } else { file }
     };
-    let own: Vec<String> = plan.steps.iter().map(|step| place(&plan.root, &step.path)).collect();
-    for dir in backups(store)? {
+    let wanted: Vec<String> = paths.map(|path| place(root, path)).collect();
+    for dir in backups(store)?.into_iter().filter(|dir| !own.contains(&dir.as_path())) {
         // Uno dañado no dice qué archivos tiene.
         let Some(journal) = read_journal(&dir) else { continue };
         let root = Path::new(&journal.root);
-        if journal.files.iter().any(|entry| own.contains(&place(root, &entry.path))) {
+        if journal.files.iter().any(|entry| wanted.contains(&place(root, &entry.path))) {
             return Err(ApplyError::AlreadyApplied(journal.handler));
         }
     }
@@ -655,7 +683,7 @@ fn still_as_shown(plan: &Plan, step: &Step) -> Result<()> {
     }
 }
 
-fn write(file: &Path, raw: &[u8]) -> Result<()> {
+pub(crate) fn write(file: &Path, raw: &[u8]) -> Result<()> {
     write_atomic_with(file, |out| Ok(out.write_all(raw)?)).map_err(not_saved(file))
 }
 
@@ -672,25 +700,10 @@ pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String
 
 fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
     // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
-    let list = dir.join(JOURNAL);
-    let save = |journal: &Journal| save_toml(&list, journal).map_err(not_saved(&list));
     // Si la lista no se puede escribir, antes de decirlo se devuelve lo que se pueda.
-    let without_options = if journal.launch.take().is_some() { save(&journal) } else { Ok(()) };
+    let without_options = if journal.launch.take().is_some() { save(dir, &journal) } else { Ok(()) };
     // Primero se comprueba que todos los originales están enteros.
-    let mut originals = Vec::with_capacity(journal.files.len());
-    for entry in &journal.files {
-        let original = match &entry.before {
-            None => None,
-            Some(before) => {
-                let raw = fs::read(dir.join(&entry.backup)).map_err(|_| ApplyError::DamagedBackup)?;
-                if hash(&raw) != *before {
-                    return Err(ApplyError::DamagedBackup);
-                }
-                Some(raw)
-            }
-        };
-        originals.push(original);
-    }
+    let originals = originals(dir, &journal)?;
 
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
@@ -722,15 +735,10 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
             // Solo si quedó vacía.
             let _ = fs::remove_dir(inside(root, folder)?);
         }
-        // Sin este archivo ya no hay nada que deshacer; los originales sobran.
-        fs::remove_file(&list).map_err(failed(&list))?;
-        for entry in &journal.files {
-            let _ = fs::remove_file(dir.join(&entry.backup));
-        }
-        let _ = fs::remove_dir(dir);
+        discard(dir, &journal)?;
     } else if kept.len() < journal.files.len() {
         let done = std::mem::replace(&mut journal.files, kept);
-        save(&journal)?;
+        save(dir, &journal)?;
         for entry in done.iter().filter(|entry| journal.files.iter().all(|kept| kept.backup != entry.backup)) {
             let _ = fs::remove_file(dir.join(&entry.backup));
         }
@@ -738,6 +746,32 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
         without_options?;
     }
     Ok(paths)
+}
+
+/// Los originales guardados, en el orden de la lista. Falla si falta uno o no está entero.
+pub(crate) fn originals(dir: &Path, journal: &Journal) -> Result<Vec<Option<Vec<u8>>>> {
+    let original = |entry: &Entry| {
+        let Some(before) = &entry.before else { return Ok(None) };
+        let raw = fs::read(dir.join(&entry.backup)).map_err(|_| ApplyError::DamagedBackup)?;
+        if hash(&raw) == *before { Ok(Some(raw)) } else { Err(ApplyError::DamagedBackup) }
+    };
+    journal.files.iter().map(original).collect()
+}
+
+pub(crate) fn save(dir: &Path, journal: &Journal) -> Result<()> {
+    let list = dir.join(JOURNAL);
+    save_toml(&list, journal).map_err(not_saved(&list))
+}
+
+/// Borra un respaldo. Sin la lista ya no hay nada que deshacer: los originales sobran.
+pub(crate) fn discard(dir: &Path, journal: &Journal) -> Result<()> {
+    let list = dir.join(JOURNAL);
+    fs::remove_file(&list).map_err(failed(&list))?;
+    for entry in &journal.files {
+        let _ = fs::remove_file(dir.join(&entry.backup));
+    }
+    let _ = fs::remove_dir(dir);
+    Ok(())
 }
 
 #[cfg(test)]

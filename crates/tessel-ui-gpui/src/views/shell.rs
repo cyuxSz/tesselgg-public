@@ -425,6 +425,7 @@ impl MainWindow {
             view.static_mode = static_mode;
             view.demo = demo;
             view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
+            cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
             view.track_code_field(startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view

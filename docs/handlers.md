@@ -11,7 +11,17 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 
 Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
 
-Si mueves el juego o cambias el nombre de su carpeta, su respaldo sigue guardado y la pantalla dice para qué carpeta se hizo. Al devolverla a su sitio se puede deshacer; en la carpeta nueva no se toca nada.
+### Si mueves el juego
+
+Si mueves el juego o cambias el nombre de su carpeta, su respaldo sigue guardado y la pantalla dice para qué carpeta se hizo. Al devolverla a su sitio se puede deshacer. También se puede unir a la carpeta nueva:
+
+- **Juegos de una tienda:** se busca el mismo juego en la carpeta que dice ahora la tienda.
+- **Juegos locales:** se buscan, entre las carpetas de tu biblioteca, los archivos tal como los dejó el handler. No se revisa el resto del disco.
+- **A mano:** **Otra carpeta…** sirve si no aparece.
+
+La pantalla enseña la carpeta de antes, la de ahora y cómo está cada archivo. Nada se une hasta pulsar **Reconectar**, y eso no cambia el juego. Si hay dos copias, salen las dos.
+
+No se une una carpeta en la que nada dice que sea el mismo juego. Pasa si el handler cambiaba un solo archivo y el juego lo volvió a guardar: entonces hay que devolver la carpeta a su sitio.
 
 Si un respaldo se daña, la pantalla dice en qué carpeta está: ahí pueden seguir los originales.
 

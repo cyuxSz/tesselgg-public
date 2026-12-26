@@ -1221,6 +1221,7 @@ fn handler_messages_are_told_in_both_languages() {
     use tessel_handlers::{
         apply::ApplyError,
         format::{Handler, Permission},
+        moved::FileState,
     };
 
     let a = "__PARAM_A__";
@@ -1233,6 +1234,10 @@ fn handler_messages_are_told_in_both_languages() {
     comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
     comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
     comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    comprobar_ambos("handlers::de_una_a_otra", |i| handlers::de_una_a_otra(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
+    for state in [FileState::AsLeft, FileState::Original, FileState::Changed, FileState::Missing] {
+        comprobar_ambos("handlers::estado", |i| handlers::estado(i, a, state), &[a]);
+    }
     comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
     comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
@@ -1248,6 +1253,7 @@ fn handler_messages_are_told_in_both_languages() {
     ] {
         comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(error.clone())), &[a]);
     }
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(ApplyError::NotThisGame)), &[]);
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
     let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
