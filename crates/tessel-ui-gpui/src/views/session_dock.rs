@@ -264,6 +264,8 @@ pub struct SessionDockView {
     previous: Option<LastSession>,
     /// El último juego que se pidió abrir o instalar, y cuándo.
     pressed: Option<(String, Instant)>,
+    /// Los asientos sin mando de los que ya se avisó.
+    warned: Vec<usize>,
     pub role: SessionRole,
     pub launch_mode: LaunchMode,
     pub ram_gb: u8,
@@ -357,6 +359,7 @@ impl SessionDockView {
             home_focus: None,
             previous: None,
             pressed: None,
+            warned: Vec::new(),
             role: SessionRole::Host,
             launch_mode: LaunchMode::MultiInstance,
             ram_gb: 8,
@@ -483,9 +486,31 @@ impl SessionDockView {
         let multi = self.stores.session.read(cx).group(game.max_players());
         match play_action(game.installed, multi, self.is_split()) {
             PlayAction::Install => self.install_game(game, cx),
+            PlayAction::Play if self.warn_of_missing_pads(game, cx) => {}
             PlayAction::Play => self.launch_game(game, cx),
             PlayAction::Unavailable => {}
         }
+    }
+
+    /// Se abre una copia por jugador, y a alguno le falta con qué jugar: se avisa y no se abre. Si se
+    /// vuelve a pedir y faltan los mismos, sigue: alguien puede usar el teclado sin haberlo vinculado.
+    /// Verdadero si se acaba de avisar.
+    fn warn_of_missing_pads(&mut self, game: &GameCardModel, cx: &mut Context<Self>) -> bool {
+        let Some(reparto) = self.split_for(game, cx).filter(|_| game.sample().is_none()) else {
+            return false;
+        };
+        let session = self.stores.session.read(cx);
+        let missing = session.seats_without_device(reparto.jugadores);
+        let told = session.last_launch.as_ref().is_some_and(|launch| {
+            launch.state == LaunchState::Warned && launch.game_id == game.canonical_id
+        });
+        if missing.is_empty() || (told && missing == self.warned) {
+            return false;
+        }
+        let message = i18n::jugadores_sin_mando(self.stores.idioma(cx), &missing);
+        self.warned = missing;
+        self.set_launch(&game.canonical_id, LaunchState::Warned, message, false, cx);
+        true
     }
 
     fn set_launch(
@@ -898,11 +923,9 @@ mod tests {
         assert!(!just_pressed(Some(&last), "uno", now + DOUBLE_PRESS));
     }
 
-    #[gpui_kit::test]
-    fn pressing_play_twice_in_a_row_opens_the_game_once(cx: &mut TestAppContext) {
-        use crate::{perfiles::PerfilesStore, state::*};
+    fn local_game(id: &str) -> GameCardModel {
         use tessel_core::scanners::DiscoveredGame;
-        let game = |id: &str| GameCardModel {
+        GameCardModel {
             canonical_id: id.to_owned(),
             title: id.to_owned(),
             source: GameSource::LocalCustom,
@@ -921,7 +944,13 @@ mod tests {
             installed: true,
             multiplayer: None,
             hours_played: None,
-        };
+        }
+    }
+
+    type Bench = (Entity<SessionDockView>, Entity<crate::state::SessionStore>, flume::Receiver<BackendCommand>);
+
+    fn bench(cx: &mut TestAppContext) -> Bench {
+        use crate::{perfiles::PerfilesStore, state::*};
         let session = cx.new(|_| SessionStore::default());
         let stores = AppStores {
             catalog: cx.new(|_| CatalogStore::default()),
@@ -935,11 +964,79 @@ mod tests {
             nav_section: NavSection::Bibliotecas,
         };
         let (tx, rx) = flume::unbounded();
-        let dock = cx.new(|cx| SessionDockView::new(stores, tx, cx));
-        let opened = |cx: &mut TestAppContext, id: &str| {
-            dock.update(cx, |dock, cx| dock.run_play_action(&game(id), cx));
-            rx.try_iter().filter(|order| matches!(order, BackendCommand::LaunchGame { .. })).count()
+        (cx.new(|cx| SessionDockView::new(stores, tx, cx)), session, rx)
+    }
+
+    /// Pulsa «Jugar» y dice cuántas órdenes de abrir salieron.
+    fn press_play(cx: &mut TestAppContext, (dock, _, rx): &Bench, id: &str) -> usize {
+        dock.update(cx, |dock, cx| dock.run_play_action(&local_game(id), cx));
+        rx.try_iter().filter(|order| matches!(order, BackendCommand::LaunchGame { .. })).count()
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn a_player_without_a_pad_is_warned_before_the_copies_open(cx: &mut TestAppContext) {
+        use crate::state::DeviceKind;
+        let bench = bench(cx);
+        let (dock, session, _) = &bench;
+        dock.update(cx, |dock, _| dock.launch_mode = LaunchMode::SplitScreen);
+        session.update(cx, |session, _| {
+            session.multi_mode = true;
+            session.set_player_count(3);
+            session.link_keyboard(0, Idioma::Es).unwrap();
+            for pad in [0, 1] {
+                session.pad_seen(pad, DeviceKind::Xbox);
+                session.link_pad(pad);
+            }
+            session.pad_gone(1);
+        });
+        let status = |cx: &mut TestAppContext| {
+            session.read_with(cx, |session, _| {
+                let launch = session.last_launch.clone().unwrap();
+                (launch.state, launch.message)
+            })
         };
+        // Deja pasar lo que dura un doble clic.
+        let later = |cx: &mut TestAppContext| dock.update(cx, |dock, _| dock.pressed = None);
+        // P3 está sentado, pero su mando se fue. El teclado cuenta como uno.
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        let (state, message) = status(cx);
+        assert!(state == LaunchState::Warned && message.contains("P3") && !message.contains("P2"), "{message}");
+        // Un doble clic no se salta el aviso.
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        // Mientras, a P2 también se le va: es otro aviso.
+        session.update(cx, |session, _| session.pad_gone(0));
+        later(cx);
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        assert!(status(cx).1.contains("P2") && status(cx).1.contains("P3"));
+        // Lo pide otra vez: se abre.
+        later(cx);
+        assert_eq!(press_play(cx, &bench, "uno"), 1);
+        assert_eq!(status(cx).0, LaunchState::Pending);
+        // En la próxima partida se avisa de nuevo, y el aviso de un juego no vale para otro.
+        later(cx);
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        assert_eq!(press_play(cx, &bench, "dos"), 0);
+        // Con todos los mandos no hay nada que avisar, ni jugando solo.
+        session.update(cx, |session, _| {
+            for pad in [0, 1] {
+                session.pad_seen(pad, DeviceKind::Xbox);
+            }
+        });
+        later(cx);
+        assert_eq!(press_play(cx, &bench, "dos"), 1);
+        session.update(cx, |session, _| {
+            session.pad_gone(1);
+            session.multi_mode = false;
+        });
+        assert_eq!(press_play(cx, &bench, "uno"), 1);
+    }
+
+    #[gpui_kit::test]
+    fn pressing_play_twice_in_a_row_opens_the_game_once(cx: &mut TestAppContext) {
+        let bench = bench(cx);
+        let session = bench.1.clone();
+        let opened = |cx: &mut TestAppContext, id: &str| press_play(cx, &bench, id);
         // Un doble clic: ya se abrió, y otra orden abriría otra copia por jugador.
         assert_eq!([opened(cx, "uno"), opened(cx, "uno")], [1, 0]);
         session.update(cx, |session, _| {

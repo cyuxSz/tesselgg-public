@@ -199,13 +199,26 @@ pub fn load_toml<T: DeserializeOwned + Default>(file: &Path) -> Result<Loaded<T>
 }
 
 fn set_aside(file: &Path) -> Result<PathBuf> {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut name = file.file_name().because(SafeStoreError::MissingFileName)?.to_owned();
-    name.push(format!(".danado-{secs}-{:016x}", rand::random::<u64>()));
-    let aside = file.with_file_name(name);
+    let aside = aside_name(file)?;
     fs::rename(file, &aside)
         .because_with(|| SafeStoreError::SetAsideFailed(file.to_path_buf()))?;
     Ok(aside)
+}
+
+/// Deja una copia de `raw`, lo que había en `file`, con el nombre de los dañados. El original sigue en
+/// su sitio: es para cuando solo se estropeó una parte y el resto se vuelve a guardar.
+pub(crate) fn copy_aside(file: &Path, raw: &[u8]) -> Result<PathBuf> {
+    let aside = aside_name(file)?;
+    create_with(&aside, |out| Ok(out.write_all(raw)?))
+        .because_with(|| SafeStoreError::SetAsideFailed(file.to_path_buf()))?;
+    Ok(aside)
+}
+
+fn aside_name(file: &Path) -> Result<PathBuf> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut name = file.file_name().because(SafeStoreError::MissingFileName)?.to_owned();
+    name.push(format!(".danado-{secs}-{:016x}", rand::random::<u64>()));
+    Ok(file.with_file_name(name))
 }
 
 #[cfg(test)]

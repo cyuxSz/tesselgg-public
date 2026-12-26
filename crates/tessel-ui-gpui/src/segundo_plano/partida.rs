@@ -28,6 +28,9 @@ pub enum Vista {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Estado {
     Esperando,
+    /// Se vio algo del juego y ya no queda nada, sin que llegara a contar como abierto. Se sigue mirando:
+    /// un lanzador puede cerrarse y su juego tardar.
+    SeCerro,
     Jugando,
     /// Estaba abierto y ya no hay forma de saber si sigue.
     Desconocido,
@@ -49,16 +52,20 @@ pub struct Partida {
     estado: Estado,
     /// Desde cuándo se ve lo que haría cambiar de estado.
     desde: Option<Instant>,
+    /// Ya se vio algo del juego, aunque se cerrara enseguida.
+    visto: bool,
+    /// Desde cuándo no queda nada de lo que se vio antes de que contara como abierto.
+    vacio: Option<Instant>,
 }
 
 impl Partida {
     pub fn new(ahora: Instant) -> Self {
-        Self { inicio: ahora, estado: Estado::Esperando, desde: None }
+        Self { inicio: ahora, estado: Estado::Esperando, desde: None, visto: false, vacio: None }
     }
 
     /// La de un juego que ya se sabe que está abierto.
     pub fn en_marcha(ahora: Instant) -> Self {
-        Self { inicio: ahora, estado: Estado::Jugando, desde: None }
+        Self { inicio: ahora, estado: Estado::Jugando, desde: None, visto: true, vacio: None }
     }
 
     pub fn estado(&self) -> Estado {
@@ -67,19 +74,32 @@ impl Partida {
 
     /// Apunta lo visto y devuelve el estado solo si cambió.
     pub fn ver(&mut self, vista: Vista, ahora: Instant) -> Option<Estado> {
+        let esperando = matches!(self.estado, Estado::Esperando | Estado::SeCerro);
+        if esperando && vista != Vista::NoCorre {
+            // Lo que se cuenta sin nada abierto vuelve a empezar.
+            self.vacio = None;
+        }
+        self.visto |= vista == Vista::Corre;
         let mut dura = |plazo| {
             let desde = *self.desde.get_or_insert(ahora);
             ahora.saturating_duration_since(desde) >= plazo
         };
         let nuevo = match (self.estado, vista) {
-            (Estado::Esperando, Vista::Corre) if dura(CONFIRMAR) => Estado::Jugando,
-            (Estado::Esperando, Vista::Corre) => return None,
-            (Estado::Esperando, _) => {
+            (Estado::Esperando | Estado::SeCerro, Vista::Corre) if dura(CONFIRMAR) => Estado::Jugando,
+            (Estado::Esperando | Estado::SeCerro, Vista::Corre) => return None,
+            (Estado::Esperando | Estado::SeCerro, _) => {
                 self.desde = None;
-                if ahora.saturating_duration_since(self.inicio) < PLAZO {
+                if ahora.saturating_duration_since(self.inicio) >= PLAZO {
+                    Estado::NoEmpezo
+                } else if self.visto && vista == Vista::NoCorre {
+                    let vacio = *self.vacio.get_or_insert(ahora);
+                    if ahora.saturating_duration_since(vacio) < GRACIA {
+                        return None;
+                    }
+                    Estado::SeCerro
+                } else {
                     return None;
                 }
-                Estado::NoEmpezo
             }
             (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) if dura(GRACIA) => Estado::Terminado,
             (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) => return None,
@@ -284,9 +304,34 @@ mod tests {
     fn a_gap_between_launcher_and_game_is_not_the_end() {
         let vistas = varias(&[(Corre, 30), (NoCorre, 4), (Corre, 30), (NoCorre, 4), (Corre, 5)]);
         assert_eq!(correr(vistas), [(3, Estado::Jugando)]);
-        // Uno que solo abre a otro y se cierra enseguida: se espera al de verdad.
+        // Uno que solo abre a otro y se cierra enseguida: se avisa, y se espera al de verdad.
         let vistas = varias(&[(Corre, 1), (NoCorre, 15), (Corre, 10)]);
-        assert_eq!(correr(vistas), [(19, Estado::Jugando)]);
+        assert_eq!(correr(vistas), [(6, Estado::SeCerro), (19, Estado::Jugando)]);
+    }
+
+    #[test]
+    fn a_game_that_closes_as_it_starts_is_told_soon_and_once() {
+        // Se dice a los cinco segundos sin nada, y el plazo entero sigue corriendo.
+        assert_eq!(
+            correr(varias(&[(Corre, 2), (NoCorre, 300)])),
+            [(2 + GRACIA.as_secs(), Estado::SeCerro), (PLAZO.as_secs(), Estado::NoEmpezo)]
+        );
+        // Una duda en medio reinicia la cuenta, y un hueco más corto no dice nada.
+        let vistas = varias(&[(Corre, 1), (NoCorre, 4), (NoSeSabe, 1), (NoCorre, 4), (Corre, 5)]);
+        assert_eq!(correr(vistas), [(13, Estado::Jugando)]);
+        // Se intenta otra vez y vuelve a cerrarse: no se repite.
+        let vistas = varias(&[(Corre, 1), (NoCorre, 10), (Corre, 2), (NoCorre, 10)]);
+        assert_eq!(correr(vistas), [(6, Estado::SeCerro)]);
+    }
+
+    #[test]
+    fn a_slow_game_is_never_taken_for_one_that_failed() {
+        // La tienda aún no abrió nada: solo se espera.
+        for nada in [NoCorre, NoSeSabe] {
+            assert_eq!(correr(varias(&[(nada, 110), (Corre, 10)])), [(113, Estado::Jugando)]);
+        }
+        // Carga despacio, pero su programa está ahí.
+        assert_eq!(correr(vec![Corre; 300]), [(3, Estado::Jugando)]);
     }
 
     #[test]
