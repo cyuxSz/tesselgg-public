@@ -85,6 +85,9 @@ impl Default for RasterMemoryRuntime {
 thread_local! {
     static COVER_RUNTIME: RefCell<CoverMemoryRuntime> = RefCell::default();
     static RASTER_RUNTIME: RefCell<RasterMemoryRuntime> = RefCell::default();
+    static GAME_ICONS: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::default();
+    static ICON_PRINTS: RefCell<CoverLruCache<Arc<RenderImage>>> =
+        RefCell::new(CoverLruCache::new(MAX_MEMORY_COVERS));
 }
 
 /// Conecta el pool de hilos en segundo plano para rasterizar SVGs / leer caché PNG en disco.
@@ -409,9 +412,11 @@ fn shared_symbol(id: &'static str, mark: impl FnOnce() -> &'static str) -> Optio
     })
 }
 
+/// Borde de las insignias y fondo de las que llevan un logo a color.
+pub(super) const BADGE_EDGE: u32 = 0x17132A;
+
 /// Insignia redonda sobre una carátula: solo el símbolo, con su nombre al pasar el puntero.
-fn symbol_badge(id: &'static str, name: &'static str, mark: &'static str, color: u32) -> Stateful<Div> {
-    let size = SYMBOL_SIZE as f32;
+pub(super) fn badge_frame(id: &'static str, name: &'static str, color: u32) -> Stateful<Div> {
     div()
         .id(id)
         .role(accesskit::Role::Image)
@@ -425,30 +430,18 @@ fn symbol_badge(id: &'static str, name: &'static str, mark: &'static str, color:
         .rounded(px(super::theme::shape::CHIP))
         .bg(rgb(color))
         .border_2()
-        .border_color(rgb(0x17132A))
-        .child(
-            div().size(px(size)).children(
-                shared_symbol(id, || mark)
-                    .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
-            ),
-        )
+        .border_color(rgb(BADGE_EDGE))
 }
 
 /// La nube de un juego sin instalar.
 pub fn cloud_badge() -> Stateful<Div> {
-    symbol_badge("badge-cloud", "En la nube, sin instalar", CLOUD_ICON, 0x4A4270)
-}
-
-/// El símbolo de la tienda de un juego.
-pub fn store_badge(store: &str) -> Stateful<Div> {
-    let (id, name, code, color) = match store {
-        "Steam" => ("badge-steam", "Steam", "STM", 0x3E78C9),
-        "GOG" => ("badge-gog", "GOG", "GOG", 0x2C8069),
-        "Epic" => ("badge-epic", "Epic", "EPC", 0xA87710),
-        "Battle.net" => ("badge-bnet", "Battle.net", "BNET", 0x6B4FA3),
-        _ => ("badge-local", "Local", "LOC", 0x625A8A),
-    };
-    symbol_badge(id, name, store_mark(code), color)
+    let id = "badge-cloud";
+    badge_frame(id, "En la nube, sin instalar", 0x4A4270).child(
+        div().size(px(SYMBOL_SIZE as f32)).children(
+            shared_symbol(id, || CLOUD_ICON)
+                .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
+        ),
+    )
 }
 
 /// Chip "Nube" con ícono y texto, para la tabla de Detalles.
@@ -474,6 +467,8 @@ pub fn cloud_chip() -> Div {
 pub struct CoverSpec<'a> {
     pub game_id: &'a str,
     pub reference: &'a super::u7_data::Game,
+    /// Nombre que se escribe en el dibujo si no hay portada. Los juegos de muestra no lo llevan.
+    pub title: Option<&'a str>,
     pub thumbnail_path: Option<&'a Path>,
     pub installed: bool,
     pub radius: f32,
@@ -781,7 +776,7 @@ fn geometric_cover(motif: &str, width: f32, height: f32) -> Div {
 
 pub fn render_game_cover(
     canonical_id: &str,
-    _title: &str,
+    title: &str,
     cover_path: Option<&PathBuf>,
     width: f32,
     height: f32,
@@ -792,6 +787,7 @@ pub fn render_game_cover(
         CoverSpec {
             game_id: canonical_id,
             reference,
+            title: Some(title),
             thumbnail_path: cover_path.map(PathBuf::as_path),
             installed: reference.installed,
             radius: 8.0,
@@ -804,12 +800,109 @@ pub fn render_game_cover(
     )
 }
 
-#[allow(dead_code)]
 fn svg_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// Parte un título en renglones de `width` letras. Los caracteres anchos cuentan doble y lo que no
+/// cabe en `max_lines` termina en puntos suspensivos.
+fn title_lines(title: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let cells = |text: &str| -> usize {
+        text.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum()
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for word in title.split_whitespace() {
+        if let Some(line) = lines.last_mut()
+            && cells(line) + 1 + cells(word) <= width
+        {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        lines.push(String::new());
+        for c in word.chars() {
+            if lines.last().is_some_and(|line| cells(line) + cells(c.encode_utf8(&mut [0; 4])) > width) {
+                lines.push(String::new());
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push(c);
+            }
+        }
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            while cells(last) + 1 > width {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    lines
+}
+
+/// Título al pie del dibujo de 240×300, sobre una franja oscura.
+fn svg_title(title: &str) -> String {
+    // Un carácter que XML no admite dejaría el dibujo entero en blanco.
+    let title: String = title
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') { ' ' } else { c })
+        .collect();
+    let lines = title_lines(&title, 13, 3);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let top = 284 - 28 * lines.len();
+    let mut out = format!(
+        r##"<linearGradient id="title-shade" x2="0" y2="1"><stop stop-color="#0b0f1a" stop-opacity="0"/><stop offset=".45" stop-color="#0b0f1a" stop-opacity=".82"/><stop offset="1" stop-color="#0b0f1a" stop-opacity=".94"/></linearGradient><path fill="url(#title-shade)" d="M0 {}H240V300H0Z"/>"##,
+        top - 44
+    );
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&format!(
+            r##"<text x="16" y="{}" font-size="24" font-weight="bold" fill="#fff8ea">{}</text>"##,
+            top + 24 + 28 * i,
+            svg_escape(line)
+        ));
+    }
+    out
+}
+
+/// Guarda el ícono de un juego para dibujarlo mientras no tenga portada.
+pub fn insert_game_icon(game_id: String, icon: Arc<RenderImage>) {
+    GAME_ICONS.with_borrow_mut(|icons| icons.insert(game_id, icon));
+}
+
+/// El dibujo con el ícono del juego encima, si se conoce. Cada combinación se prepara una vez.
+fn print_with_icon(game_id: &str, key: &str, print: Arc<RenderImage>) -> Arc<RenderImage> {
+    let Some(icon) = GAME_ICONS.with_borrow(|icons| icons.get(game_id).cloned()) else {
+        return print;
+    };
+    let key = format!("{key}/{:?}/{:?}", print.id, icon.id);
+    if let Some(ready) = ICON_PRINTS.with_borrow_mut(|prints| prints.get(&key)) {
+        return ready;
+    }
+    let composed = icon_over_print(&print, &icon).unwrap_or(print);
+    ICON_PRINTS.with_borrow_mut(|prints| prints.insert(key, composed.clone()));
+    composed
+}
+
+fn icon_over_print(print: &RenderImage, icon: &RenderImage) -> Option<Arc<RenderImage>> {
+    let pixels = |source: &RenderImage| {
+        let size = source.size(0);
+        image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, source.as_bytes(0)?.to_vec())
+    };
+    // Los dos vienen en BGRA, así que se mezclan sin cambiar el orden.
+    let mut canvas = pixels(print)?;
+    let (w, h) = canvas.dimensions();
+    let icon = crate::bridge::store_icons::fit(&pixels(icon)?, (w * 2 / 5).max(1));
+    // Por encima del centro, para dejar libre el título.
+    let x = (i64::from(w) - i64::from(icon.width())) / 2;
+    let y = (i64::from(h) * 2 / 5 - i64::from(icon.height()) / 2).max(0);
+    image::imageops::overlay(&mut canvas, &icon, x, y);
+    Some(Arc::new(RenderImage::new([image::Frame::new(canvas)])))
 }
 
 fn svg_stars() -> String {
@@ -1052,6 +1145,7 @@ pub fn cover_for_with_radius(
         CoverSpec {
             game_id: game.id,
             reference: game,
+            title: None,
             thumbnail_path: None,
             installed: game.installed,
             radius,
@@ -1083,6 +1177,7 @@ pub fn cover_for_model(
         CoverSpec {
             game_id: &game.canonical_id,
             reference,
+            title: game.sample().is_none().then_some(&game.title),
             thumbnail_path: disk_cover,
             installed: game.installed,
             radius,
@@ -1134,7 +1229,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
             .unwrap_or_else(|| spec.game_id.to_owned());
         (decoded, true, key)
     } else {
-        let (svg, key) = cover_print_svg_and_key(spec.reference, width, height, rx);
+        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, width, height, rx);
         let Some(svg_bitmap) =
             request_or_get_raster(&key, w, h, 2.0, svg, false, true, RasterPriority::High)
         else {
@@ -1155,7 +1250,7 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
                     spec.static_mode,
                 ));
         };
-        (svg_bitmap, false, key)
+        (print_with_icon(spec.game_id, &key, svg_bitmap), false, key)
     };
     let object_fit = || {
         if is_real {
@@ -1347,8 +1442,9 @@ pub(crate) fn card_media(
         if loading {
             return None;
         }
-        let (svg, key) = cover_print_svg_and_key(spec.reference, 160., 200., 8.);
+        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, 160., 200., 8.);
         request_or_get_raster(&key, 160, 200, 2., svg, false, true, RasterPriority::High)
+            .map(|print| print_with_icon(spec.game_id, &key, print))
     });
     let Some(bitmap) = bitmap else {
         return div().size_full().child(skeleton_block(
@@ -1536,6 +1632,7 @@ pub fn fan_card_for_game(
         CoverSpec {
             game_id,
             reference: game,
+            title: real_game.filter(|g| g.sample().is_none()).map(|g| g.title.as_str()),
             thumbnail_path: cover_path,
             installed,
             radius: 8.0,
@@ -1560,7 +1657,7 @@ pub fn fan_card_for_game(
                 .absolute()
                 .top(px(8.))
                 .left(px(8.))
-                .child(store_badge(&store)),
+                .child(super::store_logo::store_badge(&store)),
         );
     }
 
@@ -1670,6 +1767,7 @@ fn render_image_with_optional_fade(
 
 fn cover_print_svg_and_key(
     game: &super::u7_data::Game,
+    title: Option<&str>,
     width: f32,
     height: f32,
     radius: f32,
@@ -1677,7 +1775,11 @@ fn cover_print_svg_and_key(
     let w = width.max(1.0).round() as u32;
     let h = height.max(1.0).round() as u32;
     let rx = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
-    let body = cover_print_body(game);
+    let mut body = cover_print_body(game);
+    // En las miniaturas de la tabla no se leería, y el nombre ya está al lado.
+    if let Some(title) = title.filter(|_| width >= 64.) {
+        body.push_str(&svg_title(title));
+    }
     let sx = (width + 2.0) / 240.0;
     let sy = (height + 2.0) / 300.0;
     let svg = format!(
@@ -1734,7 +1836,7 @@ pub fn preheat_visible_startup_rasters(
 ) {
     let mut visible_cover_keys = Vec::new();
     for game in super::u7_data::recent_games().into_iter().filter(|_| demo) {
-        let (svg, key) = cover_print_svg_and_key(game, 148.0, 185.0, 8.0);
+        let (svg, key) = cover_print_svg_and_key(game, None, 148.0, 185.0, 8.0);
         visible_cover_keys.push(key.clone());
         let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, false, true, RasterPriority::High);
     }
@@ -1927,34 +2029,6 @@ pub fn render_nav_icon(section: NavSection, color: u32) -> Div {
     };
     line_icon(&format!(r#"<path d="{path}"/>"#), color, 21)
 }
-pub fn render_store_icon(code: &str, color: u32) -> Div {
-    line_icon(store_mark(code), color, 66)
-}
-
-fn store_mark(code: &str) -> &'static str {
-    match code {
-        "all" | "HUB" => {
-            r#"<rect x="5" y="5" width="6" height="6" rx="1.5"/><rect x="13" y="5" width="6" height="6" rx="1.5"/><rect x="5" y="13" width="6" height="6" rx="1.5"/><rect x="13" y="13" width="6" height="6" rx="1.5"/>"#
-        }
-        "steam" | "STM" => {
-            r#"<circle cx="12" cy="12" r="3.2"/><path d="M4 16.5l5.2 2.1M16.4 8.6l3.2-2.4"/>"#
-        }
-        "gog" | "GOG" => {
-            r#"<path d="M12 4l7.5 4v8L12 20l-7.5-4V8z"/><path d="M9 10.5h6M9 13.5h4"/>"#
-        }
-        "epic" | "EPC" => {
-            r#"<path d="M12 3.5l7 3v6.2c0 4-2.9 6.9-7 8.3-4.1-1.4-7-4.3-7-8.3V6.5z"/><path d="M9.5 9v6l5-3z"/>"#
-        }
-        "battlenet" | "BNET" => {
-            r#"<path d="M5 9.5a4 4 0 0 1 6.8-1.6M19 14.5a4 4 0 0 1-6.8 1.6"/><circle cx="8" cy="16" r="2.2"/><circle cx="16" cy="8" r="2.2"/>"#
-        }
-        "local" | "LOC" => {
-            r#"<path d="M4.5 8.5V18h15V8.5"/><path d="M3.5 6.5h17V10h-17z"/><path d="M10 13h4"/>"#
-        }
-        _ => store_mark("HUB"),
-    }
-}
-
 pub fn fan_card(
     index: usize,
     motif: &str,
@@ -2032,6 +2106,7 @@ pub fn foil(accent: u32, width: f32, height: f32, radius: f32) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store_logo::store_mark;
     use super::*;
 
     #[::core::prelude::v1::test]
@@ -2156,5 +2231,62 @@ mod tests {
             r##"<rect width="4" height="4" fill="#112233"/>"##.to_owned()
         });
         assert_eq!(build_calls, 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn titles_wrap_and_end_in_an_ellipsis_only_if_they_do_not_fit() {
+        assert_eq!(title_lines("Overwatch", 13, 3), ["Overwatch"]);
+        assert_eq!(title_lines("Deep Rock Galactic", 13, 3), ["Deep Rock", "Galactic"]);
+        assert_eq!(title_lines("  ", 13, 3), Vec::<String>::new());
+        assert_eq!(title_lines("Supercalifragilístico", 13, 3), ["Supercalifrag", "ilístico"]);
+        assert_eq!(title_lines("上海上海上海上海", 13, 3), ["上海上海上海", "上海"]);
+        let long = title_lines("Uno dos tres cuatro cinco seis siete ocho nueve diez once", 13, 3);
+        assert_eq!(long.len(), 3);
+        assert!(long[2].ends_with('…') && long.iter().all(|line| line.chars().count() <= 13));
+        // Justo tres renglones: no falta nada.
+        assert!(!title_lines("aaaaaaaaaaaaa bbbbbbbbbbbbb ccccccccccccc", 13, 3)[2].contains('…'));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_game_without_a_cover_shows_its_own_title() {
+        use crate::bridge::raster_cache::load_or_rasterize_svg;
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let pixels = |title: Option<&str>| {
+            let (svg, key) = cover_print_svg_and_key(game, title, 160., 200., 8.);
+            let image = load_or_rasterize_svg(None, &key, &svg, 160, 200, 2.).unwrap().image;
+            image.as_bytes(0).unwrap().to_vec()
+        };
+        let plain = pixels(None);
+        let titles = ["Juego", "Otro", "<b>&\"'", "Con\u{1}control\u{ffff}", "!!!"].map(|title| pixels(Some(title)));
+        for (i, titled) in titles.iter().enumerate() {
+            assert!(titled.chunks_exact(4).filter(|pixel| pixel[3] == 255).count() > 60_000, "{i}");
+            assert_ne!(*titled, plain, "{i}");
+            assert!(titles[..i].iter().all(|other| other != titled), "{i}");
+        }
+        assert_eq!(pixels(Some("   ")), plain);
+        // En la miniatura de la tabla no cabe.
+        let small = |title| cover_print_svg_and_key(game, title, 28., 35., 5.).1;
+        assert_eq!(small(Some("Juego")), small(None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_game_icon_goes_over_the_print_until_there_is_a_cover() {
+        let solid = |w, h, color| {
+            let pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        };
+        let print = solid(320, 400, [1, 2, 3, 255]);
+        let same = print_with_icon("icono-prueba", "k", print.clone());
+        assert!(Arc::ptr_eq(&same, &print));
+
+        insert_game_icon("icono-prueba".to_owned(), solid(256, 256, [200, 100, 50, 255]));
+        let composed = print_with_icon("icono-prueba", "k", print.clone());
+        let at = |x: usize, y: usize| composed.as_bytes(0).unwrap()[(y * 320 + x) * 4..][..4].to_vec();
+        assert_eq!(composed.size(0), print.size(0));
+        assert_eq!(at(160, 160), [200, 100, 50, 255]);
+        assert_eq!(at(4, 160), [1, 2, 3, 255]);
+        assert_eq!(at(160, 330), [1, 2, 3, 255]);
+        assert!(Arc::ptr_eq(&composed, &print_with_icon("icono-prueba", "k", print.clone())));
+        assert!(Arc::ptr_eq(&print, &print_with_icon("otro", "k", print.clone())));
     }
 }

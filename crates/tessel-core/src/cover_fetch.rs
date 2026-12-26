@@ -3,7 +3,6 @@
 use std::{
     fs,
     io::Cursor,
-    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -13,6 +12,7 @@ use std::{
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use url::Url;
 
+use crate::cover_hosts::{PublicResolver, is_store_host, redirect_policy};
 use crate::scanners::GameSource;
 
 pub const USER_AGENT: &str = "TesselGG";
@@ -96,6 +96,10 @@ impl ReqwestCoverFetcher {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .https_only(true)
+            .redirect(redirect_policy())
+            // Un proxy resolvería el nombre por su cuenta y se saltaría `PublicResolver`.
+            .no_proxy()
+            .dns_resolver(PublicResolver)
             .timeout(FETCH_TIMEOUT)
             .user_agent(USER_AGENT)
             .build()?;
@@ -236,40 +240,16 @@ pub fn miss_marker_path(cache_dir: &Path, source: GameSource, id: &str) -> PathB
     cache_dir.join("covers").join(format!("{key}.miss"))
 }
 
-/// Valida que la URL sea HTTPS estricta, sin credenciales y sin apuntar a hosts locales/privados.
+/// Valida que la URL sea HTTPS estricta, sin credenciales ni puerto propio, y de una tienda conocida.
 pub fn is_valid_https_cover_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw.trim()) else {
         return false;
     };
-    if parsed.scheme() != "https" {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower.is_empty() || lower == "localhost" || lower.ends_with(".local") {
-        return false;
-    }
-    if let Ok(ip) = lower.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                {
-                    return false;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.host_str().is_some_and(is_store_host)
 }
 
 /// Selecciona únicamente URLs oficiales según la tienda:
@@ -477,6 +457,17 @@ pub fn import_scanner_cover_if_missing(
     }
     let bytes = fs::read(source_path).map_err(|e| CoverFetchError::Io(e.to_string()))?;
     save_permanent_cover_bytes(data_dir, game_id, &bytes, "scanner")
+}
+
+/// Copia la portada guardada con un identificador anterior del mismo juego, con su procedencia.
+/// La anterior se queda donde estaba.
+pub fn adopt_permanent_cover(data_dir: &Path, old_id: &str, game_id: &str) -> Option<PathBuf> {
+    let old = find_permanent_cover(data_dir, old_id)?;
+    let bytes = crate::store_paths::read_limited(&old, MAX_COVER_BYTES as u64)?;
+    // Sin procedencia conocida se trata como elegida por el usuario: nada la reemplaza.
+    let meta = fs::read_to_string(old.with_file_name(SOURCE_META_FILE))
+        .unwrap_or_else(|_| "user".to_owned());
+    save_permanent_cover_bytes(data_dir, game_id, &bytes, &meta).ok()
 }
 
 fn should_refresh_store_cover(data_dir: &Path, game_id: &str, req: &CoverFetchRequest) -> bool {
@@ -846,6 +837,42 @@ mod tests {
             manifest_cover_url: Some("https://example.com/a.jpg".into()),
         };
         assert!(candidate_urls(&local).is_empty());
+    }
+
+    #[test]
+    fn a_configured_proxy_is_never_used_for_covers() {
+        const CHILD: &str = "TESSEL_TEST_COVER_PROXY_CHILD";
+        // Con más de 63 letras seguidas el nombre no existe: la prueba no sale a internet.
+        let url = format!("https://{}.epicgames.com/a.jpg", "a".repeat(64));
+        assert!(is_valid_https_cover_url(&url));
+        if std::env::var_os(CHILD).is_some() {
+            let response = ReqwestCoverFetcher::new().unwrap().fetch(&url);
+            assert!(matches!(response, FetchResponse::TransientError(_)), "{response:?}");
+            return;
+        }
+
+        // El proxy se configura con variables de entorno, así que se prueba en otro proceso.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "cover_fetch::tests::a_configured_proxy_is_never_used_for_covers"])
+            .env(CHILD, "1");
+        for name in ["NO_PROXY", "no_proxy"] {
+            child.env_remove(name);
+        }
+        for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, &address);
+        }
+        let output = child.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+        let connection = proxy.accept();
+        assert!(
+            matches!(&connection, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "{connection:?}"
+        );
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 pub mod cover_cache;
 pub mod raster_cache;
+pub mod store_icons;
 pub(crate) mod thumbnails;
 
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -19,12 +21,15 @@ use flume::{Receiver, Sender};
 use gpui_kit::{App, Entity, RenderImage};
 use tessel_core::{
     cover_fetch::{
-        fetch_covers_batch, find_permanent_cover, import_permanent_cover,
-        import_scanner_cover_if_missing, CoverFetchConfig, CoverFetchRequest, ReqwestCoverFetcher,
+        adopt_permanent_cover, candidate_urls, fetch_covers_batch, find_permanent_cover,
+        import_permanent_cover, import_scanner_cover_if_missing, sanitize_cover_id,
+        CoverFetchConfig, CoverFetchError, CoverFetchRequest, ReqwestCoverFetcher,
     },
     scanners::{
-        scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource, UnifiedGameEntry,
+        legacy_epic_id, scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource,
+        UnifiedGameEntry,
     },
+    store_paths,
 };
 
 use crate::state::{CatalogStore, GameCardModel};
@@ -38,8 +43,21 @@ pub struct CloudCoverTarget {
     pub manifest_cover_url: Option<String>,
 }
 
+impl CloudCoverTarget {
+    fn request(&self) -> CoverFetchRequest {
+        CoverFetchRequest {
+            source: self.source,
+            store_id: self.store_id.clone(),
+            steam_app_id: self.steam_app_id,
+            manifest_cover_url: self.manifest_cover_url.clone(),
+        }
+    }
+}
+
 pub enum BackendCommand {
     ScanLibraries,
+    /// Lee los logos de las tiendas instaladas, en su propio hilo.
+    LoadStoreLogos,
     RefreshAudioDevices,
     SetFetchStoreCovers(bool),
     FetchCloudCovers(Vec<CloudCoverTarget>),
@@ -97,6 +115,15 @@ pub enum BackendEvent {
     },
     CoverImportFailed {
         game_id: String,
+    },
+    StoreLogoReady {
+        source: GameSource,
+        images: store_icons::LogoImages,
+    },
+    /// Ícono de un juego que no tiene portada.
+    GameIconReady {
+        game_id: String,
+        icon: Arc<RenderImage>,
     },
 }
 
@@ -170,6 +197,26 @@ impl BackendBridge {
                                 fetch_enabled.load(Ordering::Relaxed),
                             );
                             last_cloud_targets = targets;
+                        }
+                        BackendCommand::LoadStoreLogos => {
+                            let cache_dir = dirs.as_ref().map(|(_, cache_dir)| cache_dir.clone());
+                            let evt_tx = evt_tx.clone();
+                            // Si no arranca, las tiendas siguen con su símbolo.
+                            let _ = thread::Builder::new()
+                                .name("tessel-store-logos".to_owned())
+                                .spawn(move || {
+                                    store_icons::load_logos(
+                                        cache_dir.as_deref(),
+                                        store_paths::client_executable,
+                                        store_icons::extract,
+                                        |source, images| {
+                                            let _ = evt_tx.send(BackendEvent::StoreLogoReady {
+                                                source,
+                                                images,
+                                            });
+                                        },
+                                    );
+                                });
                         }
                         BackendCommand::SetFetchStoreCovers(enabled) => {
                             let previous = fetch_enabled.swap(enabled, Ordering::Relaxed);
@@ -311,6 +358,55 @@ fn run_launch_command(
     None
 }
 
+/// La edición cuya tienda ofrece una portada oficial; si ninguna, la primera.
+fn cloud_target(game: &GameCardModel) -> CloudCoverTarget {
+    let targets: Vec<CloudCoverTarget> = game
+        .editions
+        .iter()
+        .map(|edition| CloudCoverTarget {
+            game_id: game.canonical_id.clone(),
+            source: edition.source,
+            store_id: edition.id.clone(),
+            steam_app_id: edition.steam_app_id,
+            manifest_cover_url: edition.cover_url.clone(),
+        })
+        .collect();
+    let official = targets.iter().position(|target| !candidate_urls(&target.request()).is_empty());
+    targets.into_iter().nth(official.unwrap_or(0)).unwrap_or_else(|| CloudCoverTarget {
+        game_id: game.canonical_id.clone(),
+        source: game.source,
+        store_id: game.canonical_id.clone(),
+        steam_app_id: None,
+        manifest_cover_url: None,
+    })
+}
+
+/// Carpetas donde pudo quedar la portada de cada juego de Epic cuando su identificador salía del
+/// título. Si dos juegos compartían carpeta no se sabe de cuál es, y se deja donde está.
+fn legacy_epic_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    for game in games {
+        for edition in game.editions.iter().filter(|e| e.source == GameSource::EpicGames) {
+            let legacy = legacy_epic_id(&edition.title);
+            if legacy != edition.id {
+                found.push((&game.canonical_id, format!("id:{legacy}")));
+                found.push((&game.canonical_id, legacy));
+            }
+        }
+    }
+    let mut owners: HashMap<String, HashSet<&str>> = HashMap::new();
+    for (game_id, legacy) in &found {
+        owners.entry(sanitize_cover_id(legacy)).or_default().insert(*game_id);
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (game_id, legacy) in &found {
+        if owners[&sanitize_cover_id(legacy)].len() == 1 {
+            out.entry((*game_id).to_owned()).or_default().push(legacy.clone());
+        }
+    }
+    out
+}
+
 fn scan_libraries(
     raw: Vec<DiscoveredGame>,
     dirs: Option<&(PathBuf, PathBuf)>,
@@ -322,46 +418,47 @@ fn scan_libraries(
     let games: Vec<GameCardModel> = unified.iter().filter_map(game_card_from_entry).collect();
     let status = "Bibliotecas escaneadas correctamente".to_owned();
     let Some((data_dir, cache_dir)) = dirs else {
+        let icons = icon_programs(&games, |game| game.preferred_cover.is_some());
         let _ = evt_tx.send(BackendEvent::ScanCompleted { games, status });
+        send_game_icons(None, icons, evt_tx);
         return Vec::new();
     };
 
     let mut local_covers: Vec<(String, PathBuf)> = Vec::new();
     let mut cloud_targets: Vec<CloudCoverTarget> = Vec::new();
+    let legacy_covers = legacy_epic_covers(&games);
 
     for game in &games {
-        let first = game.editions.first();
-        let manifest_url = game.editions.iter().find_map(|e| e.cover_url.clone());
-
-        if let Some(permanent) = find_permanent_cover(data_dir, &game.canonical_id) {
-            local_covers.push((game.canonical_id.clone(), permanent));
-            if manifest_url.is_some() {
-                cloud_targets.push(CloudCoverTarget {
-                    game_id: game.canonical_id.clone(),
-                    source: game.source,
-                    store_id: first
-                        .map(|e| e.id.clone())
-                        .unwrap_or_else(|| game.canonical_id.clone()),
-                    steam_app_id: first.and_then(|e| e.steam_app_id),
-                    manifest_cover_url: manifest_url,
-                });
+        let id = &game.canonical_id;
+        let permanent = find_permanent_cover(data_dir, id).or_else(|| {
+            let legacy = legacy_covers.get(id)?;
+            legacy.iter().find_map(|old| adopt_permanent_cover(data_dir, old, id))
+        });
+        if let Some(permanent) = permanent {
+            local_covers.push((id.clone(), permanent));
+            let target = cloud_target(game);
+            if target.manifest_cover_url.is_some() {
+                cloud_targets.push(target);
             }
-        } else if let Some(cover) = game.preferred_cover.as_ref() {
-            let stored = import_scanner_cover_if_missing(data_dir, &game.canonical_id, cover)
-                .unwrap_or_else(|_| cover.clone());
-            local_covers.push((game.canonical_id.clone(), stored));
-        } else {
-            cloud_targets.push(CloudCoverTarget {
-                game_id: game.canonical_id.clone(),
-                source: game.source,
-                store_id: first
-                    .map(|e| e.id.clone())
-                    .unwrap_or_else(|| game.canonical_id.clone()),
-                steam_app_id: first.and_then(|e| e.steam_app_id),
-                manifest_cover_url: manifest_url,
-            });
+            continue;
+        }
+        let local = game.preferred_cover.as_ref().and_then(|cover| {
+            match import_scanner_cover_if_missing(data_dir, id, cover) {
+                Ok(stored) => Some(stored),
+                // No se pudo guardar, pero la imagen sirve.
+                Err(CoverFetchError::Io(_)) => Some(cover.clone()),
+                // Dañada: se busca la oficial.
+                Err(_) => None,
+            }
+        });
+        match local {
+            Some(cover) => local_covers.push((id.clone(), cover)),
+            None => cloud_targets.push(cloud_target(game)),
         }
     }
+
+    let with_cover: HashSet<&str> = local_covers.iter().map(|(id, _)| id.as_str()).collect();
+    let icons = icon_programs(&games, |game| with_cover.contains(game.canonical_id.as_str()));
 
     if evt_tx
         .send(BackendEvent::ScanCompleted { games, status })
@@ -369,6 +466,8 @@ fn scan_libraries(
     {
         return cloud_targets;
     }
+
+    send_game_icons(Some(cache_dir), icons, evt_tx);
 
     for (game_id, cover_path) in local_covers {
         if let Some(thumbnail_path) =
@@ -409,6 +508,35 @@ fn scan_libraries(
     }
 
     cloud_targets
+}
+
+/// Programas de los juegos de Battle.net sin portada: esa tienda no deja ninguna en el equipo.
+fn icon_programs(
+    games: &[GameCardModel],
+    has_cover: impl Fn(&GameCardModel) -> bool,
+) -> Vec<(String, PathBuf)> {
+    games
+        .iter()
+        .filter(|game| !has_cover(game))
+        .filter_map(|game| {
+            let edition = game.editions.iter().find(|e| e.source == GameSource::BattleNet)?;
+            Some((game.canonical_id.clone(), edition.exe_path.clone()?))
+        })
+        .collect()
+}
+
+fn send_game_icons(
+    cache_dir: Option<&Path>,
+    programs: Vec<(String, PathBuf)>,
+    evt_tx: &Sender<BackendEvent>,
+) {
+    for (game_id, exe) in programs {
+        let key = format!("juego-{game_id}");
+        if let Some(icon) = store_icons::cached_icon(cache_dir, &key, &exe, store_icons::extract) {
+            let icon = store_icons::render_image(icon);
+            let _ = evt_tx.send(BackendEvent::GameIconReady { game_id, icon });
+        }
+    }
 }
 
 fn spawn_cloud_cover_batch(
@@ -472,12 +600,7 @@ fn spawn_cloud_cover_batch(
                     }
                     (
                         target.game_id.clone(),
-                        CoverFetchRequest {
-                            source: target.source,
-                            store_id: target.store_id.clone(),
-                            steam_app_id: target.steam_app_id,
-                            manifest_cover_url: target.manifest_cover_url.clone(),
-                        },
+                        target.request(),
                     )
                 })
                 .collect();
@@ -986,5 +1109,124 @@ mod tests {
         assert!(!launch_game("GOG", &GameSource::GogGalaxy, None, None, "").0);
         assert!(!launch_game("Battle.net", &GameSource::BattleNet, None, None, "").0);
         assert!(!launch_game("Local", &GameSource::LocalCustom, None, None, "").0);
+    }
+
+    fn picture(path: PathBuf, width: u32, height: u32) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30])).save(&path).unwrap();
+        path
+    }
+
+    fn found(id: &str, title: &str, source: GameSource) -> DiscoveredGame {
+        DiscoveredGame {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            source,
+            install_dir: PathBuf::new(),
+            exe_path: None,
+            steam_app_id: None,
+            cover_path: None,
+            cover_url: None,
+        }
+    }
+
+    /// Escanea sin red y devuelve lo que se pediría y los juegos con miniatura.
+    fn scan(dirs: &(PathBuf, PathBuf), games: Vec<DiscoveredGame>) -> (Vec<CloudCoverTarget>, Vec<String>) {
+        let (tx, rx) = flume::unbounded();
+        let targets = scan_libraries(games, Some(dirs), &tx, false);
+        drop(tx);
+        let ready = rx
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::ThumbnailReady { game_id, thumbnail_path } => {
+                    // Una imagen horizontal se recorta: la miniatura siempre mide lo mismo.
+                    assert_eq!(image::image_dimensions(thumbnail_path).unwrap(), (300, 450));
+                    Some(game_id)
+                }
+                _ => None,
+            })
+            .collect();
+        (targets, ready)
+    }
+
+    #[test]
+    fn a_local_cover_wins_over_an_old_miss_marker() {
+        use tessel_core::cover_fetch::{miss_marker_path, write_miss_marker};
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        let miss = miss_marker_path(&dirs.1, GameSource::Steam, "steam-3640620");
+        write_miss_marker(&miss, std::time::SystemTime::now()).unwrap();
+        let mut game = found("steam-3640620", "Juego", GameSource::Steam);
+        game.steam_app_id = Some(3640620);
+        let (targets, ready) = scan(&dirs, vec![game.clone()]);
+        assert_eq!((targets.len(), ready.len()), (1, 0));
+
+        // Steam ya guardó la suya; aquí, una horizontal.
+        game.cover_path = Some(picture(dir.path().join("steam/library_header.jpg"), 460, 215));
+        let (targets, ready) = scan(&dirs, vec![game]);
+        assert!(targets.is_empty());
+        assert_eq!(ready, ["juego"]);
+    }
+
+    #[test]
+    fn a_damaged_local_cover_falls_back_to_the_official_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        let bad = dir.path().join("library_capsule.jpg");
+        fs::write(&bad, b"no es una imagen").unwrap();
+        let mut epic = found("epic-Quail", "Juego", GameSource::EpicGames);
+        epic.cover_path = Some(bad);
+        let mut steam = found("steam-7", "Juego", GameSource::Steam);
+        steam.steam_app_id = Some(7);
+        // Epic no conoce ninguna, así que se pide la de Steam.
+        let (targets, ready) = scan(&dirs, vec![epic, steam]);
+        assert!(ready.is_empty());
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].source, targets[0].store_id.as_str()), (GameSource::Steam, "steam-7"));
+    }
+
+    #[test]
+    fn epic_covers_saved_with_the_old_id_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+        let saved = |id: &str| tessel_core::cover_fetch::permanent_cover_dir(&dirs.0, id);
+        let old = picture(saved("id:epic-!!!").join("cover.png"), 60, 90);
+        fs::write(saved("id:epic-!!!").join("source.meta"), "user").unwrap();
+        let first = found("epic-Quail", "!!!", GameSource::EpicGames);
+        let second = found("epic-Heron", "???", GameSource::EpicGames);
+
+        // Los dos usaban la misma carpeta: no se adivina de quién es ni se borra.
+        assert!(scan(&dirs, vec![first.clone(), second]).1.is_empty());
+        assert!(old.is_file());
+
+        assert_eq!(scan(&dirs, vec![first]).1, ["id:epic-Quail"]);
+        assert!(old.is_file());
+        let kept = saved("id:epic-Quail");
+        assert_eq!(fs::read(kept.join("cover.png")).unwrap(), fs::read(&old).unwrap());
+        assert_eq!(fs::read_to_string(kept.join("source.meta")).unwrap(), "user");
+
+        // Con letras, la carpeta sale del título y no cambia con el identificador.
+        picture(saved("fortnite").join("cover.png"), 60, 90);
+        let game = found("epic-Fortnite", "Fortnite", GameSource::EpicGames);
+        assert_eq!(scan(&dirs, vec![game]).1, ["fortnite"]);
+    }
+
+    #[test]
+    fn only_battlenet_games_without_a_cover_use_their_icon() {
+        let exe = |mut game: DiscoveredGame| {
+            game.exe_path = Some(PathBuf::from(format!("{}.exe", game.id)));
+            game_card_from_entry(&unify_discovered_games(vec![game])[0]).unwrap()
+        };
+        let games = [
+            exe(found("battlenet-a", "A", GameSource::BattleNet)),
+            exe(found("battlenet-b", "B", GameSource::BattleNet)),
+            exe(found("steam-1", "C", GameSource::Steam)),
+        ];
+        let programs = icon_programs(&games, |game| game.canonical_id == "b");
+        assert_eq!(programs, [("a".to_owned(), PathBuf::from("battlenet-a.exe"))]);
+        // Un programa que ya no está no da ícono ni detiene el escaneo.
+        let (tx, rx) = flume::unbounded();
+        send_game_icons(None, programs, &tx);
+        assert!(rx.try_recv().is_err());
     }
 }

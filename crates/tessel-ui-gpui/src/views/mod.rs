@@ -7,6 +7,7 @@ pub mod overlays;
 pub mod sections;
 pub mod session_dock;
 pub mod shell;
+pub mod store_logo;
 pub mod teso;
 pub mod theme;
 pub mod u7_data;

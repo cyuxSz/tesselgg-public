@@ -416,6 +416,14 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
+                        bridge::BackendEvent::StoreLogoReady { source, images } => {
+                            views::store_logo::insert_store_logo(source, images);
+                            catalog.update(app, |_, cx| cx.notify());
+                        }
+                        bridge::BackendEvent::GameIconReady { game_id, icon } => {
+                            views::artwork::insert_game_icon(game_id, icon);
+                            catalog.update(app, |_, cx| cx.notify());
+                        }
                         bridge::BackendEvent::CoverLoading { game_id, loading } => {
                             views::artwork::set_cover_loading(&game_id, loading);
                             catalog.update(app, |_, cx| {
@@ -514,7 +522,11 @@ pub fn run_app() {
                         initial_fetch_covers,
                     ))
                     .await;
+                // El modo de muestra es el de las capturas de referencia: nunca lleva logos ajenos.
                 if !demo {
+                    let _ = startup_tx
+                        .send_async(bridge::BackendCommand::LoadStoreLogos)
+                        .await;
                     let _ = startup_tx
                         .send_async(bridge::BackendCommand::ScanLibraries)
                         .await;

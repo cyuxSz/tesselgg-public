@@ -1294,6 +1294,7 @@ impl MainWindow {
                     super::artwork::CoverSpec {
                         game_id: &game.canonical_id,
                         reference: super::u7_data::art_for(&game.canonical_id),
+                        title: (!game.sample).then_some(&game.title),
                         thumbnail_path: game.cover_path.as_deref(),
                         installed: true,
                         radius: 8.,

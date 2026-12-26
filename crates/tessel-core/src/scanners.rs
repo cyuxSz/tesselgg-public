@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::cover_fetch::is_valid_https_cover_url;
+use crate::store_covers::{EpicCatalog, best_cover, steam_covers};
+use crate::store_paths::{self, UninstallEntry, exe_from_icon, local_path, read_limited};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GameSource { Steam, GogGalaxy, EpicGames, BattleNet, LocalCustom }
 impl GameSource {
@@ -81,6 +85,7 @@ pub fn scan_all_sources(custom: &[PathBuf]) -> Vec<DiscoveredGame> {
     out.extend(scan_steam_games());
     out.extend(scan_gog_games());
     out.extend(scan_epic_games());
+    out.extend(scan_battlenet_games());
     for f in custom {
         out.extend(scan_custom_folder(f));
     }
@@ -110,25 +115,9 @@ pub fn parse_steam_library_folders_vdf(raw: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// La mejor portada que Steam ya guardó para un juego.
 fn find_steam_cover(librarycache_dir: &Path, app_id: u32) -> Option<PathBuf> {
-    let candidates = [
-        format!("{app_id}_library_600x900_2x.jpg"),
-        format!("{app_id}_library_600x900.jpg"),
-        format!("{app_id}_header.jpg"),
-        format!("{app_id}_library_hero.jpg"),
-    ];
-    candidates
-        .iter()
-        .map(|c| librarycache_dir.join(c))
-        .find(|cp| cp.is_file())
-        .or_else(|| {
-            // Estructura nueva de Steam: appcache/librarycache/<appid>/library_600x900.jpg
-            let sub = librarycache_dir.join(app_id.to_string());
-            ["library_600x900_2x.jpg", "library_600x900.jpg", "header.jpg"]
-                .iter()
-                .map(|c| sub.join(c))
-                .find(|cp| cp.is_file())
-        })
+    best_cover(steam_covers(librarycache_dir, app_id))
 }
 
 fn find_local_cover_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -137,12 +126,13 @@ fn find_local_cover_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn scan_steam_games() -> Vec<DiscoveredGame> {
+    scan_steam_roots(store_paths::steam_roots())
+}
+
+fn scan_steam_roots(roots: Vec<PathBuf>) -> Vec<DiscoveredGame> {
     let mut games = Vec::new();
     let mut seen_ids = Vec::new();
-    for root in [PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")] {
-        if !root.is_dir() {
-            continue;
-        }
+    for root in roots {
         let lc = root.join("appcache").join("librarycache");
         let mut libraries = vec![root.clone()];
         let vdf = root.join("steamapps").join("libraryfolders.vdf");
@@ -267,34 +257,113 @@ struct EpicItem {
     loc: Option<String>,
     #[serde(rename = "LaunchExecutable")]
     exe: Option<String>,
+    #[serde(rename = "AppName")]
+    app: Option<String>,
+    #[serde(rename = "CatalogNamespace")]
+    namespace: Option<String>,
+    #[serde(rename = "CatalogItemId")]
+    item: Option<String>,
     #[serde(rename = "CoverUrl")]
     cover_url: Option<String>,
 }
 
+const MAX_EPIC_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Identificador que tenía un juego de Epic antes de usar su `AppName`.
+pub fn legacy_epic_id(title: &str) -> String {
+    format!("epic-{}", title.to_lowercase())
+}
+
 pub fn scan_epic_games() -> Vec<DiscoveredGame> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests") else { return out; };
+    store_paths::epic_data_dirs().iter().flat_map(|dir| scan_epic_data(dir)).collect()
+}
+
+fn scan_epic_data(data_dir: &Path) -> Vec<DiscoveredGame> {
+    let mut items = Vec::new();
+    let Ok(entries) = fs::read_dir(data_dir.join("Manifests")) else { return Vec::new(); };
     for e in entries.flatten() {
-        if e.path().extension().and_then(|s| s.to_str()) == Some("item") {
-            if let Ok(raw) = fs::read_to_string(e.path()) {
-                if let Ok(m) = serde_json::from_str::<EpicItem>(&raw) {
-                    if let (Some(title), Some(loc)) = (m.name, m.loc) {
-                        let d = PathBuf::from(loc);
-                        let cover = find_local_cover_in_dir(&d);
-                        out.push(DiscoveredGame {
-                            id: format!("epic-{}", title.to_lowercase()),
-                            title,
-                            source: GameSource::EpicGames,
-                            exe_path: m.exe.map(|r| d.join(r)).or_else(|| guess_exe(&d)),
-                            install_dir: d,
-                            steam_app_id: None,
-                            cover_path: cover,
-                            cover_url: m.cover_url,
-                        });
-                    }
-                }
-            }
+        let path = e.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("item")
+            && let Some(raw) = read_limited(&path, MAX_EPIC_MANIFEST_BYTES)
+            && let Ok(item) = serde_json::from_slice::<EpicItem>(&raw)
+        {
+            items.push(item);
         }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let catalog = EpicCatalog::load(data_dir);
+    let mut out = Vec::new();
+    for m in items {
+        let (Some(title), Some(loc)) = (m.name, m.loc) else { continue; };
+        let d = PathBuf::from(loc);
+        let id = match m.app.as_deref().map(str::trim) {
+            Some(app) if !app.is_empty() => format!("epic-{app}"),
+            _ => legacy_epic_id(&title),
+        };
+        let cover_url = m
+            .cover_url
+            .filter(|url| is_valid_https_cover_url(url))
+            .or_else(|| catalog.cover_url(m.namespace.as_deref(), m.item.as_deref()?));
+        out.push(DiscoveredGame {
+            id,
+            title,
+            source: GameSource::EpicGames,
+            exe_path: m.exe.map(|r| d.join(r)).or_else(|| guess_exe(&d)),
+            cover_path: find_local_cover_in_dir(&d),
+            install_dir: d,
+            steam_app_id: None,
+            cover_url,
+        });
+    }
+    out
+}
+
+pub fn scan_battlenet_games() -> Vec<DiscoveredGame> {
+    battlenet_games(store_paths::uninstall_entries())
+}
+
+/// Producto que gestiona Battle.net: su desinstalador lo nombra con `--uid=`.
+fn battlenet_uid(command: &str) -> Option<&str> {
+    let uid = command.split_once("--uid=")?.1.trim_start_matches('"');
+    let end = uid.find(|c: char| c == '"' || c.is_whitespace()).unwrap_or(uid.len());
+    let uid = &uid[..end];
+    let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    (!uid.is_empty() && uid.bytes().all(safe)).then_some(uid)
+}
+
+/// Solo juegos de Blizzard con su carpeta y su programa en el equipo; ante la duda, no se listan.
+fn battlenet_games(entries: Vec<UninstallEntry>) -> Vec<DiscoveredGame> {
+    let mut out: Vec<DiscoveredGame> = Vec::new();
+    for entry in entries {
+        if !entry.publisher.to_lowercase().starts_with("blizzard") {
+            continue;
+        }
+        let Some(uid) = battlenet_uid(&entry.command) else { continue; };
+        // El propio lanzador y su agente.
+        if ["battle.net", "agent"].iter().any(|own| uid.eq_ignore_ascii_case(own)) {
+            continue;
+        }
+        let Some(dir) = local_path(&entry.location) else { continue; };
+        if entry.name.trim().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        let Some(exe) = exe_from_icon(&entry.icon).or_else(|| guess_exe(&dir)) else { continue; };
+        let id = format!("battlenet-{uid}");
+        if out.iter().any(|game| game.id == id) {
+            continue;
+        }
+        out.push(DiscoveredGame {
+            id,
+            title: entry.name.trim().to_owned(),
+            source: GameSource::BattleNet,
+            cover_path: find_local_cover_in_dir(&dir),
+            install_dir: dir,
+            exe_path: Some(exe),
+            steam_app_id: None,
+            cover_url: None,
+        });
     }
     out
 }
@@ -459,5 +528,140 @@ mod tests {
         fs::write(&target, b"jpg").unwrap();
         assert_eq!(find_steam_cover(&root, 728880), Some(target));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steam_games_use_the_cover_inside_the_hash_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Steam");
+        let other = dir.path().join("Juegos");
+        for (library, id, title) in
+            [(&root, 3640620, "Uno"), (&other, 50, "Dos"), (&other, 228980, "Redistribuibles")]
+        {
+            let apps = library.join("steamapps");
+            fs::create_dir_all(&apps).unwrap();
+            let acf = format!("\"appid\" \"{id}\"\n\"name\" \"{title}\"\n\"installdir\" \"{title}\"\n");
+            fs::write(apps.join(format!("appmanifest_{id}.acf")), acf).unwrap();
+        }
+        fs::write(other.join("steamapps").join("appmanifest_9.acf"), b"\xff\xfe roto").unwrap();
+        let listed = other.to_string_lossy().replace('\\', "\\\\");
+        let folders = root.join("steamapps").join("libraryfolders.vdf");
+        fs::write(folders, format!("\"path\" \"{listed}\"")).unwrap();
+        let cover = root.join("appcache/librarycache/3640620/7adbec/library_capsule.jpg");
+        fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(4, 6, image::Rgb([9, 90, 200])).save(&cover).unwrap();
+
+        let games = scan_steam_roots(vec![root, dir.path().join("no-existe")]);
+        let ids: Vec<_> = games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["steam-3640620", "steam-50"]);
+        assert_eq!(games[0].cover_path.as_ref(), Some(&cover));
+        assert_eq!(games[1].cover_path, None);
+    }
+
+    #[test]
+    fn epic_games_use_the_app_name_and_the_local_catalog() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("Manifests");
+        fs::create_dir(&manifests).unwrap();
+        for (name, raw) in [
+            (
+                "a.item",
+                r#"{"DisplayName":"Juego","InstallLocation":"C:/J","AppName":"Quail",
+                    "CatalogNamespace":"n","CatalogItemId":"i"}"#,
+            ),
+            // Sin nombre interno conserva el identificador de siempre.
+            ("b.item", r#"{"DisplayName":"Otro Juego","InstallLocation":"C:/O","AppName":" "}"#),
+            ("c.item", r#"{"DisplayName":"Sin carpeta"}"#),
+            // Una portada de fuera de la tienda no tapa la del catálogo.
+            (
+                "f.item",
+                r#"{"DisplayName":"Portada ajena","InstallLocation":"C:/P","AppName":"Wren",
+                    "CatalogNamespace":"n","CatalogItemId":"i","CoverUrl":"https://example.com/x.jpg"}"#,
+            ),
+            ("d.item", "roto"),
+            ("e.txt", r#"{"DisplayName":"No es un manifiesto","InstallLocation":"C:/N"}"#),
+        ] {
+            fs::write(manifests.join(name), raw).unwrap();
+        }
+        let scan = || {
+            let mut games = scan_epic_data(dir.path());
+            games.sort_by(|a, b| a.title.cmp(&b.title));
+            games
+        };
+        let catalog = dir.path().join("Catalog").join("catcache.bin");
+        fs::create_dir(catalog.parent().unwrap()).unwrap();
+        fs::write(&catalog, "dañado").unwrap();
+        let games = scan();
+        let ids: Vec<_> = games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["epic-Quail", "epic-otro juego", "epic-Wren"]);
+        assert!(games.iter().all(|g| g.cover_url.is_none()));
+
+        let json = r#"[{"id":"i","namespace":"n","keyImages":[
+            {"type":"DieselGameBoxTall","url":"https://cdn1.epicgames.com/alta.jpg"}]}]"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+        fs::write(&catalog, encoded).unwrap();
+        for game in [0, 2] {
+            assert_eq!(scan()[game].cover_url.as_deref(), Some("https://cdn1.epicgames.com/alta.jpg"));
+        }
+    }
+
+    #[test]
+    fn battlenet_lists_only_blizzard_games_that_are_really_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Juego");
+        let empty = dir.path().join("Vacia");
+        fs::create_dir_all(game.join("_retail_")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        let exe = game.join("_retail_").join("Juego.exe");
+        fs::write(&exe, b"exe").unwrap();
+        let entry = |name: &str, uid: &str, location: &Path| UninstallEntry {
+            name: name.into(),
+            publisher: "Blizzard Entertainment".into(),
+            command: format!(r#""C:\Uninstaller.exe" --lang=esMX {uid} --displayname="{name}""#),
+            icon: exe.to_string_lossy().into_owned(),
+            location: location.to_string_lossy().into_owned(),
+        };
+        let good = entry("Juego", "--uid=juego", &game);
+        let found = battlenet_games(vec![
+            entry("Battle.net", "--uid=battle.net", &game),
+            good.clone(),
+            // La misma entrada en la otra vista del registro.
+            good.clone(),
+            entry("Beta", "--uid=juego_beta", &game),
+            entry("Sin producto", "", &game),
+            entry("Producto raro", "--uid=../x", &game),
+            entry("Desinstalado", "--uid=viejo", &dir.path().join("no")),
+            entry("Sin ubicación", "--uid=nada", Path::new("")),
+            entry("", "--uid=anonimo", &game),
+            UninstallEntry { icon: String::new(), ..entry("Sin programa", "--uid=vacio", &empty) },
+            UninstallEntry { publisher: "Otra empresa".into(), ..entry("Ajeno", "--uid=x", &game) },
+        ]);
+        let ids: Vec<_> = found.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["battlenet-juego", "battlenet-juego_beta"]);
+        assert_eq!(found[0].exe_path.as_ref(), Some(&exe));
+        assert_eq!((found[0].source, &found[0].install_dir), (GameSource::BattleNet, &game));
+
+        // Las rutas de red no se tocan. Estas llevan a la misma carpeta sin salir del equipo, así
+        // que solo su forma puede descartarlas.
+        #[cfg(windows)]
+        {
+            let plain = game.to_string_lossy();
+            for raw in [
+                format!(r"\\?\{plain}"),
+                format!(r"\\.\{plain}"),
+                format!("\"\\\\?\\{plain}\""),
+                format!("//./{}", plain.replace('\\', "/")),
+            ] {
+                assert!(Path::new(raw.trim_matches('"')).is_dir(), "{raw}");
+                assert!(battlenet_games(vec![entry("Red", "--uid=red", Path::new(&raw))]).is_empty(), "{raw}");
+            }
+            // Raras pero locales: con comillas y con barras normales.
+            for raw in [format!(" \"{plain}\" "), plain.replace('\\', "/")] {
+                let found = battlenet_games(vec![entry("Local", "--uid=local", Path::new(&raw))]);
+                assert_eq!(found.len(), 1, "{raw}");
+                assert_eq!(found[0].install_dir, game);
+            }
+        }
     }
 }
