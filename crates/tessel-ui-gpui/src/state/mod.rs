@@ -410,6 +410,9 @@ pub struct SessionStore {
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
     pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// Mandos iguales a uno que se fue, en un hueco que no espera ningún asiento: pueden ser el de
+    /// cualquiera que espere uno así. Solo dura hasta que se ve de qué tipo son.
+    pub doubtful: [bool; tessel_input::gamepad::MAX_PADS],
     /// Los asientos que cada mando ya dijo que no son el suyo, un bit por asiento.
     pub refused: [u32; tessel_input::gamepad::MAX_PADS],
     /// El mando sin confirmar al que se le está preguntando.
@@ -440,6 +443,7 @@ impl Default for SessionStore {
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
             unsure: Default::default(),
+            doubtful: Default::default(),
             refused: Default::default(),
             asking: None,
             asked: false,

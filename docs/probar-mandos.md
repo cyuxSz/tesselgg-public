@@ -25,10 +25,9 @@ Configuración → Bluetooth y dispositivos → Agregar dispositivo.
 4. **Probar vibración**: vibra un momento y se detiene sola. Si no puede, lo dice.
 5. Pruébala otra vez y cambia de ventana enseguida: también se detiene.
 6. Enciende el modo sofá. El botón de abajo elige y el de la derecha vuelve.
-7. Apágalo y enciéndelo. Anota cuál de las dos cosas pasó:
-   - Su asiento dice «¿Es el mismo mando?». Pulsa un botón y sale la pregunta; el de abajo contesta
-     que sí y el de la derecha que es otro. Hasta entonces no maneja nada.
-   - No dice su número de serie: sale un aviso y hay que pulsar un botón para sentarlo de nuevo.
+7. Apágalo y enciéndelo. Su asiento dice «¿Es el mismo mando?». Pulsa un botón y sale la pregunta; el
+   de abajo contesta que sí y el de la derecha que es otro. Hasta entonces no maneja nada ni cuenta como
+   un jugador más. Si no dice su número de serie, sale además un aviso: anótalo.
 8. Cambia de ventana y vuelve. Todos siguen en su asiento, sin preguntar. En Windows, si alguien
    cambia un mando de Xbox o genérico por otro igual mientras tanto, el sistema no avisa y el nuevo se
    queda con ese asiento; se arregla desvinculándolo.
@@ -36,7 +35,8 @@ Configuración → Bluetooth y dispositivos → Agregar dispositivo.
 ## Varios a la vez
 
 - ☐ Conecta tres y apaga el del medio. Los otros dos no cambian de asiento.
-- ☐ Dos iguales: apaga los dos y enciende uno. Pregunta por su asiento o avisa de que no sabe cuál es.
+- ☐ Dos iguales: apaga los dos y enciende uno. Pregunta por un asiento; si dices que no es ese, por el
+  otro. Sin contestar, nadie cambia de asiento.
 - ☐ Dos iguales sentados: abre un juego, ciérralo y contesta a cada uno. Los dos recuperan su asiento,
   aunque Windows los dé en otro orden, y no aparece un jugador de más.
 - ☐ Un Joy-Con suelto y luego el otro: pasan a ser un solo mando.

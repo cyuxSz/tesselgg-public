@@ -158,6 +158,7 @@ impl SessionStore {
             return;
         };
         let arrived = slot.replace(kind) != Some(kind);
+        let doubtful = std::mem::take(&mut self.doubtful[pad]);
         if self.unsure[pad] {
             return;
         }
@@ -168,39 +169,53 @@ impl SessionStore {
                 connected: true,
             });
         } else if arrived {
-            self.ask_reserved(pad, kind);
+            self.ask_waiting(pad, kind, doubtful);
         }
     }
 
     /// Puede ser el que otro asiento sigue esperando: uno que rechazó a un mando parecido, del mismo
-    /// tipo, y por el que a este no se le ha preguntado. Verdadero si ahora falta confirmarlo ahí.
-    fn ask_reserved(&mut self, pad: usize, kind: DeviceKind) -> bool {
-        let refused = self.refused[pad];
-        let found = self.seats.iter_mut().enumerate().find_map(|(i, seat)| {
-            let asked = 1_u32.checked_shl(i as u32).is_none_or(|bit| refused & bit != 0);
-            let device = seat.device.as_mut().filter(|_| seat.reserved && !asked)?;
-            (device.kind == kind && device.pad.is_none() && !device.connected).then_some(device)
+    /// tipo, y por el que a este no se le ha preguntado. Con `any`, cualquiera que espere uno así, aunque
+    /// recuerde otro hueco. Verdadero si ahora falta confirmarlo ahí.
+    fn ask_waiting(&mut self, pad: usize, kind: DeviceKind, any: bool) -> bool {
+        let found = self.seats.iter().enumerate().position(|(i, seat)| {
+            let waits = |device: SeatDevice| {
+                device.kind == kind
+                    && !device.connected
+                    && match device.pad {
+                        None => seat.reserved || any,
+                        Some(old) => any && self.pads[old].is_none(),
+                    }
+            };
+            !self.has_refused(pad, i) && seat.device.is_some_and(waits)
         });
-        let Some(device) = found else { return false };
-        device.pad = Some(pad);
+        let Some(seat) = found.map(|i| &mut self.seats[i]) else { return false };
+        seat.reserved = true;
+        if let Some(old) = seat.device.as_mut().and_then(|device| device.pad.replace(pad)) {
+            self.forget_doubt(old);
+        }
         self.unsure[pad] = true;
         true
+    }
+
+    /// Ese mando ya dijo que no es el de ese asiento.
+    fn has_refused(&self, pad: usize, seat: usize) -> bool {
+        1_u32.checked_shl(seat as u32).is_none_or(|bit| self.refused[pad] & bit != 0)
     }
 
     /// `pad` no es el de `seat`, y a otro mando sin confirmar se le iba a preguntar por un asiento que
     /// podría ser el suyo: cambian de pregunta. Pasa al volver de un juego con dos mandos iguales que el
     /// sistema da en otro orden. Verdadero si cambiaron.
     fn trade_doubts(&mut self, pad: usize, kind: DeviceKind, seat: usize) -> bool {
-        let refused = |pad: usize, seat: usize| {
-            1_u32.checked_shl(seat as u32).is_none_or(|bit| self.refused[pad] & bit != 0)
-        };
         let found = self.seats.iter().enumerate().find_map(|(i, other)| {
-            let device = other.device.filter(|device| other.reserved && device.kind == kind)?;
+            let device = other.device.filter(|device| device.kind == kind)?;
             let theirs = device.pad.filter(|&theirs| theirs != pad && self.unsure[theirs])?;
-            (i != seat && !refused(pad, i) && !refused(theirs, seat)).then_some((i, theirs))
+            let fits = i != seat && !self.has_refused(pad, i) && !self.has_refused(theirs, seat);
+            fits.then_some((i, theirs))
         });
         let Some((other, theirs)) = found else { return false };
         for (seat, pad) in [(other, pad), (seat, theirs)] {
+            // Ya no es el hueco que recordaba: si se van sin contestar, espera a uno así.
+            self.seats[seat].reserved = true;
             if let Some(device) = &mut self.seats[seat].device {
                 device.pad = Some(pad);
             }
@@ -216,6 +231,7 @@ impl SessionStore {
         if let Some(slot) = self.pads.get_mut(pad) {
             *slot = None;
             self.refused[pad] = 0;
+            self.doubtful[pad] = false;
         }
         self.dismiss_question(pad);
         for seat in &mut self.seats {
@@ -247,11 +263,13 @@ impl SessionStore {
     }
 
     /// El mando de ese hueco parece el de antes, pero no hay prueba. El asiento lo espera hasta que
-    /// alguien lo confirme.
+    /// alguien lo confirme. Si ese hueco no es de ningún asiento, puede ser el de otro que espera.
     pub fn pad_lookalike(&mut self, pad: usize) {
         self.pad_gone(pad);
         if self.seat_of_pad(pad).is_some() {
             self.unsure[pad] = true;
+        } else if let Some(doubtful) = self.doubtful.get_mut(pad) {
+            *doubtful = true;
         }
     }
 
@@ -362,7 +380,7 @@ impl SessionStore {
                     device.pad = None;
                 }
                 self.refused[pad] |= 1_u32.checked_shl(seat as u32).unwrap_or(0);
-                if self.ask_reserved(pad, kind) || self.trade_doubts(pad, kind, seat) {
+                if self.ask_waiting(pad, kind, true) || self.trade_doubts(pad, kind, seat) {
                     return None;
                 }
             }
@@ -1132,6 +1150,91 @@ mod tests {
         session.pad_gone(5);
         session.pad_seen(5, DeviceKind::PlayStation);
         assert_eq!(session.unsure_pad(0), Some(5));
+    }
+
+    /// Dos iguales y sin número, sentados, que se fueron a la vez.
+    fn twins_away() -> SessionStore {
+        let mut session = SessionStore::default();
+        for pad in [0, 1] {
+            session.pad_seen(pad, DeviceKind::Xbox);
+            session.link_pad(pad);
+        }
+        for pad in [0, 1] {
+            session.pad_gone(pad);
+        }
+        session.set_player_count(2);
+        session
+    }
+
+    fn returns(session: &mut SessionStore, pad: usize) {
+        session.pad_lookalike(pad);
+        session.pad_seen(pad, DeviceKind::Xbox);
+    }
+
+    #[test]
+    fn twins_that_left_together_are_asked_until_each_has_its_seat() {
+        // El segundo en irse vuelve primero, al hueco del otro.
+        let mut session = twins_away();
+        returns(&mut session, 0);
+        assert_eq!(session.unsure_pad(0), Some(0));
+        assert_eq!(session.settle_pad(0, false), None);
+        // P2 lo esperaba en otro hueco: también se le pregunta.
+        assert_eq!((session.unsure_pad(0), session.unsure_pad(1)), (None, Some(0)));
+        assert_eq!(session.settle_pad(0, true), Some(Link::Already(1)));
+        returns(&mut session, 1);
+        assert_eq!(session.unsure_pad(0), Some(1));
+        assert_eq!(session.settle_pad(1, true), Some(Link::Already(0)));
+        assert_eq!((session.seat_of_pad(0), session.seat_of_pad(1)), (Some(1), Some(0)));
+        assert_eq!((session.player_count, session.device(2)), (2, None));
+
+        // Vuelven los dos antes de contestar, cada uno en el hueco del otro: cambian de pregunta.
+        let mut session = twins_away();
+        returns(&mut session, 0);
+        returns(&mut session, 1);
+        assert_eq!(session.settle_pad(0, false), None);
+        assert_eq!((session.unsure_pad(0), session.unsure_pad(1)), (Some(1), Some(0)));
+        assert_eq!(session.settle_pad(0, true), Some(Link::Already(1)));
+        assert_eq!(session.settle_pad(1, true), Some(Link::Already(0)));
+        assert_eq!((session.player_count, session.device(2)), (2, None));
+    }
+
+    #[test]
+    fn a_lookalike_that_nobody_confirms_changes_nothing() {
+        let mut session = twins_away();
+        // Uno que sigue jugando.
+        session.pad_seen(2, DeviceKind::PlayStation);
+        session.link_pad(2);
+        session.set_player_count(3);
+        let playing = session.device(2);
+        for pad in [0, 1] {
+            returns(&mut session, pad);
+        }
+        assert_eq!((session.device(2), session.player_count, session.device(3)), (playing, 3, None));
+        assert!([0, 1].iter().all(|&seat| !session.device(seat).unwrap().connected));
+        // Ni ocupa un asiento ni se da por suelto.
+        assert!(session.loose_pads().is_empty());
+        assert_eq!(session.connected_pads(), 3);
+    }
+
+    #[test]
+    fn a_lookalike_in_a_slot_of_nobody_is_asked_about_whoever_waits() {
+        // El hueco 3 era de uno igual que no estaba sentado.
+        let mut session = twins_away();
+        returns(&mut session, 3);
+        assert_eq!(session.unsure_pad(0), Some(3));
+        // Se va sin contestar, y al volver se le pregunta otra vez.
+        session.pad_gone(3);
+        assert!(session.unsure_pad(0).is_none() && !session.unsure[3]);
+        returns(&mut session, 3);
+        assert_eq!(session.settle_pad(3, true), Some(Link::Already(0)));
+        assert!(session.device(0).unwrap().connected);
+        // Uno que sí se sabe que es otro no molesta a quien espera.
+        session.pad_seen(4, DeviceKind::Xbox);
+        assert_eq!((session.loose_pads(), session.unsure_pad(1)), (vec![4], None));
+        // Ni uno de otro tipo.
+        session.pad_lookalike(5);
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [4, 5]);
     }
 
     #[test]

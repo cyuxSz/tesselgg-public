@@ -22,8 +22,8 @@ pares! {
         "No arrancó la lectura completa de mandos. Por ahora solo funcionan los de tipo Xbox."
     );
     pub const AVISO_GEMELOS = (
-        "A controller matching a missing one was connected and it is unclear if it is the same. Press a button to seat it, and unlink any extra seat.",
-        "Se conectó un mando igual a otro que falta y no se puede saber si es el mismo. Pulsa un botón para sentarlo, y desvincula el asiento que sobre."
+        "A controller matching a missing one was connected and it is unclear if it is the same. Press a button on it: if a player is waiting for theirs, TesselGG asks before giving it a seat.",
+        "Se conectó un mando igual a otro que falta y no se puede saber si es el mismo. Pulsa un botón en él: si un jugador espera el suyo, TesselGG pregunta antes de darle asiento."
     );
     pub const AVISO_DEMASIADOS = (
         "Eight controllers are already connected. Unplug one to use the new one.",
