@@ -1241,6 +1241,7 @@ fn handler_messages_are_told_in_both_languages() {
         ApplyError::MissingFile(a.into()),
         ApplyError::AlreadyApplied(a.into()),
         ApplyError::OtherProgram(a.into()),
+        ApplyError::Incomplete(a.into()),
         failed(),
         ApplyError::NotRestored(Box::new(failed())),
     ] {

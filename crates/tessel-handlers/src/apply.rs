@@ -91,6 +91,18 @@ pub struct Applied {
     pub version: String,
     pub paths: Vec<String>,
     pub launch: Option<Launch>,
+    /// Se cortó antes de terminar: el juego puede tener solo una parte de los cambios.
+    pub incomplete: bool,
+}
+
+/// Un respaldo entero de un juego que ya no está donde se aplicó el handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Away {
+    /// Para qué carpeta se hizo.
+    pub root: PathBuf,
+    /// Dónde siguen los originales.
+    pub backup: PathBuf,
+    pub applied: Applied,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +130,8 @@ pub enum ApplyError {
     OtherPlayers { accepted: u8, now: u8 },
     /// Las opciones son para este programa y se abre otro.
     OtherProgram(String),
+    /// Aplicarlo se cortó a la mitad.
+    Incomplete(String),
     DamagedBackup,
     Failed { path: String, error: String },
     /// Falló y además no se pudo devolver todo: el respaldo sigue guardado.
@@ -145,6 +159,7 @@ impl fmt::Display for ApplyError {
                 write!(f, "El handler está aplicado para {accepted} jugadores y ahora son {now}")
             }
             Self::OtherProgram(path) => write!(f, "El handler es para {path} y el juego se abre con otro programa"),
+            Self::Incomplete(id) => write!(f, "«{id}» se quedó a medias. Deshazlo y aplícalo otra vez"),
             Self::DamagedBackup => f.write_str("El respaldo del juego está dañado: no se tocó nada con él"),
             Self::Failed { path, error } => write!(f, "No se pudo con {path}: {error}"),
             Self::NotRestored(error) => write!(f, "{error}. No todo volvió a como estaba: falta deshacer"),
@@ -426,6 +441,7 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
         version: journal.version,
         paths: journal.files.into_iter().map(|entry| entry.path).collect(),
         launch: journal.launch,
+        incomplete: false,
     }))
 }
 
@@ -496,6 +512,11 @@ pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     Ok(all)
 }
 
+/// Los respaldos de juegos que ya no están en su carpeta. No se busca adónde fueron.
+pub fn away_backups(_store: &Path) -> Result<Vec<Away>> {
+    Ok(Vec::new())
+}
+
 /// Carpetas que faltan para poder crear los archivos del plan.
 fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
     let mut missing: Vec<String> = Vec::new();
@@ -513,6 +534,11 @@ fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
 /// Aplica lo que se enseñó en el plan. `store` es una carpeta de la aplicación, fuera del juego. Si algo
 /// falla, el juego vuelve a como estaba.
 pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
+    apply_with(plan, store, |_| ())
+}
+
+/// `before` se llama antes de escribir cada archivo: las pruebas cortan ahí.
+fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
@@ -553,6 +579,7 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
     let result = plan.steps.iter().try_for_each(|step| {
+        before(step);
         still_as_shown(plan, step)?;
         let file = inside(&plan.root, &step.path)?;
         if step.before.is_some() {
@@ -1030,6 +1057,70 @@ mod tests {
         // Lo que faltaba se termina después.
         assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
         assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        table.is_original();
+    }
+
+    /// Corta de verdad al llegar al segundo archivo: ni termina ni devuelve lo hecho.
+    fn cut_halfway(table: &Table) {
+        let plan = table.plan().unwrap();
+        let cut = std::panic::catch_unwind(|| {
+            apply_with(&plan, &table.store(), |step| assert!(step.path != "config/red.cfg", "corte"))
+        });
+        assert!(cut.is_err());
+        assert_ne!(table.get("config/video.ini").as_deref(), Some(VIDEO));
+        assert_eq!(table.get("config/red.cfg").as_deref(), Some(NET));
+    }
+
+    #[test]
+    fn an_apply_cut_halfway_is_told_and_can_be_undone() {
+        let table = Table::new();
+        let (game, store, exe) = (table.game(), table.store(), table.game().join("bin/juego.exe"));
+        cut_halfway(&table);
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(found.incomplete);
+        assert_eq!(all_applied(&store).unwrap(), [(game.canonicalize().unwrap(), found)]);
+        // Con la mitad de los archivos no se pasan las opciones, ni se aplica encima.
+        assert_eq!(
+            launch_options(&game, &store, &exe, 4),
+            Err(ApplyError::Incomplete("configuracion-local".into()))
+        );
+        assert!(matches!(apply(&table.plan().unwrap(), &store), Err(ApplyError::AlreadyApplied(_))));
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
+        table.is_original();
+        assert_eq!(applied(&game, &store), Ok(None));
+
+        // Uno que termina no lleva la marca, ni en el archivo.
+        apply(&table.plan().unwrap(), &store).unwrap();
+        assert!(!applied(&game, &store).unwrap().unwrap().incomplete);
+        let journal = backup_dir(&store, &game.canonicalize().unwrap()).join(JOURNAL);
+        assert!(!fs::read_to_string(journal).unwrap().contains("incomplete"));
+        assert!(launch_options(&game, &store, &exe, 4).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_moved_game_keeps_its_backup_in_sight() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let root = game.canonicalize().unwrap();
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert_eq!(away_backups(&store), Ok(vec![]));
+
+        // Movido, o con otras mayúsculas, que en Windows es la misma carpeta con otro nombre.
+        for name in ["movido", "Juego"] {
+            let moved = table.dir.path().join(name);
+            fs::rename(&game, &moved).unwrap();
+            let away = Away { root: root.clone(), backup: backup_dir(&store, &root), applied: found.clone() };
+            assert_eq!(away_backups(&store), Ok(vec![away]), "{name}");
+            assert_eq!(all_applied(&store), Ok(vec![]));
+            // En la carpeta nueva no se adivina ni se toca nada.
+            assert_eq!(undo(&moved, &store, true), Err(ApplyError::NotApplied));
+            assert_eq!(fs::read_to_string(moved.join("config/red.cfg")).unwrap(), "puerto 1\nmax_jugadores 4\n");
+            fs::rename(&moved, &game).unwrap();
+        }
+        // De vuelta en su sitio se deshace como siempre.
+        assert_eq!(away_backups(&store), Ok(vec![]));
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
         table.is_original();
     }
 

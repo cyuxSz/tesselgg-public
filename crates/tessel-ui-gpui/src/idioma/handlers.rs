@@ -165,6 +165,7 @@ fn error_de_juego(idioma: Idioma, error: &ApplyError) -> String {
             format!("The handler is applied for {accepted} players and now there are {now}")
         }
         OtherProgram(path) => format!("The handler is for {path} and the game opens with another program"),
+        Incomplete(id) => format!("“{id}” was left halfway. Undo it and apply it again"),
         DamagedBackup => "The backup of this game is damaged: nothing was touched with it".to_owned(),
         Failed { path, error } => format!("{path} failed: {error}"),
         NotRestored(error) => format!(
