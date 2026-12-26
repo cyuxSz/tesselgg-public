@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::Rect;
+use super::{Monitor, Rect};
 
 /// Hasta cuándo se atienden las ventanas, desde que se abrió el juego.
 pub const LIMIT: Duration = Duration::from_secs(120);
@@ -40,6 +40,8 @@ pub enum Status {
     Moved,
     /// La copia se cerró antes de acomodarla.
     Closed,
+    /// La pantalla de su zona ya no está o cambió de tamaño: se queda donde está.
+    NoScreen,
 }
 
 impl Status {
@@ -63,12 +65,26 @@ pub struct Placement {
     status: Status,
     current: Option<Current>,
     total: u8,
+    /// Cuándo se vio su primera ventana.
+    seen_since: Option<Duration>,
     gone_since: Option<Duration>,
+    ended: bool,
+    /// Su zona sigue dentro de una pantalla.
+    on_screen: bool,
 }
 
 impl Placement {
     pub fn new(zone: Rect) -> Self {
-        Self { zone, status: Status::Waiting, current: None, total: 0, gone_since: None }
+        Self {
+            zone,
+            status: Status::Waiting,
+            current: None,
+            total: 0,
+            seen_since: None,
+            gone_since: None,
+            ended: false,
+            on_screen: true,
+        }
     }
 
     pub fn zone(&self) -> Rect {
@@ -79,10 +95,20 @@ impl Placement {
         self.status
     }
 
+    /// Si la zona sigue dentro de una pantalla. Hay que decirlo antes de cada mirada.
+    pub fn set_screen(&mut self, here: bool) {
+        self.on_screen = here;
+    }
+
+    /// La copia ya no existe: no hay nada más que mirar.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
     /// Apunta lo visto a esa hora, contada desde que se abrió el juego. Verdadero si hay que mover
     /// ahora la ventana a su zona.
     pub fn look(&mut self, seen: Seen, at: Duration) -> bool {
-        if self.status == Status::Closed {
+        if self.ended {
             return false;
         }
         let (id, rect) = match seen {
@@ -95,13 +121,21 @@ impl Placement {
                 return false;
             }
             Seen::Gone => {
-                if at.saturating_sub(*self.gone_since.get_or_insert(at)) >= GONE {
-                    self.status = Status::Closed;
+                let gone = *self.gone_since.get_or_insert(at);
+                // Después de `LIMIT` ya no se vuelve a mirar: o se dice ahora o no se dice.
+                if at.saturating_sub(gone) >= GONE || at >= LIMIT {
+                    self.ended = true;
+                    // Con la ventana un rato a la vista, la cerró quien jugaba.
+                    let played = self.seen_since.is_some_and(|first| gone.saturating_sub(first) >= SETTLED);
+                    if !played || self.status == Status::Waiting {
+                        self.status = Status::Closed;
+                    }
                 }
                 return false;
             }
         };
         self.gone_since = None;
+        self.seen_since.get_or_insert(at);
         if self.current.is_none_or(|current| current.id != id) {
             self.current = Some(Current { id, tries: 0, fits_since: None });
             self.status = Status::Waiting;
@@ -120,6 +154,11 @@ impl Placement {
             self.status = Status::Moved;
             return false;
         }
+        if !self.on_screen {
+            // Ahí no se vería. No gasta intentos: la pantalla puede volver.
+            self.status = Status::NoScreen;
+            return false;
+        }
         if at >= LIMIT || current.tries >= TRIES || self.total >= TOTAL_TRIES {
             self.status = Status::Refused;
             return false;
@@ -129,6 +168,14 @@ impl Placement {
         self.total += 1;
         true
     }
+}
+
+/// Si esa zona, en píxeles del escritorio, cabe entera en una de esas pantallas.
+pub fn on_a_screen(zone: Rect, screens: &[Monitor]) -> bool {
+    let within = |start: i32, len: i32, from: i32, size: i32| {
+        start >= from && i64::from(start) + i64::from(len) <= i64::from(from) + i64::from(size)
+    };
+    screens.iter().any(|m| within(zone.x, zone.w, m.x, m.w) && within(zone.y, zone.h, m.y, m.h))
 }
 
 fn fits(rect: Rect, zone: Rect) -> bool {
@@ -146,7 +193,8 @@ pub fn problems(statuses: &[Status]) -> Option<Vec<(Status, Vec<usize>)>> {
         let players: Vec<_> = (0..).zip(statuses).filter(|(_, own)| **own == wanted).map(|(at, _)| at).collect();
         (!players.is_empty()).then_some((wanted, players))
     };
-    Some([Status::Missing, Status::Closed, Status::Refused, Status::Moved].into_iter().filter_map(of).collect())
+    let order = [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved];
+    Some(order.into_iter().filter_map(of).collect())
 }
 
 #[cfg(test)]
@@ -222,6 +270,49 @@ mod tests {
         watch(&mut closed, 0..6, |_| Seen::Gone);
         assert_eq!(closed.status(), Status::Closed);
         assert!(!closed.look(window(1, ELSEWHERE), Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_window_is_not_sent_to_a_screen_that_is_gone() {
+        let screen = |x, w, h| Monitor { id: "a".to_owned(), x, y: 0, w, h, primary: x == 0 };
+        assert!(on_a_screen(ZONE, &[screen(-1920, 1920, 1080), screen(0, 1920, 1080)]));
+        // Se desconectó, o el juego cambió su tamaño.
+        assert!(!on_a_screen(ZONE, &[]) && !on_a_screen(ZONE, &[screen(0, 1280, 720)]));
+        // Entre dos pantallas no cabe entera en ninguna.
+        assert!(!on_a_screen(ZONE, &[screen(0, 1000, 1080), screen(1000, 1000, 1080)]));
+
+        let mut one = Placement::new(ZONE);
+        one.set_screen(false);
+        assert_eq!(watch(&mut one, 0..30, |_| window(1, ELSEWHERE)), 0);
+        assert_eq!(one.status(), Status::NoScreen);
+        // Esperar a la pantalla no gasta intentos: al volver, se acomoda.
+        one.set_screen(true);
+        assert!(one.look(window(1, ELSEWHERE), Duration::from_secs(30)));
+        assert!(!one.look(window(1, ZONE), Duration::from_secs(31)));
+        assert_eq!(one.status(), Status::Placed);
+    }
+
+    #[test]
+    fn quitting_the_game_is_not_a_copy_that_was_not_allowed() {
+        // Se jugó un rato y se cerró antes de que se dejara de mirar.
+        let mut played = Placement::new(ZONE);
+        watch(&mut played, 0..60, |_| window(1, ZONE));
+        watch(&mut played, 60..70, |_| Seen::Gone);
+        assert_eq!((played.status(), played.ended()), (Status::Placed, true));
+        // Una que se cierra nada más abrir sí se dice.
+        let mut refused = Placement::new(ZONE);
+        watch(&mut refused, 0..5, |_| window(1, ZONE));
+        watch(&mut refused, 5..15, |_| Seen::Gone);
+        assert_eq!((refused.status(), refused.ended()), (Status::Closed, true));
+    }
+
+    #[test]
+    fn a_copy_that_closes_at_the_last_moment_is_told() {
+        let mut late = Placement::new(ZONE);
+        watch(&mut late, 0..118, |_| Seen::NoWindow);
+        // Después de LIMIT ya no se vuelve a mirar.
+        watch(&mut late, 118..121, |_| Seen::Gone);
+        assert_eq!(late.status(), Status::Closed);
     }
 
     #[test]

@@ -6,9 +6,14 @@ use std::{
 };
 
 use tessel_core::split_screen::{Monitor, Origin, Rect, SplitLayouts};
+use tessel_handlers::{
+    apply::{Launch, launch_options},
+    format::Seat,
+};
 
 use crate::{
-    idioma::{Idioma, dividida, errores},
+    handlers::{Carpetas, Fallo},
+    idioma::{Idioma, dividida, errores, handlers as i18n},
     segundo_plano::acomodo::Acomodo,
 };
 
@@ -53,23 +58,55 @@ fn juntar(uno: Option<String>, otro: Option<String>) -> Option<String> {
     [uno, otro].into_iter().flatten().reduce(|todo, otro| format!("{todo} {otro}"))
 }
 
-/// Abre una copia por jugador con `abrir`. No abre ninguna si no sabe dónde ponerlas. Si alguna falla
-/// después de la primera, las abiertas se quedan y se dice.
+/// Las opciones del handler aplicado en el juego, si se aceptaron para esta partida. Si no se pueden
+/// pasar, el juego se abre sin ellas y se dice por qué.
+pub(super) fn opciones(
+    idioma: Idioma,
+    reparto: &Reparto,
+    juego: Option<&Path>,
+    programa: Option<&Path>,
+) -> (Option<Launch>, Option<String>) {
+    let (Some(datos), Some(juego), Some(programa)) = (&reparto.carpeta, juego, programa) else {
+        return (None, None);
+    };
+    match launch_options(juego, &Carpetas::en(datos).respaldos, programa, reparto.jugadores) {
+        Ok(opciones) => (opciones, None),
+        Err(error) => (None, Some(i18n::sin_opciones(idioma, &Fallo::Juego(error)))),
+    }
+}
+
+/// Lo que cambia de una copia a otra.
+fn puesto(indice: usize, total: usize, zona: Rect) -> Seat {
+    Seat {
+        player: indice as u8 + 1,
+        players: total as u8,
+        width: zona.w.max(0) as u32,
+        height: zona.h.max(0) as u32,
+        x: zona.x,
+        y: zona.y,
+    }
+}
+
+/// Abre una copia por jugador con `abrir`, que recibe las opciones de cada una. No abre ninguna si no
+/// sabe dónde ponerlas. Si alguna falla después de la primera, las abiertas se quedan y se dice.
 pub(super) fn abrir_copias(
     idioma: Idioma,
     juego: &str,
     titulo: &str,
     reparto: &Reparto,
     pantallas: Option<Vec<Monitor>>,
-    abrir: impl Fn() -> Result<Child, String>,
+    (opciones, sin_opciones): (Option<Launch>, Option<String>),
+    abrir: impl Fn(&[String]) -> Result<Child, String>,
 ) -> Result<Copias, String> {
     let (zonas, mut aviso) = zonas(idioma, juego, reparto, pantallas)
         .map_err(|motivo| dividida::no_se_lanzo_dividida(idioma, titulo, &motivo))?;
+    aviso = juntar(aviso, sin_opciones);
     let total = zonas.len();
     let mut acomodo = Acomodo::default();
     let mut hijos = Vec::with_capacity(total);
-    for zona in zonas {
-        match abrir() {
+    for (i, zona) in zonas.into_iter().enumerate() {
+        let argumentos = opciones.as_ref().map(|opciones| opciones.arguments(&puesto(i, total, zona)));
+        match abrir(&argumentos.unwrap_or_default()) {
             Ok(hijo) => {
                 acomodo.agregar(&hijo, zona);
                 hijos.push(hijo);
@@ -106,6 +143,10 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use tessel_core::split_screen::{Layout, Template};
+    use tessel_handlers::{
+        apply::{apply, plan},
+        format::Handler,
+    };
 
     fn pantallas() -> Vec<Monitor> {
         let una = |id: &str, x, primary| Monitor { id: id.to_owned(), x, y: 0, w: 1920, h: 1080, primary };
@@ -140,14 +181,14 @@ mod tests {
     #[test]
     fn nothing_opens_without_knowing_the_screens() {
         let abiertas = Cell::new(0);
-        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), None, || {
+        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), None, (None, None), |_| {
             abiertas.set(abiertas.get() + 1);
             Err("no".to_owned())
         });
         assert!(result.err().unwrap().contains("no se pueden ver tus pantallas"));
         assert_eq!(abiertas.get(), 0);
         // La primera falla: no se insiste con las demás.
-        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), || {
+        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), (None, None), |_| {
             abiertas.set(abiertas.get() + 1);
             Err("no".to_owned())
         });
@@ -162,7 +203,8 @@ mod tests {
             std::process::Command::new(programa).args(args).stdout(std::process::Stdio::null()).spawn()
         };
         let vez = Cell::new(0);
-        let mut copias = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), || {
+        let sin = (None, Some("Sin opciones.".to_owned()));
+        let mut copias = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), sin, |_| {
             vez.set(vez.get() + 1);
             if vez.get() == 1 { dormir().map_err(|error| error.to_string()) } else { Err("falló".into()) }
         })
@@ -173,7 +215,72 @@ mod tests {
             let _ = hijo.wait();
         }
         assert_eq!(abiertas, 1);
-        assert!(copias.aviso.unwrap().starts_with("Solo se abrieron 1 de 2 copias. falló"));
+        assert!(copias.aviso.unwrap().starts_with("Sin opciones. Solo se abrieron 1 de 2 copias. falló"));
+    }
+
+    /// Un intérprete del sistema hace de juego: escribe con qué opciones lo abrieron.
+    #[test]
+    fn each_copy_receives_the_options_accepted_for_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (juego, datos) = (dir.path().join("Mi juego"), dir.path().join("datos"));
+        let exe = juego.join("juego.exe");
+        std::fs::create_dir(&juego).unwrap();
+        let (interprete, primero) = if cfg!(windows) {
+            (PathBuf::from(std::env::var_os("ComSpec").unwrap()), r#""/D", "/C""#)
+        } else {
+            (PathBuf::from("/bin/sh"), r#""-c""#)
+        };
+        std::fs::copy(interprete, &exe).unwrap();
+        let handler = Handler::parse(&format!(
+            r#"formato = 1
+id = "prueba"
+version = "1.0.0"
+autor = "TesselGG"
+licencia = "CC0-1.0"
+permisos = ["opciones"]
+argumentos = [{primero}, "echo {{x}},{{y}} {{ancho}}x{{alto}} {{jugador}}/{{jugadores}} > copia{{jugador}}.txt"]
+
+[nombre]
+en = "Test"
+es = "Prueba"
+
+[juego]
+programa = "juego.exe"
+jugadores = [2, 4]
+"#
+        ))
+        .unwrap();
+        let listo = plan(&handler, &juego, 2).unwrap();
+        let con = |jugadores| Reparto { jugadores, carpeta: Some(datos.clone()) };
+        let aceptadas = |jugadores| opciones(Idioma::Es, &con(jugadores), Some(&juego), Some(&exe));
+        // Agregarlo o verlo no basta: solo cuenta lo aplicado.
+        assert_eq!(aceptadas(2), (None, None));
+        apply(&listo, &Carpetas::en(&datos).respaldos).unwrap();
+
+        let copias = abrir_copias(Idioma::Es, "juego", "Juego", &con(2), Some(pantallas()), aceptadas(2), |args| {
+            let abierto = super::super::open_game(
+                "Juego",
+                &tessel_core::scanners::GameSource::LocalCustom,
+                Some(&juego),
+                Some(&exe),
+                None,
+                "",
+                args,
+            );
+            abierto.map(|(hijo, _)| hijo.unwrap())
+        })
+        .unwrap_or_else(|motivo| panic!("{motivo}"));
+        assert_eq!((copias.hijos.len(), copias.aviso), (2, None));
+        for mut hijo in copias.hijos {
+            assert!(hijo.wait().unwrap().success());
+        }
+        let salida = |n| std::fs::read_to_string(juego.join(format!("copia{n}.txt"))).unwrap().trim().to_owned();
+        assert_eq!(salida(1), "0,0 960x1080 1/2");
+        assert_eq!(salida(2), "960,0 960x1080 2/2");
+
+        // Con otra mesa se abre sin ellas y se dice.
+        let (ninguna, aviso) = aceptadas(3);
+        assert!(ninguna.is_none() && aviso.unwrap().contains("para 2 jugadores y ahora son 3"));
     }
 
     #[test]

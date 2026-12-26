@@ -825,6 +825,7 @@ impl LibraryView {
         let total = width + step * (n - 1) as f32;
         let selected = self.stores.catalog.read(cx).selected_game_id.clone();
         let mut row = div()
+            .tab_group()
             .relative()
             .w_full()
             .h(px(cards::recent_row_height(width)))
@@ -868,7 +869,8 @@ impl LibraryView {
                 cx,
             );
             row = row.child(
-                card.absolute()
+                sofa::in_order(card, i)
+                    .absolute()
                     .left(px((avail - total) * 0.5 + i as f32 * step + shift[i]))
                     .top(px(if focus { 0. } else { dip })),
             );
@@ -1278,6 +1280,7 @@ impl LibraryView {
         let total = width + step * (n - 1) as f32;
         let h = ((width - 14.) * 1.25).round() + 61.;
         let mut canvas = div()
+            .tab_group()
             .relative()
             .flex_shrink_0()
             .w(px(total + 36.))
@@ -1316,10 +1319,8 @@ impl LibraryView {
                     static_mode,
                     palette,
                     cx,
-                )
-                .absolute()
-                .left(px(x))
-                .top(px(target));
+                );
+            let card = sofa::in_order(card, i).absolute().left(px(x)).top(px(target));
             if static_mode || !self.dealing {
                 canvas = canvas.child(card);
             } else {

@@ -485,6 +485,61 @@ fn a_damaged_file_is_set_aside_and_never_stops_the_app() {
 }
 
 #[test]
+fn one_damaged_layout_does_not_take_the_others_with_it() {
+    let rows = shaped(&one(), 2, Template::Rows);
+    let columns = shaped(&one(), 2, Template::Columns);
+    let good = {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SplitLayouts::open(Some(dir.path())).0;
+        store.save("dos", &rows).unwrap();
+        store.save("uno", &columns).unwrap();
+        fs::read_to_string(dir.path().join("split_layouts.toml")).unwrap()
+    };
+    // El último guardado va primero: lo que se daña es de «uno».
+    assert!(good.find("\"uno\"") < good.find("\"dos\""), "{good}");
+    let swap = |from: &str, to: &str| {
+        assert!(good.contains(from), "{good}");
+        good.replacen(from, to, 1)
+    };
+    let bad = [
+        // No suma, un jugador que no existe, un monitor sin tamaño y un juego que no es un nombre.
+        swap("size = 5040000", "size = 5040001"),
+        swap("zone = 1", "zone = 200"),
+        swap("w = 1920", "w = 0"),
+        swap("\"uno\"", "7"),
+        // De antes de que el archivo llevara su número.
+        swap("w = 1920", "w = 0").replacen("format = 1", "", 1),
+    ];
+    for bad in bad {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("split_layouts.toml");
+        let kept = |store: &SplitLayouts| {
+            let saved = Fitted { layout: rows.clone(), origin: Origin::Saved };
+            assert_eq!(store.layout_for("dos", 2, &one()), Some(saved), "{bad}");
+        };
+        fs::write(&file, &bad).unwrap();
+        let (store, warning) = SplitLayouts::open(Some(dir.path()));
+        kept(&store);
+        assert_eq!(store.layout_for("uno", 2, &one()).unwrap().origin, Origin::Default);
+        // El original se conserva entero, y se dice una sola vez.
+        assert!(warning.is_some());
+        assert!(aside(dir.path()) == [bad.clone().into_bytes()]);
+        let (mut store, warning) = SplitLayouts::open(Some(dir.path()));
+        assert_eq!(warning, None);
+        kept(&store);
+        assert_eq!(store.save("uno", &columns).unwrap(), None);
+        // Se daña con la app abierta: guardar otro tampoco se lleva los buenos.
+        fs::write(&file, &bad).unwrap();
+        assert!(store.save("tres", &columns).unwrap().is_some());
+        assert_eq!(aside(dir.path()).len(), 2);
+        for store in [store, SplitLayouts::open(Some(dir.path())).0] {
+            kept(&store);
+            assert_eq!(store.layout_for("tres", 2, &one()).unwrap().origin, Origin::Saved);
+        }
+    }
+}
+
+#[test]
 fn a_file_from_a_newer_version_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("split_layouts.toml");

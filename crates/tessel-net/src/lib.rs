@@ -2,3 +2,4 @@
 pub mod friends;
 pub mod lan_consent;
 pub mod rfc9221_input;
+pub mod room;

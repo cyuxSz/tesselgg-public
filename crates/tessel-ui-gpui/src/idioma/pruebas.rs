@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, dividida, errores, general, mandos, secciones, tablero, teso,
+    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, sala, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
@@ -40,7 +40,9 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
         ("ajustes", ajustes::TODOS_PARES),
         ("biblioteca", biblioteca::TODOS_PARES),
         ("dividida", dividida::TODOS_PARES),
+        ("handlers", handlers::TODOS_PARES),
         ("mandos", mandos::TODOS_PARES),
+        ("sala", sala::TODOS_PARES),
         ("secciones", secciones::TODOS_PARES),
         ("tablero", tablero::TODOS_PARES),
         ("teso", teso::TODOS_PARES),
@@ -536,6 +538,15 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         );
     }
     comprobar_ambos("tablero::error_con_mensaje", |i| tablero::error_con_mensaje(i, a), &[a]);
+    for asientos in [&[1][..], &[1, 2], &[0, 1, 2]] {
+        comprobar_ambos(
+            "tablero::jugadores_sin_mando",
+            |i| tablero::jugadores_sin_mando(i, asientos),
+            &["P2"],
+        );
+    }
+    assert!(tablero::jugadores_sin_mando(Idioma::Es, &[0, 1, 2]).starts_with("P1, P2 y P3 no tienen"));
+    assert!(tablero::jugadores_sin_mando(Idioma::En, &[3]).starts_with("P4 has no"));
     comprobar_ambos("tablero::no_se_pudo_lanzar", |i| tablero::no_se_pudo_lanzar(i, a), &[a]);
     comprobar_ambos(
         "tablero::abriendo_tienda_instalar",
@@ -837,6 +848,13 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         &[a, b],
     );
     comprobar_ambos(
+        "errores::aviso_apertura_dividida(SomeDamaged)",
+        |i| {
+            errores::aviso_apertura_dividida(i, &SplitOpenNotice::SomeDamaged(damaged.clone()))
+        },
+        &[a, b],
+    );
+    comprobar_ambos(
         "errores::aviso_apertura_dividida(ReadFailed)",
         |i| {
             errores::aviso_apertura_dividida(
@@ -957,7 +975,7 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
 fn split_screen_launches_are_told_in_both_languages() {
     use tessel_core::split_screen::placement::Status;
     let cada = |nombre, f: &dyn Fn(Idioma) -> String, parametros: &[&str]| comprobar_ambos(nombre, f, parametros);
-    for estado in [Status::Missing, Status::Closed, Status::Refused, Status::Moved] {
+    for estado in [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved] {
         let problemas = [(estado, vec![0, 1, 3])];
         cada("ventanas", &|i| dividida::ventanas_con_problema(i, &problemas), &["1, 2", "4"]);
     }
@@ -1181,7 +1199,7 @@ fn sin_cadenas_visibles_en_espanol_fuera_de_idioma() {
                 }
                 continue;
             }
-            if trimmed.starts_with("#[cfg(test)]") {
+            if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
                 solo_pruebas = Some(sangria);
                 continue;
             }
@@ -1212,4 +1230,77 @@ fn sin_cadenas_visibles_en_espanol_fuera_de_idioma() {
         "Quedan cadenas visibles en español fuera de idioma/:\n{}",
         hallazgos.join("\n")
     );
+}
+
+#[test]
+fn handler_messages_are_told_in_both_languages() {
+    use crate::handlers::Fallo;
+    use tessel_handlers::{
+        apply::ApplyError,
+        format::{Handler, Permission},
+        moved::FileState,
+    };
+
+    let a = "__PARAM_A__";
+    for permission in [Permission::Options, Permission::ChangeFiles, Permission::CreateFiles] {
+        comprobar_ambos("handlers::permiso", |i| handlers::permiso(i, permission).to_owned(), &[]);
+    }
+    comprobar_ambos("handlers::ficha", |i| handlers::ficha(i, "1.2.3", a, "CC0", [2, 8]), &["1.2.3", a, "CC0", "2–8"]);
+    comprobar_ambos("handlers::ningun_juego", |i| handlers::ningun_juego(i, a), &[a]);
+    comprobar_ambos("handlers::mas_lineas", |i| handlers::mas_lineas(i, 3), &["3"]);
+    comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
+    comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
+    comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    for files in [1, 3] {
+        let count = files.to_string();
+        comprobar_ambos("handlers::borrar_respaldo", |i| handlers::borrar_respaldo(i, a, files, "1.5 KB"), &[a, &count, "1.5 KB"]);
+    }
+    comprobar_ambos("handlers::de_una_a_otra", |i| handlers::de_una_a_otra(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
+    for state in [FileState::AsLeft, FileState::Original, FileState::Changed, FileState::Missing] {
+        comprobar_ambos("handlers::estado", |i| handlers::estado(i, a, state), &[a]);
+    }
+    comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
+    let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
+    comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
+    let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
+    for error in [
+        ApplyError::NoProgram(a.into()),
+        ApplyError::MissingFile(a.into()),
+        ApplyError::AlreadyApplied(a.into()),
+        ApplyError::OtherProgram(a.into()),
+        ApplyError::Incomplete(a.into()),
+        failed(),
+        ApplyError::NotRestored(Box::new(failed())),
+    ] {
+        comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(error.clone())), &[a]);
+    }
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(ApplyError::NotThisGame)), &[]);
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
+    let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
+    let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
+    let rejected = Handler::parse(&roto).unwrap_err();
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Rechazado(rejected.clone())), &["version: ", "\n"]);
+}
+
+#[test]
+fn los_textos_de_la_sala_estan_en_los_dos_idiomas() {
+    use tessel_net::room::{End, RoomError};
+    let a = "__PARAM_A__";
+    comprobar_ambos("sala::sala_de", |i| sala::sala_de(i, a), &[a]);
+    comprobar_ambos("sala::cuantos", |i| sala::cuantos(i, 3, 8), &["3", "8"]);
+    for fin in [End::Closed, End::Lost] {
+        comprobar_ambos("sala::fin", |i| sala::fin(i, fin).to_owned(), &[]);
+    }
+    for error in [
+        RoomError::BadCode,
+        RoomError::NotLocal,
+        RoomError::Unreachable,
+        RoomError::Refused,
+        RoomError::Full,
+        RoomError::OtherVersion,
+    ] {
+        comprobar_ambos("sala::fallo", |i| sala::fallo(i, &error), &[]);
+        assert_ne!(sala::fallo(Idioma::En, &error), sala::fallo(Idioma::Es, &error));
+    }
+    comprobar_ambos("sala::fallo", |i| sala::fallo(i, &RoomError::Failed(a.into())), &[a]);
 }

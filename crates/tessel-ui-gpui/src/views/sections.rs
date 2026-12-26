@@ -6,6 +6,9 @@ use std::time::Instant;
 use crate::idioma::{Idioma, secciones as i18n};
 use crate::teso::Teso;
 
+pub(super) mod handlers;
+pub(super) mod sala;
+
 use super::sofa::{self, SofaTarget};
 use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
 use super::{
@@ -96,6 +99,8 @@ pub struct SectionsView {
     /// Último código enviado en la demostración.
     added: Option<String>,
     pub(super) static_mode: bool,
+    pub(super) handlers: handlers::Handlers,
+    pub(super) sala: sala::Sala,
     switches: Vec<Option<Instant>>,
 }
 
@@ -128,6 +133,8 @@ impl SectionsView {
             grab_code_focus: false,
             added: None,
             static_mode: false,
+            handlers: handlers::Handlers::default(),
+            sala: sala::Sala::default(),
             switches: vec![None; MODS.len()],
         }
     }
@@ -315,6 +322,7 @@ impl SectionsView {
         if self.section != section {
             self.section = section;
             self.copied = false;
+            self.handlers.stale();
             cx.notify();
         }
     }
@@ -533,7 +541,7 @@ impl SectionsView {
     fn action(
         &self,
         id: impl Into<ElementId>,
-        label: &'static str,
+        label: impl Into<SharedString>,
         primary: bool,
     ) -> Stateful<Div> {
         let p = self.palette;
@@ -563,7 +571,7 @@ impl SectionsView {
                     style.border_color(rgb(p.ink_muted))
                 }
             })
-            .child(label)
+            .child(label.into())
     }
 
     fn avatar(&self, teso: &Teso, own: bool) -> Div {
@@ -1302,9 +1310,11 @@ impl Render for SectionsView {
             }
         }
         let page = match self.section {
-            Section::Handlers => self.render_handlers(cx).into_any_element(),
+            Section::Handlers if self.demo => self.render_handlers(cx).into_any_element(),
+            Section::Handlers => self.render_own_handlers(cx).into_any_element(),
             Section::Mods => self.render_mods(cx).into_any_element(),
-            Section::Friends => self.render_friends(window, cx).into_any_element(),
+            Section::Friends if self.demo => self.render_friends(window, cx).into_any_element(),
+            Section::Friends => self.render_sala(window, cx).into_any_element(),
             Section::Doctor => self.render_doctor(cx).into_any_element(),
         };
         let p = self.palette;

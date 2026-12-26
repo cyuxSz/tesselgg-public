@@ -14,7 +14,7 @@ use std::{
 
 use tessel_core::split_screen::{
     Rect,
-    placement::{LIMIT, Placement, Seen, Status, problems},
+    placement::{LIMIT, Placement, Seen, Status, on_a_screen, problems},
 };
 use tessel_win32_ffi::{
     game_window::{self, GameWindow},
@@ -75,6 +75,8 @@ impl Acomodo {
     /// Mira todas una vez, mueve las que haga falta y devuelve cómo va cada una.
     fn mirar(&mut self, desde: Duration) -> Vec<Status> {
         let procesos = self.tabla.refresh();
+        // Pudieron cambiar desde que se abrió el juego. Si no se ven, no se inventa que falte una.
+        let pantallas = crate::views::split_editor::connected_screens();
         let copias = self.copias.iter_mut();
         copias
             .map(|copia| {
@@ -84,11 +86,13 @@ impl Acomodo {
                     Ok(None) => Seen::NoWindow,
                     Err(Cerrada) => Seen::Gone,
                 };
+                let zona = copia.ventana.zone();
+                copia.ventana.set_screen(pantallas.as_deref().is_none_or(|todas| on_a_screen(zona, todas)));
                 if copia.ventana.look(visto, desde)
                     && let Ok(Some(ventana)) = ventana
                 {
                     // Si no se pudo, se verá en la próxima mirada que sigue sin estar en su sitio.
-                    game_window::place(ventana, a_windows(copia.ventana.zone()));
+                    game_window::place(ventana, a_windows(zona));
                 }
                 copia.ventana.status()
             })
@@ -151,7 +155,7 @@ pub fn acomodar(
                     return;
                 }
             }
-            if desde >= LIMIT || estados.iter().all(|estado| *estado == Status::Closed) {
+            if desde >= LIMIT || acomodo.copias.iter().all(|copia| copia.ventana.ended()) {
                 return;
             }
             thread::sleep(CADA);
@@ -164,26 +168,48 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    const VENTANA: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+                           $f = New-Object Windows.Forms.Form; $f.ShowInTaskbar = $false; \
+                           [Windows.Forms.Application]::Run($f)";
+
+    fn abrir(guion: &str) -> Child {
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", guion])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// La pantalla del jugador se desconectó mientras el juego abría.
+    #[test]
+    fn a_window_is_never_sent_where_there_is_no_screen() {
+        let lejos = Rect { x: 60_000, y: 0, w: 480, h: 500 };
+        let mut hijo = abrir(VENTANA);
+        let mut acomodo = Acomodo::default();
+        acomodo.agregar(&hijo, lejos);
+        let inicio = Instant::now();
+        let mut estado = Status::Waiting;
+        while estado == Status::Waiting && inicio.elapsed() < LIMIT {
+            estado = acomodo.mirar(Duration::from_secs(1))[0];
+            thread::sleep(Duration::from_millis(200));
+        }
+        let sitio = game_window::main_window(&[hijo.id()]).map(|ventana| ventana.rect.x);
+        let _ = hijo.kill();
+        let _ = hijo.wait();
+        assert_eq!(estado, Status::NoScreen);
+        assert!(sitio.is_some_and(|x| x < lejos.x), "{sitio:?}");
+    }
+
     /// Dos copias de un programa con ventana: cada una acaba en su zona. Una tercera se cierra sola.
     #[test]
     fn each_copy_ends_in_its_own_zone() {
-        let guion = "Add-Type -AssemblyName System.Windows.Forms; \
-                     $f = New-Object Windows.Forms.Form; $f.ShowInTaskbar = $false; \
-                     [Windows.Forms.Application]::Run($f)";
-        let abrir = |guion: &str| {
-            Command::new("powershell")
-                .args(["-NoProfile", "-Command", guion])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap()
-        };
         let zonas = [
             Rect { x: 0, y: 0, w: 480, h: 500 },
             Rect { x: 480, y: 0, w: 480, h: 500 },
             Rect { x: 0, y: 500, w: 960, h: 200 },
         ];
-        let mut hijos = [abrir(guion), abrir(guion), abrir("exit")];
+        let mut hijos = [abrir(VENTANA), abrir(VENTANA), abrir("exit")];
         let mut acomodo = Acomodo::default();
         for (hijo, zona) in hijos.iter().zip(zonas) {
             acomodo.agregar(hijo, zona);

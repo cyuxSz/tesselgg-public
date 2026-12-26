@@ -159,7 +159,7 @@ fn seguir(
         {
             return;
         }
-        let jugando = !matches!(partida.estado(), Estado::Esperando);
+        let jugando = !matches!(partida.estado(), Estado::Esperando | Estado::SeCerro);
         dormir(if jugando { CADA_JUGANDO } else { CADA });
     }
 }
@@ -198,6 +198,11 @@ mod tests {
         assert!(esperas.iter().all(|espera| *espera >= Duration::from_secs(1)));
         let (estados, _) = recorrer(|_| Vista::NoCorre, u64::MAX);
         assert_eq!(estados, [Estado::NoEmpezo]);
+        // Se cerró al empezar: se avisa y se sigue mirando igual de seguido.
+        let ve = |s: u64| if (1..30).contains(&s) { Vista::NoCorre } else { Vista::Corre };
+        let (estados, esperas) = recorrer(ve, 35);
+        assert_eq!(estados, [Estado::SeCerro, Estado::Jugando]);
+        assert!(esperas[..33].iter().all(|espera| *espera == CADA));
     }
 
     #[test]

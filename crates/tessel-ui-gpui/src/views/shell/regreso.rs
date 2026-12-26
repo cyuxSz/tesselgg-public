@@ -209,7 +209,7 @@ struct LugarAudio {
 
 impl MainWindow {
     /// Todo lo que hace falta para volver aquí. `None` si hay algo a medias que se perdería: un editor o
-    /// un menú abiertos, un nombre sin guardar o un trabajo en marcha.
+    /// un menú abiertos, un nombre sin guardar, un trabajo en marcha o una sala.
     pub fn lugar(&self, cx: &App) -> Option<Lugar> {
         let (catalogo, sesion) = (self.stores.catalog.read(cx), self.stores.session.read(cx));
         let perfiles = self.stores.perfiles.read(cx);
@@ -224,7 +224,8 @@ impl MainWindow {
             || self.filters_popover.read(cx).open
             || perfiles.ocupado(self.stores.idioma(cx)).is_some()
             || perfiles.dialogo.is_some()
-            || sesion.asking.is_some();
+            || sesion.asking.is_some()
+            || self.sections.read(cx).en_sala();
         if a_medias {
             return None;
         }
@@ -335,7 +336,7 @@ mod tests {
 
     fn sesion(mandos: usize) -> SessionStore {
         let mut sesion = SessionStore::default();
-        sesion.link_keyboard(0).unwrap();
+        sesion.link_keyboard(0, crate::idioma::Idioma::Es).unwrap();
         for mando in 0..mandos {
             sesion.pad_seen(mando, DeviceKind::Xbox);
             sesion.link_pad(mando);
@@ -371,6 +372,51 @@ mod tests {
             assert!(!despues.device(asiento).unwrap().connected);
             assert!(despues.unsure_pad(asiento).is_some());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn two_equal_pads_that_return_in_another_order_get_their_own_seats() {
+        use crate::{idioma::Idioma, state::Link};
+        use tessel_input::gamepad::{EAST, SOUTH};
+        let volver = || {
+            let mut despues = SessionStore::default();
+            ida_y_vuelta(&LugarSesion::de(&sesion(2))).poner(&mut despues);
+            despues.pad_seen(0, DeviceKind::Xbox);
+            despues.pad_seen(1, DeviceKind::Xbox);
+            despues
+        };
+        let preguntar = |sesion: &mut SessionStore, mando| {
+            assert_eq!(sesion.unsure_pressed(mando, SOUTH), None);
+            sesion.question_shown(sesion.question_id);
+            sesion.question(Idioma::Es).unwrap()
+        };
+        // Se jugó con P2 y P3, y Windows los dio al revés.
+        let mut despues = volver();
+        assert!(preguntar(&mut despues, 0).contains("P2"));
+        assert_eq!(despues.unsure_pressed(0, EAST), None);
+        assert!(despues.question(Idioma::Es).unwrap().contains("P3"));
+        despues.question_shown(despues.question_id);
+        assert_eq!(despues.unsure_pressed(0, SOUTH), Some(Link::Already(2)));
+        assert!(preguntar(&mut despues, 1).contains("P2"));
+        assert_eq!(despues.unsure_pressed(1, SOUTH), Some(Link::Already(1)));
+        // Nadie queda en un asiento nuevo: con uno de más se abriría otra copia del juego.
+        assert_eq!((despues.player_count, despues.device(3)), (3, None));
+
+        // Si al otro ya se le preguntaba, su botón no contesta por un asiento que no ha visto.
+        let mut despues = volver();
+        assert!(preguntar(&mut despues, 1).contains("P3"));
+        assert_eq!(despues.settle_pad(0, false), None);
+        assert_eq!(despues.unsure_pressed(1, SOUTH), None);
+        assert!(!despues.device(1).unwrap().connected);
+        assert!(despues.question(Idioma::Es).unwrap().contains("P2"));
+
+        // Si ninguno es de ahí, se sientan aparte y no se pregunta sin fin.
+        let mut despues = volver();
+        for mando in [0, 1] {
+            let veces = (0..9).take_while(|_| despues.settle_pad(mando, false).is_none()).count();
+            assert!(veces < 3, "{veces}");
+        }
+        assert_eq!([0, 1].map(|mando| despues.seat_of_pad(mando)), [Some(3), Some(4)]);
     }
 
     #[::core::prelude::v1::test]

@@ -357,7 +357,7 @@ impl SplitEditorView {
             let write = cx.background_executor().spawn(async move {
                 let result = layouts
                     .save_typed(&subject.game, &layout)
-                    .map(|notice| notice.map(|n| errores::archivo_danado(idioma, &n)))
+                    .map(|notice| notice.map(|n| errores::aviso_apertura_dividida(idioma, &n)))
                     .map_err(|error| errores::formatear_anyhow(idioma, &error));
                 (layouts, layout, result)
             });
