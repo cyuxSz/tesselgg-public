@@ -4,6 +4,7 @@ pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+mod handlers;
 pub mod idioma;
 pub mod locales;
 mod mandos;
@@ -704,6 +705,10 @@ pub fn run_app() {
                             });
                         }
                         bridge::BackendEvent::Partida { turno, estado, rastro } => {
+                            controller.update(app, |controller, cx| {
+                                controller.game_changed(turno, estado);
+                                cx.notify();
+                            });
                             let on_launch = theme_for_games.read(app).on_launch;
                             segundo_plano::aviso(turno, estado, rastro, on_launch, app);
                         }
@@ -1000,21 +1005,25 @@ mod tests {
     #[::core::prelude::v1::test]
     fn startup_views_work_with_and_without_demo() {
         for (name, section) in [
-            ("handlers", NavSection::Handlers),
             ("mods", NavSection::Mods),
-            ("amigos", NavSection::Amigos),
             ("doctor", NavSection::Doctor),
         ] {
             let view = StartupView::from_name(name);
             assert_eq!(view.nav_section(true), section);
             assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
         }
+        for demo in [false, true] {
+            assert_eq!(StartupView::from_name("amigos").nav_section(demo), NavSection::Amigos);
+        }
+        let handlers = StartupView::from_name("handlers");
+        assert_eq!(handlers.nav_section(false), NavSection::Handlers);
+        assert_eq!(handlers.nav_section(true), NavSection::Handlers);
         let pads = StartupView::from_name("mandos");
         assert_eq!(pads.nav_section(false), NavSection::Mandos);
         let add = StartupView::from_name("amigos-agregar");
         assert_eq!(add, StartupView::AmigosAgregar);
         assert_eq!(add.nav_section(true), NavSection::Amigos);
-        assert_eq!(add.nav_section(false), NavSection::Bibliotecas);
+        assert_eq!(add.nav_section(false), NavSection::Amigos);
         let picker = StartupView::from_name("ajustes-ambientes");
         assert_eq!(picker, StartupView::AjustesAmbientes);
         assert!(!picker.overrides_theme());

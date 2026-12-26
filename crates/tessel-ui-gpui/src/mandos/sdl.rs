@@ -591,6 +591,7 @@ mod tests {
             session.pad_seen(slot, model.into());
             assert_eq!(session.link_pad(slot), Link::New(slot));
         }
+        let players = session.seats.clone();
         assert_eq!((session.connected_pads(), session.shown_seats()), (8, 8));
         // El noveno no le quita el lugar a nadie, y se dice una sola vez.
         let ninth = bench.plug("noveno", "ps4");
@@ -598,18 +599,24 @@ mod tests {
         drop(ninth);
 
         pads[3] = None;
-        assert_eq!(bench.settle(), [PadEvent::Gone { slot: 3 }]);
+        let gone = bench.settle();
+        assert_eq!(gone, [PadEvent::Gone { slot: 3 }]);
+        tell(&mut session, &gone);
         // Los demás siguen en su sitio.
         for slot in [2, 4, 7] {
             pads[slot].as_ref().unwrap().press(Button::South, true);
             assert!(bench.events().contains(&PadEvent::Pressed { slot, buttons: SOUTH }));
         }
         pads[3] = Some(bench.plug("mando 3", "ps4"));
-        // Sin número de serie puede ser otro igual: usa el hueco libre, pero no hereda el asiento.
+        // Sin número de serie puede ser otro igual: usa el hueco libre y se pregunta si es el mismo.
         let back = bench.settle();
         assert_eq!(seen(&back), [(3, PhysicalGamepadModel::PlayStation4DualShock4)]);
         assert!(back.contains(&PadEvent::Notice(PadNotice::Twins)));
-        assert!(back.contains(&PadEvent::Stranger { slot: 3 }));
+        assert!(back.contains(&PadEvent::Lookalike { slot: 3 }));
+        tell(&mut session, &back);
+        assert_eq!(session.unsure_pad(3), Some(3));
+        assert_eq!(session.settle_pad(3, true), Some(Link::Already(3)));
+        assert_eq!(session.seats, players);
     }
 
     #[test]
@@ -649,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn a_substitute_without_serial_has_to_be_linked_again() {
+    fn a_pad_without_serial_is_asked_if_it_is_the_same() {
         // El cambio puede verse mientras se lee, o entero durante una pausa.
         for paused in [false, true] {
             let mut bench = Bench::new();
@@ -666,13 +673,17 @@ mod tests {
             let _other = bench.plug("igual", "xboxone");
             bench.poller.set_active(true);
             let events = bench.settle();
-            assert!(events.contains(&PadEvent::Stranger { slot: 0 }), "{paused} {events:?}");
+            assert!(events.contains(&PadEvent::Lookalike { slot: 0 }), "{paused} {events:?}");
             tell(&mut session, &events);
-            // Está conectado, pero no maneja el asiento de quien se fue.
-            assert_eq!(session.loose_pads(), [0]);
-            assert_eq!(session.seat_of_pad(0), None);
+            // Está conectado, pero no maneja el asiento de quien se fue ni toma otro.
+            assert_eq!((session.unsure_pad(0), session.device(1)), (Some(0), None));
             assert!(!session.device(0).unwrap().connected);
-            assert_eq!(session.link_pad(0), Link::New(1));
+            let mut other = session.clone();
+            assert_eq!(session.settle_pad(0, true), Some(Link::Already(0)));
+            assert!(session.device(0).unwrap().connected);
+            // Resulta ser otro: se sienta aparte y P1 sigue esperando.
+            assert_eq!(other.settle_pad(0, false), Some(Link::New(1)));
+            assert!(!other.device(0).unwrap().connected);
         }
     }
 
@@ -717,14 +728,31 @@ mod tests {
     #[test]
     fn twins_that_leave_together_are_not_confused_in_silence() {
         let mut bench = Bench::new();
-        let (a, b) = (bench.plug("igual", "xboxone"), bench.plug("igual", "xboxone"));
-        assert_eq!(seen(&bench.settle()).len(), 2);
-        drop((a, b));
-        bench.settle();
-        let _back = bench.plug("igual", "xboxone");
-        let events = bench.settle();
-        assert!(events.contains(&PadEvent::Notice(PadNotice::Twins)));
-        assert_eq!(seen(&events), [(2, PhysicalGamepadModel::XboxOneOrSeries)]);
+        let mut session = SessionStore::default();
+        let mut pads = [bench.plug("igual", "xboxone"), bench.plug("igual", "xboxone")];
+        tell(&mut session, &bench.settle());
+        for slot in [0, 1] {
+            assert_eq!(session.link_pad(slot), Link::New(slot));
+        }
+        // Se van y vuelven más veces que huecos hay: siempre se pregunta y nunca sobra un asiento.
+        for turn in 0..MAX_PADS {
+            drop(pads);
+            tell(&mut session, &bench.settle());
+            let first = bench.plug("igual", "xboxone");
+            let events = bench.settle();
+            assert!(events.contains(&PadEvent::Notice(PadNotice::Twins)), "{turn}");
+            assert_eq!(seen(&events).len(), 1);
+            tell(&mut session, &events);
+            let second = bench.plug("igual", "xboxone");
+            tell(&mut session, &bench.settle());
+            assert!([0, 1].iter().all(|&seat| !session.device(seat).unwrap().connected), "{turn}");
+            for slot in [0, 1] {
+                assert!(matches!(session.settle_pad(slot, true), Some(Link::Already(_))), "{turn}");
+            }
+            assert!([0, 1].iter().all(|&seat| session.device(seat).unwrap().connected), "{turn}");
+            assert_eq!(session.device(2), None);
+            pads = [first, second];
+        }
     }
 
     #[test]

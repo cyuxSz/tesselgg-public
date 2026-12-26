@@ -24,7 +24,7 @@ use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
-use crate::views::sections::{bezier, Section, SectionsView};
+use crate::views::sections::{bezier, handlers::Handlers, sala::Sala, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
@@ -424,7 +424,10 @@ impl MainWindow {
             view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
             view.demo = demo;
-            view.track_code_field(startup == StartupView::AmigosAgregar, cx);
+            view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
+            cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
+            view.sala = Sala::new(stores.perfiles.clone(), cx);
+            view.track_code_field(demo && startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view
         });
@@ -1825,6 +1828,8 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // La prueba con ventana usa `#[test]` por dentro: que sea el normal y no el de la biblioteca.
+    use ::core::prelude::v1::test;
 
     #[::core::prelude::v1::test]
     fn the_search_bar_does_not_restart_towards_the_same_target() {
@@ -1981,6 +1986,20 @@ mod tests {
             let backward = walk("shift-tab", window, cx);
             assert_eq!(backward.len(), forward.len(), "{backward:?}");
 
+            // En una colección, las cartas del abanico también se enciman.
+            while sofa::chosen(window).is_none_or(|id| id.to_string() != "pack-HUB") {
+                window.press("tab", cx);
+            }
+            window.press("enter", cx);
+            assert!(shell.read(cx).library_view.read(cx).collection_open());
+            window.press("tab", cx);
+            let games = shell.read(cx).stores.catalog.read(cx).games.len().min(7);
+            for key in ["tab", "shift-tab"] {
+                let fan = walk(key, window, cx);
+                let place = |id: &String| id.starts_with("fan-") && !id.ends_with("-btn");
+                assert_eq!(fan.iter().filter(|id| place(id)).count(), games, "{fan:?}");
+            }
+
             // Con Ajustes abierto, lo de abajo queda fuera.
             shell.update(cx, |shell, cx| {
                 shell.settings_open = true;
@@ -1989,7 +2008,7 @@ mod tests {
             let inside = walk("tab", window, cx);
             assert!(!inside.is_empty());
             assert!(
-                !inside.iter().any(|id| id.starts_with("recent-") || id.starts_with("navrail-")),
+                !inside.iter().any(|id| id.starts_with("fan-") || id.starts_with("navrail-")),
                 "{inside:?}"
             );
             // Con el ratón todo vuelve a como estaba.

@@ -65,8 +65,8 @@ pub(super) struct Slot<T> {
     leaving: bool,
     /// El que está no es, o no se sabe si es, el que se fue. Se queda puesto hasta que se avise.
     pub stranger: bool,
-    /// El que está dice ser el que se fue. Otro con el mismo número de serie diría lo mismo, así
-    /// que falta que alguien lo confirme.
+    /// El que está dice ser el que se fue, o es igual y no tiene número de serie. Otro diría lo mismo,
+    /// así que falta que alguien lo confirme.
     pub lookalike: bool,
     /// Se pidió vibrar y todavía no se confirma la parada. Sigue puesto si el mando se va.
     pub vibrating: bool,
@@ -180,16 +180,23 @@ impl<T> Slots<T> {
             .filter(|(_, owner)| owner.serial.is_empty() || who.serial.is_empty())
             .map(|(i, _)| *i)
             .collect();
-        // Falta uno solo y ninguno tiene número: toma su hueco, pero puede ser un sustituto. Quien
-        // lo esperaba no lo recibe hasta que se vuelva a vincular.
+        // Ninguno tiene número: toma el hueco del que se fue antes, pero puede ser otro. Quien lo
+        // esperaba no lo recibe hasta que alguien lo confirme.
+        let unnamed = twins
+            .iter()
+            .copied()
+            .filter(|&i| self.list[i].owner.as_ref() == Some(&who))
+            .min_by_key(|&i| self.list[i].left);
         if by_serial.is_none()
-            && let [only] = twins[..]
-            && self.list[only].owner.as_ref() == Some(&who)
+            && let Some(i) = unnamed
         {
-            let slot = &mut self.list[only];
+            // Si uno de los que podría ser se fue vibrando, hay que detenerlo.
+            let vibrating = twins.iter().any(|&i| self.list[i].vibrating);
+            let slot = &mut self.list[i];
             slot.pad = Some(pad);
             slot.leaving = false;
-            slot.stranger = true;
+            slot.lookalike = true;
+            slot.vibrating = vibrating;
             return Seated::Unsure;
         }
         if let Some(i) = by_serial {
@@ -216,11 +223,15 @@ impl<T> Slots<T> {
             return Seated::Wait(pad);
         }
         // Si uno de los que podría ser se fue vibrando, hay que detenerlo.
+        let twin = !twins.is_empty();
         let maybe = [twins, mine].concat();
         let vibrating = maybe.iter().any(|&i| self.list[i].vibrating);
+        let used = self.list[i].owner.is_some();
         self.list[i] = Slot {
             pad: Some(pad),
-            stranger: self.list[i].owner.is_some(),
+            stranger: used,
+            // Este hueco no lo espera nadie, pero puede ser el mando de otro que sí espera.
+            lookalike: twin && !used,
             owner: Some(who),
             vibrating,
             ..Slot::default()
@@ -298,17 +309,30 @@ mod tests {
         let twin = || id(XboxOneOrSeries, &[]);
         desk.join("a", twin());
         desk.join("b", twin());
-        // Falta uno solo: usa su hueco, pero puede ser otro igual y no hereda el asiento.
+        let asked = |desk: &mut Desk, i: usize| {
+            let slot = &mut desk.0.list[i];
+            std::mem::take(&mut slot.lookalike) && !slot.stranger
+        };
+        // Falta uno solo: usa su hueco, pero puede ser otro igual y hay que preguntar.
         desk.leave("a");
         assert_eq!(desk.join("a", twin()), Seated::Unsure);
         assert_eq!(desk.first(3), ["a", "b", "-"]);
-        assert!(std::mem::take(&mut desk.0.list[0].stranger));
-        // Faltan los dos: no se sabe, y ninguno toma el lugar de otro.
-        desk.leave("a");
-        desk.leave("b");
-        assert_eq!(desk.join("b", twin()), Seated::Unsure);
-        assert_eq!(desk.join("a", twin()), Seated::Unsure);
-        assert_eq!(desk.first(4), ["-", "-", "b", "a"]);
+        assert!(asked(&mut desk, 0));
+        // Faltan los dos: se pregunta por cada uno, y por muchas vueltas que den no se gastan los huecos.
+        for _ in 0..MAX_PADS {
+            desk.leave("a");
+            desk.leave("b");
+            assert_eq!(desk.join("b", twin()), Seated::Unsure);
+            assert_eq!(desk.join("a", twin()), Seated::Unsure);
+            assert_eq!(desk.first(3), ["b", "a", "-"]);
+            assert!(asked(&mut desk, 0) && asked(&mut desk, 1));
+            desk.leave("b");
+            desk.leave("a");
+            assert_eq!(desk.join("a", twin()), Seated::Unsure);
+            assert_eq!(desk.join("b", twin()), Seated::Unsure);
+            assert_eq!(desk.first(3), ["a", "b", "-"]);
+            assert!(asked(&mut desk, 0) && asked(&mut desk, 1));
+        }
         // Un modelo distinto no tiene duda.
         assert_eq!(desk.join("c", id(PlayStation4DualShock4, &[])), Seated::Yes);
     }
@@ -328,7 +352,9 @@ mod tests {
         desk.join("a", id(PlayStation4DualShock4, &[1]));
         desk.leave("a");
         assert_eq!(desk.join("x", id(PlayStation4DualShock4, &[])), Seated::Unsure);
+        // El hueco sigue siendo del que tiene número, pero se puede preguntar por él.
         assert_eq!(desk.first(2), ["-", "x"]);
+        assert!(desk.0.list[1].lookalike && !desk.0.list[1].stranger);
     }
 
     #[test]
@@ -407,12 +433,14 @@ mod tests {
         desk.join("b", copy());
         desk.leave("a");
         desk.leave("b");
-        // Vuelven por turnos: ninguno se hace pasar por el otro.
+        // Vuelven por turnos: ninguno se hace pasar por el otro sin que se pregunte.
         assert_eq!(desk.join("b", copy()), Seated::Unsure);
-        assert_eq!(desk.first(3), ["-", "-", "b"]);
+        assert_eq!(desk.first(3), ["b", "-", "-"]);
+        assert!(std::mem::take(&mut desk.0.list[0].lookalike));
         desk.leave("b");
         assert_eq!(desk.join("a", copy()), Seated::Unsure);
-        assert_eq!(desk.first(4), ["-", "-", "-", "a"]);
+        assert_eq!(desk.first(3), ["-", "a", "-"]);
+        assert!(desk.0.list[1].lookalike);
     }
 
     #[test]
@@ -424,11 +452,11 @@ mod tests {
         desk.0.drop_gone(|_| false);
         assert_eq!(desk.join("x", id(GenericSdlHid, &[])), Seated::Unsure);
         assert_eq!(desk.first(2), ["x", "-"]);
-        assert!(desk.0.list[0].stranger && desk.0.list[0].vibrating);
+        assert!(desk.0.list[0].lookalike && desk.0.list[0].vibrating);
         // El aviso no se pierde si se va antes de darlo.
         desk.leave("x");
         assert_eq!(desk.join("a", id(GenericSdlHid, &[])), Seated::Unsure);
-        assert!(desk.0.list[0].stranger);
+        assert!(desk.0.list[0].lookalike && !desk.0.list[0].stranger);
     }
 
     #[test]
@@ -565,10 +593,11 @@ mod tests {
         let twin = || id(Xbox360, &[]);
         desk.join("a", twin());
         desk.join("b", twin());
-        desk.0.list[0].vibrating = true;
+        desk.0.list[1].vibrating = true;
         desk.leave("a");
         desk.leave("b");
         assert_eq!(desk.join("?", twin()), Seated::Unsure);
-        assert!(desk.0.list[2].vibrating);
+        assert_eq!(desk.first(2), ["?", "-"]);
+        assert!(desk.0.list[0].vibrating);
     }
 }

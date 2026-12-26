@@ -9,4 +9,12 @@ anyhow.workspace = true
 rhai.workspace = true
 serde.workspace = true
 sha2.workspace = true
+tessel-core = { path = "../tessel-core" }
 toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "juego_de_prueba"
+harness = false

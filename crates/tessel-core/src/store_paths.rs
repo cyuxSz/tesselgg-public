@@ -40,6 +40,10 @@ mod handles {
         fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)
     }
 
+    pub(super) fn identity(dir: &File) -> io::Result<(u64, u64)> {
+        tessel_win32_ffi::open_dir::identity(dir).map(|(disk, number)| (disk.into(), number))
+    }
+
     pub(super) fn open_in(dir: &File, name: &OsStr) -> io::Result<File> {
         tessel_win32_ffi::open_dir::open(dir, name)
     }
@@ -55,11 +59,24 @@ mod handles {
         File::open(dir)
     }
 
+    pub(super) fn identity(dir: &File) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        dir.metadata().map(|meta| (meta.dev(), meta.ino()))
+    }
+
     pub(super) fn open_in(dir: &File, name: &OsStr) -> io::Result<File> {
         // `NONBLOCK`: abrir una tubería no se queda esperando.
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         Ok(openat(dir, name, flags, Mode::empty())?.into())
     }
+}
+
+/// Distingue esta carpeta de otra que ocupe después su lugar, y la reconoce si se mueve en el mismo disco.
+/// `None` si no se puede saber.
+pub fn folder_id(dir: &Path) -> Option<String> {
+    let (disk, number) = handles::identity(&handles::open_dir(dir).ok()?).ok()?;
+    // Hay discos que no numeran sus carpetas.
+    (number != 0).then(|| format!("{disk:x}-{number:x}"))
 }
 
 /// Abre un archivo normal de dentro de `root`. Ni él ni las carpetas intermedias pueden ser

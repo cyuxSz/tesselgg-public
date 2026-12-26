@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Layout, Monitor};
 use crate::reason::Because;
-use crate::safe_store::{DamagedFileNotice, Loaded, load_toml, lock_file, save_toml};
+use crate::safe_store::{DamagedFileNotice, copy_aside, load_toml, lock_file, save_toml};
 
 /// Error tipado al leer o guardar acomodos de Vista dividida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +33,13 @@ impl fmt::Display for SplitStoreError {
 
 impl std::error::Error for SplitStoreError {}
 
-/// Aviso tipado al abrir los acomodos de Vista dividida.
+/// Aviso tipado al leer los acomodos de Vista dividida.
 #[derive(Debug)]
 pub enum SplitOpenNotice {
+    /// El archivo entero estaba dañado y se empieza sin ninguno.
     Damaged(DamagedFileNotice),
+    /// Solo se dañaron unos acomodos: los demás siguen, y el archivo de antes se conserva entero.
+    SomeDamaged(DamagedFileNotice),
     ReadFailed(anyhow::Error),
 }
 
@@ -89,18 +92,26 @@ pub struct SplitLayouts {
     saved: Saved,
 }
 
+impl fmt::Display for SplitOpenNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Damaged(damaged) => damaged.fmt(f),
+            Self::SomeDamaged(damaged) => {
+                write!(f, "{damaged} Solo se perdieron los acomodos dañados; los demás siguen.")
+            }
+            Self::ReadFailed(error) => {
+                write!(f, "No se pueden leer los acomodos de Vista dividida: {error:#}")
+            }
+        }
+    }
+}
+
 impl SplitLayouts {
-    /// Nunca falla: si no se puede leer empieza sin ninguno y devuelve el aviso. Un archivo dañado se
-    /// aparta y se conserva. Sin carpeta de datos nada se guarda.
+    /// Nunca falla: si no se puede leer empieza sin ninguno y devuelve el aviso. De un archivo dañado se
+    /// guarda una copia y siguen los acomodos que sí se leen. Sin carpeta de datos nada se guarda.
     pub fn open(data_dir: Option<&Path>) -> (Self, Option<String>) {
         let (store, notice) = Self::open_typed(data_dir);
-        let warning = notice.map(|notice| match notice {
-            SplitOpenNotice::Damaged(damaged) => damaged.to_string(),
-            SplitOpenNotice::ReadFailed(error) => {
-                format!("No se pueden leer los acomodos de Vista dividida: {error:#}")
-            }
-        });
-        (store, warning)
+        (store, notice.map(|notice| notice.to_string()))
     }
 
     /// Igual que [`Self::open`], pero devuelve un aviso tipado para traducirlo en la interfaz.
@@ -108,9 +119,7 @@ impl SplitLayouts {
         let file = data_dir.map(|dir| dir.join(FILE));
         let (saved, notice) = match file.as_deref().filter(|file| file.exists()).map(read) {
             None => (Saved::default(), None),
-            Some(Ok((loaded, _))) => {
-                (loaded.value, loaded.warning_notice.map(SplitOpenNotice::Damaged))
-            }
+            Some(Ok((saved, notice, _))) => (saved, notice),
             Some(Err(error)) => (Saved::default(), Some(SplitOpenNotice::ReadFailed(error))),
         };
         (Self { file, saved }, notice)
@@ -132,15 +141,15 @@ impl SplitLayouts {
 
     /// Guarda el acomodo de ese juego para sus jugadores y sus monitores. No pisa el que se guardó con
     /// otros monitores ni lo que haya guardado otra ventana. Devuelve un aviso si el archivo estaba
-    /// dañado y se apartó.
+    /// dañado.
     pub fn save(&mut self, game: &str, layout: &Layout) -> Result<Option<String>> {
         Ok(self.save_typed(game, layout)?.map(|notice| notice.to_string()))
     }
 
-    /// Igual que [`Self::save`], con el aviso tipado si se apartó un archivo dañado.
-    pub fn save_typed(&mut self, game: &str, layout: &Layout) -> Result<Option<DamagedFileNotice>> {
+    /// Igual que [`Self::save`], con el aviso tipado.
+    pub fn save_typed(&mut self, game: &str, layout: &Layout) -> Result<Option<SplitOpenNotice>> {
         let file = self.file.as_deref().because(SplitStoreError::TemporarySession)?;
-        let (Loaded { value: mut saved, warning_notice, .. }, _turn) = read(file)?;
+        let (mut saved, notice, _turn) = read(file)?;
         let players = layout.players();
         let monitors: Vec<_> = layout.monitors().cloned().collect();
         saved.entries.retain(|entry| !(entry.is_of(game, players) && entry.layout.is_for(&monitors)));
@@ -155,7 +164,7 @@ impl SplitLayouts {
         saved.format = FORMAT;
         save_toml(file, &saved)?;
         self.saved = saved;
-        Ok(warning_notice)
+        Ok(notice)
     }
 }
 
@@ -168,10 +177,32 @@ impl Entry {
 /// Lee con el turno tomado, que dura lo que el archivo devuelto: apartar uno dañado o guardar encima
 /// no se cruza con otra ventana. El de una versión más nueva es un error: no está dañado, así que ni se
 /// aparta ni se pisa.
-fn read(file: &Path) -> Result<(Loaded<Saved>, std::fs::File)> {
+fn read(file: &Path) -> Result<(Saved, Option<SplitOpenNotice>, std::fs::File)> {
     let turn = lock_file(&file.with_file_name(LOCK), LOCK_WAIT)?;
     let raw = std::fs::read_to_string(file).unwrap_or_default();
-    let format = raw.parse::<toml::Table>().ok().and_then(|table| table.get("format")?.as_integer());
+    let table = raw.parse::<toml::Table>().unwrap_or_default();
+    let format = table.get("format").and_then(toml::Value::as_integer);
     ensure!(format.is_none_or(|format| format <= FORMAT), SplitStoreError::NewerFormat);
-    Ok((load_toml(file)?, turn))
+    if let Some(saved) = undamaged(&table, format) {
+        let aside = copy_aside(file, raw.as_bytes())?;
+        if let Err(error) = save_toml(file, &saved) {
+            // El dañado sigue en su sitio, así que la copia sobra: se hará otra al volver a leer.
+            let _ = std::fs::remove_file(&aside);
+            return Err(error);
+        }
+        let notice = DamagedFileNotice { file: file.to_path_buf(), aside };
+        return Ok((saved, Some(SplitOpenNotice::SomeDamaged(notice)), turn));
+    }
+    let loaded = load_toml(file)?;
+    Ok((loaded.value, loaded.warning_notice.map(SplitOpenNotice::Damaged), turn))
+}
+
+/// Los acomodos que sí se leen, cuando el archivo tiene de los dos. `None` si todos están bien o si no se
+/// salva ninguno.
+fn undamaged(table: &toml::Table, format: Option<i64>) -> Option<Saved> {
+    let all = table.get("entries")?.as_array()?;
+    let entries: Vec<Entry> =
+        all.iter().filter_map(|entry| entry.clone().try_into().ok()).collect();
+    (!entries.is_empty() && entries.len() < all.len())
+        .then(|| Saved { format: format.unwrap_or_default(), entries })
 }

@@ -28,16 +28,25 @@ use windows::{
             RtlNtStatusToDosError, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
             FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
             FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileFullDirectoryInfo,
-            FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
+            FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
             SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
     core::PWSTR,
 };
+
+/// El disco y el número que tiene ahí lo que está abierto. Cambiar de nombre o de carpeta en el mismo disco
+/// lo conserva; borrarlo y crearlo otra vez, no.
+pub fn identity(file: &File) -> io::Result<(u32, u64)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: el descriptor sigue abierto e `info` es escribible durante la llamada.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    Ok((info.dwVolumeSerialNumber, u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)))
+}
 
 /// Nombres de la carpeta, sin `.` ni `..`. `dir` debe estar abierta para lectura. Deja de leer poco
 /// después de pasar de `enough`.

@@ -160,7 +160,7 @@ pub(super) fn start_tabbing() -> bool {
     })
 }
 
-/// Pasa al control siguiente o al anterior, en el orden en que se dibujan. Lo que está debajo de un
+/// Pasa al control siguiente o al anterior, en el orden en que se ven. Lo que está debajo de un
 /// panel se salta. `home` es el foco de la ventana, el que queda cuando desaparece el control elegido:
 /// desde ahí se sigue cerca de donde estaba. Devuelve el elegido, si el mando también llega a él.
 pub(super) fn tab(
@@ -236,6 +236,12 @@ pub(super) fn side_area(side: Option<ScrollHandle>) -> impl IntoElement {
 /// Entre dos de estos, lo que se dibuja mientras se cierra no recibe el foco.
 pub(super) fn leaving(leaving: bool) -> impl IntoElement {
     marker(move |r| r.leaving = leaving)
+}
+
+/// El lugar de un control entre sus vecinos, cuando el elegido se dibuja al final para quedar encima. Va
+/// dentro de un `tab_group` y después de `.sofa()`.
+pub(super) fn in_order(el: Stateful<Div>, index: usize) -> Stateful<Div> {
+    if with(|r| r.on) { el.tab_index(index as isize).tab_group() } else { el }
 }
 
 pub(super) trait SofaTarget: Sized {
@@ -655,7 +661,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn everything_that_is_pressed_has_enough_room() {
         for (on, least) in [(false, 32.), (true, 44.), (false, 32.)] {
-            with(|r| r.on = on);
+            with(|r| r.couch = on);
             for side in [0., 16., 24., 30., 32., 40., 44., 48.] {
                 assert_eq!(zona(side), f32::max(side, least));
                 assert_eq!(side + 2. * margen(side), zona(side));

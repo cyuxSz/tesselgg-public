@@ -1,0 +1,36 @@
+# Prepara la configuración de un juego para jugar varios en la misma PC.
+formato = 1
+id = "configuracion-local"
+version = "1.0.0"
+autor = "TesselGG"
+licencia = "CC0-1.0"
+permisos = ["opciones", "cambiar-archivos", "crear-archivos"]
+argumentos = ["-player={jugador}"]
+
+[nombre]
+en = "Local setup"
+es = "Configuración local"
+
+[juego]
+programa = "bin/juego.exe"
+jugadores = [2, 8]
+
+[[archivo]]
+accion = "opcion"
+ruta = "config/video.ini"
+seccion = "Video"
+clave = "PantallaCompleta"
+valor = "0"
+
+[[archivo]]
+accion = "cambiar"
+ruta = "config/red.cfg"
+buscar = "max_jugadores 1"
+poner = "max_jugadores {jugadores}"
+
+[[archivo]]
+accion = "crear"
+ruta = "config/tessel.txt"
+texto = """
+jugadores={jugadores}
+"""

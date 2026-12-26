@@ -9680,6 +9680,8 @@ dependencies = [
  "rhai",
  "serde",
  "sha2 0.10.9",
+ "tempfile",
+ "tessel-core",
  "toml 1.2.3+spec-1.1.0",
 ]
 
@@ -9758,6 +9760,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tessel-core",
+ "tessel-handlers",
  "tessel-input",
  "tessel-net",
  "tessel-platform",
