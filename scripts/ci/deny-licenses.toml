@@ -19,3 +19,15 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# Only our own crates are GPL. A dependency under the GPL is still refused.
+exceptions = [
+    { crate = "tessel-cli", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-core", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-input", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-net", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-platform", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-ui", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-ui-gpui", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-web-guest", allow = ["GPL-3.0-or-later"] },
+    { crate = "tessel-win32-ffi", allow = ["GPL-3.0-or-later"] },
+]
