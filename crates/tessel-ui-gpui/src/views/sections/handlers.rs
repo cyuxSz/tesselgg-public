@@ -1,12 +1,12 @@
 //! La pantalla de handlers: qué permisos pide cada uno, qué cambiaría en un juego, aplicarlo y
-//! deshacerlo. Nada se aplica sin haber enseñado antes los cambios.
+//! deshacerlo. Nada se aplica sin haber visto antes los cambios.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 use tessel_core::scanners::GameSource;
 use tessel_handlers::{
-    apply::{Applied, Away, Plan, apply, plan, undo},
+    apply::{Applied, Away, Plan, apply, plan, undo, undo_shown},
     format::Handler,
     moved::{Candidate, FileState, Known, Leftover, forget, look, reconnect, store_id},
 };
@@ -76,7 +76,7 @@ pub(in crate::views) struct Handlers {
     /// La carpeta que se eligió a mano para un respaldo sin su juego, ya comprobada.
     a_mano: Option<(PathBuf, Candidate)>,
     /// El respaldo que se pidió quitar y lo que se enseñó que se borraría. Falta confirmarlo.
-    por_borrar: Option<(PathBuf, Leftover)>,
+    por_borrar: Option<(Away, Leftover)>,
     /// Las carpetas de la biblioteca en la última lectura.
     conocidas: Vec<Known>,
     scroll: ScrollHandle,
@@ -118,12 +118,15 @@ impl Handlers {
         match lista {
             Ok(lista) => {
                 // Lo que ya no está aplicado tampoco tiene nada pendiente.
-                self.cambiados.take_if(|(root, _)| !lista.aplicados.iter().any(|(dir, _)| dir == root));
+                // Y si ya es otro respaldo, sus archivos no son los que se enseñaron.
+                self.cambiados.take_if(|(root, paths)| {
+                    !lista.aplicados.iter().any(|(dir, aplicado)| dir == root && aplicado.paths == *paths)
+                });
                 self.a_mano.take_if(|(backup, _)| !lista.lejos.iter().any(|lejos| lejos.respaldo.backup == *backup));
                 // Si ya no es lo que se enseñó, se vuelve a preguntar.
-                self.por_borrar.take_if(|(backup, sobrante)| {
+                self.por_borrar.take_if(|(respaldo, sobrante)| {
                     !lista.lejos.iter().any(|lejos| {
-                        lejos.respaldo.backup == *backup && lejos.sobrante.as_ref() == Some(sobrante)
+                        lejos.respaldo == *respaldo && lejos.sobrante.as_ref() == Some(sobrante)
                     })
                 });
                 self.lista = lista;
@@ -339,7 +342,17 @@ impl SectionsView {
         self.handlers.elegido = None;
         self.handlers.nota = None;
         let root = juego.clone();
-        let tarea = move || (undo(&juego, &carpetas.respaldos, todo), carpetas.leer());
+        // Lo que se acepta perder es lo que se está enseñando.
+        let visto = (self.handlers.lista.aplicados.iter())
+            .find(|(dir, _)| todo && *dir == juego)
+            .map(|(_, aplicado)| aplicado.clone());
+        let tarea = move || {
+            let hecho = match &visto {
+                Some(aplicado) => undo_shown(&juego, &carpetas.respaldos, aplicado),
+                None => undo(&juego, &carpetas.respaldos, false),
+            };
+            (hecho, carpetas.leer())
+        };
         self.en_fondo(cx, tarea, move |this, (hecho, lista), _| {
             this.handlers.poner(lista);
             match hecho {
@@ -381,11 +394,11 @@ impl SectionsView {
         });
     }
 
-    /// Borra lo que se acaba de confirmar. Sin haberlo enseñado antes no se borra nada.
+    /// Borra lo que se acaba de confirmar. Sin haberlo visto antes no se borra nada.
     fn borrar_respaldo(&mut self, respaldo: Away, cx: &mut Context<Self>) {
         let Some(carpetas) = self.carpetas(cx) else { return };
-        let Some((backup, sobrante)) = self.handlers.por_borrar.take() else { return };
-        if backup != respaldo.backup {
+        let Some((pedido, sobrante)) = self.handlers.por_borrar.take() else { return };
+        if pedido != respaldo {
             return;
         }
         self.handlers.elegido = None;
@@ -611,7 +624,7 @@ impl SectionsView {
             return Some(self.texto(i18n::NO_SE_PUEDE_QUITAR.get(idioma), p.ink_muted));
         };
         let respaldo = lejos.respaldo.clone();
-        let pedido = (respaldo.backup.clone(), sobrante);
+        let pedido = (respaldo.clone(), sobrante);
         if self.handlers.por_borrar.as_ref() != Some(&pedido) {
             let pedir = self.boton(
                 ("handlers-forget", i),
@@ -915,7 +928,7 @@ mod tests {
         paso(cx, &|view, cx| view.agregar_handler(file.clone(), cx));
         let handler = view.read_with(cx, |view, _| view.handlers.lista.handlers[0].clone());
         paso(cx, &|view, cx| view.elegir_handler(handler.clone(), cx));
-        // Sin haber enseñado los cambios no se aplica nada.
+        // Sin haber visto los cambios no se aplica nada.
         paso(cx, &|view, cx| view.elegir_juego(juego.clone(), cx));
         paso(cx, &|view, cx| view.aplicar_handler(cx));
         assert_eq!(fs::read_to_string(&red).unwrap(), "max_jugadores 1\n");
@@ -1081,14 +1094,14 @@ mod tests {
         paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
         assert!(respaldo.backup.is_dir());
         // El juego vuelve entre la pregunta y la respuesta: tampoco.
-        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.backup.clone(), sobrante)));
+        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.clone(), sobrante)));
         fs::create_dir(&juego).unwrap();
         paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
         assert!(respaldo.backup.is_dir());
         view.read_with(cx, |view, _| assert!(matches!(view.handlers.nota, Some(Nota::Fallo(_)))));
 
         fs::remove_dir(&juego).unwrap();
-        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.backup.clone(), sobrante)));
+        view.update(cx, |view, _| view.handlers.por_borrar = Some((respaldo.clone(), sobrante)));
         paso(cx, &|view, cx| view.borrar_respaldo(respaldo.clone(), cx));
         assert!(!respaldo.backup.exists());
         view.read_with(cx, |view, _| {

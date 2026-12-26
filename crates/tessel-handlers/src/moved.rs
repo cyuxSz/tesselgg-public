@@ -562,6 +562,10 @@ mod tests {
         // Mirar no borra nada, y confirmar otra cosa tampoco.
         let other = Leftover { files: 1, ..shown };
         assert!(matches!(forget(&away, other, &[], &table.store()), Err(ApplyError::ChangedMeanwhile(_))));
+        // Tampoco si se confirmó otro respaldo que mide lo mismo.
+        let mut before = away.clone();
+        before.applied.mark = "otro".into();
+        assert!(matches!(forget(&before, shown, &[], &table.store()), Err(ApplyError::ChangedMeanwhile(_))));
         assert_eq!(table.away(), away);
 
         forget(&away, shown, &[], &table.store()).unwrap();
