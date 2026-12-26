@@ -32,7 +32,7 @@ pub(super) struct Partida {
     calidad: Quality,
     control: Control,
     /// Quien invita está compartiendo.
-    hay: bool,
+    pub(super) hay: bool,
     ventanas: fn() -> Vec<Shareable>,
 }
 
@@ -283,6 +283,7 @@ impl SectionsView {
 #[cfg(test)]
 mod tests {
     use super::{super::tests::*, *};
+    use ::core::prelude::v1::test;
 
     fn nada(view: &SectionsView) -> bool {
         matches!(view.sala.partida.estado, Estado::Nada)
