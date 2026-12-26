@@ -6,11 +6,12 @@ use std::time::Instant;
 use crate::idioma::{Idioma, secciones as i18n};
 use crate::teso::Teso;
 
+mod doctor;
 pub(super) mod handlers;
 pub(super) mod sala;
 
 use super::sofa::{self, SofaTarget};
-use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
+use super::u7_data::{Examples, FRIENDS, examples, game_by_id};
 use super::{
     color_alpha,
     teso::con_marco,
@@ -91,7 +92,9 @@ pub struct SectionsView {
     invited: Vec<bool>,
     copied: bool,
     pub friends_loading: bool,
-    pub(super) demo: bool,
+    demo: bool,
+    examples: Examples,
+    doctor: doctor::Doctor,
     /// Código que se está escribiendo en «Agregar amigo».
     code: String,
     code_focus: Option<FocusHandle>,
@@ -122,8 +125,8 @@ impl SectionsView {
             palette,
             idioma: Idioma::En,
             teso: Teso::default(),
-            enabled: MODS.iter().map(|entry| entry.enabled).collect(),
-            resolved: DOCTOR_FINDINGS.iter().map(|entry| entry.resolved).collect(),
+            enabled: Vec::new(),
+            resolved: Vec::new(),
             invited: vec![false; FRIENDS.len()],
             copied: false,
             friends_loading: false,
@@ -135,8 +138,18 @@ impl SectionsView {
             static_mode: false,
             handlers: handlers::Handlers::default(),
             sala: sala::Sala::default(),
-            switches: vec![None; MODS.len()],
+            switches: Vec::new(),
+            examples: Examples::default(),
+            doctor: doctor::Doctor::default(),
         }
+    }
+
+    pub(super) fn enable_demo(&mut self) {
+        self.demo = true;
+        self.examples = examples(true);
+        self.enabled = self.examples.mods.iter().map(|entry| entry.enabled).collect();
+        self.resolved = self.examples.findings.iter().map(|entry| entry.resolved).collect();
+        self.switches = vec![None; self.enabled.len()];
     }
 
     pub fn set_friends_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
@@ -341,20 +354,20 @@ impl SectionsView {
     }
 
     pub fn mod_enabled(&self, id: &str) -> Option<bool> {
-        MODS.iter()
+        self.examples.mods.iter()
             .position(|entry| entry.id == id)
             .and_then(|index| self.enabled.get(index).copied())
     }
 
     pub fn finding_resolved(&self, id: &str) -> Option<bool> {
-        DOCTOR_FINDINGS
+        self.examples.findings
             .iter()
             .position(|entry| entry.id == id)
             .and_then(|index| self.resolved.get(index).copied())
     }
 
     fn toggle_mod(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(entry) = MODS.get(index) else {
+        let Some(entry) = self.examples.mods.get(index) else {
             return;
         };
 
@@ -374,7 +387,7 @@ impl SectionsView {
     }
 
     fn resolve_finding(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(entry) = DOCTOR_FINDINGS.get(index) else {
+        let Some(entry) = self.examples.findings.get(index) else {
             return;
         };
 
@@ -393,7 +406,7 @@ impl SectionsView {
     }
 
     fn restore_defaults(&mut self, cx: &mut Context<Self>) {
-        self.resolved = DOCTOR_FINDINGS.iter().map(|entry| entry.resolved).collect();
+        self.resolved = self.examples.findings.iter().map(|entry| entry.resolved).collect();
 
         cx.emit(SectionEvent::RestoreDefaults);
         cx.notify();
@@ -582,12 +595,12 @@ impl SectionsView {
     pub fn render_handlers(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let idioma = self.idioma;
-        let ready = HANDLERS
+        let ready = self.examples.handlers
             .iter()
             .filter(|handler| handler.status == "ready")
             .count();
 
-        let cards = HANDLERS.iter().map(|handler| {
+        let cards = self.examples.handlers.iter().map(|handler| {
             let status_color = match handler.status {
                 "ready" => p.ok,
                 "warn" => p.warn,
@@ -699,7 +712,7 @@ impl SectionsView {
                             i18n::HANDLERS_TITULO.get(idioma),
                             i18n::HANDLERS_SUBTITULO.get(idioma),
                         ))
-                        .child(self.counter(i18n::handlers_resumen(idioma, HANDLERS.len(), ready))),
+                        .child(self.counter(i18n::handlers_resumen(idioma, self.examples.handlers.len(), ready))),
                 )
                 .child(
                     div()
@@ -714,7 +727,7 @@ impl SectionsView {
         let p = self.palette;
         let idioma = self.idioma;
 
-        let rows = MODS.iter().enumerate().map(|(index, entry)| {
+        let rows = self.examples.mods.iter().enumerate().map(|(index, entry)| {
             let enabled = self.enabled[index];
             let game = game_by_id(entry.game_id)
                 .map(|game| game.title)
@@ -812,7 +825,7 @@ impl SectionsView {
                         ))
                         .child(self.counter(i18n::mods_resumen(
                             idioma,
-                            MODS.len(),
+                            self.examples.mods.len(),
                             self.active_mods(),
                         ))),
                 )
@@ -1106,7 +1119,7 @@ impl SectionsView {
                 self.pill(i18n::DOCTOR_REQUIERE_ATENCION.get(idioma), p.warn)
             });
 
-        let findings = DOCTOR_FINDINGS.iter().enumerate().map(|(index, finding)| {
+        let findings = self.examples.findings.iter().enumerate().map(|(index, finding)| {
             let resolved = self.resolved[index];
 
             let (label, color) = if resolved {
@@ -1312,10 +1325,12 @@ impl Render for SectionsView {
         let page = match self.section {
             Section::Handlers if self.demo => self.render_handlers(cx).into_any_element(),
             Section::Handlers => self.render_own_handlers(cx).into_any_element(),
-            Section::Mods => self.render_mods(cx).into_any_element(),
+            Section::Mods if self.demo => self.render_mods(cx).into_any_element(),
+            Section::Mods => div().into_any_element(),
             Section::Friends if self.demo => self.render_friends(window, cx).into_any_element(),
             Section::Friends => self.render_sala(window, cx).into_any_element(),
-            Section::Doctor => self.render_doctor(cx).into_any_element(),
+            Section::Doctor if self.demo => self.render_doctor(cx).into_any_element(),
+            Section::Doctor => self.render_local_doctor(cx).into_any_element(),
         };
         let p = self.palette;
         div().relative().size_full().overflow_hidden().bg(rgb(p.bg)).font_family(crate::fonts::family())
@@ -1336,10 +1351,25 @@ impl Render for SectionsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AddFriend, DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, NODE_CODE, SAMPLE_CODE, SectionsView,
-        game_by_id,
-    };
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    use crate::views::u7_data::{DOCTOR_FINDINGS, HANDLERS, MODS};
+
+    #[gpui_kit::test]
+    fn examples_require_demo(cx: &mut TestAppContext) {
+        let view = cx.new(|_| SectionsView::default());
+        view.update(cx, |view, _| {
+            assert!(view.examples.handlers.is_empty());
+            assert_eq!(view.mod_enabled("valheim-plus"), None);
+            assert_eq!(view.finding_resolved("doc-firewall"), None);
+            assert_eq!((view.active_mods(), view.pending_findings()), (0, 0));
+            view.enable_demo();
+            assert_eq!(view.examples.handlers.len(), 5);
+            assert_eq!(view.mod_enabled("valheim-plus"), Some(true));
+            assert_eq!(view.finding_resolved("doc-firewall"), Some(false));
+        });
+    }
 
     #[test]
     fn adding_a_friend_never_pretends_without_a_connection() {
@@ -1362,7 +1392,8 @@ mod tests {
 
     #[test]
     fn initial_counts_match_reference() {
-        let view = SectionsView::default();
+        let mut view = SectionsView::default();
+        view.enable_demo();
 
         assert_eq!(HANDLERS.len(), 5);
         assert_eq!(
@@ -1395,6 +1426,7 @@ mod tests {
     #[test]
     fn mutable_state_is_independent_from_reference_data() {
         let mut view = SectionsView::default();
+        view.enable_demo();
 
         view.enabled[0] = false;
         view.resolved[0] = true;

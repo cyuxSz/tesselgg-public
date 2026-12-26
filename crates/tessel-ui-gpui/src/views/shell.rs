@@ -423,7 +423,11 @@ impl MainWindow {
             view.idioma = initial_idioma;
             view.teso = stores.mi_teso(cx);
             view.static_mode = static_mode;
-            view.demo = demo;
+            if stores.catalog.read(cx).show_examples() {
+                view.enable_demo();
+            } else {
+                view.connect_doctor(&stores);
+            }
             view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
             cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
             view.sala = Sala::new(stores.perfiles.clone(), cx);
@@ -685,7 +689,7 @@ impl MainWindow {
 
     fn nav_items(&self, cx: &App) -> Vec<(&'static str, &'static str, NavSection)> {
         let idioma = self.stores.idioma(cx);
-        let demo = self.stores.catalog.read(cx).demo;
+        let demo = self.stores.catalog.read(cx).show_examples();
         [
             ("Bibliotecas", crate::idioma::general::NAV_BIBLIOTECAS.get(idioma), NavSection::Bibliotecas),
             ("Handlers", crate::idioma::general::NAV_HANDLERS.get(idioma), NavSection::Handlers),
@@ -701,7 +705,7 @@ impl MainWindow {
 
     fn render_navrail(&self, cx: &mut Context<Self>) -> Div {
         let idioma = self.stores.idioma(cx);
-        let demo = self.stores.catalog.read(cx).demo;
+        let demo = self.stores.catalog.read(cx).show_examples();
         let palette = self.palette;
         let settings_label = crate::idioma::general::AJUSTES.get(idioma);
         let sections: Vec<_> = self

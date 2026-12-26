@@ -39,6 +39,7 @@ struct Scene {
     split: bool,
     /// Los asientos sin mando de los que ya se avisó.
     warned: Vec<usize>,
+    memory_warning: Option<String>,
     demo: bool,
     static_mode: bool,
     tesos: [Teso; ASIENTOS],
@@ -183,12 +184,17 @@ impl SessionDockView {
             players: self.stores.players(cx).into(),
             split: multi && self.is_split(),
             warned: self.warned.clone(),
-            demo: self.stores.catalog.read(cx).demo,
+            memory_warning: self.shown_memory(cx),
+            demo: self.stores.catalog.read(cx).show_examples(),
             static_mode: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
             tesos: self.stores.tesos(cx),
             nombres,
             p,
         }
+    }
+
+    pub(super) fn shown_memory(&self, cx: &App) -> Option<String> {
+        super::memory_warning(self.memory, self.copies_to_open(cx)?, self.stores.idioma(cx))
     }
 
     /// Lo que se dice del último lanzamiento del juego elegido.
@@ -435,10 +441,13 @@ impl SessionDockView {
                 game.title.clone().into()
             });
         // Bajo el título van los jugadores o el resultado del lanzamiento.
-        let (note, note_color) = match (scene.launch(), scene.cover_error()) {
+        let (note, note_color) = match (scene.launch(), scene.cover_error(), &scene.memory_warning) {
             // Un lanzamiento que falló importa más; si no, se enseña el error de la carátula.
-            (None | Some((_, false)), Some(error)) => (launch_text(idioma, error, true), p.danger),
-            (Some((status, failed)), _) => (
+            (None | Some((_, false)), Some(error), _) => (launch_text(idioma, error, true), p.danger),
+            (None | Some((LaunchStatus { state: LaunchState::Done, .. }, _)), None, Some(warning)) => {
+                (warning.clone(), p.warn)
+            }
+            (Some((status, failed)), _, _) => (
                 launch_text(idioma, &status.message, failed),
                 match status.state {
                     _ if failed => p.danger,
@@ -446,7 +455,7 @@ impl SessionDockView {
                     _ => p.ink_muted,
                 },
             ),
-            (None, None) => (scene.players_label(), p.ink_muted),
+            (None, None, None) => (scene.players_label(), p.ink_muted),
         };
         let heading = |lines: usize| {
             column()
@@ -1021,6 +1030,9 @@ impl SessionDockView {
             .gap(px(9.))
             .child(top)
             .children(self.readiness(scene))
+            .children(scene.memory_warning.as_ref().map(|warning| {
+                status_row(p, false).text_color(rgb(p.warn)).child(warning.clone())
+            }))
             .children(self.launch_status(scene, cx))
             .children(cover_status(scene))
             .child(steps)
@@ -1585,8 +1597,10 @@ impl SessionDockView {
                     .child(role),
             )
             .child(launch_type)
-            .child(self.resource_slider(p, true, cx))
-            .child(self.resource_slider(p, false, cx))
+            .when(scene.demo, |el| {
+                el.child(self.resource_slider(p, true, cx))
+                    .child(self.resource_slider(p, false, cx))
+            })
     }
 
     fn resource_slider(&self, p: ThemePalette, ram: bool, cx: &mut Context<Self>) -> Div {
@@ -1684,6 +1698,19 @@ impl SessionDockView {
         .when(can_repeat, |el| {
             el.on_click(cx.listener(|this, _, _, cx| this.repeat_last(cx)))
         });
+        extras = if dock_actions_need_compact(width, false) {
+            extras.child(profiles).child(repeat)
+        } else {
+            extras.child(
+                row()
+                    .gap(px(6.))
+                    .child(profiles.flex_1())
+                    .child(repeat.flex_1()),
+            )
+        };
+        if !scene.demo {
+            return Some(extras.children(self.profiles_panel(scene, cx)));
+        }
         let changes = action(
             p,
             "show-changes",
@@ -1695,16 +1722,6 @@ impl SessionDockView {
             this.show_changes = !this.show_changes;
             cx.notify();
         }));
-        extras = if dock_actions_need_compact(width, false) {
-            extras.child(profiles).child(repeat)
-        } else {
-            extras.child(
-                row()
-                    .gap(px(6.))
-                    .child(profiles.flex_1())
-                    .child(repeat.flex_1()),
-            )
-        };
         Some(
             extras
                 .child(changes)

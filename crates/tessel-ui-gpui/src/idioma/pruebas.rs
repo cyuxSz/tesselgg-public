@@ -1304,3 +1304,15 @@ fn los_textos_de_la_sala_estan_en_los_dos_idiomas() {
     }
     comprobar_ambos("sala::fallo", |i| sala::fallo(i, &RoomError::Failed(a.into())), &[a]);
 }
+
+#[test]
+fn recursos_y_avisos_en_ambos_idiomas() {
+    comprobar_ambos("secciones::capacidad", |i| secciones::capacidad(i, 8 << 30, Some(2 << 30)), &["8.0 GB", "2.0 GB"]);
+    comprobar_ambos("secciones::espacio", |i| secciones::espacio(i, 5 << 30, 1 << 30), &["5.0 GB", "1.0 GB"]);
+    comprobar_ambos("tablero::aviso_memoria", |i| {
+        tablero::aviso_memoria(i, 3, Some(2 << 30), Some(1 << 30)).unwrap()
+    }, &["3", "2.0 GB", "RAM", "1.0 GB", "VRAM"]);
+    for idioma in Idioma::ALL {
+        assert!(tablero::aviso_memoria(idioma, 3, None, None).is_none());
+    }
+}

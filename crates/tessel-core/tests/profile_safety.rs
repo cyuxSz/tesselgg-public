@@ -22,6 +22,23 @@ fn latest_name(root: &Path, id: &str) -> Result<String> {
     Ok(path.file_name().unwrap().to_str().unwrap().to_owned())
 }
 
+#[cfg(unix)]
+#[test]
+fn un_nombre_que_el_zip_cambiaria_no_se_publica() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let profile = PlayerProfile::new("Local", 1);
+    let slot = save(tmp.path(), &profile, r"slot\x.dat", b"datos")?;
+    let out = tmp.path().join("p.tesselprofile");
+    fs::write(&out, b"anterior")?;
+    assert!(export_tesselprofile(tmp.path(), &profile, &out).is_err());
+    assert_eq!(fs::read(out)?, b"anterior");
+    let pdir = tmp.path().join(&profile.id);
+    assert!(tessel_core::delta_sync::create_rollback_snapshot(&pdir).is_err());
+    assert!(list_rollbacks(tmp.path(), &profile.id)?.is_empty());
+    assert_eq!(fs::read(slot)?, b"datos");
+    Ok(())
+}
+
 #[test]
 fn cada_exportacion_incluye_todas_las_partidas_y_sirve_en_una_pc_nueva() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -197,6 +214,53 @@ fn restaurar_devuelve_las_partidas_y_tambien_se_puede_deshacer() -> Result<()> {
     assert_eq!(restore_rollback(&dir, &profile.id, &undo, &store)?, 2);
     assert_eq!(fs::read(&slot)?, b"importada");
     assert!(extra.exists());
+    Ok(())
+}
+
+#[test]
+fn lista_y_restaura_el_respaldo_sin_sufijo() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let profile = PlayerProfile::new("Local", 1);
+    let slot = save(tmp.path(), &profile, "slot", b"antes")?;
+    let store = ProfileStore { profiles: vec![profile.clone()] };
+    store.save(tmp.path())?;
+    let pdir = tmp.path().join(&profile.id);
+    let backup = tessel_core::delta_sync::create_rollback_snapshot(&pdir)?.unwrap();
+    let old = "rollback_123.zip";
+    fs::rename(backup, pdir.join(old))?;
+    fs::write(&slot, b"ahora")?;
+    assert_eq!(latest_name(tmp.path(), &profile.id)?, old);
+    assert_eq!(tessel_core::profiles::rollback_time(&pdir.join(old)), Some(123));
+    for bad in ["rollback_+1.zip", "rollback_.zip", "rollback_1_.zip", "rollback_1_2_x.zip", "../rollback_123.zip"] {
+        let error = restore_rollback(tmp.path(), &profile.id, bad, &store).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(tessel_core::profiles::ProfileError::InvalidBackupName)));
+    }
+    restore_rollback(tmp.path(), &profile.id, old, &store)?;
+    assert_eq!(fs::read(slot)?, b"antes");
+    assert!(latest_name(tmp.path(), &profile.id)?.contains("_1_"));
+    Ok(())
+}
+
+#[test]
+fn el_orden_sobrevive_a_empates_y_al_retroceso_del_reloj() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let profile = PlayerProfile::new("Local", 1);
+    save(tmp.path(), &profile, "slot", b"datos")?;
+    let pdir = tmp.path().join(&profile.id);
+    let names = [
+        "rollback_9999999999_8_0000000000000000.zip",
+        "rollback_9999999999_7_ffffffffffffffff.zip",
+        "rollback_9999999999_abcdef0123456789.zip",
+    ];
+    for name in names {
+        File::create(pdir.join(name))?.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))?;
+    }
+    let newest = tessel_core::delta_sync::create_rollback_snapshot(&pdir)?.unwrap();
+    assert!(newest.file_name().unwrap().to_str().unwrap().contains("_9_"));
+    let pdir = pdir.canonicalize()?;
+    let mut expected = vec![newest.canonicalize()?];
+    expected.extend(names.map(|name| pdir.join(name)));
+    assert_eq!(list_rollbacks(tmp.path(), &profile.id)?, expected);
     Ok(())
 }
 

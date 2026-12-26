@@ -11,6 +11,7 @@ pub mod job_guard;
 pub mod open_dir;
 pub mod process_list;
 pub mod registry;
+pub mod resources;
 pub mod selected_file;
 pub mod tray;
 pub mod window_ops;

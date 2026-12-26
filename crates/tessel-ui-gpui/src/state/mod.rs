@@ -127,6 +127,8 @@ pub struct CatalogStore {
     pub criteria: FilterCriteria,
     /// Modo `--demo`: permite juegos de muestra y secciones sin datos reales.
     pub demo: bool,
+    /// Algunas capturas necesitan juegos de muestra sin activar las demás secciones.
+    pub(crate) capture_only: bool,
 }
 
 impl Default for CatalogStore {
@@ -144,11 +146,16 @@ impl Default for CatalogStore {
             status_line: idioma::general::LISTO_PARA_ESCANEAR.get(Idioma::En).to_owned(),
             criteria: FilterCriteria::default(),
             demo: false,
+            capture_only: false,
         }
     }
 }
 
 impl CatalogStore {
+    pub fn show_examples(&self) -> bool {
+        self.demo && !self.capture_only
+    }
+
     pub fn filtered_games(&self) -> Vec<&GameCardModel> {
         let query = fold_text(self.search_query.trim());
 
@@ -184,7 +191,7 @@ impl CatalogStore {
     /// Lo que se ve en la biblioteca: búsqueda más todos los filtros.
     pub fn visible_games(&self, connected_pads: usize) -> Vec<&GameCardModel> {
         let mut games = self.filtered_games();
-        games.retain(|game| self.criteria.matches_game(game, connected_pads));
+        games.retain(|game| self.criteria.matches_game(game, connected_pads, self.show_examples()));
         if self.criteria.order == crate::views::filters::QuickOrder::All {
             games.sort_by_cached_key(|game| fold_text(&game.title));
         }
@@ -851,9 +858,8 @@ pub enum NavSection {
 }
 
 impl NavSection {
-    /// Mods y Doctor aún no muestran datos reales.
     pub fn available(self, demo: bool) -> bool {
-        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Amigos | Self::Mandos)
+        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Amigos | Self::Doctor | Self::Mandos)
     }
 }
 

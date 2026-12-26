@@ -85,6 +85,21 @@ pub const GAMES: &[Game] = &[
     Game { id: "hades-2", title: "Hades II", store: "steam", store_label: "Steam", store_color: 0x2A6EA6, installed: false, hours: 14, max_players: 1, max_players_label: "1P", default_players: 1, default_launch: "single", palette: [0x152B27, 0x3E8E7E, 0xE3D5A4], motif: "blades", last_played_order: 14 },
 ];
 
+#[derive(Default)]
+pub struct Examples {
+    pub handlers: &'static [Handler],
+    pub mods: &'static [ModEntry],
+    pub findings: &'static [DoctorFinding],
+}
+
+pub fn examples(demo: bool) -> Examples {
+    if demo {
+        Examples { handlers: HANDLERS, mods: MODS, findings: DOCTOR_FINDINGS }
+    } else {
+        Examples::default()
+    }
+}
+
 pub const HANDLERS: &[Handler] = &[
     Handler { id: "nucleus", name: "Nucleus Co-Op", version: "2.4.1", kind: i18n::HANDLER_TIPO_MULTI, players: 8, status: "ready", status_label: i18n::HANDLER_ESTADO_LISTO, description: i18n::HANDLER_NUCLEUS_DESC, games: &["valheim", "minecraft-local", "deep-rock", "starcraft-2"] },
     Handler { id: "hidmaestro", name: "HIDMaestro", version: "1.0.7", kind: i18n::HANDLER_TIPO_DRIVER, players: 8, status: "ready", status_label: i18n::HANDLER_ESTADO_LISTO, description: i18n::HANDLER_HIDMAESTRO_DESC, games: &["valheim", "minecraft-local", "deadlock", "starcraft-2"] },
