@@ -5,18 +5,31 @@ on:
 permissions:
   contents: read
   actions: read
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: '0' }
 jobs:
   fotos:
     runs-on: windows-latest
-    timeout-minutes: 15
-    env: { GH_TOKEN: '${{ github.token }}', PYTHONUTF8: '1' }
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: '1'
+      MENSAJE: ${{ github.event.head_commit.message }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - shell: bash
+        if: ${{ !contains(github.event.head_commit.message, '[exe:') }}
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+          cargo build --profile release-fast --locked -p tessel-ui-gpui 2>&1 | grep -E '^(error|warning)|Finished' -A12
+          mkdir exe; cp target/release-fast/tesselgg-gpui.exe exe/
+      - uses: actions/upload-artifact@v4
+        if: ${{ !contains(github.event.head_commit.message, '[exe:') }}
+        with: { name: exe, path: exe, retention-days: 3 }
       - shell: pwsh
         run: |
-          gh run download 51898922453 -R $env:GITHUB_REPOSITORY -n exe -D exe
+          if ($env:MENSAJE -match '\[exe:(\d+)\]') { gh run download $Matches[1] -R $env:GITHUB_REPOSITORY -n exe -D exe }
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Output "resolucion: $_" }
           python -m pip install -q pillow
-          python .nube/lectura.py exe/tesselgg-gpui.exe fotos
+          python .nube/lectura2.py exe/tesselgg-gpui.exe fotos
           python .nube/imprimir.py fotos
