@@ -42,6 +42,17 @@ jobs:
           }
           Write-Output 'Cargo.lock verificado.'
 
+      # Las excepciones de licencia van por nombre: aquí se comprueba, en cada PR, que ningún paquete
+      # externo tome uno. Con --locked, lo comprobado es lo mismo que se compila.
+      - name: Comprobar licencias propias y que Cargo.lock esté al día
+        if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -v -s tests/release -p test_release_licenses.py -k Policy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Ejecutar cargo-deny en Windows (nativo, sin Docker)
         if: ${{ !cancelled() && steps.lockfile_guard.outcome == 'success' }}
         shell: pwsh
