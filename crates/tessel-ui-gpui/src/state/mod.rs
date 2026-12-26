@@ -859,7 +859,7 @@ pub enum NavSection {
 
 impl NavSection {
     pub fn available(self, demo: bool) -> bool {
-        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Amigos | Self::Doctor | Self::Mandos)
+        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Mods | Self::Amigos | Self::Doctor | Self::Mandos)
     }
 }
 

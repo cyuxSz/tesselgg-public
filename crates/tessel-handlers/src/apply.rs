@@ -193,7 +193,7 @@ impl std::error::Error for ApplyError {}
 
 pub(crate) type Result<T> = std::result::Result<T, ApplyError>;
 
-fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
+pub(crate) fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.to_string() }
 }
 
@@ -211,7 +211,7 @@ pub(crate) fn game_root(dir: &Path) -> Result<PathBuf> {
 }
 
 /// Un archivo dentro del juego, sin pasar por enlaces.
-fn inside(root: &Path, path: &str) -> Result<PathBuf> {
+pub(crate) fn inside(root: &Path, path: &str) -> Result<PathBuf> {
     resolve_confined_path(root, path).map_err(|_| ApplyError::UnsafePath(path.to_owned()))
 }
 
@@ -245,7 +245,7 @@ fn read_text(root: &Path, path: &str) -> Result<Option<String>> {
 }
 
 /// Los juegos con antitrampas no se tocan. Se mira toda la carpeta y la del programa.
-fn refuse_anticheat(root: &Path, program: &Path) -> Result<()> {
+pub(crate) fn refuse_anticheat(root: &Path, program: &Path) -> Result<()> {
     for near in [root.join("juego"), program.to_path_buf()] {
         if let Some(found) = inspect_game_dir_for_anticheat(&near).map_err(not_saved(root))? {
             return Err(ApplyError::AntiCheat(found.system_name));
