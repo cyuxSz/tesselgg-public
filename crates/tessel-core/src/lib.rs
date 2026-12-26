@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anticheat_guard;
+pub mod authorized_backup;
 pub mod config;
 pub mod conflict_scanner_v2;
 pub mod daemon_guard;
@@ -11,6 +12,8 @@ pub mod hardware;
 pub mod hot_swap;
 pub mod library;
 pub mod mod_installer;
+pub mod operation_cancel;
+pub mod playability;
 pub mod portable_mode;
 pub mod portable_vault;
 pub mod profiles;
