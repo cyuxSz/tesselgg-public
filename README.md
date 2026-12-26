@@ -23,7 +23,7 @@ One library for all your games. A seat, a controller and a piece of the screen f
   <a href="#what-main-holds-today">What is in <code>main</code></a>
 </p>
 
-<img src="docs/assets/banner.png" alt="TesselGG, a launcher for playing together" width="960" />
+<img src="docs/assets/banner.png" alt="TesselGG: a cat peeking out of a fresh card pack, with the slogan Your games. Your people." width="960" />
 
 </div>
 
@@ -41,9 +41,9 @@ TesselGG wants to put that in one place: pick a game, sit everyone down and play
 ## Preview
 
 <div align="center">
-  <img src="docs/assets/ui-preview.png" alt="TesselGG library with sample games and one collection per store" width="960" />
+  <img src="docs/assets/ui-board.png" alt="TesselGG board with a game picked, four seats and a split screen for four players" width="960" />
   <br />
-  <sub>Real capture of the version in development. The games are made up for the example.</sub>
+  <sub>Real capture of the version in development: a game on the board, four seats and the screen split in four. The games are made up for the example.</sub>
 </div>
 
 ## In development
@@ -58,15 +58,21 @@ This is what the version under review does today. It is not in `main` yet.
 - **Make it yours.** Player profiles, a cat avatar for each player, and 14 visual themes that you can copy and edit.
 
 <div align="center">
-  <img src="docs/assets/ui-split.png" alt="Arranging four players on two screens" width="470" />
-  <img src="docs/assets/ui-themes.png" alt="Choosing one of the visual themes" width="470" />
+  <img src="docs/assets/ui-library.png" alt="Library with games from a folder and one collection per store" width="470" />
+  <img src="docs/assets/ui-split.png" alt="Arranging four players on the screen" width="470" />
+  <img src="docs/assets/ui-handlers.png" alt="A handler showing every change before applying it" width="470" />
+  <img src="docs/assets/ui-room.png" alt="A same-network room with two people in it" width="470" />
   <br />
-  <sub>Arranging four players on two sample screens, and choosing a theme. Real captures of the version in development.</sub>
+  <sub>The library, the screen layout, a handler with its changes in view, and a room with two people. Real captures of the version in development.</sub>
 </div>
 
 **Still missing:** testing with physical controllers and with real games in split screen.
 
 ## How it works
+
+<div align="center">
+  <img src="docs/assets/four-seats.png" alt="Four cats with controllers, one screen split in four" width="960" />
+</div>
 
 ```mermaid
 flowchart LR

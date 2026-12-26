@@ -23,7 +23,7 @@ Una sola biblioteca para todos tus juegos. Un asiento, un mando y un pedazo de p
   <a href="#qué-hay-hoy-en-main">Qué hay en <code>main</code></a>
 </p>
 
-<img src="../assets/banner.png" alt="TesselGG, un lanzador para jugar juntos" width="960" />
+<img src="../assets/banner.png" alt="TesselGG: un gato que se asoma de un sobre de cartas, con el eslogan Your games. Your people." width="960" />
 
 </div>
 
@@ -41,9 +41,9 @@ TesselGG quiere juntar todo eso: eliges un juego, sientas a todos y a jugar.
 ## Vista de la app
 
 <div align="center">
-  <img src="../assets/ui-preview-es.png" alt="Biblioteca de TesselGG con juegos de ejemplo y una colección por tienda" width="960" />
+  <img src="../assets/ui-board-es.png" alt="Tablero de TesselGG con un juego elegido, cuatro asientos y la pantalla dividida en cuatro" width="960" />
   <br />
-  <sub>Captura real de la versión en desarrollo. Los juegos son inventados para el ejemplo.</sub>
+  <sub>Captura real de la versión en desarrollo: un juego en el tablero, cuatro asientos y la pantalla dividida en cuatro. Los juegos son inventados para el ejemplo.</sub>
 </div>
 
 ## En desarrollo
@@ -58,15 +58,21 @@ Esto es lo que ya hace la versión en revisión. Todavía no está en `main`.
 - **A tu gusto.** Perfiles de jugador, un gato para cada quien y 14 ambientes que puedes copiar y editar.
 
 <div align="center">
-  <img src="../assets/ui-split.png" alt="Acomodar a cuatro jugadores en dos pantallas" width="470" />
-  <img src="../assets/ui-themes.png" alt="Elegir un ambiente" width="470" />
+  <img src="../assets/ui-library.png" alt="Biblioteca con los juegos de una carpeta y una colección por tienda" width="470" />
+  <img src="../assets/ui-split.png" alt="Acomodar a cuatro jugadores en la pantalla" width="470" />
+  <img src="../assets/ui-handlers.png" alt="Un handler que enseña cada cambio antes de aplicarlo" width="470" />
+  <img src="../assets/ui-room.png" alt="Una sala en la misma red con dos personas" width="470" />
   <br />
-  <sub>Cuatro jugadores en dos pantallas de muestra, y los ambientes. Capturas reales de la versión en desarrollo, con la app en inglés.</sub>
+  <sub>La biblioteca, el acomodo de la pantalla, un handler con sus cambios a la vista y una sala con dos personas. Capturas reales de la versión en desarrollo, con la app en inglés.</sub>
 </div>
 
 **Falta:** probar con mandos físicos y con juegos reales en pantalla dividida.
 
 ## Cómo funciona
+
+<div align="center">
+  <img src="../assets/four-seats.png" alt="Cuatro gatos con mandos y una pantalla dividida en cuatro" width="960" />
+</div>
 
 ```mermaid
 flowchart LR
