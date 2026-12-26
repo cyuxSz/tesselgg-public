@@ -655,8 +655,11 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
         }
         let _ = fs::remove_dir(dir);
     } else if kept.len() < journal.files.len() {
-        journal.files = kept;
+        let done = std::mem::replace(&mut journal.files, kept);
         save(&journal)?;
+        for entry in done.iter().filter(|entry| journal.files.iter().all(|kept| kept.backup != entry.backup)) {
+            let _ = fs::remove_file(dir.join(&entry.backup));
+        }
     } else {
         without_options?;
     }
