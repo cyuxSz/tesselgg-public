@@ -27,6 +27,7 @@ pub mod store_covers;
 pub mod store_paths;
 pub mod split_screen;
 pub mod tessel_doctor;
+pub mod web;
 pub mod zip_guard;
 pub mod audio_routing;
 pub mod privacy_curtain;

@@ -11,6 +11,8 @@ use tessel_handlers::{
     moved::{Candidate, FileState, Known, Leftover, forget, look, reconnect, store_id},
 };
 
+mod crear;
+
 use super::{SectionsView, shape};
 use crate::{
     handlers::{Carpetas, Diferencia, Fallo, Lejos, Lista, compatibles, diferencia, legible, nombre_de_carpeta, tamano},
@@ -79,6 +81,13 @@ pub(in crate::views) struct Handlers {
     por_borrar: Option<(Away, Leftover)>,
     /// Las carpetas de la biblioteca en la última lectura.
     conocidas: Vec<Known>,
+    asistente: Option<crear::Asistente>,
+    /// De dónde se baja el catálogo, si lo hay.
+    web: Option<std::sync::Arc<dyn tessel_handlers::catalog::Fetch + Send + Sync>>,
+    /// La lista, con los de sus juegos delante, y cuántos son.
+    del_catalogo: Option<(Vec<tessel_handlers::catalog::Listed>, usize)>,
+    teclados: Option<tessel_win32_ffi::keyboards::Keyboards>,
+    sin_teclados: Option<String>,
     scroll: ScrollHandle,
 }
 
@@ -102,7 +111,7 @@ fn cambios(plan: &Plan) -> Vec<Cambio> {
 
 impl Handlers {
     pub(in crate::views) fn new(datos: Option<&Path>, catalogo: Entity<CatalogStore>) -> Self {
-        Self { carpetas: datos.map(Carpetas::en), catalogo: Some(catalogo), ..Self::default() }
+        Self { carpetas: datos.map(Carpetas::en), catalogo: Some(catalogo), web: crear::web(), ..Self::default() }
     }
 
     /// Al volver a la pantalla se lee otra vez.
@@ -110,6 +119,7 @@ impl Handlers {
         self.leido = false;
         self.nota = None;
         self.elegido = None;
+        self.asistente = None;
         self.a_mano = None;
         self.por_borrar = None;
     }
@@ -232,6 +242,7 @@ impl SectionsView {
     fn agregar_handler(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
+        self.handlers.asistente = None;
         let tarea = move || carpetas.agregar(&file).map(|handler| (handler, carpetas.leer()));
         self.en_fondo(cx, tarea, |this, hecho, _| {
             this.handlers.nota = Some(match hecho {
@@ -485,7 +496,8 @@ impl SectionsView {
                 i18n::SUBTITULO.get(idioma),
             ))
             .when(disponible, |el| {
-                el.child(self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
+                el.child(self.boton("handlers-create", crate::idioma::crear::BOTON.get(idioma), false, cx, Self::abrir_asistente))
+                    .child(self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
                     let texto = i18n::SELECTOR.get(this.idioma);
                     this.preguntar(false, texto, cx, Self::agregar_handler);
                 }))
@@ -496,7 +508,10 @@ impl SectionsView {
             return self.page("handlers-page").child(page.child(aviso));
         }
 
-        let abierto = self.handlers.elegido.is_some();
+        let asistente = self.handlers.asistente.as_ref().map(|asistente| self.render_asistente(asistente, cx));
+        let catalogo = self.render_catalogo(cx);
+        let teclados = self.render_teclados(cx);
+        let abierto = self.handlers.elegido.is_some() || matches!(self.handlers.asistente, Some(crear::Asistente::Mirado(_)));
         let nota = self.render_nota().filter(|_| !abierto).map(|nota| self.tarjeta().child(nota));
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
@@ -519,6 +534,7 @@ impl SectionsView {
         });
         self.page("handlers-page").track_scroll(&self.handlers.scroll).child(
             page.children(nota)
+                .children(asistente)
                 .when(!aplicados.is_empty(), |el| {
                     el.child(self.titulo(i18n::APLICADOS.get(idioma), 17.)).children(aplicados)
                 })
@@ -528,6 +544,8 @@ impl SectionsView {
                 .child(self.titulo(i18n::TUS_HANDLERS.get(idioma), 17.))
                 .children(vacio)
                 .children(handlers)
+                .children(catalogo)
+                .child(teclados)
                 .children(rotos),
         )
     }

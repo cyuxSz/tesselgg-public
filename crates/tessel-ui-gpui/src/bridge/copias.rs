@@ -25,6 +25,9 @@ pub struct Reparto {
     pub carpeta: Option<PathBuf>,
 }
 
+/// Las variables con que se abre una copia, además de las de siempre.
+pub(super) type Entorno = Vec<(&'static str, PathBuf)>;
+
 /// Lo que se abrió.
 pub(super) struct Copias {
     pub hijos: Vec<Child>,
@@ -96,7 +99,7 @@ pub(super) fn abrir_copias(
     reparto: &Reparto,
     pantallas: Option<Vec<Monitor>>,
     (opciones, sin_opciones): (Option<Launch>, Option<String>),
-    abrir: impl Fn(&[String]) -> Result<Child, String>,
+    abrir: impl Fn(&[String], &Entorno) -> Result<Child, String>,
 ) -> Result<Copias, String> {
     let (zonas, mut aviso) = zonas(idioma, juego, reparto, pantallas)
         .map_err(|motivo| dividida::no_se_lanzo_dividida(idioma, titulo, &motivo))?;
@@ -106,7 +109,14 @@ pub(super) fn abrir_copias(
     let mut hijos = Vec::with_capacity(total);
     for (i, zona) in zonas.into_iter().enumerate() {
         let argumentos = opciones.as_ref().map(|opciones| opciones.arguments(&puesto(i, total, zona)));
-        match abrir(&argumentos.unwrap_or_default()) {
+        // Sin su carpeta no se abre: pisaría las partidas de otro.
+        let carpetas = match (&opciones, &reparto.carpeta) {
+            (Some(opciones), Some(datos)) => opciones
+                .save_folders(&datos.join("partidas"), i as u8 + 1)
+                .map_err(|error| dividida::sin_carpeta_de_partidas(idioma, &error.to_string())),
+            _ => Ok(Entorno::new()),
+        };
+        match carpetas.and_then(|carpetas| abrir(&argumentos.unwrap_or_default(), &carpetas)) {
             Ok(hijo) => {
                 acomodo.agregar(&hijo, zona);
                 hijos.push(hijo);
@@ -181,14 +191,14 @@ mod tests {
     #[test]
     fn nothing_opens_without_knowing_the_screens() {
         let abiertas = Cell::new(0);
-        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), None, (None, None), |_| {
+        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), None, (None, None), |_, _| {
             abiertas.set(abiertas.get() + 1);
             Err("no".to_owned())
         });
         assert!(result.err().unwrap().contains("no se pueden ver tus pantallas"));
         assert_eq!(abiertas.get(), 0);
         // La primera falla: no se insiste con las demás.
-        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), (None, None), |_| {
+        let result = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), (None, None), |_, _| {
             abiertas.set(abiertas.get() + 1);
             Err("no".to_owned())
         });
@@ -204,7 +214,7 @@ mod tests {
         };
         let vez = Cell::new(0);
         let sin = (None, Some("Sin opciones.".to_owned()));
-        let mut copias = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), sin, |_| {
+        let mut copias = abrir_copias(Idioma::Es, "juego", "Juego", &reparto(None), Some(pantallas()), sin, |_, _| {
             vez.set(vez.get() + 1);
             if vez.get() == 1 { dormir().map_err(|error| error.to_string()) } else { Err("falló".into()) }
         })
@@ -225,10 +235,10 @@ mod tests {
         let (juego, datos) = (dir.path().join("Mi juego"), dir.path().join("datos"));
         let exe = juego.join("juego.exe");
         std::fs::create_dir(&juego).unwrap();
-        let (interprete, primero) = if cfg!(windows) {
-            (PathBuf::from(std::env::var_os("ComSpec").unwrap()), r#""/D", "/C""#)
+        let (interprete, primero, aqui) = if cfg!(windows) {
+            (PathBuf::from(std::env::var_os("ComSpec").unwrap()), r#""/D", "/C""#, "%APPDATA%")
         } else {
-            (PathBuf::from("/bin/sh"), r#""-c""#)
+            (PathBuf::from("/bin/sh"), r#""-c""#, "$APPDATA")
         };
         std::fs::copy(interprete, &exe).unwrap();
         let handler = Handler::parse(&format!(
@@ -237,8 +247,9 @@ id = "prueba"
 version = "1.0.0"
 autor = "TesselGG"
 licencia = "CC0-1.0"
-permisos = ["opciones"]
-argumentos = [{primero}, "echo {{x}},{{y}} {{ancho}}x{{alto}} {{jugador}}/{{jugadores}} > copia{{jugador}}.txt"]
+permisos = ["opciones", "separar-partidas"]
+partidas = "separadas"
+argumentos = [{primero}, "echo {{x}},{{y}} {{ancho}}x{{alto}} {{jugador}}/{{jugadores}} {aqui} > copia{{jugador}}.txt"]
 
 [nombre]
 en = "Test"
@@ -257,7 +268,7 @@ jugadores = [2, 4]
         assert_eq!(aceptadas(2), (None, None));
         apply(&listo, &Carpetas::en(&datos).respaldos).unwrap();
 
-        let copias = abrir_copias(Idioma::Es, "juego", "Juego", &con(2), Some(pantallas()), aceptadas(2), |args| {
+        let copias = abrir_copias(Idioma::Es, "juego", "Juego", &con(2), Some(pantallas()), aceptadas(2), |args, entorno| {
             let abierto = super::super::open_game(
                 "Juego",
                 &tessel_core::scanners::GameSource::LocalCustom,
@@ -266,6 +277,7 @@ jugadores = [2, 4]
                 None,
                 "",
                 args,
+                entorno,
             );
             abierto.map(|(hijo, _)| hijo.unwrap())
         })
@@ -275,8 +287,10 @@ jugadores = [2, 4]
             assert!(hijo.wait().unwrap().success());
         }
         let salida = |n| std::fs::read_to_string(juego.join(format!("copia{n}.txt"))).unwrap().trim().to_owned();
-        assert_eq!(salida(1), "0,0 960x1080 1/2");
-        assert_eq!(salida(2), "960,0 960x1080 2/2");
+        // El primero guarda donde siempre; el segundo, en su carpeta.
+        assert!(salida(1).starts_with("0,0 960x1080 1/2") && !salida(1).contains("jugador-"));
+        assert!(salida(2).starts_with("960,0 960x1080 2/2") && salida(2).contains("jugador-2"));
+        assert!(datos.join("partidas/prueba/jugador-2/Documents").is_dir());
 
         // Con otra mesa se abre sin ellas y se dice.
         let (ninguna, aviso) = aceptadas(3);

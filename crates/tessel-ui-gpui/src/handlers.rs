@@ -9,6 +9,7 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
+    catalog::CatalogError,
     apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
     moved::{Candidate, Known, Leftover, candidates, leftover},
@@ -32,6 +33,7 @@ pub enum Fallo {
     Rechazado(Rejected),
     Juego(ApplyError),
     Disco(String),
+    Catalogo(CatalogError),
 }
 
 impl From<std::io::Error> for Fallo {
@@ -125,8 +127,13 @@ impl Carpetas {
     /// Comprueba un archivo y guarda una copia. Uno con el mismo id se reemplaza.
     pub fn agregar(&self, file: &Path) -> Result<Handler, Fallo> {
         let (raw, handler) = leer_uno(file)?;
+        self.guardar(&raw, handler)
+    }
+
+    /// Lo mismo con uno ya comprobado, tal como está escrito.
+    pub fn guardar(&self, raw: &[u8], handler: Handler) -> Result<Handler, Fallo> {
         fs::create_dir_all(&self.guardados)?;
-        write_atomic_with(&self.archivo(handler.id()), |out| Ok(out.write_all(&raw)?))
+        write_atomic_with(&self.archivo(handler.id()), |out| Ok(out.write_all(raw)?))
             .map_err(|error| Fallo::Disco(error.root_cause().to_string()))?;
         Ok(handler)
     }

@@ -277,6 +277,13 @@ pub fn no_se_lanzo_dividida(idioma: Idioma, titulo: &str, motivo: &str) -> Strin
     }
 }
 
+pub fn sin_carpeta_de_partidas(idioma: Idioma, error: &str) -> String {
+    match idioma {
+        Idioma::En => format!("Its own save folder could not be prepared: {error}"),
+        Idioma::Es => format!("No se pudo preparar su carpeta de partidas: {error}"),
+    }
+}
+
 pub fn solo_desde_tienda(idioma: Idioma, tienda: &str) -> String {
     match idioma {
         Idioma::En => format!("it can only be opened from {tienda}, which does not allow several copies"),

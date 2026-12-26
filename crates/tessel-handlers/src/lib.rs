@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod apply;
+pub mod catalog;
+pub mod draft;
 pub mod format;
 pub mod mods;
 pub mod moved;

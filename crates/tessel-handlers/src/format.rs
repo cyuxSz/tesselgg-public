@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeSet, fmt};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tessel_core::security::is_safe_handler_id;
 
 /// La versión del formato que se entiende.
@@ -31,7 +31,7 @@ const PER_COPY: &[&str] = &["jugador", "jugadores", "ancho", "alto", "x", "y"];
 const SHARED: &[&str] = &["jugadores"];
 
 /// Lo que un handler pide poder hacer.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
     /// Pasar opciones al abrir el juego.
     #[serde(rename = "opciones")]
@@ -42,6 +42,9 @@ pub enum Permission {
     /// Crear archivos de configuración nuevos.
     #[serde(rename = "crear-archivos")]
     CreateFiles,
+    /// Dar a cada jugador, menos al primero, su propia carpeta de partidas.
+    #[serde(rename = "separar-partidas")]
+    SeparateSaves,
 }
 
 impl Permission {
@@ -50,18 +53,19 @@ impl Permission {
             Self::Options => "opciones",
             Self::ChangeFiles => "cambiar-archivos",
             Self::CreateFiles => "crear-archivos",
+            Self::SeparateSaves => "separar-partidas",
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Name {
     pub en: String,
     pub es: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Game {
     /// El programa, desde la carpeta del juego.
@@ -73,7 +77,7 @@ pub struct Game {
 }
 
 /// Un cambio en un archivo de la carpeta del juego.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "accion", deny_unknown_fields)]
 pub enum FileChange {
     /// Un archivo que no existía.
@@ -100,6 +104,7 @@ pub enum FileChange {
         #[serde(rename = "ruta")]
         path: String,
         #[serde(rename = "seccion")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         section: Option<String>,
         #[serde(rename = "clave")]
         key: String,
@@ -123,27 +128,48 @@ impl FileChange {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// Dónde guarda cada copia.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Saves {
+    /// Donde siempre, todas en el mismo sitio.
+    #[default]
+    #[serde(rename = "juntas")]
+    Shared,
+    /// La primera donde siempre y cada una de las demás en su carpeta.
+    #[serde(rename = "separadas")]
+    Separate,
+}
+
+impl Saves {
+    fn is_shared(&self) -> bool {
+        *self == Self::Shared
+    }
+}
+
+/// Lo sencillo va antes que las tablas: así se escribe en TOML.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Raw {
+pub(crate) struct Raw {
     #[serde(rename = "formato")]
-    _format: i64,
-    id: String,
-    version: String,
+    pub(crate) format: i64,
+    pub(crate) id: String,
+    pub(crate) version: String,
     #[serde(rename = "autor")]
-    author: String,
+    pub(crate) author: String,
     #[serde(rename = "licencia")]
-    license: String,
-    #[serde(rename = "nombre")]
-    name: Name,
-    #[serde(rename = "juego")]
-    game: Game,
+    pub(crate) license: String,
     #[serde(rename = "permisos")]
-    permissions: Vec<Permission>,
-    #[serde(rename = "argumentos", default)]
-    arguments: Vec<String>,
-    #[serde(rename = "archivo", default)]
-    changes: Vec<FileChange>,
+    pub(crate) permissions: Vec<Permission>,
+    #[serde(rename = "partidas", default, skip_serializing_if = "Saves::is_shared")]
+    pub(crate) saves: Saves,
+    #[serde(rename = "argumentos", default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) arguments: Vec<String>,
+    #[serde(rename = "nombre")]
+    pub(crate) name: Name,
+    #[serde(rename = "juego")]
+    pub(crate) game: Game,
+    #[serde(rename = "archivo", default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) changes: Vec<FileChange>,
 }
 
 /// Un handler que ya pasó todas las comprobaciones. Solo se obtiene con [`Handler::parse`].
@@ -214,6 +240,10 @@ impl Handler {
 
     pub fn changes(&self) -> &[FileChange] {
         &self.0.changes
+    }
+
+    pub fn saves(&self) -> Saves {
+        self.0.saves
     }
 
     /// Las opciones como están escritas, sin rellenar.
@@ -374,9 +404,10 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-fn needed(raw: &Raw) -> BTreeSet<Permission> {
+pub(crate) fn needed(raw: &Raw) -> BTreeSet<Permission> {
     let options = (!raw.arguments.is_empty()).then_some(Permission::Options);
-    raw.changes.iter().map(FileChange::permission).chain(options).collect()
+    let saves = (raw.saves == Saves::Separate).then_some(Permission::SeparateSaves);
+    raw.changes.iter().map(FileChange::permission).chain(options).chain(saves).collect()
 }
 
 #[derive(Default)]
@@ -435,7 +466,7 @@ impl Check {
 }
 
 /// Controles y marcas de dirección, que harían leer otra cosa de la que hay.
-fn hides(c: char) -> bool {
+pub(crate) fn hides(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -446,7 +477,7 @@ fn hides(c: char) -> bool {
 /// Una ruta que significa lo mismo en todos los sistemas y no sale de su carpeta. Windows quita los
 /// puntos y espacios del final, reserva nombres como `CON`, abre otra parte del archivo con `:` y da a los
 /// nombres largos otro corto, como `PARTID~1.TXT`, que esconde su nombre y su extensión.
-fn is_portable_path(path: &str) -> bool {
+pub(crate) fn is_portable_path(path: &str) -> bool {
     let reserved = |stem: &str| {
         let stem = stem.trim_end().to_ascii_uppercase();
         matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")

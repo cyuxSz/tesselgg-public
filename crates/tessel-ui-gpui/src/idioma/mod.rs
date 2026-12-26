@@ -20,6 +20,7 @@ macro_rules! pares {
 
 pub mod ajustes;
 pub mod biblioteca;
+pub mod crear;
 pub mod dividida;
 pub mod errores;
 pub mod general;

@@ -12,6 +12,7 @@ pub mod game_window;
 pub mod hotkeys;
 pub mod job_guard;
 #[cfg(windows)]
+pub mod keyboards;
 pub mod open_dir;
 pub mod process_list;
 pub mod registry;

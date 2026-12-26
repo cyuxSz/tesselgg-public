@@ -20,7 +20,7 @@ use tessel_core::{
     store_paths::{folder_id, is_network_path},
 };
 
-use crate::format::{FileChange, Handler, Seat, shared_text};
+use crate::format::{FileChange, Handler, Saves, Seat, shared_text};
 
 /// Lo que puede medir un archivo de configuración que se cambia.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -60,12 +60,46 @@ pub struct Launch {
     pub players: u8,
     /// Sin rellenar.
     pub options: Vec<String>,
+    /// El nombre de la carpeta donde guardan las copias que no son la primera. Ausente si guardan todas
+    /// donde siempre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saves: Option<String>,
 }
+
+/// Las carpetas donde un juego de Windows suele guardar, desde la del usuario, y cómo se le dicen.
+const SAVE_FOLDERS: [(Option<&str>, &str); 6] = [
+    (Some("USERPROFILE"), ""),
+    (Some("APPDATA"), "AppData/Roaming"),
+    (Some("LOCALAPPDATA"), "AppData/Local"),
+    (None, "AppData/LocalLow"),
+    (None, "Documents"),
+    (None, "Saved Games"),
+];
 
 impl Launch {
     /// Las de una copia.
     pub fn arguments(&self, seat: &Seat) -> Vec<String> {
         seat.fill(&self.options)
+    }
+
+    /// Dónde guarda la copia de un jugador, como variables para abrirla. Vacío para la primera, que usa las
+    /// partidas de siempre. Crea sus carpetas dentro de `store`; al deshacer el handler no se borran.
+    ///
+    /// Un juego que le pregunta su carpeta a Windows sin mirar estas variables guardará donde siempre.
+    pub fn save_folders(&self, store: &Path, player: u8) -> std::io::Result<Vec<(&'static str, PathBuf)>> {
+        let Some(game) = self.saves.as_ref().filter(|_| player > 1) else { return Ok(Vec::new()) };
+        // El respaldo es un archivo que otro programa pudo cambiar.
+        if game.contains(['/', '\\']) || !crate::format::is_portable_path(game) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let home = store.join(game).join(format!("jugador-{player}"));
+        let mut said = Vec::new();
+        for (name, path) in SAVE_FOLDERS {
+            let folder = path.split('/').filter(|part| !part.is_empty()).fold(home.clone(), |to, part| to.join(part));
+            fs::create_dir_all(&folder)?;
+            said.extend(name.map(|name| (name, folder)));
+        }
+        Ok(said)
     }
 
     pub(crate) fn is_in(&self, root: &Path) -> bool {
@@ -310,10 +344,11 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
         steps,
-        launch: (!handler.options().is_empty()).then(|| Launch {
+        launch: (!handler.options().is_empty() || handler.saves() == Saves::Separate).then(|| Launch {
             program: handler.program().to_owned(),
             players,
             options: handler.options().to_vec(),
+            saves: (handler.saves() == Saves::Separate).then(|| handler.id().to_lowercase()),
         }),
     })
 }
@@ -891,6 +926,28 @@ mod tests {
             assert_eq!(self.get("config/video.ini").as_deref(), Some(VIDEO));
             assert_eq!(self.get("config/red.cfg").as_deref(), Some(NET));
             assert_eq!(self.get("config/tessel.txt"), None);
+        }
+    }
+
+    #[test]
+    fn each_player_but_the_first_gets_its_own_folder() {
+        let table = Table::new();
+        let text = include_str!("../ejemplos/configuracion-local.toml")
+            .replace("permisos = [", "partidas = \"separadas\"\npermisos = [\"separar-partidas\", ");
+        let handler = Handler::parse(&text).unwrap();
+        assert!(Handler::parse(&text.replace("\"separar-partidas\", ", "")).is_err());
+        let launch = plan(&handler, &table.game(), 2).unwrap().launch.unwrap();
+        let (dir, written) = (tempfile::tempdir().unwrap(), toml::to_string(&launch).unwrap());
+        assert_eq!(toml::from_str::<Launch>(&written).unwrap(), launch);
+        assert!(launch.save_folders(dir.path(), 1).unwrap().is_empty());
+        let own = |player| launch.save_folders(dir.path(), player).unwrap();
+        assert!(own(2).iter().all(|(_, folder)| folder.is_dir()));
+        assert!(own(2).iter().zip(own(3)).all(|(a, b)| a.0 == b.0 && a.1 != b.1));
+        assert_eq!(own(2).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
+        // Un respaldo manipulado no saca las partidas de su sitio.
+        for bad in ["../fuera", "a/b", "..", "C:"] {
+            let bad = Launch { saves: Some(bad.to_owned()), ..launch.clone() };
+            assert!(bad.save_folders(dir.path(), 2).is_err());
         }
     }
 
