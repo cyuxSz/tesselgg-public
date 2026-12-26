@@ -851,9 +851,9 @@ pub enum NavSection {
 }
 
 impl NavSection {
-    /// Mods, Amigos y Doctor aún no muestran datos reales.
+    /// Mods y Doctor aún no muestran datos reales.
     pub fn available(self, demo: bool) -> bool {
-        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Mandos)
+        demo || matches!(self, Self::Bibliotecas | Self::Handlers | Self::Amigos | Self::Mandos)
     }
 }
 

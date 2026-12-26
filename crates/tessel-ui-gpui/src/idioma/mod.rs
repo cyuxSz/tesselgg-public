@@ -25,6 +25,7 @@ pub mod errores;
 pub mod general;
 pub mod handlers;
 pub mod mandos;
+pub mod sala;
 pub mod secciones;
 pub mod tablero;
 pub mod teso;

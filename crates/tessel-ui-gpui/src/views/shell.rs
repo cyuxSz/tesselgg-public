@@ -24,7 +24,7 @@ use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
-use crate::views::sections::{bezier, handlers::Handlers, Section, SectionsView};
+use crate::views::sections::{bezier, handlers::Handlers, sala::Sala, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
@@ -426,7 +426,8 @@ impl MainWindow {
             view.demo = demo;
             view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
             cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
-            view.track_code_field(startup == StartupView::AmigosAgregar, cx);
+            view.sala = Sala::new(stores.perfiles.clone(), cx);
+            view.track_code_field(demo && startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view
         });

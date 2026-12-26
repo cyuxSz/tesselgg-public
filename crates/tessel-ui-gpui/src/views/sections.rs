@@ -7,6 +7,7 @@ use crate::idioma::{Idioma, secciones as i18n};
 use crate::teso::Teso;
 
 pub(super) mod handlers;
+pub(super) mod sala;
 
 use super::sofa::{self, SofaTarget};
 use super::u7_data::{DOCTOR_FINDINGS, FRIENDS, HANDLERS, MODS, game_by_id};
@@ -99,6 +100,7 @@ pub struct SectionsView {
     added: Option<String>,
     pub(super) static_mode: bool,
     pub(super) handlers: handlers::Handlers,
+    pub(super) sala: sala::Sala,
     switches: Vec<Option<Instant>>,
 }
 
@@ -132,6 +134,7 @@ impl SectionsView {
             added: None,
             static_mode: false,
             handlers: handlers::Handlers::default(),
+            sala: sala::Sala::default(),
             switches: vec![None; MODS.len()],
         }
     }
@@ -1310,7 +1313,8 @@ impl Render for SectionsView {
             Section::Handlers if self.demo => self.render_handlers(cx).into_any_element(),
             Section::Handlers => self.render_own_handlers(cx).into_any_element(),
             Section::Mods => self.render_mods(cx).into_any_element(),
-            Section::Friends => self.render_friends(window, cx).into_any_element(),
+            Section::Friends if self.demo => self.render_friends(window, cx).into_any_element(),
+            Section::Friends => self.render_sala(window, cx).into_any_element(),
             Section::Doctor => self.render_doctor(cx).into_any_element(),
         };
         let p = self.palette;

@@ -514,7 +514,11 @@ impl Drop for Guest {
 fn follow(reader: &mut Reader, seen: &Mutex<Seen>, writer: &Mutex<Writer>) -> End {
     loop {
         match reader.receive(SILENCE) {
-            Some(Message::Players(players)) => guard(seen).players = players,
+            Some(Message::Players(players)) => {
+                // Quien invita ya los limpia, pero puede ser otro programa.
+                let players = players.into_iter().take(MAX_PLAYERS.into());
+                guard(seen).players = players.map(|player| Player { name: clean(&player.name), ..player }).collect();
+            }
             Some(Message::Ping) if guard(writer).send(&Message::Ping).is_ok() => {}
             Some(Message::Bye) => return End::Closed,
             _ => return End::Lost,
@@ -623,6 +627,25 @@ mod tests {
         until("se vacía sola", || room.shared.pending.load(Ordering::SeqCst) == 0);
         assert!(Guest::join(room.code(), "Beto").is_ok());
         drop(silent);
+    }
+
+    #[test]
+    fn a_guest_does_not_trust_the_names_it_is_told() {
+        let listener = TcpListener::bind((HERE, 0)).unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else { panic!("no es IPv4") };
+        let host = thread::spawn(move || {
+            let (mut reader, mut writer) = channel(listener.accept().unwrap().0, &[1; SECRET], true).unwrap();
+            assert!(matches!(reader.receive(HANDSHAKE), Some(Message::Hello { .. })));
+            let player = |seat| Player { seat, name: format!("Ana\n\u{202e}{seat}") };
+            writer.send(&Message::Welcome { seat: 2 }).unwrap();
+            writer.send(&Message::Players((1..=50).map(player).collect())).unwrap();
+            (reader, writer)
+        });
+        let guest = Guest::join(&encode(address, &[1; SECRET]), "Beto").unwrap();
+        let _keep = host.join().unwrap();
+        until("la lista", || !guest.players().is_empty());
+        let players = guest.players();
+        assert_eq!((players.len(), players[1].name.as_str()), (usize::from(MAX_PLAYERS), "Ana2"));
     }
 
     #[test]

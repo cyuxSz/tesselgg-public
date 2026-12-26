@@ -9,7 +9,7 @@ Lanzador nativo en Rust (`eframe` / `egui`) para sesiones de juego cooperativo l
 | `crates/tessel-cli` | Binario de escritorio `tesselgg` (`eframe`/`egui`), diálogo nativo de archivos (`rfd`) y puntos de comprobación CLI. |
 | `crates/tessel-core` | Perfiles y respaldo/recuperación transaccional de importaciones ZIP, evaluador de jugabilidad local (`playability`), inventario local, parser de manifiestos Steam `.acf` en solo lectura y utilidades de validación segura. |
 | `crates/tessel-ui` | Componentes de interfaz (`tactile_deck`, `seat_dock`, `playability`, `theme`, `cover_cache`, `focus_nav`). |
-| `crates/tessel-net` | Consentimiento explícito y revocable para descubrimiento LAN (`lan_consent`), sala en la misma red con código de invitación (`room`), estructuras de amigos/invitaciones y protocolo de entrada. |
+| `crates/tessel-net` | Consentimiento explícito y revocable para descubrimiento LAN (`lan_consent`), sala en la misma red con código de invitación (`room`), que se usa desde **Amigos** en `tesselgg-gpui`, estructuras de amigos/invitaciones y protocolo de entrada. |
 | `crates/tessel-win32-ffi` | Frontera nativa de Windows (geometría DPI/monitores, objetos Job, afinidad CPU Sets, validación de unidades locales y utilidades de ventana). |
 | `crates/tessel-handlers` | Compatibilidad y carga declarativa de handlers. |
 | `crates/tessel-input` | Perfiles y asignación de mandos. |
