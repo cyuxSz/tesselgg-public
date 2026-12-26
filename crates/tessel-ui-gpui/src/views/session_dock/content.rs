@@ -35,6 +35,10 @@ struct Scene {
     session: SessionStore,
     multi: bool,
     players: usize,
+    /// Se abre una copia por jugador.
+    split: bool,
+    /// Los asientos sin mando de los que ya se avisó.
+    warned: Vec<usize>,
     demo: bool,
     static_mode: bool,
     tesos: [Teso; ASIENTOS],
@@ -72,9 +76,9 @@ impl Scene {
     fn launch(&self) -> Option<(&LaunchStatus, bool)> {
         let game = self.game.as_ref()?;
         let status = self.session.last_launch.as_ref()?;
-        // Ya se conectó lo que faltaba.
+        // Ya se conectó lo que faltaba, faltan otros o se abriría una sola copia.
         if status.state == LaunchState::Warned
-            && self.session.seats_without_device(self.players as u8).is_empty()
+            && !(self.split && self.session.seats_without_device(self.players as u8) == self.warned)
         {
             return None;
         }
@@ -177,12 +181,21 @@ impl SessionDockView {
             session: self.stores.session.read(cx).clone(),
             multi,
             players: self.stores.players(cx).into(),
+            split: multi && self.is_split(),
+            warned: self.warned.clone(),
             demo: self.stores.catalog.read(cx).demo,
             static_mode: self.stores.theme_atmosphere.read(cx).reduce_motion || cx.reduce_motion(),
             tesos: self.stores.tesos(cx),
             nombres,
             p,
         }
+    }
+
+    /// Lo que se dice del último lanzamiento del juego elegido.
+    #[cfg(test)]
+    pub(super) fn shown_launch(&self, cx: &mut Context<Self>) -> Option<LaunchState> {
+        let p = ThemePalette::for_preset(&Default::default(), true);
+        self.scene(true, p, cx).launch().map(|(status, _)| status.state)
     }
 
     // ---- Piezas comunes ----

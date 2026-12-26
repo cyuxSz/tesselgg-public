@@ -1032,6 +1032,47 @@ mod tests {
         assert_eq!(press_play(cx, &bench, "uno"), 1);
     }
 
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn the_warning_about_pads_goes_away_when_it_is_no_longer_true(cx: &mut TestAppContext) {
+        use crate::state::DeviceKind;
+        let bench = bench(cx);
+        let (dock, session, _) = &bench;
+        dock.update(cx, |dock, cx| {
+            dock.launch_mode = LaunchMode::SplitScreen;
+            dock.stores.catalog.update(cx, |catalog, _| {
+                catalog.games = vec![local_game("uno")];
+                catalog.selected_game_id = Some("uno".to_owned());
+            });
+        });
+        session.update(cx, |session, _| {
+            session.multi_mode = true;
+            session.set_player_count(2);
+            for pad in [0, 1] {
+                session.pad_seen(pad, DeviceKind::Xbox);
+                session.link_pad(pad);
+            }
+            session.pad_gone(1);
+        });
+        let shown = |cx: &mut TestAppContext| dock.update(cx, |dock, cx| dock.shown_launch(cx));
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        assert_eq!(shown(cx), Some(LaunchState::Warned));
+        // Vuelve el de P2 y se va el de P1: el aviso hablaba de P2.
+        session.update(cx, |session, _| {
+            session.pad_seen(1, DeviceKind::Xbox);
+            session.pad_gone(0);
+        });
+        assert_eq!(shown(cx), None);
+        session.update(cx, |session, _| {
+            session.pad_seen(0, DeviceKind::Xbox);
+            session.pad_gone(1);
+        });
+        assert_eq!(shown(cx), Some(LaunchState::Warned));
+        // Sin pantalla dividida se abre una sola copia: no hay nada que avisar.
+        dock.update(cx, |dock, _| dock.launch_mode = LaunchMode::MultiInstance);
+        assert_eq!(shown(cx), None);
+    }
+
     #[gpui_kit::test]
     fn pressing_play_twice_in_a_row_opens_the_game_once(cx: &mut TestAppContext) {
         let bench = bench(cx);

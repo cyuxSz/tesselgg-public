@@ -106,6 +106,8 @@ pub struct Applied {
     pub incomplete: bool,
     /// Deshacer se cortó: una parte de los originales ya volvió y falta el resto.
     pub undoing: bool,
+    /// Distingue este respaldo de otro del mismo handler en la misma carpeta.
+    pub mark: String,
 }
 
 /// Un respaldo entero de un juego que ya no está donde se aplicó el handler.
@@ -428,6 +430,14 @@ pub(crate) struct Entry {
     pub(crate) backup: String,
 }
 
+impl Journal {
+    /// Cambia si cambian los archivos, sus originales o lo que se dejó en ellos.
+    fn mark(&self) -> String {
+        let one = |entry: &Entry| format!("{:?}\n", (&entry.path, &entry.before, &entry.after));
+        hash(self.files.iter().map(one).collect::<String>().as_bytes())
+    }
+}
+
 pub(crate) fn hash(raw: &[u8]) -> String {
     Sha256::digest(raw).iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -472,6 +482,7 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
 impl From<Journal> for Applied {
     fn from(journal: Journal) -> Self {
         Self {
+            mark: journal.mark(),
             handler: journal.handler,
             version: journal.version,
             paths: journal.files.into_iter().map(|entry| entry.path).collect(),
@@ -630,9 +641,11 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     save(&dir, &journal)?;
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
+    let mut reached = 0;
     let result = plan.steps.iter().try_for_each(|step| {
         before(step);
         still_as_shown(plan, step)?;
+        reached += 1;
         let file = inside(&plan.root, &step.path)?;
         if step.before.is_some() {
             write(&file, step.after.as_bytes())
@@ -650,7 +663,14 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     });
     let Err(error) = result else { return Ok(()) };
     journal.incomplete = true;
-    match undo_locked(&plan.root, &dir, journal, false, |_| ()) {
+    // Lo que no se llegó a tocar no se deshace: si ahora está como lo dejaría el handler, fue otro.
+    let untouched = journal.files.split_off(reached);
+    let undone = undo_locked(&plan.root, &dir, journal, false, |_| ());
+    for entry in &untouched {
+        let _ = fs::remove_file(dir.join(&entry.backup));
+    }
+    let _ = fs::remove_dir(&dir);
+    match undone {
         Ok(kept) if kept.is_empty() => Err(error),
         _ => Err(ApplyError::NotRestored(Box::new(error))),
     }
@@ -699,6 +719,19 @@ pub(crate) fn write(file: &Path, raw: &[u8]) -> Result<()> {
 /// devuelven, y se pierde ese cambio.
 pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String>> {
     undo_with(game_dir, store, overwrite, |_| ())
+}
+
+/// Lo mismo que `undo` con `overwrite`, pero solo si el respaldo sigue siendo el que se enseñó: lo que se
+/// aceptó perder son los cambios de esos archivos, no los de otro handler que se aplicó después.
+pub fn undo_shown(game_dir: &Path, store: &Path, shown: &Applied) -> Result<Vec<String>> {
+    let root = game_root(game_dir)?;
+    let dir = backup_dir(store, &root);
+    let _lock = lock(store, &dir)?;
+    let journal = load(&dir, &root)?.ok_or(ApplyError::NotApplied)?;
+    if Applied::from(journal.clone()) != *shown {
+        return Err(ApplyError::ChangedMeanwhile(root.display().to_string()));
+    }
+    undo_locked(&root, &dir, journal, true, |_| ())
 }
 
 /// `before` se llama antes de mirar cada archivo: las pruebas cortan ahí.
@@ -1148,6 +1181,44 @@ mod tests {
         assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
         assert_eq!(applied(&table.game(), &table.store()), Ok(None));
         table.is_original();
+    }
+
+    #[test]
+    fn a_failed_apply_leaves_what_it_did_not_write() {
+        let table = Table::new();
+        let plan = table.plan().unwrap();
+        let text = plan.steps.iter().find(|step| step.path == "config/tessel.txt").unwrap().after.clone();
+        // Otro crea el tercer archivo, igual al que se iba a crear, mientras se escribe el segundo.
+        let result = apply_with(&plan, &table.store(), |step| {
+            if step.path == "config/red.cfg" {
+                fs::write(table.game().join("config/tessel.txt"), &text).unwrap();
+            }
+        });
+        assert_eq!(result, Err(ApplyError::ChangedMeanwhile("config/tessel.txt".into())));
+        assert_eq!(table.get("config/tessel.txt"), Some(text));
+        assert_eq!(table.get("config/video.ini").as_deref(), Some(VIDEO));
+        assert_eq!(table.get("config/red.cfg").as_deref(), Some(NET));
+        assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        assert_eq!(backups(&table.store()), Ok(vec![]));
+    }
+
+    #[test]
+    fn accepting_to_lose_changes_is_only_for_the_backup_that_was_shown() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        let edit = || fs::write(game.join("config/red.cfg"), "del juego").unwrap();
+        apply(&table.plan().unwrap(), &store).unwrap();
+        edit();
+        assert_eq!(undo(&game, &store, false), Ok(vec!["config/red.cfg".into()]));
+        let shown = applied(&game, &store).unwrap().unwrap();
+
+        // Desde otra ventana se termina de deshacer y se aplica otra vez.
+        assert_eq!(undo_shown(&game, &store, &shown), Ok(vec![]));
+        table.is_original();
+        apply(&table.plan().unwrap(), &store).unwrap();
+        edit();
+        assert!(matches!(undo_shown(&game, &store, &shown), Err(ApplyError::ChangedMeanwhile(_))));
+        assert_eq!(table.get("config/red.cfg").as_deref(), Some("del juego"));
     }
 
     /// Corta de verdad al llegar al segundo archivo: ni termina ni devuelve lo hecho.
