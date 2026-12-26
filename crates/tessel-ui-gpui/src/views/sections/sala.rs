@@ -1,6 +1,8 @@
 //! La sala en la misma red: abrir una y compartir su código, o entrar con el de otro, ver quién está y
 //! salir. La ventana nunca espera a la red: todo lo que puede tardar pasa en segundo plano.
 
+mod partida;
+
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Weak},
@@ -30,10 +32,12 @@ enum Conexion {
 
 impl Conexion {
     /// Puede esperar a la red: no se llama desde el hilo de la ventana.
-    fn mirar(&self) -> (Vec<Player>, Option<End>) {
+    fn mirar(&self) -> Visto {
         match self {
-            Self::Anfitrion(sala) => (sala.players(), None),
-            Self::Invitado(lugar) => (lugar.players(), lugar.end()),
+            Self::Anfitrion(sala) => Visto { jugadores: sala.players(), hay_partida: false, fin: None },
+            Self::Invitado(lugar) => {
+                Visto { jugadores: lugar.players(), hay_partida: lugar.sharing(), fin: lugar.end() }
+            }
         }
     }
 
@@ -43,6 +47,13 @@ impl Conexion {
             Self::Invitado(lugar) => lugar.seat(),
         }
     }
+}
+
+struct Visto {
+    jugadores: Vec<Player>,
+    /// Quien invita comparte una.
+    hay_partida: bool,
+    fin: Option<End>,
 }
 
 #[derive(Default)]
@@ -85,6 +96,7 @@ pub(in crate::views) struct Sala {
     codigo: String,
     nota: Option<Nota>,
     copiado: bool,
+    partida: partida::Partida,
     perfiles: Option<Entity<PerfilesStore>>,
     /// El del nombre y el del código.
     focos: Option<[FocusHandle; 2]>,
@@ -100,6 +112,7 @@ impl Default for Sala {
             codigo: String::new(),
             nota: None,
             copiado: false,
+            partida: Default::default(),
             perfiles: None,
             focos: None,
             direccion: local_address,
@@ -220,6 +233,7 @@ impl SectionsView {
         self.sala.codigo.clear();
         self.seguir_sala(Arc::downgrade(&conexion), cx);
         self.sala.estado = Estado::Dentro { conexion, jugadores: Vec::new() };
+        self.buscar_mando(cx);
     }
 
     /// Mira quién está mientras dure. No la sujeta: al salir se cierra enseguida.
@@ -239,7 +253,7 @@ impl SectionsView {
     }
 
     /// Falso si ya no hay que seguir mirando.
-    fn visto(&mut self, turno: u64, (jugadores, fin): (Vec<Player>, Option<End>), cx: &mut Context<Self>) -> bool {
+    fn visto(&mut self, turno: u64, Visto { jugadores, hay_partida, fin }: Visto, cx: &mut Context<Self>) -> bool {
         if self.sala.turno != turno {
             return false;
         }
@@ -254,6 +268,11 @@ impl SectionsView {
             *antes = jugadores;
             cx.notify();
         }
+        let (cambio, viejo) = self.sala.partida.mirar(hay_partida);
+        if cambio {
+            cx.background_executor().spawn(async move { drop(viejo) }).detach();
+            cx.notify();
+        }
         true
     }
 
@@ -262,8 +281,11 @@ impl SectionsView {
         self.sala.turno += 1;
         self.sala.nota = None;
         self.sala.copiado = false;
+        let partida = self.sala.partida.soltar();
+        self.sala.partida.hay = false;
         if let Estado::Dentro { conexion, .. } = std::mem::take(&mut self.sala.estado) {
-            cx.background_executor().spawn(async move { drop(conexion) }).detach();
+            // Primero la partida: usa la conexión.
+            cx.background_executor().spawn(async move { drop((partida, conexion)) }).detach();
         }
         cx.notify();
     }
@@ -495,7 +517,7 @@ impl SectionsView {
                     .child(self.counter(i18n::cuantos(idioma, jugadores.len(), MAX_PLAYERS))),
             )
             .children(filas);
-        div().flex().flex_col().gap(px(14.)).child(cabeza).child(quien)
+        div().flex().flex_col().gap(px(14.)).child(cabeza).child(self.render_partida(conexion, jugadores, cx)).child(quien)
     }
 
     fn pill_jugador(&self, asiento: u8) -> Div {
@@ -534,8 +556,7 @@ impl SectionsView {
                 .gap(px(14.))
                 .child(self.heading(i18n::TITULO.get(idioma), i18n::SUBTITULO.get(idioma)))
                 .children(nota)
-                .child(cuerpo)
-                .child(self.texto(i18n::SIN_JUEGO.get(idioma), p.ink_muted)),
+                .child(cuerpo),
         )
     }
 }
@@ -545,7 +566,7 @@ mod tests {
     use super::{super::{Palette, Section}, *};
     use ::core::prelude::v1::test;
 
-    fn pantalla(cx: &mut TestAppContext, nombre: &str) -> Entity<SectionsView> {
+    pub(super) fn pantalla(cx: &mut TestAppContext, nombre: &str) -> Entity<SectionsView> {
         cx.new(|_| {
             let mut view = SectionsView::new(Section::Friends, Palette::for_preset(&Default::default(), true));
             view.sala.direccion = || Some(Ipv4Addr::LOCALHOST);
@@ -555,7 +576,7 @@ mod tests {
     }
 
     /// Los hilos de la sala son de verdad y el reloj de la ventana no: se adelanta hasta que pase.
-    fn hasta(cx: &mut TestAppContext, que: &str, listo: impl Fn(&mut TestAppContext) -> bool) {
+    pub(super) fn hasta(cx: &mut TestAppContext, que: &str, listo: impl Fn(&mut TestAppContext) -> bool) {
         for _ in 0..1000 {
             cx.executor().advance_clock(CADA);
             cx.run_until_parked();
@@ -567,14 +588,14 @@ mod tests {
         panic!("no pasó: {que}");
     }
 
-    fn nombres(view: &Entity<SectionsView>, cx: &TestAppContext) -> Vec<String> {
+    pub(super) fn nombres(view: &Entity<SectionsView>, cx: &TestAppContext) -> Vec<String> {
         view.read_with(cx, |view, _| match &view.sala.estado {
             Estado::Dentro { jugadores, .. } => jugadores.iter().map(|jugador| jugador.name.clone()).collect(),
             _ => Vec::new(),
         })
     }
 
-    fn codigo(view: &Entity<SectionsView>, cx: &TestAppContext) -> String {
+    pub(super) fn codigo(view: &Entity<SectionsView>, cx: &TestAppContext) -> String {
         view.read_with(cx, |view, _| match &view.sala.estado {
             Estado::Dentro { conexion, .. } => match &**conexion {
                 Conexion::Anfitrion(sala) => sala.code().to_owned(),

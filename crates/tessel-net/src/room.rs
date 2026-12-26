@@ -4,6 +4,10 @@
 //! sala. Con el secreto se cifra todo, en los dos sentidos, y quien no lo tiene no recibe ni la lista de
 //! jugadores. La sala solo escucha mientras está abierta y solo acepta direcciones de la red local.
 
+mod media;
+
+pub use media::{Event, Inputs, PadSender, Sharing, Video, Watching};
+
 use std::{
     collections::BTreeMap,
     fmt,
@@ -26,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 /// Cambia con cualquier cambio que no entienda la versión anterior.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 pub const MAX_PLAYERS: u8 = 8;
 const MAX_NAME: usize = 32;
 const MAX_FRAME: usize = 4096;
@@ -99,7 +103,12 @@ pub enum End {
 #[derive(Debug, Serialize, Deserialize)]
 enum Message {
     Hello { version: u8, name: String },
-    Welcome { seat: u8 },
+    /// `pass` prueba después que otra conexión es de este mismo invitado.
+    Welcome { seat: u8, pass: u64 },
+    /// En lugar de `Hello`: la conexión por la que se ve la partida.
+    Media { version: u8, seat: u8, pass: u64 },
+    /// Si hay una partida que ver.
+    Sharing(bool),
     Full,
     OtherVersion,
     Players(Vec<Player>),
@@ -204,6 +213,16 @@ impl Writer {
         self.stream.write_all(&frame).map_err(failed)
     }
 
+    /// Lo que no es texto: imagen, sonido y mandos.
+    fn send_bytes(&mut self, plain: &[u8]) -> Result<()> {
+        let nonce = self.seal.nonce();
+        let sealed = self.seal.key.encrypt(&nonce, plain).map_err(|_| RoomError::Refused)?;
+        let mut frame = Vec::with_capacity(sealed.len() + 4);
+        frame.extend((sealed.len() as u32).to_be_bytes());
+        frame.extend(sealed);
+        self.stream.write_all(&frame).map_err(failed)
+    }
+
     /// Avisa y deja de escribir. Quien lee al otro lado recibe el aviso y corta.
     fn close(&mut self) {
         let _ = self.send(&Message::Bye);
@@ -230,6 +249,20 @@ impl Reader {
         read_full(&mut self.stream, &mut sealed, until)?;
         let nonce = self.seal.nonce();
         serde_json::from_slice(&self.seal.key.decrypt(&nonce, sealed.as_slice()).ok()?).ok()
+    }
+
+    fn receive_bytes(&mut self, wait: Duration, max: usize) -> Option<Vec<u8>> {
+        let until = Instant::now() + wait;
+        let mut len = [0; 4];
+        read_full(&mut self.stream, &mut len, until)?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > max + 16 {
+            return None;
+        }
+        let mut sealed = vec![0; len];
+        read_full(&mut self.stream, &mut sealed, until)?;
+        let nonce = self.seal.nonce();
+        self.seal.key.decrypt(&nonce, sealed.as_slice()).ok()
     }
 }
 
@@ -285,6 +318,7 @@ struct Member {
     /// Su lugar puede pasar a otro; su número no.
     id: usize,
     name: String,
+    pass: u64,
     writer: Writer,
 }
 
@@ -296,6 +330,17 @@ struct Shared {
     pending: AtomicUsize,
     entered: AtomicUsize,
     members: Mutex<BTreeMap<u8, Member>>,
+    /// Quién mira la partida. Si hacen falta los dos, primero `members`.
+    hub: media::Hub,
+}
+
+/// Quien todavía no demuestra tener el código ocupa un lugar en la fila.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -318,6 +363,7 @@ impl Shared {
                 }
                 sent
             });
+            self.hub.keep(|seat| members.contains_key(&seat));
             if members.len() == before {
                 return;
             }
@@ -326,8 +372,8 @@ impl Shared {
     }
 
     fn serve(&self, stream: TcpStream) {
-        let entered = self.enter(stream);
-        self.pending.fetch_sub(1, Ordering::SeqCst);
+        let waiting = Waiting(&self.pending);
+        let entered = self.enter(stream, waiting);
         let Some((seat, id, mut reader)) = entered else { return };
         while let Some(message) = reader.receive(SILENCE) {
             if matches!(message, Message::Bye) {
@@ -338,13 +384,21 @@ impl Shared {
         let mut members = guard(&self.members);
         if members.get(&seat).is_some_and(|member| member.id == id) {
             members.remove(&seat);
+            self.hub.keep(|other| other != seat);
             self.tell(&mut members, false);
         }
     }
 
-    fn enter(&self, stream: TcpStream) -> Option<(u8, usize, Reader)> {
+    fn enter(&self, stream: TcpStream, waiting: Waiting<'_>) -> Option<(u8, usize, Reader)> {
         let (mut reader, mut writer) = channel(stream, &self.secret, true)?;
-        let Message::Hello { version, name } = reader.receive(HANDSHAKE)? else { return None };
+        let (version, name) = match reader.receive(HANDSHAKE)? {
+            Message::Hello { version, name } => (version, name),
+            Message::Media { version, seat, pass } if version == VERSION => {
+                self.watch(seat, pass, reader, writer, waiting);
+                return None;
+            }
+            _ => return None,
+        };
         if version != VERSION {
             let _ = writer.send(&Message::OtherVersion);
             return None;
@@ -357,9 +411,13 @@ impl Shared {
             let _ = writer.send(&Message::Full);
             return None;
         };
-        writer.send(&Message::Welcome { seat }).ok()?;
+        let pass = OsRng.next_u64();
+        writer.send(&Message::Welcome { seat, pass }).ok()?;
+        if self.hub.on() {
+            writer.send(&Message::Sharing(true)).ok()?;
+        }
         let id = self.entered.fetch_add(1, Ordering::SeqCst);
-        members.insert(seat, Member { id, name: clean(&name), writer });
+        members.insert(seat, Member { id, name: clean(&name), pass, writer });
         self.tell(&mut members, false);
         Some((seat, id, reader))
     }
@@ -391,6 +449,7 @@ impl Room {
             pending: AtomicUsize::new(0),
             entered: AtomicUsize::new(0),
             members: Mutex::default(),
+            hub: media::Hub::default(),
         });
         let listening = {
             let shared = shared.clone();
@@ -417,6 +476,7 @@ impl Drop for Room {
             self.shared.closed.store(true, Ordering::SeqCst);
             members.values_mut().for_each(|member| member.writer.close());
             members.clear();
+            self.shared.hub.stop();
         }
         // Al terminar deja de escuchar.
         if let Some(listening) = self.listening.take() {
@@ -454,12 +514,16 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
 #[derive(Default)]
 struct Seen {
     players: Vec<Player>,
+    sharing: bool,
     end: Option<End>,
 }
 
 /// Un lugar en la sala de otro. Al soltarlo se sale.
 pub struct Guest {
     seat: u8,
+    pass: u64,
+    address: SocketAddrV4,
+    secret: Secret,
     seen: Arc<Mutex<Seen>>,
     writer: Arc<Mutex<Writer>>,
 }
@@ -471,13 +535,13 @@ impl Guest {
         let stream = TcpStream::connect_timeout(&address.into(), HANDSHAKE).map_err(|_| RoomError::Unreachable)?;
         let (mut reader, mut writer) = channel(stream, &secret, false).ok_or(RoomError::Refused)?;
         writer.send(&Message::Hello { version: VERSION, name: clean(name) })?;
-        let seat = match reader.receive(HANDSHAKE) {
-            Some(Message::Welcome { seat }) => seat,
+        let (seat, pass) = match reader.receive(HANDSHAKE) {
+            Some(Message::Welcome { seat, pass }) => (seat, pass),
             Some(Message::Full) => return Err(RoomError::Full),
             Some(Message::OtherVersion) => return Err(RoomError::OtherVersion),
             _ => return Err(RoomError::Refused),
         };
-        let guest = Self { seat, seen: Arc::default(), writer: Arc::new(Mutex::new(writer)) };
+        let guest = Self { seat, pass, address, secret, seen: Arc::default(), writer: Arc::new(Mutex::new(writer)) };
         let (seen, writer) = (guest.seen.clone(), guest.writer.clone());
         thread::Builder::new()
             .name("tessel-sala".into())
@@ -519,6 +583,7 @@ fn follow(reader: &mut Reader, seen: &Mutex<Seen>, writer: &Mutex<Writer>) -> En
                 let players = players.into_iter().take(MAX_PLAYERS.into());
                 guard(seen).players = players.map(|player| Player { name: clean(&player.name), ..player }).collect();
             }
+            Some(Message::Sharing(on)) => guard(seen).sharing = on,
             Some(Message::Ping) if guard(writer).send(&Message::Ping).is_ok() => {}
             Some(Message::Bye) => return End::Closed,
             _ => return End::Lost,
@@ -637,7 +702,7 @@ mod tests {
             let (mut reader, mut writer) = channel(listener.accept().unwrap().0, &[1; SECRET], true).unwrap();
             assert!(matches!(reader.receive(HANDSHAKE), Some(Message::Hello { .. })));
             let player = |seat| Player { seat, name: format!("Ana\n\u{202e}{seat}") };
-            writer.send(&Message::Welcome { seat: 2 }).unwrap();
+            writer.send(&Message::Welcome { seat: 2, pass: 0 }).unwrap();
             writer.send(&Message::Players((1..=50).map(player).collect())).unwrap();
             (reader, writer)
         });

@@ -7,8 +7,8 @@ use super::Idioma;
 pares! {
     pub const TITULO = ("Play on the same network", "Jugar en la misma red");
     pub const SUBTITULO = (
-        "Open a room, share its code and see who is in. Everyone has to be on the same home network.",
-        "Abre una sala, comparte su código y mira quién está. Todos tienen que estar en la misma red de casa."
+        "Open a room, share its code and play together. Everyone has to be on the same home network.",
+        "Abre una sala, comparte su código y jueguen juntos. Todos tienen que estar en la misma red de casa."
     );
     pub const NOMBRE = ("Your name in the room", "Tu nombre en la sala");
     pub const JUGADOR = ("Player", "Jugador");
@@ -41,10 +41,6 @@ pares! {
     pub const QUIEN_ESTA = ("Who is in", "Quién está");
     pub const ANFITRION = ("Host", "Anfitrión");
     pub const TU = ("You", "Tú");
-    pub const SIN_JUEGO = (
-        "For now the room only brings you together: it does not share the game's screen.",
-        "Por ahora la sala solo los reúne: no comparte la pantalla del juego."
-    );
     pub const SIN_RED = (
         "This computer is not connected to a home network.",
         "Este equipo no está conectado a una red de casa."

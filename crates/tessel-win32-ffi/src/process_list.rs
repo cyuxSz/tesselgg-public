@@ -161,6 +161,11 @@ fn details(_pid: u32) -> (Option<FileTime>, Option<PathBuf>) {
     (None, None)
 }
 
+/// El archivo del programa. `None` si terminó o el sistema no deja saberlo.
+pub fn program_path(pid: u32) -> Option<PathBuf> {
+    details(pid).1
+}
+
 /// Identificador, padre y nombre de cada proceso.
 #[cfg(windows)]
 fn snapshot() -> Option<Vec<(u32, u32, String)>> {
