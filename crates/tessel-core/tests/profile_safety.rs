@@ -201,6 +201,68 @@ fn restaurar_devuelve_las_partidas_y_tambien_se_puede_deshacer() -> Result<()> {
 }
 
 #[test]
+fn restaurar_sin_partidas_tambien_se_puede_deshacer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let profile = PlayerProfile::new("Local", 1);
+    let slot = save(tmp.path(), &profile, "slot", b"anterior")?;
+    let store = ProfileStore { profiles: vec![profile.clone()] };
+    store.save(tmp.path())?;
+    let pdir = tmp.path().join(&profile.id);
+    tessel_core::delta_sync::create_rollback_snapshot(&pdir)?;
+    let backup = latest_name(tmp.path(), &profile.id)?;
+    fs::remove_file(&slot)?;
+
+    assert_eq!(restore_rollback(tmp.path(), &profile.id, &backup, &store)?, 1);
+    assert_eq!(fs::read(&slot)?, b"anterior");
+    let undo = list_rollbacks(tmp.path(), &profile.id)?
+        .into_iter()
+        .filter_map(|p| Some(p.file_name()?.to_str()?.to_owned()))
+        .find(|name| *name != backup)
+        .expect("respaldo del estado vacío");
+    assert_eq!(restore_rollback(tmp.path(), &profile.id, &undo, &store)?, 0);
+    assert!(pdir.join("saves").is_dir() && !slot.exists());
+    Ok(())
+}
+
+#[test]
+fn un_paquete_al_que_le_faltan_partidas_no_crea_un_perfil_incompleto() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("origen");
+    let profile = PlayerProfile::new("Local", 1);
+    save(&source, &profile, "cambiado", b"nuevo")?;
+    save(&source, &profile, "sin-cambios", b"igual")?;
+    let full = tmp.path().join("completo.tesselprofile");
+    export_tesselprofile(&source, &profile, &full)?;
+    // Como los paquetes antiguos: la lista completa, pero solo lo que cambió.
+    let partial = tmp.path().join("parcial.tesselprofile");
+    let mut from = zip::ZipArchive::new(File::open(&full)?)?;
+    let mut to = zip::ZipWriter::new(File::create(&partial)?);
+    for i in 0..from.len() {
+        let entry = from.by_index(i)?;
+        if entry.name()? != "saves/sin-cambios" {
+            to.raw_copy_file(entry)?;
+        }
+    }
+    to.finish()?;
+
+    let dir = tmp.path().join("destino");
+    let mut store = ProfileStore::open(&dir)?.value;
+    let before = store.profiles.clone();
+    let error = import_tesselprofile_safe(&dir, &partial, &mut store, None).unwrap_err();
+    assert!(error.to_string().contains("sin-cambios"), "{error}");
+    assert_eq!(store.profiles, before);
+    assert!(!dir.join(&profile.id).exists());
+
+    let local = save(&dir, &profile, "sin-cambios", b"igual")?;
+    let add = Some(ImportChoice::AddAsNew);
+    assert!(import_tesselprofile_safe(&dir, &partial, &mut store, add).is_err());
+    import_tesselprofile_safe(&dir, &partial, &mut store, Some(ImportChoice::Replace))?;
+    assert_eq!(fs::read(&local)?, b"igual");
+    assert_eq!(fs::read(local.with_file_name("cambiado"))?, b"nuevo");
+    Ok(())
+}
+
+#[test]
 fn un_respaldo_danado_o_ajeno_no_cambia_nada() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let profile = PlayerProfile::new("Local", 1);
