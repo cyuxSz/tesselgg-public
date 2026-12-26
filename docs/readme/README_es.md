@@ -23,7 +23,7 @@ Una sola biblioteca para todos tus juegos. Un asiento, un mando y un pedazo de p
   <a href="#qué-hay-hoy-en-main">Qué hay en <code>main</code></a>
 </p>
 
-<img src="../assets/banner.png" alt="TesselGG: un gato que se asoma de un sobre de cartas, con el eslogan Your games. Your people." width="960" />
+<img src="../assets/banner.png" alt="TesselGG: un gato con una mano de cartas y una dorada al centro, con el eslogan Your games. Your people." width="960" />
 
 </div>
 

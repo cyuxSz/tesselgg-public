@@ -23,7 +23,7 @@ One library for all your games. A seat, a controller and a piece of the screen f
   <a href="#what-main-holds-today">What is in <code>main</code></a>
 </p>
 
-<img src="docs/assets/banner.png" alt="TesselGG: a cat peeking out of a fresh card pack, with the slogan Your games. Your people." width="960" />
+<img src="docs/assets/banner.png" alt="TesselGG: a cat holding a hand of cards with a golden one in the middle, and the slogan Your games. Your people." width="960" />
 
 </div>
 
