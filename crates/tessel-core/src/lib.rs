@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anticheat_guard;
+pub mod audio_routing;
 pub mod config;
 pub mod conflict_scanner_v2;
 pub mod daemon_guard;
@@ -13,6 +14,7 @@ pub mod library;
 pub mod mod_installer;
 pub mod portable_mode;
 pub mod portable_vault;
+pub mod privacy_curtain;
 pub mod profiles;
 pub mod quick_resume;
 pub mod replay_buffer;
