@@ -9,7 +9,7 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
-    apply::{Applied, ApplyError, all_applied},
+    apply::{Applied, ApplyError, all_applied, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
 };
 
@@ -40,7 +40,7 @@ impl From<std::io::Error> for Fallo {
 #[derive(Default, Debug)]
 pub struct Lista {
     pub handlers: Vec<Handler>,
-    /// Archivos que ya no se aceptan y por qué.
+    /// Archivos que ya no se aceptan y respaldos dañados, y por qué.
     pub rotos: Vec<(String, Fallo)>,
     /// Carpeta de cada juego y qué tiene aplicado.
     pub aplicados: Vec<(PathBuf, Applied)>,
@@ -67,6 +67,12 @@ impl Carpetas {
     pub fn leer(&self) -> Result<Lista, Fallo> {
         let mut lista = Lista {
             aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
+            // Se dice su carpeta: los originales pueden seguir dentro.
+            rotos: damaged_backups(&self.respaldos)
+                .map_err(Fallo::Juego)?
+                .iter()
+                .map(|dir| (legible(dir), Fallo::Juego(ApplyError::DamagedBackup)))
+                .collect(),
             ..Lista::default()
         };
         let entradas = match fs::read_dir(&self.guardados) {

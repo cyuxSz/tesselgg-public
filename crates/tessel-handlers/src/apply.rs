@@ -405,15 +405,17 @@ fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(&file)(error)),
     };
-    let journal: Journal = std::str::from_utf8(&raw)
-        .ok()
-        .and_then(|raw| toml::from_str(raw).ok())
-        .ok_or(ApplyError::DamagedBackup)?;
-    let own = |entry: &Entry| entry.backup.bytes().all(|b| b.is_ascii_digit()) && !entry.backup.is_empty();
-    if journal.root != root.to_string_lossy() || !journal.files.iter().all(own) {
-        return Err(ApplyError::DamagedBackup);
+    match parse(&raw) {
+        Some(journal) if journal.root == root.to_string_lossy() => Ok(Some(journal)),
+        _ => Err(ApplyError::DamagedBackup),
     }
-    Ok(Some(journal))
+}
+
+/// `None` si está dañado.
+fn parse(raw: &[u8]) -> Option<Journal> {
+    let journal: Journal = toml::from_str(std::str::from_utf8(raw).ok()?).ok()?;
+    let own = |entry: &Entry| entry.backup.bytes().all(|b| b.is_ascii_digit()) && !entry.backup.is_empty();
+    journal.files.iter().all(own).then_some(journal)
 }
 
 /// Qué hay aplicado en un juego, también si se cortó a la mitad.
@@ -461,14 +463,27 @@ fn backups(store: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_journal(dir: &Path) -> Option<Journal> {
-    toml::from_str(&fs::read_to_string(dir.join(JOURNAL)).ok()?).ok()
+    parse(&fs::read(dir.join(JOURNAL)).ok()?)
+}
+
+/// Las carpetas de los respaldos que no se entienden. Sus originales pueden seguir ahí.
+pub fn damaged_backups(store: &Path) -> Result<Vec<PathBuf>> {
+    let damaged = |dir: &PathBuf| match fs::read(dir.join(JOURNAL)) {
+        Ok(raw) => parse(&raw).is_none_or(|journal| backup_dir(store, Path::new(&journal.root)) != *dir),
+        // Sin lista no hay nada aplicado; si ahora no se puede leer, no se sabe.
+        Err(_) => false,
+    };
+    let mut all = backups(store)?;
+    all.retain(damaged);
+    all.sort();
+    Ok(all)
 }
 
 /// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
 pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     let mut all = Vec::new();
     for dir in backups(store)? {
-        // Uno dañado no impide ver los demás: sale al intentar deshacerlo.
+        // Uno dañado no impide ver los demás: sale en `damaged_backups`.
         let Some(journal) = read_journal(&dir) else { continue };
         let root = PathBuf::from(&journal.root);
         if backup_dir(store, &root) == dir
