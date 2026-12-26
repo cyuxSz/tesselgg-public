@@ -328,6 +328,8 @@ pub enum Reason {
     Unused(Permission),
     /// Un archivo que se crea no puede tener otro cambio.
     CreatedTwice,
+    /// Otro paso usa este archivo como carpeta, o al revés.
+    FileAsFolder,
 }
 
 impl fmt::Display for Reason {
@@ -347,6 +349,7 @@ impl fmt::Display for Reason {
             Self::Undeclared(permission) => write!(f, "falta declarar «{}»", permission.key()),
             Self::Unused(permission) => write!(f, "«{}» no hace falta", permission.key()),
             Self::CreatedTwice => f.write_str("crea un archivo que también cambia o crea en otro paso"),
+            Self::FileAsFolder => f.write_str("usa como carpeta un archivo de otro paso"),
         }
     }
 }
@@ -404,6 +407,15 @@ impl Check {
         }
     }
 
+    /// Lo que se escribe en un archivo: varias líneas, sin nada que no se vea al enseñarlo.
+    fn written(&mut self, field: &str, text: &str) {
+        self.long(field, text);
+        let hidden = |c| hides(c) && !matches!(c, '\0' | '\n' | '\t');
+        if text.replace("\r\n", "\n").chars().any(hidden) {
+            self.add(field, Reason::ControlCharacters);
+        }
+    }
+
     fn placeholders(&mut self, field: &str, text: &str, allowed: &[&str]) {
         for (_, name) in placeholders(text) {
             if !allowed.contains(&name) {
@@ -424,11 +436,16 @@ impl Check {
 
 /// Controles y marcas de dirección, que harían leer otra cosa de la que hay.
 fn hides(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
 }
 
 /// Una ruta que significa lo mismo en todos los sistemas y no sale de su carpeta. Windows quita los
-/// puntos y espacios del final, reserva nombres como `CON` y abre otra parte del archivo con `:`.
+/// puntos y espacios del final, reserva nombres como `CON`, abre otra parte del archivo con `:` y da a los
+/// nombres largos otro corto, como `PARTID~1.TXT`, que esconde su nombre y su extensión.
 fn is_portable_path(path: &str) -> bool {
     let reserved = |stem: &str| {
         let stem = stem.trim_end().to_ascii_uppercase();
@@ -440,6 +457,12 @@ fn is_portable_path(path: &str) -> bool {
                 })
             })
     };
+    let short = |part: &str| {
+        let (stem, ext) = part.rsplit_once('.').unwrap_or((part, ""));
+        stem.len() <= 8
+            && ext.len() <= 3
+            && stem.rsplit_once('~').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
     path.len() <= MAX_SHORT
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -447,6 +470,7 @@ fn is_portable_path(path: &str) -> bool {
                 && !part.ends_with(['.', ' '])
                 && !part.chars().any(|c| hides(c) || r#"<>:"\|?*"#.contains(c))
                 && !reserved(part.split('.').next().unwrap_or(part))
+                && !short(part)
         })
 }
 
@@ -527,9 +551,18 @@ fn check_changes(raw: &Raw, check: &mut Check) {
         if raw.changes[..i].iter().any(|other| same(other) && (created(other) || created(change))) {
             check.add(&at("ruta"), Reason::CreatedTwice);
         }
+        // Aplicarlo dejaría una carpeta donde va el archivo, y deshacerlo no podría quitarla.
+        let within = |file: &str, folder: &str| {
+            file.to_lowercase().strip_prefix(&folder.to_lowercase()).is_some_and(|rest| rest.starts_with('/'))
+        };
+        let crossed =
+            |other: &FileChange| within(other.path(), change.path()) || within(change.path(), other.path());
+        if raw.changes[..i].iter().any(crossed) {
+            check.add(&at("ruta"), Reason::FileAsFolder);
+        }
         match change {
             FileChange::Create { text, .. } => {
-                check.long(&at("texto"), text);
+                check.written(&at("texto"), text);
                 check.placeholders(&at("texto"), text, SHARED);
             }
             FileChange::Replace { find, put, .. } => {
@@ -537,7 +570,7 @@ fn check_changes(raw: &Raw, check: &mut Check) {
                     check.add(&at("buscar"), Reason::Empty);
                 }
                 check.long(&at("buscar"), find);
-                check.long(&at("poner"), put);
+                check.written(&at("poner"), put);
                 check.placeholders(&at("poner"), put, SHARED);
             }
             FileChange::Set { section, key, value, .. } => {
@@ -654,6 +687,47 @@ mod tests {
     fn a_created_file_has_no_other_change() {
         let (field, reason) = only(SETUP, "config/tessel.txt", "CONFIG/Red.cfg");
         assert_eq!((field.as_str(), reason), ("archivo[3].ruta", Reason::CreatedTwice));
+    }
+
+    #[test]
+    fn a_file_is_not_also_the_folder_of_another() {
+        for (created, changed) in
+            [("config/red.cfg/a.txt", "config/red.cfg"), ("ajustes.txt", "Ajustes.TXT/red.cfg")]
+        {
+            let raw = SETUP.replace("config/tessel.txt", created).replace("config/red.cfg\"", &format!("{changed}\""));
+            assert!(matches!(Handler::parse(&raw), Err(Rejected::Problems(_))), "{created}");
+        }
+    }
+
+    #[test]
+    fn short_windows_names_are_not_accepted() {
+        // `PARTID~1.TXT` puede ser `partida.txtguardado`: ni la ruta ni la extensión dicen cuál es.
+        for bad in ["PARTID~1.TXT", "CONFIG~1/video.ini", "config/a~12.ini"] {
+            let (field, reason) = only(SETUP, "config/video.ini", bad);
+            assert_eq!((field.as_str(), reason), ("archivo[1].ruta", Reason::UnsafePath), "{bad}");
+        }
+        for good in ["guardado~1.ini", "a~b.ini", "~1 copia.ini", "ajuste~1.config"] {
+            Handler::parse(&SETUP.replace("config/video.ini", good)).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_what_is_shown() {
+        for hidden in ["\\u202E", "\\u2028", "\\u061C", "\\u00AD", "\\r"] {
+            let author = format!("autor = \"A{hidden}b\"");
+            assert_eq!(
+                only(OPTIONS, "autor = \"TesselGG\"", &author),
+                ("autor".into(), Reason::ControlCharacters),
+                "{hidden}"
+            );
+            assert_eq!(
+                only(SETUP, "\"max_jugadores {jugadores}\"", &format!("\"a{hidden}b\"")),
+                ("archivo[2].poner".into(), Reason::ControlCharacters),
+                "{hidden}"
+            );
+        }
+        let lines = SETUP.replace("\"max_jugadores {jugadores}\"", r#""a\tb\r\nc\nd""#);
+        Handler::parse(&lines).unwrap();
     }
 
     #[test]

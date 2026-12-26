@@ -9,7 +9,7 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
-    apply::{Applied, ApplyError, all_applied},
+    apply::{Applied, ApplyError, all_applied, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
 };
 
@@ -40,7 +40,7 @@ impl From<std::io::Error> for Fallo {
 #[derive(Default, Debug)]
 pub struct Lista {
     pub handlers: Vec<Handler>,
-    /// Archivos que ya no se aceptan y por qué.
+    /// Archivos que ya no se aceptan y respaldos dañados, y por qué.
     pub rotos: Vec<(String, Fallo)>,
     /// Carpeta de cada juego y qué tiene aplicado.
     pub aplicados: Vec<(PathBuf, Applied)>,
@@ -67,6 +67,12 @@ impl Carpetas {
     pub fn leer(&self) -> Result<Lista, Fallo> {
         let mut lista = Lista {
             aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
+            // Se dice su carpeta: los originales pueden seguir dentro.
+            rotos: damaged_backups(&self.respaldos)
+                .map_err(Fallo::Juego)?
+                .iter()
+                .map(|dir| (legible(dir), Fallo::Juego(ApplyError::DamagedBackup)))
+                .collect(),
             ..Lista::default()
         };
         let entradas = match fs::read_dir(&self.guardados) {
@@ -146,6 +152,7 @@ pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tessel_handlers::apply::{apply, plan};
 
     const EJEMPLO: &str = include_str!("../../tessel-handlers/ejemplos/configuracion-local.toml");
 
@@ -180,6 +187,32 @@ mod tests {
 
         carpetas.quitar(lista.handlers[0].id()).unwrap();
         assert!(carpetas.leer().unwrap().handlers.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_backup_is_shown_with_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let juego = dir.path().join("juego");
+        for folder in ["bin", "config"] {
+            fs::create_dir_all(juego.join(folder)).unwrap();
+        }
+        fs::write(juego.join("bin/juego.exe"), "").unwrap();
+        fs::write(juego.join("config/video.ini"), "[Video]\nPantallaCompleta=1\n").unwrap();
+        fs::write(juego.join("config/red.cfg"), "max_jugadores 1\n").unwrap();
+        let carpetas = Carpetas::en(&dir.path().join("datos"));
+        let listo = plan(&Handler::parse(EJEMPLO).unwrap(), &juego, 2).unwrap();
+        apply(&listo, &carpetas.respaldos).unwrap();
+        assert!(carpetas.leer().unwrap().rotos.is_empty());
+
+        let respaldo = fs::read_dir(&carpetas.respaldos)
+            .unwrap()
+            .map(|entrada| entrada.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        fs::write(respaldo.join("respaldo.toml"), "roto").unwrap();
+        let lista = carpetas.leer().unwrap();
+        assert!(lista.aplicados.is_empty());
+        assert_eq!(lista.rotos, [(legible(&respaldo), Fallo::Juego(ApplyError::DamagedBackup))]);
     }
 
     #[test]

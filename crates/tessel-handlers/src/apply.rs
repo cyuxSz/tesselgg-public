@@ -263,6 +263,10 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
         };
     }
     steps.retain(|step| step.before.as_ref() != Some(&step.after));
+    // Lo que no se podría volver a leer, tampoco se podría deshacer.
+    if let Some(step) = steps.iter().find(|step| step.after.len() as u64 > MAX_FILE) {
+        return Err(ApplyError::NotText(step.path.clone()));
+    }
     Ok(Plan {
         root,
         handler: handler.id().to_owned(),
@@ -401,15 +405,17 @@ fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(&file)(error)),
     };
-    let journal: Journal = std::str::from_utf8(&raw)
-        .ok()
-        .and_then(|raw| toml::from_str(raw).ok())
-        .ok_or(ApplyError::DamagedBackup)?;
-    let own = |entry: &Entry| entry.backup.bytes().all(|b| b.is_ascii_digit()) && !entry.backup.is_empty();
-    if journal.root != root.to_string_lossy() || !journal.files.iter().all(own) {
-        return Err(ApplyError::DamagedBackup);
+    match parse(&raw) {
+        Some(journal) if journal.root == root.to_string_lossy() => Ok(Some(journal)),
+        _ => Err(ApplyError::DamagedBackup),
     }
-    Ok(Some(journal))
+}
+
+/// `None` si está dañado.
+fn parse(raw: &[u8]) -> Option<Journal> {
+    let journal: Journal = toml::from_str(std::str::from_utf8(raw).ok()?).ok()?;
+    let own = |entry: &Entry| entry.backup.bytes().all(|b| b.is_ascii_digit()) && !entry.backup.is_empty();
+    journal.files.iter().all(own).then_some(journal)
 }
 
 /// Qué hay aplicado en un juego, también si se cortó a la mitad.
@@ -446,18 +452,39 @@ pub fn launch_options(game_dir: &Path, store: &Path, exe: &Path, players: u8) ->
     Ok(Some(launch))
 }
 
-/// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
-pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
+/// Las carpetas de respaldo que hay. Al lado de cada una está su candado, que no lo es.
+fn backups(store: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(store) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed(store)(error)),
     };
+    Ok(entries.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.is_dir()).collect())
+}
+
+fn read_journal(dir: &Path) -> Option<Journal> {
+    parse(&fs::read(dir.join(JOURNAL)).ok()?)
+}
+
+/// Las carpetas de los respaldos que no se entienden. Sus originales pueden seguir ahí.
+pub fn damaged_backups(store: &Path) -> Result<Vec<PathBuf>> {
+    let damaged = |dir: &PathBuf| match fs::read(dir.join(JOURNAL)) {
+        Ok(raw) => parse(&raw).is_none_or(|journal| backup_dir(store, Path::new(&journal.root)) != *dir),
+        // Sin lista no hay nada aplicado; si ahora no se puede leer, no se sabe.
+        Err(_) => false,
+    };
+    let mut all = backups(store)?;
+    all.retain(damaged);
+    all.sort();
+    Ok(all)
+}
+
+/// Todos los juegos con algo aplicado que siguen en su sitio, con su carpeta.
+pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     let mut all = Vec::new();
-    for dir in entries.filter_map(|entry| Some(entry.ok()?.path())) {
-        // Uno dañado no impide ver los demás: sale al intentar deshacerlo.
-        let raw = fs::read_to_string(dir.join(JOURNAL)).ok();
-        let Some(journal) = raw.and_then(|raw| toml::from_str::<Journal>(&raw).ok()) else { continue };
+    for dir in backups(store)? {
+        // Uno dañado no impide ver los demás: sale en `damaged_backups`.
+        let Some(journal) = read_journal(&dir) else { continue };
         let root = PathBuf::from(&journal.root);
         if backup_dir(store, &root) == dir
             && let Ok(Some(found)) = applied(&root, store)
@@ -494,6 +521,7 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
+    refuse_shared_files(plan, store)?;
     refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
@@ -540,6 +568,25 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
     }
 }
 
+/// El mismo archivo se puede alcanzar eligiendo la carpeta del juego o una de fuera, cada una con su
+/// respaldo. El segundo guardaría como original lo que dejó el primero.
+fn refuse_shared_files(plan: &Plan, store: &Path) -> Result<()> {
+    let place = |root: &Path, path: &str| {
+        let file = root.join(path).to_string_lossy().into_owned();
+        if cfg!(windows) { file.replace('\\', "/").to_lowercase() } else { file }
+    };
+    let own: Vec<String> = plan.steps.iter().map(|step| place(&plan.root, &step.path)).collect();
+    for dir in backups(store)? {
+        // Uno dañado no dice qué archivos tiene.
+        let Some(journal) = read_journal(&dir) else { continue };
+        let root = Path::new(&journal.root);
+        if journal.files.iter().any(|entry| own.contains(&place(root, &entry.path))) {
+            return Err(ApplyError::AlreadyApplied(journal.handler));
+        }
+    }
+    Ok(())
+}
+
 fn still_as_shown(plan: &Plan, step: &Step) -> Result<()> {
     let now = read(&plan.root, &step.path)?;
     if now.as_deref() == step.before.as_ref().map(String::as_bytes) {
@@ -566,10 +613,10 @@ pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String
 
 fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
     // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
-    if journal.launch.take().is_some() {
-        let file = dir.join(JOURNAL);
-        save_toml(&file, &journal).map_err(not_saved(&file))?;
-    }
+    let list = dir.join(JOURNAL);
+    let save = |journal: &Journal| save_toml(&list, journal).map_err(not_saved(&list));
+    // Si la lista no se puede escribir, antes de decirlo se devuelve lo que se pueda.
+    let without_options = if journal.launch.take().is_some() { save(&journal) } else { Ok(()) };
     // Primero se comprueba que todos los originales están enteros.
     let mut originals = Vec::with_capacity(journal.files.len());
     for entry in &journal.files {
@@ -588,20 +635,19 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
 
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
-        let now = read(root, &entry.path);
-        let now = match now {
-            Ok(now) => now.map(|raw| hash(&raw)),
-            // Creció o ya no es un archivo: tampoco es lo que se dejó.
-            Err(ApplyError::NotText(_)) if !overwrite => {
-                kept.push(entry.clone());
-                continue;
+        let (as_before, as_left) = match read(root, &entry.path) {
+            Ok(now) => {
+                let now = now.map(|raw| hash(&raw));
+                (now == entry.before, now.as_ref() == Some(&entry.after))
             }
+            // Creció o ya no es un archivo: tampoco es lo que se dejó.
+            Err(ApplyError::NotText(_)) => (false, false),
             Err(error) => return Err(error),
         };
-        if now == entry.before {
+        if as_before {
             continue;
         }
-        if now.as_ref() != Some(&entry.after) && !overwrite {
+        if !as_left && !overwrite {
             kept.push(entry.clone());
             continue;
         }
@@ -618,16 +664,19 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
             let _ = fs::remove_dir(inside(root, folder)?);
         }
         // Sin este archivo ya no hay nada que deshacer; los originales sobran.
-        let file = dir.join(JOURNAL);
-        fs::remove_file(&file).map_err(failed(&file))?;
+        fs::remove_file(&list).map_err(failed(&list))?;
         for entry in &journal.files {
             let _ = fs::remove_file(dir.join(&entry.backup));
         }
         let _ = fs::remove_dir(dir);
     } else if kept.len() < journal.files.len() {
-        journal.files = kept;
-        let file = dir.join(JOURNAL);
-        save_toml(&file, &journal).map_err(not_saved(&file))?;
+        let done = std::mem::replace(&mut journal.files, kept);
+        save(&journal)?;
+        for entry in done.iter().filter(|entry| journal.files.iter().all(|kept| kept.backup != entry.backup)) {
+            let _ = fs::remove_file(dir.join(&entry.backup));
+        }
+    } else {
+        without_options?;
     }
     Ok(paths)
 }
@@ -889,6 +938,99 @@ mod tests {
         undo(&table.game(), &table.store(), false).unwrap();
         assert_eq!(table.get("nuevo/partida.sav").unwrap(), "del juego");
         assert!(!table.game().join("nuevo/dentro").exists());
+    }
+
+    #[test]
+    fn a_file_that_grew_too_much_can_still_be_returned() {
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        for path in ["config/red.cfg", "config/tessel.txt"] {
+            table.put(path, &"x".repeat(MAX_FILE as usize + 1));
+        }
+        let undo = |overwrite| undo(&table.game(), &table.store(), overwrite);
+        assert_eq!(undo(false), Ok(vec!["config/red.cfg".into(), "config/tessel.txt".into()]));
+        assert_eq!(undo(true), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn a_result_too_big_to_undo_is_refused() {
+        let table = Table::new();
+        let raw = SETUP.replace("valor = \"0\"", &format!("valor = \"{}\"", "9".repeat(200)));
+        let start = "[Video]\nPantallaCompleta=1\n;";
+        let text = format!("{start}{}", "x".repeat(MAX_FILE as usize - start.len()));
+        table.put("config/video.ini", &text);
+        let result = plan(&Handler::parse(&raw).unwrap(), &table.game(), 4);
+        // Sin enseñar los 4 MiB si falla.
+        assert!(result == Err(ApplyError::NotText("config/video.ini".into())));
+        // Justo en el límite sí se puede, y vuelve.
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        assert!(table.get("config/video.ini") == Some(text));
+    }
+
+    #[test]
+    fn two_handlers_never_share_a_file_even_from_different_folders() {
+        let table = Table::new();
+        let outer = SETUP
+            .replace("id = \"configuracion-local\"", "id = \"otro\"")
+            .replace("bin/juego.exe", "juego/bin/juego.exe")
+            .replace("config/tessel.txt", "juego/config/otro.txt")
+            .replace("config/red.cfg", "juego/config/red.cfg")
+            .replace("config/video.ini", "juego/config/video.ini")
+            .replace("max_jugadores", "puerto");
+        let outer = Handler::parse(&outer).unwrap();
+        let outside = || plan(&outer, table.dir.path(), 2).unwrap();
+
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        // Su «original» sería lo que dejó el primero.
+        assert_eq!(
+            apply(&outside(), &table.store()),
+            Err(ApplyError::AlreadyApplied("configuracion-local".into()))
+        );
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        table.is_original();
+
+        // Al revés, lo mismo.
+        apply(&outside(), &table.store()).unwrap();
+        assert_eq!(
+            apply(&table.plan().unwrap(), &table.store()),
+            Err(ApplyError::AlreadyApplied("otro".into()))
+        );
+        assert_eq!(undo(table.dir.path(), &table.store(), false), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn undoing_in_two_steps_leaves_no_old_copies() {
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        let dir = backup_dir(&table.store(), &table.game().canonicalize().unwrap());
+        table.put("config/red.cfg", "lo guardó el juego");
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec!["config/red.cfg".into()]));
+        assert_eq!(undo(&table.game(), &table.store(), true), Ok(vec![]));
+        table.is_original();
+        assert!(!dir.exists());
+    }
+
+    /// Como cuando un antivirus lo está mirando o su disco está lleno.
+    #[cfg(windows)]
+    #[test]
+    fn the_game_goes_back_even_if_the_backup_list_cannot_be_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        let dir = backup_dir(&table.store(), &table.game().canonicalize().unwrap());
+        let busy = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(dir.join(JOURNAL)).unwrap();
+        assert!(undo(&table.game(), &table.store(), false).is_err());
+        table.is_original();
+        drop(busy);
+        // Lo que faltaba se termina después.
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        table.is_original();
     }
 
     #[cfg(unix)]

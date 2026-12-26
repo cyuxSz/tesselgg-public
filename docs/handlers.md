@@ -9,7 +9,9 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo y las opciones que recibirá cada copia.
 4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
 
-Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan.
+Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
+
+Si un respaldo se daña, la pantalla dice en qué carpeta está: ahí pueden seguir los originales.
 
 ### Cuándo se pasan las opciones
 
@@ -85,7 +87,8 @@ Hay más en [`crates/tessel-handlers/ejemplos`](../crates/tessel-handlers/ejempl
 | `cambiar` | `ruta`, `buscar`, `poner` | Cambia un texto que debe aparecer una sola vez. |
 | `crear` | `ruta`, `texto` | Crea un archivo que no existía. |
 
-- Las rutas empiezan en la carpeta del juego y se separan con `/`.
+- Las rutas empiezan en la carpeta del juego y se separan con `/`. No valen los nombres cortos de Windows, como `PARTID~1.TXT`.
+- Lo que se escribe no puede llevar caracteres que no se ven, salvo tabuladores y saltos de línea.
 - Solo valen archivos de texto: `cfg`, `conf`, `config`, `ini`, `json`, `properties`, `settings`, `toml`, `txt`, `xml`, `yaml` y `yml`.
 
 ## Valores que se rellenan solos
