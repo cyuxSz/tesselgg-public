@@ -2,6 +2,7 @@
 name = "tessel-core"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -19,4 +20,4 @@ toml.workspace = true
 url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
-tessel-win32-ffi = { path = "../tessel-win32-ffi" }
+tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }
