@@ -204,7 +204,8 @@ const MAX_PROFILE_TOML: u64 = 64 * 1024;
 // Identificadores que versiones anteriores derivaban del nombre de los perfiles iniciales.
 const LEGACY_HOST_ID: &str = "host--p1-";
 const LEGACY_GUEST_ID: &str = "invitado--p2-";
-const HOST_NAME: &str = "Host (P1)";
+/// El nombre del perfil inicial, mientras no se cambie.
+pub const HOST_NAME: &str = "Host (P1)";
 const GUEST_NAME: &str = "Invitado (P2)";
 
 fn random_profile_id() -> String { format!("{:032x}", rand::random::<u128>()) }

@@ -8,6 +8,7 @@ use std::{
 };
 
 use gpui_kit::{prelude::FluentBuilder, *};
+use tessel_core::profiles::HOST_NAME;
 use tessel_net::room::{End, Guest, MAX_PLAYERS, Player, Room, RoomError, local_address};
 
 use super::{SectionsView, shape};
@@ -142,6 +143,8 @@ impl SectionsView {
     fn nombre_sugerido(&self, cx: &App) -> String {
         let perfiles = self.sala.perfiles.as_ref().map(|perfiles| perfiles.read(cx));
         let perfil = perfiles.and_then(|perfiles| perfiles.en_asiento(0).or_else(|| perfiles.activo()));
+        // El nombre de fábrica no dice quién es, y al entrar en la de otro confunde.
+        let perfil = perfil.filter(|perfil| perfil.nickname != HOST_NAME);
         perfil.map_or_else(|| i18n::JUGADOR.get(self.idioma).to_owned(), |perfil| perfil.nickname.clone())
     }
 
