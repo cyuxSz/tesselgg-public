@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, sala, secciones, tablero, teso,
+    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, partida, sala, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
@@ -42,6 +42,7 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
         ("dividida", dividida::TODOS_PARES),
         ("handlers", handlers::TODOS_PARES),
         ("mandos", mandos::TODOS_PARES),
+        ("partida", partida::TODOS_PARES),
         ("sala", sala::TODOS_PARES),
         ("secciones", secciones::TODOS_PARES),
         ("tablero", tablero::TODOS_PARES),
@@ -1280,6 +1281,27 @@ fn handler_messages_are_told_in_both_languages() {
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
     let rejected = Handler::parse(&roto).unwrap_err();
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Rechazado(rejected.clone())), &["version: ", "\n"]);
+}
+
+#[test]
+fn los_textos_de_la_partida_estan_en_los_dos_idiomas() {
+    use tessel_net::streaming::StreamError;
+    let a = "Zelda 42";
+    comprobar_ambos("partida::mando", |i| partida::mando(i, 3), &["3"]);
+    comprobar_ambos("partida::partida_de", |i| partida::partida_de(i, a), &[a]);
+    comprobar_ambos("partida::miran", |i| partida::miran(i, &[]), &[]);
+    comprobar_ambos("partida::miran", |i| partida::miran(i, &[a, "Beto"]), &[a, "Beto"]);
+    for error in [
+        StreamError::NotSupported,
+        StreamError::AntiCheat(None),
+        StreamError::NoWindow,
+        StreamError::AlreadySharing,
+    ] {
+        comprobar_ambos("partida::fallo", |i| partida::fallo(i, &error), &[]);
+    }
+    let error = StreamError::AntiCheat(Some("BattlEye"));
+    comprobar_ambos("partida::fallo", |i| partida::fallo(i, &error), &["BattlEye"]);
+    comprobar_ambos("partida::fallo", |i| partida::fallo(i, &StreamError::Failed(a.into())), &[a]);
 }
 
 #[test]

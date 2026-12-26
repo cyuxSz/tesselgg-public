@@ -24,3 +24,7 @@ tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }
 [[test]]
 name = "sala_entre_procesos"
 harness = false
+
+[[test]]
+name = "partida_entre_procesos"
+harness = false
