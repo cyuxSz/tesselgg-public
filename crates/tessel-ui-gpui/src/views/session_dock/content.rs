@@ -330,7 +330,7 @@ impl SessionDockView {
         let action = scene
             .game
             .as_ref()
-            .map(|game| play_action(game.installed, scene.multi, self.is_split()));
+            .map(|game| play_action(game.installed, scene.multi, self.is_for_several()));
         let install = action == Some(PlayAction::Install);
         let label = if install {
             i18n::INSTALAR.get(idioma)
@@ -1048,7 +1048,7 @@ impl SessionDockView {
                 i18n::FALTA_ALGO.get(idioma),
                 i18n::no_instalado_en(idioma, game.source.label()),
             )
-        } else if play_action(game.installed, scene.multi, self.is_split()) == PlayAction::Unavailable {
+        } else if play_action(game.installed, scene.multi, self.is_for_several()) == PlayAction::Unavailable {
             (
                 p.warn,
                 i18n::NO_DISPONIBLE.get(idioma),
@@ -1587,6 +1587,9 @@ impl SessionDockView {
         }
         if split || self.menu {
             launch_type = launch_type.child(note(p, dividida::NOTA_ACOMODO.get(idioma).to_owned()));
+        }
+        if self.launch_mode == LaunchMode::CoopStream && !self.menu {
+            launch_type = launch_type.child(note(p, i18n::NOTA_STREAMING.get(idioma).to_owned()));
         }
         column()
             .gap(px(11.))
