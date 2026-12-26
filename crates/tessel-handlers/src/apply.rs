@@ -41,6 +41,8 @@ pub struct Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     root: PathBuf,
+    /// El id del juego en su tienda.
+    game: Option<String>,
     handler: String,
     version: String,
     steps: Vec<Step>,
@@ -65,9 +67,18 @@ impl Launch {
     pub fn arguments(&self, seat: &Seat) -> Vec<String> {
         seat.fill(&self.options)
     }
+
+    pub(crate) fn is_in(&self, root: &Path) -> bool {
+        inside(root, &self.program).is_ok_and(|program| program.is_file())
+    }
 }
 
 impl Plan {
+    /// Guarda qué juego es en su tienda, para reconocerlo si se mueve.
+    pub fn of_game(self, id: Option<String>) -> Self {
+        Self { game: id, ..self }
+    }
+
     /// Vacío si no hace falta tocar ningún archivo.
     pub fn steps(&self) -> &[Step] {
         &self.steps
@@ -91,6 +102,20 @@ pub struct Applied {
     pub version: String,
     pub paths: Vec<String>,
     pub launch: Option<Launch>,
+    /// Se cortó antes de terminar: el juego puede tener solo una parte de los cambios.
+    pub incomplete: bool,
+    /// Deshacer se cortó: una parte de los originales ya volvió y falta el resto.
+    pub undoing: bool,
+}
+
+/// Un respaldo entero de un juego que ya no está donde se aplicó el handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Away {
+    /// Para qué carpeta se hizo.
+    pub root: PathBuf,
+    /// Dónde siguen los originales.
+    pub backup: PathBuf,
+    pub applied: Applied,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +143,10 @@ pub enum ApplyError {
     OtherPlayers { accepted: u8, now: u8 },
     /// Las opciones son para este programa y se abre otro.
     OtherProgram(String),
+    /// Nada en la carpeta dice que sea el juego del respaldo.
+    NotThisGame,
+    /// Aplicarlo se cortó a la mitad.
+    Incomplete(String),
     DamagedBackup,
     Failed { path: String, error: String },
     /// Falló y además no se pudo devolver todo: el respaldo sigue guardado.
@@ -145,6 +174,10 @@ impl fmt::Display for ApplyError {
                 write!(f, "El handler está aplicado para {accepted} jugadores y ahora son {now}")
             }
             Self::OtherProgram(path) => write!(f, "El handler es para {path} y el juego se abre con otro programa"),
+            Self::NotThisGame => f.write_str(
+                "En esa carpeta no se reconoce ningún archivo que haya cambiado el handler: puede ser otro juego",
+            ),
+            Self::Incomplete(id) => write!(f, "«{id}» se quedó a medias. Deshazlo y aplícalo otra vez"),
             Self::DamagedBackup => f.write_str("El respaldo del juego está dañado: no se tocó nada con él"),
             Self::Failed { path, error } => write!(f, "No se pudo con {path}: {error}"),
             Self::NotRestored(error) => write!(f, "{error}. No todo volvió a como estaba: falta deshacer"),
@@ -154,7 +187,7 @@ impl fmt::Display for ApplyError {
 
 impl std::error::Error for ApplyError {}
 
-type Result<T> = std::result::Result<T, ApplyError>;
+pub(crate) type Result<T> = std::result::Result<T, ApplyError>;
 
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.to_string() }
@@ -165,7 +198,7 @@ fn not_saved(path: &Path) -> impl Fn(anyhow::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.root_cause().to_string() }
 }
 
-fn game_root(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn game_root(dir: &Path) -> Result<PathBuf> {
     if is_network_path(dir) {
         return Err(ApplyError::NetworkFolder);
     }
@@ -179,7 +212,7 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf> {
 }
 
 /// `None` si no existe.
-fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let file = inside(root, path)?;
     let found = match fs::File::open(&file) {
         Ok(found) => found,
@@ -269,6 +302,7 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
     }
     Ok(Plan {
         root,
+        game: None,
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
         steps,
@@ -360,45 +394,56 @@ fn set(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
 }
 
 /// Lo que hace falta para deshacer. Se guarda antes de tocar el juego.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Journal {
-    root: String,
-    handler: String,
+pub(crate) struct Journal {
+    pub(crate) root: String,
+    /// El id del juego en su tienda. Ausente en los juegos locales y en los respaldos de antes.
+    pub(crate) game: Option<String>,
+    /// De qué carpeta viene, solo mientras pasa a la nueva: la copia de antes todavía no se borró.
+    pub(crate) moved_from: Option<String>,
+    pub(crate) handler: String,
     version: String,
+    /// Desde antes de tocar el juego hasta terminar. Solo se escribe si es cierto: los respaldos
+    /// terminados y los de antes no lo llevan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
+    /// Lo mismo mientras se deshace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undoing: bool,
     /// Carpetas que no existían, de fuera hacia dentro.
     folders: Vec<String>,
     /// Ausente si no pasa opciones o si ya se empezó a deshacer.
     launch: Option<Launch>,
-    files: Vec<Entry>,
+    pub(crate) files: Vec<Entry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
-    path: String,
+pub(crate) struct Entry {
+    pub(crate) path: String,
     /// Huella del original, que está en el archivo `backup`. Ausente si no existía.
-    before: Option<String>,
-    after: String,
-    backup: String,
+    pub(crate) before: Option<String>,
+    pub(crate) after: String,
+    pub(crate) backup: String,
 }
 
-fn hash(raw: &[u8]) -> String {
+pub(crate) fn hash(raw: &[u8]) -> String {
     Sha256::digest(raw).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// La carpeta de respaldo de un juego: la misma mientras no se mueva.
-fn backup_dir(store: &Path, root: &Path) -> PathBuf {
+pub(crate) fn backup_dir(store: &Path, root: &Path) -> PathBuf {
     store.join(&hash(root.to_string_lossy().as_bytes())[..32])
 }
 
-fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
+pub(crate) fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
     let path = dir.with_extension("lock");
     fs::create_dir_all(store).map_err(failed(store))?;
     lock_file(&path, LOCK_WAIT).map_err(failed(&path))
 }
 
-fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
+pub(crate) fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
     let file = dir.join(JOURNAL);
     let raw = match fs::read(&file) {
         Ok(raw) => raw,
@@ -421,12 +466,20 @@ fn parse(raw: &[u8]) -> Option<Journal> {
 /// Qué hay aplicado en un juego, también si se cortó a la mitad.
 pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
     let root = game_root(game_dir)?;
-    Ok(load(&backup_dir(store, &root), &root)?.map(|journal| Applied {
-        handler: journal.handler,
-        version: journal.version,
-        paths: journal.files.into_iter().map(|entry| entry.path).collect(),
-        launch: journal.launch,
-    }))
+    Ok(load(&backup_dir(store, &root), &root)?.map(Applied::from))
+}
+
+impl From<Journal> for Applied {
+    fn from(journal: Journal) -> Self {
+        Self {
+            handler: journal.handler,
+            version: journal.version,
+            paths: journal.files.into_iter().map(|entry| entry.path).collect(),
+            launch: journal.launch,
+            incomplete: journal.incomplete,
+            undoing: journal.undoing,
+        }
+    }
 }
 
 /// Las opciones aceptadas para abrir `exe` con esos jugadores. `None` si el juego no tiene ninguna. Se
@@ -434,9 +487,11 @@ pub fn applied(game_dir: &Path, store: &Path) -> Result<Option<Applied>> {
 pub fn launch_options(game_dir: &Path, store: &Path, exe: &Path, players: u8) -> Result<Option<Launch>> {
     // En una carpeta que no está o está en la red no se aplica nada.
     let Ok(root) = game_root(game_dir) else { return Ok(None) };
-    let Some(launch) = load(&backup_dir(store, &root), &root)?.and_then(|journal| journal.launch) else {
-        return Ok(None);
-    };
+    let Some(journal) = load(&backup_dir(store, &root), &root)? else { return Ok(None) };
+    let Some(launch) = journal.launch else { return Ok(None) };
+    if journal.incomplete {
+        return Err(ApplyError::Incomplete(journal.handler));
+    }
     let program = inside(&root, &launch.program)?;
     let same = match (program.canonicalize(), exe.canonicalize()) {
         (Ok(program), Ok(exe)) => program == exe,
@@ -496,6 +551,21 @@ pub fn all_applied(store: &Path) -> Result<Vec<(PathBuf, Applied)>> {
     Ok(all)
 }
 
+/// Los respaldos de juegos que ya no están en su carpeta, porque se movieron, cambiaron de nombre o su
+/// disco no está. No se busca adónde fueron.
+pub fn away_backups(store: &Path) -> Result<Vec<Away>> {
+    let mut all = Vec::new();
+    for backup in backups(store)? {
+        let Some(journal) = read_journal(&backup) else { continue };
+        let root = PathBuf::from(&journal.root);
+        if backup_dir(store, &root) == backup && !matches!(applied(&root, store), Ok(Some(_))) {
+            all.push(Away { root, backup, applied: journal.into() });
+        }
+    }
+    all.sort_by(|a, b| a.root.cmp(&b.root));
+    Ok(all)
+}
+
 /// Carpetas que faltan para poder crear los archivos del plan.
 fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
     let mut missing: Vec<String> = Vec::new();
@@ -513,6 +583,11 @@ fn missing_folders(plan: &Plan) -> Result<Vec<String>> {
 /// Aplica lo que se enseñó en el plan. `store` es una carpeta de la aplicación, fuera del juego. Si algo
 /// falla, el juego vuelve a como estaba.
 pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
+    apply_with(plan, store, |_| ())
+}
+
+/// `before` se llama antes de escribir cada archivo: las pruebas cortan ahí.
+fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
@@ -521,7 +596,7 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
-    refuse_shared_files(plan, store)?;
+    refuse_files_of_others(&plan.root, plan.steps.iter().map(|step| step.path.as_str()), store, &[])?;
     refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
@@ -540,19 +615,23 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
             backup,
         });
     }
-    let journal = Journal {
+    let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
+        game: plan.game.clone(),
+        moved_from: None,
         handler: plan.handler.clone(),
         version: plan.version.clone(),
+        incomplete: !plan.steps.is_empty(),
+        undoing: false,
         folders: missing_folders(plan)?,
         launch: plan.launch.clone(),
         files,
     };
-    let file = dir.join(JOURNAL);
-    save_toml(&file, &journal).map_err(not_saved(&file))?;
+    save(&dir, &journal)?;
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
     let result = plan.steps.iter().try_for_each(|step| {
+        before(step);
         still_as_shown(plan, step)?;
         let file = inside(&plan.root, &step.path)?;
         if step.before.is_some() {
@@ -561,8 +640,17 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
             create_with(&file, |out| Ok(out.write_all(step.after.as_bytes())?)).map_err(not_saved(&file))
         }
     });
+    // Si no se puede decir que terminó, se devuelve como cualquier otro fallo.
+    let result = result.and_then(|()| {
+        if !journal.incomplete {
+            return Ok(());
+        }
+        journal.incomplete = false;
+        save(&dir, &journal)
+    });
     let Err(error) = result else { return Ok(()) };
-    match undo_locked(&plan.root, &dir, journal, false) {
+    journal.incomplete = true;
+    match undo_locked(&plan.root, &dir, journal, false, |_| ()) {
         Ok(kept) if kept.is_empty() => Err(error),
         _ => Err(ApplyError::NotRestored(Box::new(error))),
     }
@@ -570,17 +658,23 @@ pub fn apply(plan: &Plan, store: &Path) -> Result<()> {
 
 /// El mismo archivo se puede alcanzar eligiendo la carpeta del juego o una de fuera, cada una con su
 /// respaldo. El segundo guardaría como original lo que dejó el primero.
-fn refuse_shared_files(plan: &Plan, store: &Path) -> Result<()> {
+/// `own` son las carpetas de respaldo que no cuentan como ajenas.
+pub(crate) fn refuse_files_of_others<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+    store: &Path,
+    own: &[&Path],
+) -> Result<()> {
     let place = |root: &Path, path: &str| {
         let file = root.join(path).to_string_lossy().into_owned();
         if cfg!(windows) { file.replace('\\', "/").to_lowercase() } else { file }
     };
-    let own: Vec<String> = plan.steps.iter().map(|step| place(&plan.root, &step.path)).collect();
-    for dir in backups(store)? {
+    let wanted: Vec<String> = paths.map(|path| place(root, path)).collect();
+    for dir in backups(store)?.into_iter().filter(|dir| !own.contains(&dir.as_path())) {
         // Uno dañado no dice qué archivos tiene.
         let Some(journal) = read_journal(&dir) else { continue };
         let root = Path::new(&journal.root);
-        if journal.files.iter().any(|entry| own.contains(&place(root, &entry.path))) {
+        if journal.files.iter().any(|entry| wanted.contains(&place(root, &entry.path))) {
             return Err(ApplyError::AlreadyApplied(journal.handler));
         }
     }
@@ -596,7 +690,7 @@ fn still_as_shown(plan: &Plan, step: &Step) -> Result<()> {
     }
 }
 
-fn write(file: &Path, raw: &[u8]) -> Result<()> {
+pub(crate) fn write(file: &Path, raw: &[u8]) -> Result<()> {
     write_atomic_with(file, |out| Ok(out.write_all(raw)?)).map_err(not_saved(file))
 }
 
@@ -604,37 +698,39 @@ fn write(file: &Path, raw: &[u8]) -> Result<()> {
 /// como están y se devuelven aquí, con su original todavía guardado: con `overwrite` también se
 /// devuelven, y se pierde ese cambio.
 pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String>> {
+    undo_with(game_dir, store, overwrite, |_| ())
+}
+
+/// `before` se llama antes de mirar cada archivo: las pruebas cortan ahí.
+fn undo_with(game_dir: &Path, store: &Path, overwrite: bool, before: impl FnMut(&Entry)) -> Result<Vec<String>> {
     let root = game_root(game_dir)?;
     let dir = backup_dir(store, &root);
     let _lock = lock(store, &dir)?;
     let journal = load(&dir, &root)?.ok_or(ApplyError::NotApplied)?;
-    undo_locked(&root, &dir, journal, overwrite)
+    undo_locked(&root, &dir, journal, overwrite, before)
 }
 
-fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
-    // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
-    let list = dir.join(JOURNAL);
-    let save = |journal: &Journal| save_toml(&list, journal).map_err(not_saved(&list));
-    // Si la lista no se puede escribir, antes de decirlo se devuelve lo que se pueda.
-    let without_options = if journal.launch.take().is_some() { save(&journal) } else { Ok(()) };
+fn undo_locked(
+    root: &Path,
+    dir: &Path,
+    mut journal: Journal,
+    overwrite: bool,
+    mut before: impl FnMut(&Entry),
+) -> Result<Vec<String>> {
     // Primero se comprueba que todos los originales están enteros.
-    let mut originals = Vec::with_capacity(journal.files.len());
-    for entry in &journal.files {
-        let original = match &entry.before {
-            None => None,
-            Some(before) => {
-                let raw = fs::read(dir.join(&entry.backup)).map_err(|_| ApplyError::DamagedBackup)?;
-                if hash(&raw) != *before {
-                    return Err(ApplyError::DamagedBackup);
-                }
-                Some(raw)
-            }
-        };
-        originals.push(original);
-    }
+    let originals = originals(dir, &journal);
+    // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver. Si solo se deshace lo que
+    // quedó a medias al aplicar, ya se sabe que está incompleto.
+    journal.launch = None;
+    journal.undoing |= originals.is_ok() && !journal.files.is_empty() && !journal.incomplete;
+    // Aunque la lista no se pueda escribir se devuelve lo que se pueda: al final se escribe o se borra, y
+    // ahí se dice.
+    let _ = save(dir, &journal);
+    let originals = originals?;
 
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
+        before(entry);
         let (as_before, as_left) = match read(root, &entry.path) {
             Ok(now) => {
                 let now = now.map(|raw| hash(&raw));
@@ -663,22 +759,43 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
             // Solo si quedó vacía.
             let _ = fs::remove_dir(inside(root, folder)?);
         }
-        // Sin este archivo ya no hay nada que deshacer; los originales sobran.
-        fs::remove_file(&list).map_err(failed(&list))?;
-        for entry in &journal.files {
-            let _ = fs::remove_file(dir.join(&entry.backup));
-        }
-        let _ = fs::remove_dir(dir);
-    } else if kept.len() < journal.files.len() {
+        discard(dir, &journal)?;
+    } else {
+        // Terminó: lo que queda es lo que cambió después, y se decide aparte.
+        journal.undoing = false;
         let done = std::mem::replace(&mut journal.files, kept);
-        save(&journal)?;
+        save(dir, &journal)?;
         for entry in done.iter().filter(|entry| journal.files.iter().all(|kept| kept.backup != entry.backup)) {
             let _ = fs::remove_file(dir.join(&entry.backup));
         }
-    } else {
-        without_options?;
     }
     Ok(paths)
+}
+
+/// Los originales guardados, en el orden de la lista. Falla si falta uno o no está entero.
+pub(crate) fn originals(dir: &Path, journal: &Journal) -> Result<Vec<Option<Vec<u8>>>> {
+    let original = |entry: &Entry| {
+        let Some(before) = &entry.before else { return Ok(None) };
+        let raw = fs::read(dir.join(&entry.backup)).map_err(|_| ApplyError::DamagedBackup)?;
+        if hash(&raw) == *before { Ok(Some(raw)) } else { Err(ApplyError::DamagedBackup) }
+    };
+    journal.files.iter().map(original).collect()
+}
+
+pub(crate) fn save(dir: &Path, journal: &Journal) -> Result<()> {
+    let list = dir.join(JOURNAL);
+    save_toml(&list, journal).map_err(not_saved(&list))
+}
+
+/// Borra un respaldo. Sin la lista ya no hay nada que deshacer: los originales sobran.
+pub(crate) fn discard(dir: &Path, journal: &Journal) -> Result<()> {
+    let list = dir.join(JOURNAL);
+    fs::remove_file(&list).map_err(failed(&list))?;
+    for entry in &journal.files {
+        let _ = fs::remove_file(dir.join(&entry.backup));
+    }
+    let _ = fs::remove_dir(dir);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1030,6 +1147,110 @@ mod tests {
         // Lo que faltaba se termina después.
         assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
         assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        table.is_original();
+    }
+
+    /// Corta de verdad al llegar al segundo archivo: ni termina ni devuelve lo hecho.
+    fn cut_halfway(table: &Table) {
+        let plan = table.plan().unwrap();
+        let cut = std::panic::catch_unwind(|| {
+            apply_with(&plan, &table.store(), |step| assert!(step.path != "config/red.cfg", "corte"))
+        });
+        assert!(cut.is_err());
+        assert_ne!(table.get("config/video.ini").as_deref(), Some(VIDEO));
+        assert_eq!(table.get("config/red.cfg").as_deref(), Some(NET));
+    }
+
+    #[test]
+    fn an_apply_cut_halfway_is_told_and_can_be_undone() {
+        let table = Table::new();
+        let (game, store, exe) = (table.game(), table.store(), table.game().join("bin/juego.exe"));
+        cut_halfway(&table);
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(found.incomplete);
+        assert_eq!(all_applied(&store).unwrap(), [(game.canonicalize().unwrap(), found)]);
+        // Con la mitad de los archivos no se pasan las opciones, ni se aplica encima.
+        assert_eq!(
+            launch_options(&game, &store, &exe, 4),
+            Err(ApplyError::Incomplete("configuracion-local".into()))
+        );
+        assert!(matches!(apply(&table.plan().unwrap(), &store), Err(ApplyError::AlreadyApplied(_))));
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
+        table.is_original();
+        assert_eq!(applied(&game, &store), Ok(None));
+
+        // Uno que termina no lleva la marca, ni en el archivo.
+        apply(&table.plan().unwrap(), &store).unwrap();
+        assert!(!applied(&game, &store).unwrap().unwrap().incomplete);
+        let journal = backup_dir(&store, &game.canonicalize().unwrap()).join(JOURNAL);
+        assert!(!fs::read_to_string(journal).unwrap().contains("incomplete"));
+        assert!(launch_options(&game, &store, &exe, 4).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_undo_cut_halfway_is_told_and_can_be_finished() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        let ready = table.plan().unwrap();
+        apply(&ready, &store).unwrap();
+        let cut = std::panic::catch_unwind(|| {
+            undo_with(&game, &store, false, |entry| assert!(entry.path != "config/red.cfg", "corte"))
+        });
+        assert!(cut.is_err());
+        assert_eq!(table.get("config/video.ini").as_deref(), Some(VIDEO));
+        assert_ne!(table.get("config/red.cfg").as_deref(), Some(NET));
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(found.undoing && !found.incomplete && found.launch.is_none());
+        assert_eq!(found.paths.len(), 3);
+        assert!(matches!(apply(&ready, &store), Err(ApplyError::AlreadyApplied(_))));
+
+        // Lo que el juego cambió entre medias no se pisa, aunque ya hubiera vuelto.
+        table.put("config/video.ini", "lo guardó el juego");
+        assert_eq!(undo(&game, &store, false), Ok(vec!["config/video.ini".into()]));
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(!found.undoing && found.paths == ["config/video.ini"]);
+        assert_eq!(undo(&game, &store, true), Ok(vec![]));
+        table.is_original();
+        assert_eq!(applied(&game, &store), Ok(None));
+    }
+
+    #[test]
+    fn nothing_says_undoing_if_it_did_not_start() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let journal = backup_dir(&store, &game.canonicalize().unwrap()).join(JOURNAL);
+        assert!(!fs::read_to_string(&journal).unwrap().contains("undoing"));
+        // Con un original dañado no se devuelve ninguno: no quedó a medias.
+        fs::write(journal.with_file_name("1"), "roto").unwrap();
+        assert_eq!(undo(&game, &store, false), Err(ApplyError::DamagedBackup));
+        assert!(!applied(&game, &store).unwrap().unwrap().undoing);
+    }
+
+    #[test]
+    fn a_moved_game_keeps_its_backup_in_sight() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let root = game.canonicalize().unwrap();
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert_eq!(away_backups(&store), Ok(vec![]));
+
+        // Movido, o con otras mayúsculas, que en Windows es la misma carpeta con otro nombre.
+        for name in ["movido", "Juego"] {
+            let moved = table.dir.path().join(name);
+            fs::rename(&game, &moved).unwrap();
+            let away = Away { root: root.clone(), backup: backup_dir(&store, &root), applied: found.clone() };
+            assert_eq!(away_backups(&store), Ok(vec![away]), "{name}");
+            assert_eq!(all_applied(&store), Ok(vec![]));
+            // En la carpeta nueva no se adivina ni se toca nada.
+            assert_eq!(undo(&moved, &store, true), Err(ApplyError::NotApplied));
+            assert_eq!(fs::read_to_string(moved.join("config/red.cfg")).unwrap(), "puerto 1\nmax_jugadores 4\n");
+            fs::rename(&moved, &game).unwrap();
+        }
+        // De vuelta en su sitio se deshace como siempre.
+        assert_eq!(away_backups(&store), Ok(vec![]));
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
         table.is_original();
     }
 

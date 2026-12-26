@@ -354,6 +354,8 @@ impl SeatSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchState {
+    /// Se avisó de algo antes de abrirlo: solo se abre si se vuelve a pedir.
+    Warned,
     Pending,
     Done,
     Failed,
@@ -410,6 +412,9 @@ pub struct SessionStore {
     pub pads: [Option<DeviceKind>; tessel_input::gamepad::MAX_PADS],
     /// Mandos que parecen los de su asiento y que nadie ha confirmado: aún no lo manejan.
     pub unsure: [bool; tessel_input::gamepad::MAX_PADS],
+    /// Mandos iguales a uno que se fue, en un hueco que no espera ningún asiento: pueden ser el de
+    /// cualquiera que espere uno así. Solo dura hasta que se ve de qué tipo son.
+    pub doubtful: [bool; tessel_input::gamepad::MAX_PADS],
     /// Los asientos que cada mando ya dijo que no son el suyo, un bit por asiento.
     pub refused: [u32; tessel_input::gamepad::MAX_PADS],
     /// El mando sin confirmar al que se le está preguntando.
@@ -440,6 +445,7 @@ impl Default for SessionStore {
             seats: (1..=8).map(SeatSlot::new).collect(),
             pads: Default::default(),
             unsure: Default::default(),
+            doubtful: Default::default(),
             refused: Default::default(),
             asking: None,
             asked: false,
@@ -480,6 +486,13 @@ impl SessionStore {
         } else {
             1
         }
+    }
+
+    /// Los primeros asientos, uno por jugador, que no tienen con qué jugar: ni un mando conectado ni el
+    /// teclado.
+    pub fn seats_without_device(&self, players: u8) -> Vec<usize> {
+        let ready = |seat| self.device(seat).is_some_and(|device| device.connected);
+        (0..self.seats.len().min(players.into())).filter(|&seat| !ready(seat)).collect()
     }
 
     pub fn set_launch(&mut self, game_id: &str, state: LaunchState, message: String, retry: bool) {

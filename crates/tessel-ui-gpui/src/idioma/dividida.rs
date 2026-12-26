@@ -256,6 +256,12 @@ pub fn ventanas_con_problema(idioma: Idioma, problemas: &[(Status, Vec<usize>)])
             (Idioma::Es, Status::Refused) => {
                 "el juego no dejó acomodar su ventana; prueba a ponerlo en modo ventana"
             }
+            (Idioma::En, Status::NoScreen) => {
+                "its screen was unplugged or changed size, so the window stayed where it was"
+            }
+            (Idioma::Es, Status::NoScreen) => {
+                "su pantalla se desconectó o cambió de tamaño, así que la ventana se quedó donde estaba"
+            }
             (Idioma::En, Status::Moved) => "the window was moved and was left there",
             (Idioma::Es, Status::Moved) => "su ventana cambió de sitio y se dejó así",
         };

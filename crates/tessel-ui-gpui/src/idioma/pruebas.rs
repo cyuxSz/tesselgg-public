@@ -537,6 +537,15 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         );
     }
     comprobar_ambos("tablero::error_con_mensaje", |i| tablero::error_con_mensaje(i, a), &[a]);
+    for asientos in [&[1][..], &[1, 2], &[0, 1, 2]] {
+        comprobar_ambos(
+            "tablero::jugadores_sin_mando",
+            |i| tablero::jugadores_sin_mando(i, asientos),
+            &["P2"],
+        );
+    }
+    assert!(tablero::jugadores_sin_mando(Idioma::Es, &[0, 1, 2]).starts_with("P1, P2 y P3 no tienen"));
+    assert!(tablero::jugadores_sin_mando(Idioma::En, &[3]).starts_with("P4 has no"));
     comprobar_ambos("tablero::no_se_pudo_lanzar", |i| tablero::no_se_pudo_lanzar(i, a), &[a]);
     comprobar_ambos(
         "tablero::abriendo_tienda_instalar",
@@ -838,6 +847,13 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         &[a, b],
     );
     comprobar_ambos(
+        "errores::aviso_apertura_dividida(SomeDamaged)",
+        |i| {
+            errores::aviso_apertura_dividida(i, &SplitOpenNotice::SomeDamaged(damaged.clone()))
+        },
+        &[a, b],
+    );
+    comprobar_ambos(
         "errores::aviso_apertura_dividida(ReadFailed)",
         |i| {
             errores::aviso_apertura_dividida(
@@ -958,7 +974,7 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
 fn split_screen_launches_are_told_in_both_languages() {
     use tessel_core::split_screen::placement::Status;
     let cada = |nombre, f: &dyn Fn(Idioma) -> String, parametros: &[&str]| comprobar_ambos(nombre, f, parametros);
-    for estado in [Status::Missing, Status::Closed, Status::Refused, Status::Moved] {
+    for estado in [Status::Missing, Status::Closed, Status::NoScreen, Status::Refused, Status::Moved] {
         let problemas = [(estado, vec![0, 1, 3])];
         cada("ventanas", &|i| dividida::ventanas_con_problema(i, &problemas), &["1, 2", "4"]);
     }
@@ -1221,6 +1237,7 @@ fn handler_messages_are_told_in_both_languages() {
     use tessel_handlers::{
         apply::ApplyError,
         format::{Handler, Permission},
+        moved::FileState,
     };
 
     let a = "__PARAM_A__";
@@ -1233,6 +1250,15 @@ fn handler_messages_are_told_in_both_languages() {
     comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
     comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
     comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    for files in [1, 3] {
+        let count = files.to_string();
+        comprobar_ambos("handlers::borrar_respaldo", |i| handlers::borrar_respaldo(i, a, files, "1.5 KB"), &[a, &count, "1.5 KB"]);
+    }
+    comprobar_ambos("handlers::de_una_a_otra", |i| handlers::de_una_a_otra(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
+    for state in [FileState::AsLeft, FileState::Original, FileState::Changed, FileState::Missing] {
+        comprobar_ambos("handlers::estado", |i| handlers::estado(i, a, state), &[a]);
+    }
+    comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
     comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
     let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
@@ -1241,11 +1267,13 @@ fn handler_messages_are_told_in_both_languages() {
         ApplyError::MissingFile(a.into()),
         ApplyError::AlreadyApplied(a.into()),
         ApplyError::OtherProgram(a.into()),
+        ApplyError::Incomplete(a.into()),
         failed(),
         ApplyError::NotRestored(Box::new(failed())),
     ] {
         comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(error.clone())), &[a]);
     }
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(ApplyError::NotThisGame)), &[]);
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
     let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");

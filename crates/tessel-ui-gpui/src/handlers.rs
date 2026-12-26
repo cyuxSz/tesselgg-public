@@ -9,8 +9,9 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
-    apply::{Applied, ApplyError, all_applied, damaged_backups},
+    apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
+    moved::{Candidate, Known, Leftover, candidates, leftover},
 };
 
 /// Los que se leen, como mucho.
@@ -22,6 +23,8 @@ const MAX_LINES: usize = 12;
 pub struct Carpetas {
     guardados: PathBuf,
     pub respaldos: PathBuf,
+    /// Las carpetas de la biblioteca, donde buscar un juego que se movió.
+    pub conocidas: Vec<Known>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +47,17 @@ pub struct Lista {
     pub rotos: Vec<(String, Fallo)>,
     /// Carpeta de cada juego y qué tiene aplicado.
     pub aplicados: Vec<(PathBuf, Applied)>,
+    /// Respaldos de juegos que ya no están en su carpeta.
+    pub lejos: Vec<Lejos>,
+}
+
+/// Un respaldo sin su juego y dónde puede estar ahora.
+#[derive(Debug)]
+pub struct Lejos {
+    pub respaldo: Away,
+    pub candidatas: Vec<Candidate>,
+    /// Lo que se borraría si se quita. Ausente si el juego puede seguir en alguna parte.
+    pub sobrante: Option<Leftover>,
 }
 
 fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
@@ -57,7 +71,7 @@ fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
 
 impl Carpetas {
     pub fn en(datos: &Path) -> Self {
-        Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers") }
+        Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers"), conocidas: Vec::new() }
     }
 
     fn archivo(&self, id: &str) -> PathBuf {
@@ -67,6 +81,15 @@ impl Carpetas {
     pub fn leer(&self) -> Result<Lista, Fallo> {
         let mut lista = Lista {
             aplicados: all_applied(&self.respaldos).map_err(Fallo::Juego)?,
+            lejos: away_backups(&self.respaldos)
+                .map_err(Fallo::Juego)?
+                .into_iter()
+                .map(|respaldo| Lejos {
+                    candidatas: candidates(&respaldo, &self.conocidas, &self.respaldos),
+                    sobrante: leftover(&respaldo, &self.conocidas, &self.respaldos).ok().flatten(),
+                    respaldo,
+                })
+                .collect(),
             // Se dice su carpeta: los originales pueden seguir dentro.
             rotos: damaged_backups(&self.respaldos)
                 .map_err(Fallo::Juego)?
@@ -123,6 +146,20 @@ pub fn compatibles(juegos: Vec<(String, PathBuf)>, program: &str) -> Vec<(String
 pub fn legible(path: &Path) -> String {
     let path = path.to_string_lossy();
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
+/// El nombre de la carpeta de un juego.
+pub fn nombre_de_carpeta(path: &Path) -> String {
+    path.file_name().map_or_else(|| legible(path), |name| name.to_string_lossy().into_owned())
+}
+
+/// Lo que miden unos archivos, para leerlo.
+pub fn tamano(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+    }
 }
 
 /// Las líneas que cambian en un archivo.
@@ -204,6 +241,15 @@ mod tests {
         apply(&listo, &carpetas.respaldos).unwrap();
         assert!(carpetas.leer().unwrap().rotos.is_empty());
 
+        // Movido no está dañado: sale aparte, con la carpeta para la que se hizo.
+        let root = juego.canonicalize().unwrap();
+        fs::rename(&juego, dir.path().join("otro sitio")).unwrap();
+        let lista = carpetas.leer().unwrap();
+        assert!(lista.aplicados.is_empty() && lista.rotos.is_empty());
+        assert_eq!((lista.lejos.len(), &lista.lejos[0].respaldo.root), (1, &root));
+        fs::rename(dir.path().join("otro sitio"), &juego).unwrap();
+        assert!(carpetas.leer().unwrap().lejos.is_empty());
+
         let respaldo = fs::read_dir(&carpetas.respaldos)
             .unwrap()
             .map(|entrada| entrada.unwrap().path())
@@ -235,6 +281,12 @@ mod tests {
         let largo = "x\n".repeat(MAX_LINES + 3);
         let d = diferencia("", &largo);
         assert_eq!((d.despues.len(), d.mas), (MAX_LINES, 3));
+    }
+
+    #[test]
+    fn sizes_are_easy_to_read() {
+        assert_eq!([0, 1023, 1024, 1536, 1_048_576].map(tamano), ["0 B", "1023 B", "1.0 KB", "1.5 KB", "1.0 MB"]);
+        assert_eq!(nombre_de_carpeta(Path::new("juegos/Uno")), "Uno");
     }
 
     #[test]

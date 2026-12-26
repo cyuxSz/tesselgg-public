@@ -9,7 +9,21 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo y las opciones que recibirá cada copia.
 4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
 
-Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
+Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Si deshacer se corta a la mitad, la pantalla lo dice y **Terminar de deshacer** devuelve lo que falta. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
+
+### Si mueves el juego
+
+Si mueves el juego o cambias el nombre de su carpeta, su respaldo sigue guardado y la pantalla dice para qué carpeta se hizo. Al devolverla a su sitio se puede deshacer. También se puede unir a la carpeta nueva:
+
+- **Juegos de una tienda:** se busca el mismo juego en la carpeta que dice ahora la tienda.
+- **Juegos locales:** se buscan, entre las carpetas de tu biblioteca, los archivos tal como los dejó el handler. No se revisa el resto del disco.
+- **A mano:** **Otra carpeta…** sirve si no aparece.
+
+La pantalla enseña la carpeta de antes, la de ahora y cómo está cada archivo. Nada se une hasta pulsar **Reconectar**, y eso no cambia el juego. Si hay dos copias, salen las dos.
+
+No se une una carpeta en la que nada dice que sea el mismo juego. Pasa si el handler cambiaba un solo archivo y el juego lo volvió a guardar: entonces hay que devolver la carpeta a su sitio.
+
+Si desinstalaste el juego, **Quitar este respaldo…** borra sus originales después de confirmarlo. No van a la papelera. No se ofrece si el juego aparece en tu biblioteca o si no está ni la carpeta donde estaba, porque su disco puede estar desconectado.
 
 Si un respaldo se daña, la pantalla dice en qué carpeta está: ahí pueden seguir los originales.
 
@@ -21,7 +35,8 @@ El juego se abre sin ellas, y la aplicación lo dice, si:
 
 - van a jugar más o menos personas que cuando se aplicó;
 - el juego se abre con otro programa que el de `programa`;
-- el juego tiene ahora un antitrampas.
+- el juego tiene ahora un antitrampas;
+- aplicar el handler se cortó antes de terminar. La pantalla lo dice: deshazlo y aplícalo otra vez.
 
 Una sola copia se abre siempre como si no hubiera handler. Los archivos que cambió siguen cambiados hasta deshacerlo.
 
