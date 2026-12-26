@@ -104,6 +104,8 @@ pub struct Applied {
     pub launch: Option<Launch>,
     /// Se cortó antes de terminar: el juego puede tener solo una parte de los cambios.
     pub incomplete: bool,
+    /// Deshacer se cortó: una parte de los originales ya volvió y falta el resto.
+    pub undoing: bool,
 }
 
 /// Un respaldo entero de un juego que ya no está donde se aplicó el handler.
@@ -406,6 +408,9 @@ pub(crate) struct Journal {
     /// terminados y los de antes no lo llevan.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     incomplete: bool,
+    /// Lo mismo mientras se deshace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undoing: bool,
     /// Carpetas que no existían, de fuera hacia dentro.
     folders: Vec<String>,
     /// Ausente si no pasa opciones o si ya se empezó a deshacer.
@@ -472,6 +477,7 @@ impl From<Journal> for Applied {
             paths: journal.files.into_iter().map(|entry| entry.path).collect(),
             launch: journal.launch,
             incomplete: journal.incomplete,
+            undoing: journal.undoing,
         }
     }
 }
@@ -616,6 +622,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         handler: plan.handler.clone(),
         version: plan.version.clone(),
         incomplete: !plan.steps.is_empty(),
+        undoing: false,
         folders: missing_folders(plan)?,
         launch: plan.launch.clone(),
         files,
@@ -643,7 +650,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     });
     let Err(error) = result else { return Ok(()) };
     journal.incomplete = true;
-    match undo_locked(&plan.root, &dir, journal, false) {
+    match undo_locked(&plan.root, &dir, journal, false, |_| ()) {
         Ok(kept) if kept.is_empty() => Err(error),
         _ => Err(ApplyError::NotRestored(Box::new(error))),
     }
@@ -691,22 +698,39 @@ pub(crate) fn write(file: &Path, raw: &[u8]) -> Result<()> {
 /// como están y se devuelven aquí, con su original todavía guardado: con `overwrite` también se
 /// devuelven, y se pierde ese cambio.
 pub fn undo(game_dir: &Path, store: &Path, overwrite: bool) -> Result<Vec<String>> {
+    undo_with(game_dir, store, overwrite, |_| ())
+}
+
+/// `before` se llama antes de mirar cada archivo: las pruebas cortan ahí.
+fn undo_with(game_dir: &Path, store: &Path, overwrite: bool, before: impl FnMut(&Entry)) -> Result<Vec<String>> {
     let root = game_root(game_dir)?;
     let dir = backup_dir(store, &root);
     let _lock = lock(store, &dir)?;
     let journal = load(&dir, &root)?.ok_or(ApplyError::NotApplied)?;
-    undo_locked(&root, &dir, journal, overwrite)
+    undo_locked(&root, &dir, journal, overwrite, before)
 }
 
-fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -> Result<Vec<String>> {
-    // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver.
-    // Si la lista no se puede escribir, antes de decirlo se devuelve lo que se pueda.
-    let without_options = if journal.launch.take().is_some() { save(dir, &journal) } else { Ok(()) };
+fn undo_locked(
+    root: &Path,
+    dir: &Path,
+    mut journal: Journal,
+    overwrite: bool,
+    mut before: impl FnMut(&Entry),
+) -> Result<Vec<String>> {
     // Primero se comprueba que todos los originales están enteros.
-    let originals = originals(dir, &journal)?;
+    let originals = originals(dir, &journal);
+    // Las opciones dejan de pasarse aunque algún archivo no se pueda devolver. Si solo se deshace lo que
+    // quedó a medias al aplicar, ya se sabe que está incompleto.
+    journal.launch = None;
+    journal.undoing |= originals.is_ok() && !journal.files.is_empty() && !journal.incomplete;
+    // Aunque la lista no se pueda escribir se devuelve lo que se pueda: al final se escribe o se borra, y
+    // ahí se dice.
+    let _ = save(dir, &journal);
+    let originals = originals?;
 
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
+        before(entry);
         let (as_before, as_left) = match read(root, &entry.path) {
             Ok(now) => {
                 let now = now.map(|raw| hash(&raw));
@@ -736,14 +760,14 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
             let _ = fs::remove_dir(inside(root, folder)?);
         }
         discard(dir, &journal)?;
-    } else if kept.len() < journal.files.len() {
+    } else {
+        // Terminó: lo que queda es lo que cambió después, y se decide aparte.
+        journal.undoing = false;
         let done = std::mem::replace(&mut journal.files, kept);
         save(dir, &journal)?;
         for entry in done.iter().filter(|entry| journal.files.iter().all(|kept| kept.backup != entry.backup)) {
             let _ = fs::remove_file(dir.join(&entry.backup));
         }
-    } else {
-        without_options?;
     }
     Ok(paths)
 }
@@ -1161,6 +1185,46 @@ mod tests {
         let journal = backup_dir(&store, &game.canonicalize().unwrap()).join(JOURNAL);
         assert!(!fs::read_to_string(journal).unwrap().contains("incomplete"));
         assert!(launch_options(&game, &store, &exe, 4).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_undo_cut_halfway_is_told_and_can_be_finished() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        let ready = table.plan().unwrap();
+        apply(&ready, &store).unwrap();
+        let cut = std::panic::catch_unwind(|| {
+            undo_with(&game, &store, false, |entry| assert!(entry.path != "config/red.cfg", "corte"))
+        });
+        assert!(cut.is_err());
+        assert_eq!(table.get("config/video.ini").as_deref(), Some(VIDEO));
+        assert_ne!(table.get("config/red.cfg").as_deref(), Some(NET));
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(found.undoing && !found.incomplete && found.launch.is_none());
+        assert_eq!(found.paths.len(), 3);
+        assert!(matches!(apply(&ready, &store), Err(ApplyError::AlreadyApplied(_))));
+
+        // Lo que el juego cambió entre medias no se pisa, aunque ya hubiera vuelto.
+        table.put("config/video.ini", "lo guardó el juego");
+        assert_eq!(undo(&game, &store, false), Ok(vec!["config/video.ini".into()]));
+        let found = applied(&game, &store).unwrap().unwrap();
+        assert!(!found.undoing && found.paths == ["config/video.ini"]);
+        assert_eq!(undo(&game, &store, true), Ok(vec![]));
+        table.is_original();
+        assert_eq!(applied(&game, &store), Ok(None));
+    }
+
+    #[test]
+    fn nothing_says_undoing_if_it_did_not_start() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let journal = backup_dir(&store, &game.canonicalize().unwrap()).join(JOURNAL);
+        assert!(!fs::read_to_string(&journal).unwrap().contains("undoing"));
+        // Con un original dañado no se devuelve ninguno: no quedó a medias.
+        fs::write(journal.with_file_name("1"), "roto").unwrap();
+        assert_eq!(undo(&game, &store, false), Err(ApplyError::DamagedBackup));
+        assert!(!applied(&game, &store).unwrap().unwrap().undoing);
     }
 
     #[test]

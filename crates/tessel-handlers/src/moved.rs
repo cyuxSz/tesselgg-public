@@ -2,12 +2,17 @@
 //!
 //! Solo se miran las carpetas que ya conoce la biblioteca o la que se elija a mano. [`candidates`] y
 //! [`look`] no cambian nada: dicen qué se reconoce en cada una. [`reconnect`] une el respaldo con la
-//! que se confirme, sin tocar el juego.
+//! que se confirme, sin tocar el juego. Si el juego se desinstaló, [`leftover`] dice qué queda guardado y
+//! [`forget`] lo borra.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use crate::apply::{
-    ApplyError, Away, Entry, Journal, Result, applied, backup_dir, discard, game_root, hash, load, lock,
+    Applied, ApplyError, Away, Entry, Journal, Result, applied, backup_dir, discard, game_root, hash, load, lock,
     originals, read, refuse_files_of_others, save, write,
 };
 
@@ -175,7 +180,7 @@ fn reconnect_with(away: &Away, candidate: &Candidate, store: &Path, before_disca
     ])?;
     // Nada se copia si falta algún original.
     let originals = originals(&away.backup, &journal)?;
-    std::fs::create_dir_all(&dir).map_err(|error| ApplyError::Failed {
+    fs::create_dir_all(&dir).map_err(|error| ApplyError::Failed {
         path: dir.display().to_string(),
         error: error.to_string(),
     })?;
@@ -196,6 +201,67 @@ fn reconnect_with(away: &Away, candidate: &Candidate, store: &Path, before_disca
     save(&dir, &moved)
 }
 
+/// Lo que queda guardado de un juego que ya no está.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leftover {
+    /// Cuántos originales.
+    pub files: usize,
+    /// Cuánto miden.
+    pub bytes: u64,
+}
+
+/// Qué se borraría con el respaldo de un juego desinstalado. `None` si el juego está en otra carpeta de
+/// la biblioteca, sigue en la suya o no se puede saber.
+pub fn leftover(away: &Away, known: &[Known], store: &Path) -> Result<Option<Leftover>> {
+    let journal = waiting(away, store)?;
+    let same_game = |known: &Known| {
+        // La biblioteca no guarda la ruta completa.
+        let full = |dir: &Path| Some(game_root(dir.parent()?).ok()?.join(dir.file_name()?));
+        known.id.is_some()
+            && known.id == journal.game
+            && !full(&known.dir).is_some_and(|dir| is_gone(&dir))
+    };
+    if !is_gone(&away.root) || known.iter().any(same_game) || !candidates(away, known, store).is_empty() {
+        return Ok(None);
+    }
+    let kept = journal.files.iter().filter(|entry| entry.before.is_some());
+    // Uno que ya no está no se cuenta.
+    let sizes: Vec<u64> = kept
+        .filter_map(|entry| Some(fs::metadata(away.backup.join(&entry.backup)).ok()?.len()))
+        .collect();
+    Ok(Some(Leftover { files: sizes.len(), bytes: sizes.iter().sum() }))
+}
+
+/// Cierto solo si se ve la carpeta donde estaba y el juego no está en ella. Si tampoco está esa, su disco
+/// puede estar desconectado, o ser otro con la misma letra. Por eso tampoco se sabe de un juego que estaba
+/// suelto en la raíz de un disco: esa carpeta está siempre. La ruta tiene que ser la completa.
+fn is_gone(root: &Path) -> bool {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return false };
+    if parent.parent().is_none() {
+        return false;
+    }
+    // Una de red no se mira. Un enlace o un disco montado en una carpeta pueden llevar a otro sitio.
+    let Ok(seen) = game_root(parent) else { return false };
+    if seen != parent || fs::symlink_metadata(parent).map_or(true, |meta| meta.is_symlink()) {
+        return false;
+    }
+    let missing = fs::symlink_metadata(root).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    // Otra forma de mirarlo: la lista entera se tiene que poder leer.
+    let listed = fs::read_dir(parent)
+        .is_ok_and(|mut all| all.all(|entry| entry.is_ok_and(|entry| entry.file_name() != name)));
+    missing && listed
+}
+
+/// Borra para siempre el respaldo de un juego desinstalado. `shown` es lo que se enseñó y se confirmó.
+pub fn forget(away: &Away, shown: Leftover, known: &[Known], store: &Path) -> Result<()> {
+    let _lock = lock(store, &away.backup)?;
+    let journal = waiting(away, store)?;
+    if leftover(away, known, store)? != Some(shown) || Applied::from(journal.clone()) != away.applied {
+        return Err(ApplyError::ChangedMeanwhile(away.root.display().to_string()));
+    }
+    discard(&away.backup, &journal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +269,6 @@ mod tests {
         apply::{all_applied, apply, away_backups, damaged_backups, launch_options, plan, undo},
         format::Handler,
     };
-    use std::fs;
 
     const SETUP: &str = include_str!("../ejemplos/configuracion-local.toml");
     const VIDEO: &str = "[Video]\nPantallaCompleta=1\n";
@@ -453,6 +518,99 @@ mod tests {
         let found = table.find(&[table.known("movido", Some("steam-620"))]);
         assert!(found.len() == 1 && !found[0].by_store);
         table.reconnect_and_undo(&found[0], "movido");
+    }
+
+    #[test]
+    fn the_backup_of_an_uninstalled_game_is_removed_only_as_confirmed() {
+        let table = Table::new(None);
+        fs::remove_dir_all(table.dir("juego")).unwrap();
+        let away = table.away();
+        let shown = leftover(&away, &[], &table.store()).unwrap().unwrap();
+        // El archivo que creó el handler no tiene original.
+        assert_eq!(shown, Leftover { files: 2, bytes: (VIDEO.len() + NET.len()) as u64 });
+        // Mirar no borra nada, y confirmar otra cosa tampoco.
+        let other = Leftover { files: 1, ..shown };
+        assert!(matches!(forget(&away, other, &[], &table.store()), Err(ApplyError::ChangedMeanwhile(_))));
+        assert_eq!(table.away(), away);
+
+        forget(&away, shown, &[], &table.store()).unwrap();
+        assert_eq!(away_backups(&table.store()), Ok(vec![]));
+        assert!(!away.backup.exists());
+        assert_eq!(forget(&away, shown, &[], &table.store()), Err(ApplyError::NotApplied));
+    }
+
+    #[test]
+    fn a_backup_is_not_offered_for_removal_if_the_game_may_still_exist() {
+        let table = Table::new(Some("steam-620"));
+        let away_of = |name: &str| {
+            let root = table.root(name);
+            let backup = backup_dir(&table.store(), &root);
+            Away { applied: applied(&root, &table.store()).unwrap().unwrap(), root, backup }
+        };
+        // Sigue en su carpeta.
+        let away = away_of("juego");
+        assert!(leftover(&away, &[], &table.store()).is_err());
+        assert!(forget(&away, Leftover { files: 2, bytes: 0 }, &[], &table.store()).is_err());
+
+        // Se movió a otra de la biblioteca: por sus archivos, o por su tienda aunque no quede ninguno.
+        table.rename("juego", "movido");
+        assert_eq!(leftover(&away, &[table.known("movido", None)], &table.store()), Ok(None));
+        for path in ["config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+            fs::remove_file(table.dir("movido").join(path)).unwrap();
+        }
+        let store = [table.known("movido", Some("steam-620"))];
+        assert_eq!(leftover(&away, &store, &table.store()), Ok(None));
+        // La tienda todavía lo nombra, pero su carpeta ya no está.
+        fs::remove_dir_all(table.dir("movido")).unwrap();
+        // La biblioteca puede escribir la ruta de otra forma: en Windows, sin el prefijo de las completas.
+        for name in ["movido", "respaldos/../movido"] {
+            let store = [table.known(name, Some("steam-620"))];
+            assert!(leftover(&away, &store, &table.store()).unwrap().is_some(), "{name}");
+        }
+
+        // En su sitio hay algo que no es una carpeta.
+        fs::write(table.dir("juego"), "").unwrap();
+        assert_eq!(leftover(&away, &[], &table.store()), Ok(None));
+    }
+
+    #[test]
+    fn a_backup_is_not_offered_for_removal_if_its_disk_may_be_away() {
+        let table = Table(tempfile::tempdir().unwrap());
+        fs::create_dir(table.dir("disco")).unwrap();
+        table.game("disco/juego");
+        table.apply("disco/juego", None);
+        // Con el disco fuera no está ni la carpeta de los juegos.
+        table.rename("disco", "desconectado");
+        let away = table.away();
+        assert_eq!(leftover(&away, &[], &table.store()), Ok(None));
+        let shown = Leftover { files: 2, bytes: (VIDEO.len() + NET.len()) as u64 };
+        assert!(matches!(forget(&away, shown, &[], &table.store()), Err(ApplyError::ChangedMeanwhile(_))));
+        // Con otro archivo en su lugar tampoco se sabe.
+        fs::write(table.dir("disco"), "").unwrap();
+        assert_eq!(leftover(&away, &[], &table.store()), Ok(None));
+        fs::remove_file(table.dir("disco")).unwrap();
+
+        table.rename("desconectado", "disco");
+        assert_eq!(away_backups(&table.store()), Ok(vec![]));
+        assert_eq!(undo(&table.dir("disco/juego"), &table.store(), false), Ok(vec![]));
+        table.is_original("disco/juego");
+    }
+
+    #[test]
+    fn a_game_loose_on_a_disk_is_never_taken_for_uninstalled() {
+        let disk = std::env::temp_dir().canonicalize().unwrap().ancestors().last().unwrap().to_path_buf();
+        assert!(disk.is_dir() && !is_gone(&disk.join("no está, tessel")) && !is_gone(&disk));
+    }
+
+    /// Sin la letra no hay forma de saber si el juego sigue en ese disco.
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_drive_is_not_an_uninstalled_game() {
+        let free = ('D'..='Z').rev().find(|letter| !Path::new(&format!(r"{letter}:\\")).exists()).unwrap();
+        for root in [format!(r"\\?\{free}:\Juegos\Uno"), format!(r"\\?\{free}:\Uno"), format!(r"{free}:\")] {
+            assert!(!is_gone(Path::new(&root)), "{root}");
+        }
+        assert!(!is_gone(Path::new(r"\\servidor\juegos\uno")));
     }
 
     /// Un handler que solo pasa opciones no deja nada en los archivos con que reconocer el juego.

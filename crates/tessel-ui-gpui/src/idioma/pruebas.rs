@@ -1250,6 +1250,10 @@ fn handler_messages_are_told_in_both_languages() {
     comprobar_ambos("handlers::agregado", |i| handlers::agregado(i, a), &[a]);
     comprobar_ambos("handlers::cambiaron_despues", |i| handlers::cambiaron_despues(i, &[a.to_owned()]), &[a]);
     comprobar_ambos("handlers::opciones_aplicadas", |i| handlers::opciones_aplicadas(i, 3, &[a.to_owned()]), &["3", a]);
+    for files in [1, 3] {
+        let count = files.to_string();
+        comprobar_ambos("handlers::borrar_respaldo", |i| handlers::borrar_respaldo(i, a, files, "1.5 KB"), &[a, &count, "1.5 KB"]);
+    }
     comprobar_ambos("handlers::de_una_a_otra", |i| handlers::de_una_a_otra(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     for state in [FileState::AsLeft, FileState::Original, FileState::Changed, FileState::Missing] {
         comprobar_ambos("handlers::estado", |i| handlers::estado(i, a, state), &[a]);
