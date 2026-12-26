@@ -15,7 +15,7 @@ use crate::views::sections::bezier;
 use crate::views::sofa::{self, SofaTarget};
 use crate::views::store_logo::store_image;
 use crate::views::theme::{ThemePalette, hint, shape};
-use crate::views::u7_data::{HANDLERS, MODS};
+use crate::views::u7_data::examples;
 
 pub const FILTERS_OPEN_MS: f32 = 150.0;
 pub const FILTERS_CLOSE_MS: f32 = 160.0;
@@ -277,8 +277,17 @@ impl FilterCriteria {
         }
     }
 
+    pub(crate) fn for_mode(mut self, demo: bool) -> Self {
+        if !demo {
+            self.with_handler = false;
+            self.with_mods = false;
+            self.device = DeviceFilter::Any;
+        }
+        self
+    }
+
     pub fn apply_to_catalog(&self, catalog: &mut CatalogStore) {
-        catalog.criteria = self.clone();
+        catalog.criteria = self.clone().for_mode(catalog.show_examples());
         catalog.active_store_filter = self.store.to_game_source();
         catalog.filter_most_hours = self.order == QuickOrder::MostHours;
         catalog.filter_uninstalled = self.install == InstallFilter::Available;
@@ -286,7 +295,7 @@ impl FilterCriteria {
             self.multiplayer || matches!(self.players, PlayerFilter::Min(_));
     }
 
-    pub fn matches_game(&self, game: &GameCardModel, connected_pads: usize) -> bool {
+    pub fn matches_game(&self, game: &GameCardModel, connected_pads: usize, demo: bool) -> bool {
         let matches_store = self
             .store
             .to_game_source()
@@ -313,15 +322,16 @@ impl FilterCriteria {
             return false;
         }
 
-        let sample = game.sample();
+        let sample = game.sample().filter(|_| demo);
+        let data = examples(demo);
         let has_handler =
-            sample.is_some_and(|g| HANDLERS.iter().any(|h| h.games.contains(&g.id)));
-        if self.with_handler && !has_handler {
+            sample.is_some_and(|g| data.handlers.iter().any(|h| h.games.contains(&g.id)));
+        if demo && self.with_handler && !has_handler {
             return false;
         }
 
-        let has_mods = sample.is_some_and(|g| MODS.iter().any(|m| m.game_id == g.id));
-        if self.with_mods && !has_mods {
+        let has_mods = sample.is_some_and(|g| data.mods.iter().any(|m| m.game_id == g.id));
+        if demo && self.with_mods && !has_mods {
             return false;
         }
 
@@ -336,7 +346,7 @@ impl FilterCriteria {
             DeviceFilter::KeyboardMouse => true,
             DeviceFilter::Gamepad => multiplayer || has_handler,
         };
-        if !matches_device {
+        if demo && !matches_device {
             return false;
         }
 
@@ -570,7 +580,7 @@ impl FiltersPopoverView {
     fn apply_saved_collection(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(col) = self.saved_collections.iter().find(|c| c.id == id).cloned() {
             let idioma = self.stores.idioma(cx);
-            self.criteria = col.filters;
+            self.criteria = col.filters.for_mode(self.stores.catalog.read(cx).show_examples());
             self.active_collection_id = Some(col.id);
             self.confirm_delete_id = None;
             self.feedback_notice = Some(i18n::coleccion_aplicada(idioma, &col.name));
@@ -715,7 +725,7 @@ impl FiltersPopoverView {
         }
 
         let catalog = self.stores.catalog.read(cx).clone();
-        let demo = catalog.demo;
+        let demo = catalog.show_examples();
         let connected_pads = self.stores.session.read(cx).connected_pads();
         let is_scanning = catalog.is_scanning;
         let scan_phase = if is_scanning && !immediate {
@@ -1590,6 +1600,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn sample_filters_only_apply_to_the_demo() {
+        let mut catalog = CatalogStore::with_samples(Idioma::En);
+        let filters = FilterCriteria { with_mods: true, with_handler: true, ..Default::default() };
+        filters.apply_to_catalog(&mut catalog);
+        let count = catalog.visible_games(0).len();
+        assert!(count > 0 && count < catalog.games.len());
+        for (demo, capture_only) in [(false, false), (true, true)] {
+            catalog.demo = demo;
+            catalog.capture_only = capture_only;
+            filters.apply_to_catalog(&mut catalog);
+            assert_eq!(catalog.criteria.active_count(), 0);
+            assert_eq!(catalog.visible_games(0).len(), catalog.games.len());
+            let ready = FilterCriteria { compat: CompatFilter::Ready, ..Default::default() };
+            let game = catalog.games.iter().find(|g| g.canonical_id == "valheim").unwrap();
+            assert!(ready.matches_game(game, 1, true));
+            assert!(!ready.matches_game(game, 1, catalog.show_examples()));
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn counter_matches_the_library_and_unknown_is_not_solo() {
         let mut catalog = CatalogStore::with_samples(Idioma::Es);
         let mut real = catalog.games[0].clone();
@@ -1606,7 +1636,7 @@ mod tests {
             FilterCriteria { with_mods: true, ..Default::default() },
             FilterCriteria { compat: CompatFilter::Unknown, ..Default::default() },
         ] {
-            let expected = catalog.games.iter().filter(|g| c.matches_game(g, 0)).count();
+            let expected = catalog.games.iter().filter(|g| c.matches_game(g, 0, true)).count();
             assert!(expected > 0 && expected < catalog.games.len(), "{c:?}");
             let count = c.count_matching_games(&catalog, 0);
             c.apply_to_catalog(&mut catalog);
@@ -1616,10 +1646,10 @@ mod tests {
 
         for (players, multiplayer) in [(PlayerFilter::Solo, false), (PlayerFilter::Any, true)] {
             let c = FilterCriteria { players, multiplayer, ..Default::default() };
-            assert!(!c.matches_game(&real, 0));
+            assert!(!c.matches_game(&real, 0, true));
         }
         let unknown = FilterCriteria { compat: CompatFilter::Unknown, ..Default::default() };
-        assert!(unknown.matches_game(&real, 0));
+        assert!(unknown.matches_game(&real, 0, true));
 
         let hours = FilterCriteria { order: QuickOrder::MostHours, ..Default::default() };
         hours.apply_to_catalog(&mut catalog);
@@ -1644,13 +1674,13 @@ mod tests {
         }
         for pads in [0, 2] {
             for game in &games {
-                let both = ready.matches_game(game, pads) && unknown.matches_game(game, pads);
+                let both = ready.matches_game(game, pads, true) && unknown.matches_game(game, pads, true);
                 assert!(!both, "{} {pads}", game.title);
             }
-            assert!(games.iter().any(|game| ready.matches_game(game, pads)));
+            assert!(games.iter().any(|game| ready.matches_game(game, pads, true)));
             let [none, multi, solo] = &games[games.len() - 3..] else { unreachable!() };
-            assert!(!ready.matches_game(none, pads) && !ready.matches_game(multi, pads));
-            assert!(ready.matches_game(solo, pads));
+            assert!(!ready.matches_game(none, pads, true) && !ready.matches_game(multi, pads, true));
+            assert!(ready.matches_game(solo, pads, true));
         }
     }
 

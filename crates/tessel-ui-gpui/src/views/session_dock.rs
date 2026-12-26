@@ -19,7 +19,7 @@ use crate::{
     views::theme::ThemePalette,
 };
 
-use tessel_core::scanners::GameSource;
+use tessel_core::{hardware::{self, Memory}, scanners::GameSource};
 
 use super::{
     color_alpha,
@@ -120,6 +120,16 @@ const DOUBLE_PRESS: Duration = Duration::from_secs(1);
 /// Si ese juego se acaba de pedir. Cada orden abre otra copia, o una más por jugador.
 fn just_pressed(last: Option<&(String, Instant)>, game: &str, now: Instant) -> bool {
     last.is_some_and(|(id, at)| id == game && now.saturating_duration_since(*at) < DOUBLE_PRESS)
+}
+
+/// Sin estimar el consumo de cada juego. De la gráfica solo se conoce la capacidad.
+fn memory_warning(memory: Memory, copies: u8, idioma: Idioma) -> Option<String> {
+    if copies < 2 {
+        return None;
+    }
+    let ram = memory.ram.map(|(_, free)| free).filter(|&free| free < 4 << 30);
+    let vram = memory.dedicated_vram.filter(|&total| total < 2 << 30);
+    i18n::aviso_memoria(idioma, copies, ram, vram)
 }
 
 /// Qué hace el botón principal del tablero.
@@ -266,6 +276,9 @@ pub struct SessionDockView {
     pressed: Option<(String, Instant)>,
     /// Los asientos sin mando de los que ya se avisó.
     warned: Vec<usize>,
+    memory: Memory,
+    memory_request: Option<(String, u8, u64)>,
+    memory_task: Option<Task<()>>,
     pub role: SessionRole,
     pub launch_mode: LaunchMode,
     pub ram_gb: u8,
@@ -360,6 +373,9 @@ impl SessionDockView {
             previous: None,
             pressed: None,
             warned: Vec::new(),
+            memory: Memory::default(),
+            memory_request: None,
+            memory_task: None,
             role: SessionRole::Host,
             launch_mode: LaunchMode::MultiInstance,
             ram_gb: 8,
@@ -473,6 +489,40 @@ impl SessionDockView {
             .then(|| Reparto { jugadores, carpeta: self.stores.split_dir.clone() })
     }
 
+    fn copies_to_open(&self, cx: &App) -> Option<u8> {
+        let game = self.stores.selected_game(cx)?;
+        let copies = self.stores.session.read(cx).players(game.max_players());
+        (copies > 1 && game.sample().is_none()
+            && play_action(game.installed, true, self.is_split()) == PlayAction::Play)
+            .then_some(copies)
+    }
+
+    /// Una lectura por preparación. Al perder el foco o lanzar se anula el turno.
+    fn check_memory(&mut self, cx: &mut Context<Self>, read: fn() -> Memory) {
+        let request = self.copies_to_open(cx).and_then(|copies| {
+            let turn = self.stores.controller.read(cx).turn()?;
+            let game = self.stores.selected_game(cx)?;
+            self.stores.session.read(cx).dock.is_open()
+                .then(|| (game.canonical_id.clone(), copies, turn))
+        });
+        if self.memory_request == request {
+            return;
+        }
+        self.memory_request = request;
+        self.memory = Memory::default();
+        self.memory_task = None;
+        if self.memory_request.is_some() {
+            let read = cx.background_executor().spawn(async move { read() });
+            self.memory_task = Some(cx.spawn(async move |this, cx| {
+                let memory = read.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.memory = memory;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -546,6 +596,7 @@ impl SessionDockView {
             self.stores
                 .controller
                 .update(cx, |controller, _| controller.game_launched(turno));
+            self.check_memory(cx, hardware::memory);
             let s = self.stores.session.read(cx);
             self.previous = Some((
                 self.ram_gb,
@@ -726,6 +777,7 @@ impl Render for SessionDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(cx);
         let style = self.stores.theme_atmosphere.read(cx).dock_style;
+        self.check_memory(cx, hardware::memory);
         let state = self.stores.session.read(cx).dock;
         let players = usize::from(self.stores.players(cx));
         let max = self
@@ -965,6 +1017,69 @@ mod tests {
         };
         let (tx, rx) = flume::unbounded();
         (cx.new(|cx| SessionDockView::new(stores, tx, cx)), session, rx)
+    }
+
+    #[test]
+    fn previous_board_still_reads_the_saved_limits() {
+        let saved = r#"{
+            "rol":"Host","lanzamiento":"SplitScreen","ram_gb":12,"hilos":5,
+            "anterior":[8,6,"MultiInstance",2,true,false],
+            "perfiles":false,"audio":true,"desplazado":[0,0]
+        }"#;
+        let board: LugarTablero = serde_json::from_str(saved).unwrap();
+        assert_eq!((board.ram_gb, board.hilos), (12, 5));
+        assert_eq!(board.anterior, Some((8, 6, LaunchMode::MultiInstance, 2, true, false)));
+    }
+
+    #[test]
+    fn memory_thresholds_only_apply_to_multiple_copies() {
+        let warning = |ram: Option<u64>, vram, copies| {
+            memory_warning(Memory { ram: ram.map(|free| (16 << 30, free)), dedicated_vram: vram }, copies, Idioma::Es)
+        };
+        assert_eq!(warning(None, None, 3), None);
+        assert_eq!(warning(Some(0), Some(1 << 30), 1), None);
+        assert_eq!(warning(Some(4 << 30), Some(2 << 30), 3), None);
+        assert_eq!(warning(Some(2 << 30), None, 3).unwrap(), "Quedan 2.0 GB de RAM libres y vas a abrir 3 copias.");
+        let video = warning(None, Some(1 << 30), 2).unwrap();
+        assert!(video.contains("1.0 GB de VRAM") && !video.contains("libres"));
+        assert!(warning(Some(0), None, 2).unwrap().contains("0.0 GB"));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    async fn low_memory_still_sends_all_copies_on_first_press(cx: &mut TestAppContext) {
+        use crate::state::DeviceKind;
+        let (dock, session, rx) = bench(cx);
+        session.update(cx, |session, _| {
+            session.dock = DockState::Completo;
+            session.multi_mode = true;
+            session.set_player_count(3);
+            for pad in 0..3 {
+                session.pad_seen(pad, DeviceKind::Xbox);
+                session.link_pad(pad);
+            }
+        });
+        dock.update(cx, |dock, cx| {
+            dock.launch_mode = LaunchMode::SplitScreen;
+            dock.stores.controller.update(cx, |controller, _| controller.set_window_active(true));
+            dock.stores.catalog.update(cx, |catalog, _| {
+                catalog.games = vec![local_game("uno")];
+                catalog.selected_game_id = Some("uno".into());
+            });
+            dock.check_memory(cx, || Memory { ram: Some((8 << 30, 1 << 30)), dedicated_vram: None });
+            dock.check_memory(cx, || panic!("lectura repetida"));
+        });
+        cx.run_until_parked();
+        dock.update(cx, |dock, cx| {
+            assert!(dock.shown_memory(cx).is_some());
+            dock.run_play_action(&local_game("uno"), cx);
+            assert!(dock.memory_task.is_none() && dock.shown_memory(cx).is_none());
+            dock.check_memory(cx, || panic!("lectura durante la partida"));
+        });
+        assert!(matches!(rx.try_recv(), Ok(BackendCommand::LaunchGame {
+            reparto: Some(Reparto { jugadores: 3, .. }), ..
+        })));
+        assert!(rx.is_empty());
     }
 
     /// Pulsa «Jugar» y dice cuántas órdenes de abrir salieron.

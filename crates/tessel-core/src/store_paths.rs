@@ -81,7 +81,7 @@ pub fn folder_id(dir: &Path) -> Option<String> {
 
 /// Abre un archivo normal de dentro de `root`. Ni él ni las carpetas intermedias pueden ser
 /// enlaces; `root` sí, porque es la carpeta que se eligió.
-fn open_inside(root: &Path, relative: &Path) -> io::Result<File> {
+pub fn open_inside(root: &Path, relative: &Path) -> io::Result<File> {
     let mut current = handles::open_dir(root)?;
     let mut parts = relative.components().peekable();
     while let Some(part) = parts.next() {

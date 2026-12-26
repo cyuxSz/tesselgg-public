@@ -148,7 +148,7 @@ fn check(name: &'static str, (status, message): (DoctorStatus, &'static str)) ->
     }
 }
 
-fn valid_local_path(path: &Path) -> bool {
+pub fn valid_local_path(path: &Path) -> bool {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return false;
     }
