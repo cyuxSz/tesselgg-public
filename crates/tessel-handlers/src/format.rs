@@ -657,6 +657,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_not_also_the_folder_of_another() {
+        for (created, changed) in
+            [("config/red.cfg/a.txt", "config/red.cfg"), ("ajustes.txt", "Ajustes.TXT/red.cfg")]
+        {
+            let raw = SETUP.replace("config/tessel.txt", created).replace("config/red.cfg\"", &format!("{changed}\""));
+            assert!(matches!(Handler::parse(&raw), Err(Rejected::Problems(_))), "{created}");
+        }
+    }
+
+    #[test]
+    fn short_windows_names_are_not_accepted() {
+        // `PARTID~1.TXT` puede ser `partida.txtguardado`: ni la ruta ni la extensión dicen cuál es.
+        for bad in ["PARTID~1.TXT", "CONFIG~1/video.ini", "config/a~12.ini"] {
+            let (field, reason) = only(SETUP, "config/video.ini", bad);
+            assert_eq!((field.as_str(), reason), ("archivo[1].ruta", Reason::UnsafePath), "{bad}");
+        }
+        for good in ["guardado~1.ini", "a~b.ini", "~1 copia.ini", "ajuste~1.config"] {
+            Handler::parse(&SETUP.replace("config/video.ini", good)).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_what_is_shown() {
+        for hidden in ["\\u202E", "\\u2028", "\\u061C", "\\u00AD", "\\r"] {
+            let author = format!("autor = \"A{hidden}b\"");
+            assert_eq!(
+                only(OPTIONS, "autor = \"TesselGG\"", &author),
+                ("autor".into(), Reason::ControlCharacters),
+                "{hidden}"
+            );
+            assert_eq!(
+                only(SETUP, "\"max_jugadores {jugadores}\"", &format!("\"a{hidden}b\"")),
+                ("archivo[2].poner".into(), Reason::ControlCharacters),
+                "{hidden}"
+            );
+        }
+        let lines = SETUP.replace("\"max_jugadores {jugadores}\"", r#""a\tb\r\nc\nd""#);
+        Handler::parse(&lines).unwrap();
+    }
+
+    #[test]
     fn unknown_fields_and_other_formats_are_not_accepted() {
         for extra in ["script = \"x\"\n", "descarga = \"https://ejemplo.invalid\"\n"] {
             let raw = format!("{extra}{OPTIONS}");

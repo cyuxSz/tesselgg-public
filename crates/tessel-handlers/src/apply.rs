@@ -891,6 +891,99 @@ mod tests {
         assert!(!table.game().join("nuevo/dentro").exists());
     }
 
+    #[test]
+    fn a_file_that_grew_too_much_can_still_be_returned() {
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        for path in ["config/red.cfg", "config/tessel.txt"] {
+            table.put(path, &"x".repeat(MAX_FILE as usize + 1));
+        }
+        let undo = |overwrite| undo(&table.game(), &table.store(), overwrite);
+        assert_eq!(undo(false), Ok(vec!["config/red.cfg".into(), "config/tessel.txt".into()]));
+        assert_eq!(undo(true), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn a_result_too_big_to_undo_is_refused() {
+        let table = Table::new();
+        let raw = SETUP.replace("valor = \"0\"", &format!("valor = \"{}\"", "9".repeat(200)));
+        let start = "[Video]\nPantallaCompleta=1\n;";
+        let text = format!("{start}{}", "x".repeat(MAX_FILE as usize - start.len()));
+        table.put("config/video.ini", &text);
+        let result = plan(&Handler::parse(&raw).unwrap(), &table.game(), 4);
+        // Sin enseñar los 4 MiB si falla.
+        assert!(result == Err(ApplyError::NotText("config/video.ini".into())));
+        // Justo en el límite sí se puede, y vuelve.
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        assert!(table.get("config/video.ini") == Some(text));
+    }
+
+    #[test]
+    fn two_handlers_never_share_a_file_even_from_different_folders() {
+        let table = Table::new();
+        let outer = SETUP
+            .replace("id = \"configuracion-local\"", "id = \"otro\"")
+            .replace("bin/juego.exe", "juego/bin/juego.exe")
+            .replace("config/tessel.txt", "juego/config/otro.txt")
+            .replace("config/red.cfg", "juego/config/red.cfg")
+            .replace("config/video.ini", "juego/config/video.ini")
+            .replace("max_jugadores", "puerto");
+        let outer = Handler::parse(&outer).unwrap();
+        let outside = || plan(&outer, table.dir.path(), 2).unwrap();
+
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        // Su «original» sería lo que dejó el primero.
+        assert_eq!(
+            apply(&outside(), &table.store()),
+            Err(ApplyError::AlreadyApplied("configuracion-local".into()))
+        );
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        table.is_original();
+
+        // Al revés, lo mismo.
+        apply(&outside(), &table.store()).unwrap();
+        assert_eq!(
+            apply(&table.plan().unwrap(), &table.store()),
+            Err(ApplyError::AlreadyApplied("otro".into()))
+        );
+        assert_eq!(undo(table.dir.path(), &table.store(), false), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn undoing_in_two_steps_leaves_no_old_copies() {
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        let dir = backup_dir(&table.store(), &table.game().canonicalize().unwrap());
+        table.put("config/red.cfg", "lo guardó el juego");
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec!["config/red.cfg".into()]));
+        assert_eq!(undo(&table.game(), &table.store(), true), Ok(vec![]));
+        table.is_original();
+        assert!(!dir.exists());
+    }
+
+    /// Como cuando un antivirus lo está mirando o su disco está lleno.
+    #[cfg(windows)]
+    #[test]
+    fn the_game_goes_back_even_if_the_backup_list_cannot_be_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let table = Table::new();
+        apply(&table.plan().unwrap(), &table.store()).unwrap();
+        let dir = backup_dir(&table.store(), &table.game().canonicalize().unwrap());
+        let busy = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(dir.join(JOURNAL)).unwrap();
+        assert!(undo(&table.game(), &table.store(), false).is_err());
+        table.is_original();
+        drop(busy);
+        // Lo que faltaba se termina después.
+        assert_eq!(undo(&table.game(), &table.store(), false), Ok(vec![]));
+        assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        table.is_original();
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_out_of_the_game_are_not_followed() {
