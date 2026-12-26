@@ -72,6 +72,12 @@ impl Scene {
     fn launch(&self) -> Option<(&LaunchStatus, bool)> {
         let game = self.game.as_ref()?;
         let status = self.session.last_launch.as_ref()?;
+        // Ya se conectó lo que faltaba.
+        if status.state == LaunchState::Warned
+            && self.session.seats_without_device(self.players as u8).is_empty()
+        {
+            return None;
+        }
         (status.game_id == game.canonical_id)
             .then_some((status, status.state == LaunchState::Failed))
     }
@@ -421,7 +427,11 @@ impl SessionDockView {
             (None | Some((_, false)), Some(error)) => (launch_text(idioma, error, true), p.danger),
             (Some((status, failed)), _) => (
                 launch_text(idioma, &status.message, failed),
-                if failed { p.danger } else { p.ink_muted },
+                match status.state {
+                    _ if failed => p.danger,
+                    LaunchState::Warned => p.warn,
+                    _ => p.ink_muted,
+                },
             ),
             (None, None) => (scene.players_label(), p.ink_muted),
         };
@@ -1066,21 +1076,24 @@ impl SessionDockView {
         let idioma = scene.idioma;
         let game = scene.game.clone()?;
         let (status, failed) = scene.launch()?;
+        let warned = status.state == LaunchState::Warned;
+        let again = if warned { i18n::ABRIR_IGUAL } else { i18n::REINTENTAR };
         Some(
             status_row(p, failed)
+                .when(warned, |el| el.text_color(rgb(p.warn)))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .child(launch_text(idioma, &status.message, failed)),
                 )
-                .when(status.retry, |el| {
+                .when(status.retry || warned, |el| {
                     el.child(
                         control(p, "launch-retry")
                             .flex_shrink_0()
                             .px(px(12.))
                             .bg(rgb(p.surface))
-                            .child(i18n::REINTENTAR.get(idioma))
+                            .child(again.get(idioma))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 // Este botón desaparece al reintentar.
                                 this.play_focus.focus(window, cx);

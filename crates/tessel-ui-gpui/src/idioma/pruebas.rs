@@ -537,6 +537,15 @@ fn catalogo_funciones_conservan_parametros_y_plurales_en_ambos_idiomas() {
         );
     }
     comprobar_ambos("tablero::error_con_mensaje", |i| tablero::error_con_mensaje(i, a), &[a]);
+    for asientos in [&[1][..], &[1, 2], &[0, 1, 2]] {
+        comprobar_ambos(
+            "tablero::jugadores_sin_mando",
+            |i| tablero::jugadores_sin_mando(i, asientos),
+            &["P2"],
+        );
+    }
+    assert!(tablero::jugadores_sin_mando(Idioma::Es, &[0, 1, 2]).starts_with("P1, P2 y P3 no tienen"));
+    assert!(tablero::jugadores_sin_mando(Idioma::En, &[3]).starts_with("P4 has no"));
     comprobar_ambos("tablero::no_se_pudo_lanzar", |i| tablero::no_se_pudo_lanzar(i, a), &[a]);
     comprobar_ambos(
         "tablero::abriendo_tienda_instalar",

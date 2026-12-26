@@ -354,6 +354,8 @@ impl SeatSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchState {
+    /// Se avisó de algo antes de abrirlo: solo se abre si se vuelve a pedir.
+    Warned,
     Pending,
     Done,
     Failed,
@@ -484,6 +486,13 @@ impl SessionStore {
         } else {
             1
         }
+    }
+
+    /// Los primeros asientos, uno por jugador, que no tienen con qué jugar: ni un mando conectado ni el
+    /// teclado.
+    pub fn seats_without_device(&self, players: u8) -> Vec<usize> {
+        let ready = |seat| self.device(seat).is_some_and(|device| device.connected);
+        (0..self.seats.len().min(players.into())).filter(|&seat| !ready(seat)).collect()
     }
 
     pub fn set_launch(&mut self, game_id: &str, state: LaunchState, message: String, retry: bool) {

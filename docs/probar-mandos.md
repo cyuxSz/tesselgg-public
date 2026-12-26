@@ -43,6 +43,8 @@ Configuración → Bluetooth y dispositivos → Agregar dispositivo.
 - ☐ Los dos Joy-Con sueltos, cada uno en su asiento, y luego unidos: el par no toma ninguno de los dos.
 - ☐ Apaga uno y conecta otro distinto o igual: el nuevo no maneja el asiento del que se fue.
 - ☐ El mismo mando por Bluetooth y con el cable puesto: sigue siendo uno.
+- ☐ Pantalla dividida con un jugador sin mando: «Jugar» avisa de quién falta y no abre nada; al pulsarlo
+  otra vez, abre.
 - ☐ Abre un juego y vuelve: los botones pulsados dentro del juego no hicieron nada aquí.
 - ☐ Abre uno que se cierre al empezar: unos cinco segundos después los mandos vuelven a manejar TesselGG.
   Uno que tarda en cargar no los pierde.
