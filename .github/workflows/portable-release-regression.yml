@@ -1,0 +1,70 @@
+name: Portable release regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/ci/**'
+      - 'scripts/package_release.ps1'
+      - 'scripts/test_and_run.ps1'
+      - 'tests/release/**'
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    name: Release-tool fixtures (not a workspace audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CARGO_NET_OFFLINE: 'true'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require fixture tools
+        id: fixture_tools
+        shell: bash
+        run: |
+          python3 -c 'import tomllib'
+          cargo --version
+          rustc --version
+          pwsh --version
+
+      - name: Check dependency-license fixtures with cargo-deny 0.22.3
+        shell: bash
+        run: |
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/tesselgg-cargo-deny.XXXXXX")"
+          asset="cargo-deny-0.22.3-x86_64-unknown-linux-musl"
+          archive="$tool_dir/cargo-deny.tar.gz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 \
+            --max-time 60 --retry 2 -o "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$asset.tar.gz"
+          printf '%s  %s\n' \
+            'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c' "$archive" \
+            | sha256sum --check --strict
+          tar --extract --gzip --file="$archive" --directory="$tool_dir" \
+            --strip-components=1 "$asset/cargo-deny"
+          export CARGO_DENY="$tool_dir/cargo-deny"
+          "$CARGO_DENY" --version
+          python3 -B -m unittest discover -v -s tests/release -p test_release_licenses.py
+
+      # A failed license gate still fails the job; do not hide the other test results.
+      - name: Check local packaging fixtures
+        if: ${{ !cancelled() && steps.fixture_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -B -m unittest discover -v -s tests/release -p test_local_release.py
+      - name: Check audit invocation fixture (no advisory scan)
+        if: ${{ !cancelled() && steps.fixture_tools.outcome == 'success' }}
+        shell: bash
+        run: python3 -B -m unittest discover -v -s tests/release -p test_audit_workspace.py
+      - name: Check workflow contracts
+        if: ${{ !cancelled() && steps.fixture_tools.outcome == 'success' }}
+        shell: bash
+        run: python3 -B -m unittest discover -v -s tests/release -p test_security_audit_workflow.py
