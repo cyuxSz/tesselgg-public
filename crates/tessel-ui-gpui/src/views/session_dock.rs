@@ -841,6 +841,7 @@ impl Render for SessionDockView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
     #[::core::prelude::v1::test]
     fn going_back_closes_the_menu_before_lowering_the_board() {
