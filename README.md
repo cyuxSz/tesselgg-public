@@ -119,6 +119,16 @@ A selection of the source code, to read. **It does not build**, because some mod
 
 ## License
 
-There is no license file yet; it is being prepared.
+TesselGG is free software, in three layers:
+
+| Part | License |
+|---|---|
+| App and engine: everything not listed below | [GPL-3.0 or later](LICENSE) |
+| `crates/tessel-handlers`, plus the sample themes, handlers and mods we publish | [MIT](crates/tessel-handlers/LICENSE-MIT) or [Apache-2.0](crates/tessel-handlers/LICENSE-APACHE), your choice |
+| Name, logos and the cat in the logo | [Trademark rules](TRADEMARKS.md) |
+
+You can use, change and share the app. If you share a changed version, you must offer its code under the same GPL and use another name and look. Anything released before this change keeps the license it came with.
 
 The app includes the Chakra Petch typeface, under the [SIL OFL 1.1 license](crates/tessel-ui-gpui/assets/fonts/ChakraPetch-OFL.txt).
+
+Want to help? Start with the [contributing guide](CONTRIBUTING.md).
