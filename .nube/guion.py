@@ -1,3 +1,2 @@
-corre('tab', 'En', 'biblioteca', [(666, 326), (834, 27)])
-corre('han', 'En', 'handlers', [(500, 230)])
-# ensayo
+corre('tab', 'En', 'biblioteca', [(666, 326), (732, 759), (729, 497), (729, 497), (729, 497)])
+corre('han', 'En', 'handlers', [('Use in a game',), ('Cork Karts',), ('See',), ('changes',)])

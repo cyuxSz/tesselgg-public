@@ -3,14 +3,17 @@ import os, sys, json, shutil, subprocess, time, ctypes as C, ctypes.wintypes as 
 exe, dest = sys.argv[1:3]
 aqui = os.path.dirname(os.path.abspath(__file__))
 exec(compile(open(aqui + '/sala.py', encoding='utf-8').read().split('apps = []')[0], aqui + '/sala.py', 'exec'))
-juegos = os.path.abspath('juegos')
-for n in ['Faro de Nubes', 'Karts de Corcho', 'Rana y Robot', 'Setas Nocturnas', 'Torre de Naipes', 'Micro Orbital', 'Polar Panic', 'Taller de Golems']:
-    d = f'{juegos}/{n}'
-    os.makedirs(d, exist_ok=True); shutil.copy(r'C:\Windows\System32\whoami.exe', f'{d}/{n}.exe')
-d = f'{juegos}/Karts de Corcho'
-for s in ('bin', 'config'): os.makedirs(f'{d}/{s}', exist_ok=True)
-shutil.copy(r'C:\Windows\System32\whoami.exe', d + '/bin/juego.exe')
-open(d + '/config/video.ini', 'w', newline='').write('[Video]\nPantallaCompleta=1\n'); open(d + '/config/red.cfg', 'w', newline='').write('max_jugadores 1\n')
+NOMBRES = {'Es': ['Faro de Nubes', 'Karts de Corcho', 'Micro Orbital', 'Polar Panic', 'Rana y Robot', 'Setas Nocturnas', 'Taller de Golems', 'Torre de Naipes'],
+    'En': ['Cloud Lighthouse', 'Cork Karts', 'Frog and Robot', 'Golem Workshop', 'Micro Orbital', 'Night Mushrooms', 'Polar Panic', 'Tower of Cards']}
+juegos = {i: os.path.abspath('juegos-' + i) for i in NOMBRES}
+for i, ns in NOMBRES.items():
+    for n in ns:
+        d = f'{juegos[i]}/{n}'
+        os.makedirs(d, exist_ok=True); shutil.copy(r'C:\Windows\System32\whoami.exe', f'{d}/{n}.exe')
+    d = f'{juegos[i]}/{ns[1]}'
+    for s in ('bin', 'config'): os.makedirs(f'{d}/{s}', exist_ok=True)
+    shutil.copy(r'C:\Windows\System32\whoami.exe', d + '/bin/juego.exe')
+    open(d + '/config/video.ini', 'w', newline='').write('[Video]\nPantallaCompleta=1\n'); open(d + '/config/red.cfg', 'w', newline='').write('max_jugadores 1\n')
 class Una(App):
     def __init__(self, nombre, idioma, vista, tema='oscuro', ajustes={}):
         self.nombre, dir = nombre, os.path.abspath(f'app-{nombre}')
@@ -19,7 +22,7 @@ class Una(App):
         id = [l.split('=')[1].strip().strip('"') for l in ej.splitlines() if l.replace(' ', '').startswith('id=')][0]
         open(f'{dir}/TesselGG_Data/handlers/{id}.toml', 'w', encoding='utf-8', newline='').write(ej)
         self.exe = shutil.copy(exe, dir + '/tesselgg-gpui.exe'); open(dir + '/tesselgg.portable', 'w').close()
-        json.dump({'idioma': idioma, 'local_notice_accepted': True, 'local_folders': [juegos], 'fetch_store_covers': False, **ajustes}, open(dir + '/TesselGG_Data/ajustes.json', 'w'))
+        json.dump({'idioma': idioma, 'local_notice_accepted': True, 'local_folders': [juegos[idioma]], 'fetch_store_covers': False, **ajustes}, open(dir + '/TesselGG_Data/ajustes.json', 'w'))
         self.p = subprocess.Popen([self.exe, f'--vista={vista}', f'--ambiente=Estandar:{tema}'], cwd=dir)
         self.h = ventana(self.p.pid); assert self.h
         time.sleep(4); self.lado('normal')
@@ -39,8 +42,7 @@ def corre(nombre, idioma, vista, pasos=(), **k):
             a.foto('0')
             for n, t in enumerate(pasos, 1):
                 a.clic(*t) if isinstance(t[0], int) else a.texto(*t)
-                a.foto(str(n))
-            print('ARBOL', nombre, a.arbol(), flush=True)
+                a.foto(str(n)); print('ARBOL', nombre, n, [(c[0]-319,c[1]-104,t) for c,t in a.arbol()][6:], flush=True)
         finally: a.p.kill(); a.p.wait()
     except Exception as e: print('FALLA', nombre, repr(e), flush=True)
 exec(open(aqui + '/guion.py', encoding='utf-8').read())
