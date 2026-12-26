@@ -1,0 +1,114 @@
+<div align="center">
+
+<img src="../assets/logo.png" alt="Logo de TesselGG: un gato que guiña el ojo en una carta" width="180" />
+
+# TesselGG
+
+**Un lanzador de juegos para jugar juntos en la misma PC.**
+
+Una sola biblioteca para todos tus juegos. Un asiento, un mando y un pedazo de pantalla para cada quien.
+
+![Estado: en desarrollo](https://img.shields.io/badge/estado-en%20desarrollo-d92c54?style=flat-square&labelColor=1c182b)
+![Plataforma: Windows](https://img.shields.io/badge/plataforma-Windows-3e78c9?style=flat-square&labelColor=1c182b)
+[![Escrito en Rust](https://img.shields.io/badge/escrito%20en-Rust-f2b632?style=flat-square&labelColor=1c182b&logo=rust&logoColor=white)](../../Cargo.toml)
+![Idiomas: inglés y español](https://img.shields.io/badge/app-English%20%2B%20Espa%C3%B1ol-6b5f9e?style=flat-square&labelColor=1c182b)
+
+<sub>[English](../../README.md) · **Español**</sub>
+
+<p>
+  <a href="#vista-de-la-app">Vista de la app</a> ·
+  <a href="#en-desarrollo">Qué hace</a> ·
+  <a href="#cómo-funciona">Cómo funciona</a> ·
+  <a href="#pruébalo">Pruébalo</a> ·
+  <a href="#qué-hay-hoy-en-main">Qué hay en <code>main</code></a>
+</p>
+
+<img src="../assets/banner.png" alt="TesselGG, un lanzador para jugar juntos" width="960" />
+
+</div>
+
+---
+
+## Por qué TesselGG
+
+Jugar en el mismo sillón debería ser fácil. En la práctica abres varios lanzadores, peleas con los mandos y acomodas ventanas a mano.
+
+TesselGG quiere juntar todo eso: eliges un juego, sientas a todos y a jugar.
+
+> [!NOTE]
+> La app está en desarrollo y todavía no tiene una versión publicada. Vive en los [pull requests abiertos](https://github.com/cyuxSz/tesselgg-public/pulls). La rama `main` solo tiene una parte del código.
+
+## Vista de la app
+
+<div align="center">
+  <img src="../assets/ui-preview-es.png" alt="Biblioteca de TesselGG con juegos de ejemplo y una colección por tienda" width="960" />
+  <br />
+  <sub>Captura real de la versión en desarrollo. Los juegos son inventados para el ejemplo.</sub>
+</div>
+
+## En desarrollo
+
+Esto es lo que ya hace la versión en revisión. Todavía no está en `main`.
+
+- **Una sola biblioteca.** Encuentra tus juegos instalados de Steam, GOG, Epic y Battle.net, y los de las carpetas que elijas.
+- **Pantalla dividida.** Abre una copia del juego por jugador y lleva cada ventana a su lugar. Las pantallas se acomodan arrastrando. Algunos juegos no permiten más de una copia.
+- **Un mando por asiento.** Pulsa un botón para sentarte. Hecho para mandos de Xbox, PlayStation y Nintendo.
+- **Handlers.** Archivos de texto que preparan un juego para varios jugadores. Ves cada cambio antes y puedes deshacerlo.
+- **Sala en la misma red.** Comparte un código y mira quién está. Por ahora solo los reúne: aún no comparte el juego.
+- **A tu gusto.** Perfiles de jugador, un gato para cada quien y 14 ambientes que puedes copiar y editar.
+
+<div align="center">
+  <img src="../assets/ui-split.png" alt="Acomodar a cuatro jugadores en dos pantallas" width="470" />
+  <img src="../assets/ui-themes.png" alt="Elegir un ambiente" width="470" />
+  <br />
+  <sub>Cuatro jugadores en dos pantallas de muestra, y los ambientes. Capturas reales de la versión en desarrollo, con la app en inglés.</sub>
+</div>
+
+**Falta:** probar con mandos físicos y con juegos reales en pantalla dividida.
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+  A["Tus tiendas y carpetas"] --> B["Biblioteca"]
+  B --> C["Eliges un juego"]
+  C --> D["Sientas a los jugadores"]
+  D --> E["Acomodas las pantallas"]
+  E --> F["Una copia por jugador"]
+```
+
+TesselGG no incluye, descarga ni revisa juegos. Tú eliges qué agregar, y necesitas tener derecho a usarlo.
+
+## Pruébalo
+
+Todavía no hay instalador. Para compilar la versión en desarrollo en Windows necesitas Git, Rust estable, las MSVC Build Tools y CMake. Usa una carpeta de ruta corta, porque CMake puede fallar con una muy larga.
+
+```powershell
+git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
+cd C:\tesselgg
+git fetch origin pull/62/head
+git switch --detach FETCH_HEAD
+cargo run --release -p tessel-ui-gpui
+```
+
+La primera compilación puede tardar cerca de media hora.
+
+## Qué hay hoy en `main`
+
+Una selección del código, para leer. **No compila**, porque todavía faltan algunos módulos y el arranque de la app.
+
+| Carpeta | Contenido |
+|---|---|
+| `crates/tessel-core` | Perfiles, partidas, biblioteca y ajustes |
+| `crates/tessel-handlers` | Lectura de handlers |
+| `crates/tessel-input` | Perfiles de mandos |
+| `crates/tessel-net` | Amigos y entrada remota |
+| `crates/tessel-platform` | Lo que permite cada sistema operativo |
+| `crates/tessel-ui` | Piezas de la interfaz |
+| `crates/tessel-web-guest` | Una página táctil para invitados |
+| `crates/tessel-win32-ffi` | Windows: pantallas, ventanas, sonido y procesos |
+| `tools/release-checks` | Comprobaciones para publicar una versión |
+
+## Licencia
+
+Todavía no hay un archivo de licencia; está en preparación.

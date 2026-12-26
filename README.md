@@ -1,0 +1,114 @@
+<div align="center">
+
+<img src="docs/assets/logo.png" alt="TesselGG logo: a winking cat on a playing card" width="180" />
+
+# TesselGG
+
+**A game launcher for playing together on the same PC.**
+
+One library for all your games. A seat, a controller and a piece of the screen for each player.
+
+![Status: in development](https://img.shields.io/badge/status-in%20development-d92c54?style=flat-square&labelColor=1c182b)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-3e78c9?style=flat-square&labelColor=1c182b)
+[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-f2b632?style=flat-square&labelColor=1c182b&logo=rust&logoColor=white)](Cargo.toml)
+![Languages: English and Spanish](https://img.shields.io/badge/app-English%20%2B%20Espa%C3%B1ol-6b5f9e?style=flat-square&labelColor=1c182b)
+
+<sub>**English** · [Español](docs/readme/README_es.md)</sub>
+
+<p>
+  <a href="#preview">Preview</a> ·
+  <a href="#in-development">What it does</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#what-main-holds-today">What is in <code>main</code></a>
+</p>
+
+<img src="docs/assets/banner.png" alt="TesselGG, a launcher for playing together" width="960" />
+
+</div>
+
+---
+
+## Why TesselGG
+
+Playing on the same couch should be easy. In practice you open several launchers, fight with controllers and move windows by hand.
+
+TesselGG wants to put that in one place: pick a game, sit everyone down and play.
+
+> [!NOTE]
+> The app is in development and has no release yet. It lives in the [open pull requests](https://github.com/cyuxSz/tesselgg-public/pulls). The `main` branch holds only part of the source code.
+
+## Preview
+
+<div align="center">
+  <img src="docs/assets/ui-preview.png" alt="TesselGG library with sample games and one collection per store" width="960" />
+  <br />
+  <sub>Real capture of the version in development. The games are made up for the example.</sub>
+</div>
+
+## In development
+
+This is what the version under review does today. It is not in `main` yet.
+
+- **One library.** Finds your installed games from Steam, GOG, Epic and Battle.net, plus the folders you choose.
+- **Split screen.** Opens one copy of the game per player and moves each window to its place. You arrange the screens by dragging. Some games do not allow more than one copy.
+- **Controllers per seat.** Press a button to take a seat. Made for Xbox, PlayStation and Nintendo controllers.
+- **Handlers.** Small text files that prepare a game for several players. You see every change first, and you can undo it.
+- **Same-network room.** Share a code and see who is in. It only gathers players for now: it does not share the game yet.
+- **Make it yours.** Player profiles, a cat avatar for each player, and 14 visual themes that you can copy and edit.
+
+<div align="center">
+  <img src="docs/assets/ui-split.png" alt="Arranging four players on two screens" width="470" />
+  <img src="docs/assets/ui-themes.png" alt="Choosing one of the visual themes" width="470" />
+  <br />
+  <sub>Arranging four players on two sample screens, and choosing a theme. Real captures of the version in development.</sub>
+</div>
+
+**Still missing:** testing with physical controllers and with real games in split screen.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Your stores and folders"] --> B["Library"]
+  B --> C["Pick a game"]
+  C --> D["Seat the players"]
+  D --> E["Arrange the screens"]
+  E --> F["One copy per player"]
+```
+
+TesselGG does not include, download or check games. You choose what to add, and you need the right to use it.
+
+## Try it
+
+There is no installer yet. To build the version in development on Windows you need Git, stable Rust, the MSVC Build Tools and CMake. Use a short folder path, because CMake can fail with very long ones.
+
+```powershell
+git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
+cd C:\tesselgg
+git fetch origin pull/62/head
+git switch --detach FETCH_HEAD
+cargo run --release -p tessel-ui-gpui
+```
+
+The first build can take close to half an hour.
+
+## What `main` holds today
+
+A selection of the source code, to read. **It does not build**, because some modules and the app's entry point are not there yet.
+
+| Folder | What is inside |
+|---|---|
+| `crates/tessel-core` | Player profiles, saves, game library and settings |
+| `crates/tessel-handlers` | Reading handler files |
+| `crates/tessel-input` | Controller profiles |
+| `crates/tessel-net` | Friends and remote input |
+| `crates/tessel-platform` | What each operating system can do |
+| `crates/tessel-ui` | Interface pieces |
+| `crates/tessel-web-guest` | A touch page for guests |
+| `crates/tessel-win32-ffi` | Windows: screens, windows, sound and processes |
+| `tools/release-checks` | Checks for publishing a version |
+
+## License
+
+There is no license file yet; it is being prepared.
