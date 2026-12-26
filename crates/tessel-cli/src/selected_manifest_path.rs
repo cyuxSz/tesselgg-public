@@ -34,12 +34,21 @@ pub fn inspect_steam_path(path: &Path) -> io::Result<SelectedSteamGame> {
 
 #[cfg(windows)]
 fn open_selected_file(path: &Path) -> io::Result<File> {
+    open_selected_with(path, tessel_win32_ffi::open_dir::open)
+}
+
+#[cfg(windows)]
+fn open_selected_with(
+    path: &Path,
+    mut open_in: impl FnMut(&File, &std::ffi::OsStr) -> io::Result<File>,
+) -> io::Result<File> {
     use std::{
-        fs::{self, OpenOptions},
+        fs::OpenOptions,
         os::windows::fs::{MetadataExt, OpenOptionsExt},
-        path::{Component, PathBuf, Prefix},
+        path::{Component, Prefix},
     };
 
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
     let local_only = || {
@@ -69,23 +78,19 @@ fn open_selected_file(path: &Path) -> io::Result<File> {
         return Err(local_only());
     }
 
-    let mut cursor = PathBuf::from(format!("{}:\\", char::from(letter)));
-    for node in &nodes {
-        cursor.push(node);
-        if fs::symlink_metadata(&cursor)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let mut current = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(format!("{}:\\", char::from(letter)))?;
+    for (i, node) in nodes.iter().enumerate() {
+        current = open_in(&current, node)?;
+        let meta = current.metadata()?;
+        let expected = if i + 1 == nodes.len() { meta.is_file() } else { meta.is_dir() };
+        if !expected || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(local_only());
         }
     }
-
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(cursor)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(local_only());
-    }
-    Ok(file)
+    Ok(current)
 }
 
 #[cfg(not(windows))]
@@ -94,4 +99,33 @@ fn open_selected_file(_: &Path) -> io::Result<File> {
         io::ErrorKind::Unsupported,
         "Esta vista de comprobación solo está disponible en Windows.",
     ))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cambiar_la_carpeta_antes_de_abrir_el_manifest_no_desvia_la_lectura() -> io::Result<()> {
+    use std::{fs, io::Read, process::Command};
+    let base = std::env::temp_dir().join(format!("tessel-acf-{}", std::process::id()));
+    fs::create_dir(&base)?;
+    let parent = base.join("steamapps");
+    let other = base.join("otra");
+    let name = "appmanifest_42.acf";
+    fs::create_dir(&parent)?;
+    fs::create_dir(&other)?;
+    fs::write(parent.join(name), b"original")?;
+    fs::write(other.join(name), b"otro")?;
+    let mut file = open_selected_with(&parent.join(name), |dir, part| {
+        if part == name {
+            fs::rename(&parent, base.join("anterior"))?;
+            let made = Command::new("cmd").args(["/C", "mklink", "/J"]).args([&parent, &other]).output()?;
+            assert!(made.status.success());
+        }
+        tessel_win32_ffi::open_dir::open(dir, part)
+    })?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    assert_eq!(data, b"original");
+    assert!(open_selected_file(&parent.join(name)).is_err());
+    drop(file);
+    fs::remove_dir_all(base)
 }

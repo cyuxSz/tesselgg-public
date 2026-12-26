@@ -166,18 +166,25 @@ impl Plan {
     }
 }
 
-/// Creation time in a generated backup filename; `None` for any other name.
 pub(super) fn snapshot_time(name: &str) -> Option<u64> {
-    let (time, nonce) = name
-        .strip_prefix("rollback_")?
-        .strip_suffix(".zip")?
-        .split_once('_')?;
-    let valid = time.bytes().all(|b| b.is_ascii_digit())
-        && nonce.len() == 16
-        && nonce
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if valid { time.parse().ok() } else { None }
+    snapshot_key(name).map(|(_, time)| time)
+}
+
+// Los dos formatos anteriores no guardaban el orden de creación.
+pub(super) fn snapshot_key(name: &str) -> Option<(u64, u64)> {
+    let mut fields = name.strip_prefix("rollback_")?.strip_suffix(".zip")?.split('_');
+    let decimal = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u64>().ok() } else { None }
+    };
+    let time = decimal(fields.next()?)?;
+    let Some(second) = fields.next() else { return Some((0, time)); };
+    let (order, nonce) = match fields.next() {
+        None => (0, second),
+        Some(nonce) => (decimal(second).filter(|n| *n > 0)?, nonce),
+    };
+    let valid = fields.next().is_none() && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then_some((order, time))
 }
 
 fn new_sibling(root: &Path, label: &str) -> PathBuf {
@@ -1433,6 +1440,9 @@ mod tests {
                 .context("expected journal snapshot")?;
             assert_eq!(staged.is_file(), cut == 4);
             assert_eq!(visible.is_file(), cut >= 5);
+            // El proceso hijo debe continuar la secuencia del perfil, incluso al preparar fuera de él.
+            let key = plan.rollback_archive.as_deref().and_then(snapshot_key).unwrap();
+            assert_eq!(key.0, 2);
 
             let old_index = before
                 .get(Path::new(INDEX))

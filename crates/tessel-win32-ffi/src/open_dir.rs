@@ -17,7 +17,7 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
             FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
             NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
         },
@@ -30,7 +30,7 @@ use windows::{
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
             FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileFullDirectoryInfo,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileFullDirectoryInfo,
             FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
             SetFileInformationByHandle,
         },
@@ -123,6 +123,19 @@ pub fn open(dir: &File, name: &OsStr) -> io::Result<File> {
         FILE_OPEN,
         FILE_OPEN_REPARSE_POINT,
     )
+}
+
+/// Abre o crea una carpeta. Quien llama descarta los puntos de reanálisis.
+pub fn open_or_create_dir(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at(dir, name, FILE_GENERIC_READ, FILE_OPEN_IF, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
+}
+
+/// No trunca hasta que quien llama haya comprobado el archivo abierto.
+pub fn open_for_write(dir: &File, name: &OsStr) -> io::Result<File> {
+    let access = FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES;
+    // Un archivo existente puede admitir escritura sin permitir borrado.
+    open_at(dir, name, access | DELETE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT)
+        .or_else(|_| open_at(dir, name, access, FILE_OPEN, FILE_OPEN_REPARSE_POINT))
 }
 
 /// Crea `name` para escribirlo y poder descartarlo. Falla con `AlreadyExists` si ya hay algo con ese

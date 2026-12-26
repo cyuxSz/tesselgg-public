@@ -29,11 +29,23 @@ pub struct SeatLaunchSpec {
     pub width: u32, pub height: u32, pub refresh_hz: u32, pub extra_args: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_platform(os_release: &str) -> HostPlatform {
+    let id = os_release.lines().rev().find_map(|line| line.trim().strip_prefix("ID="));
+    match id {
+        Some("steamos" | "\"steamos\"" | "'steamos'") => HostPlatform::SteamOsDeck,
+        _ => HostPlatform::LinuxDesktop,
+    }
+}
+
 pub fn detect_host_platform() -> PlatformCapabilities {
     #[cfg(target_os = "windows")]
     { PlatformCapabilities { platform: HostPlatform::Windows, supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "Win32 Job Objects + CPU Sets + HIDMaestro/ProtoInput" } }
     #[cfg(target_os = "linux")]
-    { PlatformCapabilities { platform: HostPlatform::LinuxDesktop, supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "gamescope + bubblewrap (bwrap) + evdev" } }
+    {
+        let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        PlatformCapabilities { platform: linux_platform(&release), supports_multi_instance_host: true, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: true, recommended_isolation_engine: "gamescope + bubblewrap (bwrap) + evdev" }
+    }
     #[cfg(target_os = "macos")]
     { PlatformCapabilities { platform: if cfg!(target_arch = "aarch64") { HostPlatform::MacOsAppleSilicon } else { HostPlatform::MacOsIntel }, supports_multi_instance_host: false, supports_p2p_guest_iroh: true, supports_steam_remote_play: true, supports_virtual_display: false, recommended_isolation_engine: "macOS Guest P2P (iroh) + Steam Remote Play / App Launcher" } }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -89,6 +101,17 @@ fn user_dirs_from(var: impl Fn(&str) -> Option<OsString>) -> Option<UserDirs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_el_id_exacto_identifica_steamos() {
+        for release in ["ID=steamos", "NAME=SteamOS\nID=\"steamos\"\n", "ID='steamos'\r\n"] {
+            assert_eq!(linux_platform(release), HostPlatform::SteamOsDeck);
+        }
+        for release in ["", "ID_LIKE=steamos", "NAME=SteamOS", "# ID=steamos",
+                        "ID=steamos-dev", "OTHER_ID=steamos", "ID=steamos\nID=arch"] {
+            assert_eq!(linux_platform(release), HostPlatform::LinuxDesktop);
+        }
+    }
 
     #[test]
     fn user_dirs_follow_each_platform() {
