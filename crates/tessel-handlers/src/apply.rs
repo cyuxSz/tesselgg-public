@@ -263,6 +263,10 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
         };
     }
     steps.retain(|step| step.before.as_ref() != Some(&step.after));
+    // Lo que no se podría volver a leer, tampoco se podría deshacer.
+    if let Some(step) = steps.iter().find(|step| step.after.len() as u64 > MAX_FILE) {
+        return Err(ApplyError::NotText(step.path.clone()));
+    }
     Ok(Plan {
         root,
         handler: handler.id().to_owned(),
@@ -588,20 +592,19 @@ fn undo_locked(root: &Path, dir: &Path, mut journal: Journal, overwrite: bool) -
 
     let mut kept = Vec::new();
     for (entry, original) in journal.files.iter().zip(&originals) {
-        let now = read(root, &entry.path);
-        let now = match now {
-            Ok(now) => now.map(|raw| hash(&raw)),
-            // Creció o ya no es un archivo: tampoco es lo que se dejó.
-            Err(ApplyError::NotText(_)) if !overwrite => {
-                kept.push(entry.clone());
-                continue;
+        let (as_before, as_left) = match read(root, &entry.path) {
+            Ok(now) => {
+                let now = now.map(|raw| hash(&raw));
+                (now == entry.before, now.as_ref() == Some(&entry.after))
             }
+            // Creció o ya no es un archivo: tampoco es lo que se dejó.
+            Err(ApplyError::NotText(_)) => (false, false),
             Err(error) => return Err(error),
         };
-        if now == entry.before {
+        if as_before {
             continue;
         }
-        if now.as_ref() != Some(&entry.after) && !overwrite {
+        if !as_left && !overwrite {
             kept.push(entry.clone());
             continue;
         }
