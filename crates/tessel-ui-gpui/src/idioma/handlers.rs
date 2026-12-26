@@ -46,6 +46,7 @@ pares! {
         "No se encontró en tu biblioteca. Puedes elegir su carpeta."
     );
     pub const POR_TIENDA = ("Its store says the game is here", "Su tienda dice que el juego está aquí");
+    pub const POR_CARPETA = ("It is the same folder, moved or renamed", "Es la misma carpeta, movida o con otro nombre");
     pub const POR_ARCHIVOS = ("Recognized by its files", "Reconocido por sus archivos");
     pub const POR_PROGRAMA = (
         "It has the game program. This handler changes no files, so nothing else can be checked",
@@ -84,6 +85,10 @@ pares! {
     pub const SIN_CAMBIOS = (
         "There is nothing to change in this game.",
         "No hay nada que cambiar en este juego."
+    );
+    pub const OTRA_INSTALACION = (
+        "This folder is not the one the handler was applied to: the game was reinstalled or replaced. Its files are not touched unless you ask. Restoring the originals puts the old settings in this installation.",
+        "Esta carpeta no es en la que se aplicó el handler: el juego se reinstaló o se cambió por otra copia. Sus archivos no se tocan si no lo pides. Devolver los originales pone los ajustes de antes en esta instalación."
     );
     pub const INCOMPLETO = (
         "It was cut off before finishing: the game may have only some of the changes. Undo it, and apply it again if you want.",

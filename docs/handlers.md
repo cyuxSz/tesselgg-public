@@ -16,12 +16,14 @@ Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin pr
 Si mueves el juego o cambias el nombre de su carpeta, su respaldo sigue guardado y la pantalla dice para qué carpeta se hizo. Al devolverla a su sitio se puede deshacer. También se puede unir a la carpeta nueva:
 
 - **Juegos de una tienda:** se busca el mismo juego en la carpeta que dice ahora la tienda.
-- **Juegos locales:** se buscan, entre las carpetas de tu biblioteca, los archivos tal como los dejó el handler. No se revisa el resto del disco.
+- **Juegos locales:** se reconoce la misma carpeta aunque tenga otro nombre, si sigue en el mismo disco. También se buscan, entre las carpetas de tu biblioteca, los archivos tal como los dejó el handler. No se revisa el resto del disco.
 - **A mano:** **Otra carpeta…** sirve si no aparece.
 
 La pantalla enseña la carpeta de antes, la de ahora y cómo está cada archivo. Nada se une hasta pulsar **Reconectar**, y eso no cambia el juego. Si hay dos copias, salen las dos.
 
-No se une una carpeta en la que nada dice que sea el mismo juego. Pasa si el handler cambiaba un solo archivo y el juego lo volvió a guardar: entonces hay que devolver la carpeta a su sitio.
+No se une una carpeta en la que nada dice que sea el mismo juego. Pasa si se copió a otro disco, el handler cambiaba un solo archivo y el juego lo volvió a guardar: entonces hay que devolver la carpeta a su sitio.
+
+Si reinstalas el juego en la misma carpeta, la pantalla lo avisa y **Deshacer** no cambia nada hasta que lo aceptes.
 
 Si desinstalaste el juego, **Quitar este respaldo…** borra sus originales después de confirmarlo. No van a la papelera. No se ofrece si el juego aparece en tu biblioteca o si no está ni la carpeta donde estaba, porque su disco puede estar desconectado.
 

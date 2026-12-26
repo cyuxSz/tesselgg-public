@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use tessel_core::store_paths::folder_id;
+
 use crate::apply::{
     Applied, ApplyError, Away, Entry, Journal, Result, applied, backup_dir, discard, game_root, hash, load, lock,
     originals, read, refuse_files_of_others, save, write,
@@ -44,10 +46,17 @@ pub struct Candidate {
     id: Option<String>,
     /// Es el mismo juego según su tienda.
     pub by_store: bool,
+    /// Es la misma carpeta, que solo cambió de nombre o de sitio en su disco.
+    pub by_folder: bool,
     pub files: Vec<(String, FileState)>,
 }
 
 impl Candidate {
+    /// Es el mismo juego aunque ningún archivo lo diga.
+    fn is_sure(&self) -> bool {
+        self.by_store || self.by_folder
+    }
+
     /// Cuántos archivos siguen como los dejó el handler. Los originales no cuentan: los tendría
     /// cualquier copia del juego.
     fn recognized(&self) -> usize {
@@ -66,13 +75,14 @@ pub fn store_id(game_dir: &Path, known: &[Known]) -> Option<String> {
 }
 
 /// Las carpetas conocidas donde puede estar el juego de un respaldo: las que su tienda dice que son el
-/// mismo juego y las que tienen algún archivo como lo dejó el handler. Si hay varias, van todas.
+/// mismo juego, la misma carpeta con otro nombre o en otro sitio y las que tienen algún archivo como lo
+/// dejó el handler. Si hay varias, van todas.
 pub fn candidates(away: &Away, known: &[Known], store: &Path) -> Vec<Candidate> {
     let mut found: Vec<Candidate> = Vec::new();
     for known in known {
         // Una que no está, está en la red, es de otro respaldo o no se puede leer no sirve.
         let Ok(candidate) = compare(away, known, store) else { continue };
-        if !candidate.by_store && candidate.recognized() == 0 {
+        if !candidate.is_sure() && candidate.recognized() == 0 {
             continue;
         }
         match found.iter_mut().find(|other| other.root == candidate.root) {
@@ -83,7 +93,7 @@ pub fn candidates(away: &Away, known: &[Known], store: &Path) -> Vec<Candidate> 
         }
     }
     found.sort_by(|a, b| {
-        let first = |c: &Candidate| (!c.by_store, usize::MAX - c.recognized());
+        let first = |c: &Candidate| (!c.by_folder, !c.by_store, usize::MAX - c.recognized());
         first(a).cmp(&first(b)).then_with(|| a.root.cmp(&b.root))
     });
     found
@@ -96,7 +106,7 @@ pub fn look(away: &Away, game_dir: &Path, known: &[Known], store: &Path) -> Resu
     let candidate = compare(away, &chosen, store)?;
     // Sin archivos que cambiar no hay nada que comparar ni que pisar: basta con que esté el programa.
     let only_options = candidate.files.is_empty() && has_program(away, &candidate.root);
-    if candidate.by_store || candidate.recognized() > 0 || only_options {
+    if candidate.is_sure() || candidate.recognized() > 0 || only_options {
         Ok(candidate)
     } else {
         Err(ApplyError::NotThisGame)
@@ -137,7 +147,8 @@ fn compare(away: &Away, known: &Known, store: &Path) -> Result<Candidate> {
         .map(|entry| Ok((entry.path.clone(), state(entry)?)))
         .collect::<Result<Vec<_>>>()?;
     let by_store = known.id.is_some() && known.id == journal.game;
-    Ok(Candidate { root, id: known.id.clone(), by_store, files })
+    let by_folder = journal.folder.is_some() && folder_id(&root) == journal.folder;
+    Ok(Candidate { root, id: known.id.clone(), by_store, by_folder, files })
 }
 
 /// El respaldo, si el juego sigue sin estar en su carpeta de antes.
@@ -199,6 +210,7 @@ fn reconnect_with(away: &Away, candidate: &Candidate, store: &Path, before_disca
     }
     let mut moved = journal.clone();
     moved.moved_from = Some(std::mem::replace(&mut moved.root, candidate.root.to_string_lossy().into_owned()));
+    moved.folder = folder_id(&candidate.root);
     if candidate.id.is_some() {
         moved.game = candidate.id.clone();
     }
@@ -398,6 +410,26 @@ mod tests {
         table.reconnect_and_undo(&found[0], "Juego renombrado");
     }
 
+    /// El handler cambia un solo archivo y el juego lo vuelve a guardar: ya nada en él lo dice.
+    #[test]
+    fn a_moved_folder_is_found_when_no_file_is_as_it_was_left() {
+        let table = Table::new(None);
+        table.rename("juego", "movido");
+        for path in ["config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+            table.put("movido", path, "lo guardó el juego");
+        }
+        let known = [table.known("movido", None)];
+        // Tampoco se ofrece borrar su respaldo.
+        assert_eq!(leftover(&table.away(), &known, &table.store()), Ok(None));
+        let found = table.find(&known);
+        assert!(found.len() == 1 && found[0].by_folder && found[0].recognized() == 0);
+        reconnect(&table.away(), &found[0], &table.store()).unwrap();
+        assert!(!applied(&table.dir("movido"), &table.store()).unwrap().unwrap().replaced);
+        assert_eq!(undo(&table.dir("movido"), &table.store(), false).unwrap().len(), 3);
+        assert_eq!(undo(&table.dir("movido"), &table.store(), true), Ok(vec![]));
+        table.is_original("movido");
+    }
+
     #[test]
     fn the_accepted_options_follow_the_game() {
         let table = Table::new(None);
@@ -421,10 +453,11 @@ mod tests {
         let known = [table.known("copia", None), table.known("movido", None), table.known("movido", None)];
         let found = table.find(&known);
         let roots: Vec<_> = found.iter().map(|found| found.root.clone()).collect();
-        assert_eq!(roots, [table.root("copia"), table.root("movido")]);
+        // Primero la que se movió: la otra solo tiene los mismos archivos.
+        assert_eq!(roots, [table.root("movido"), table.root("copia")]);
         assert_eq!(away_backups(&table.store()).unwrap().len(), 1);
         let copy = table.get("copia", "config/red.cfg");
-        table.reconnect_and_undo(&found[1], "movido");
+        table.reconnect_and_undo(&found[0], "movido");
         assert_eq!(table.get("copia", "config/red.cfg"), copy);
     }
 
@@ -659,10 +692,14 @@ mod tests {
         let handler = Handler::parse(include_str!("../ejemplos/opciones-por-jugador.toml")).unwrap();
         apply(&plan(&handler, &table.dir("juego"), 2).unwrap(), &table.store()).unwrap();
         table.rename("juego", "movido");
-        assert_eq!(table.find(&[table.known("movido", None)]), []);
+        // Ni con que encontrarlo, si se copió a otro disco.
+        fs::create_dir(table.dir("copia")).unwrap();
+        table.put("copia", "juego.exe", "exe");
+        let found = table.find(&[table.known("copia", None), table.known("movido", None)]);
+        assert!(found.len() == 1 && found[0].by_folder && found[0].root == table.root("movido"));
         let look = |name| look(&table.away(), &table.dir(name), &[], &table.store());
         assert_eq!(look("sin programa"), Err(ApplyError::NotThisGame));
-        reconnect(&table.away(), &look("movido").unwrap(), &table.store()).unwrap();
-        assert_eq!(all_applied(&table.store()).unwrap()[0].0, table.root("movido"));
+        reconnect(&table.away(), &look("copia").unwrap(), &table.store()).unwrap();
+        assert_eq!(all_applied(&table.store()).unwrap()[0].0, table.root("copia"));
     }
 }
