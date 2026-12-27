@@ -1423,13 +1423,14 @@ mod tests {
         let preview = Preview::of(&layout).unwrap();
         assert_eq!(preview.shape, 1.6);
         assert_eq!(preview.zones, [(0, [0., 0., 1., 0.5]), (1, [0., 0.5, 1., 0.5])]);
-        // Con dos pantallas, las dos se ven en su sitio.
+        // Con dos pantallas, las dos se ven y los jugadores van en la principal, a la derecha.
         let two = [screen("a", 0, 1000, 1000), screen("b", -1000, 1000, 1000)];
         for players in 2..=8 {
             let preview = Preview::of(&Layout::equal(&two, players).unwrap()).unwrap();
             assert_eq!((preview.shape, preview.zones.len()), (2., usize::from(players)));
             let area: f32 = preview.zones.iter().map(|(_, [_, _, w, h])| w * h).sum();
-            assert!((area - 1.).abs() < 0.01, "{players}: {area}");
+            assert!((area - 0.5).abs() < 0.01, "{players}: {area}");
+            assert!(preview.zones.iter().all(|(_, [x, ..])| *x >= 0.5), "{players}");
         }
     }
 
