@@ -25,7 +25,8 @@ pub enum Seen {
     Gone,
     /// Sigue abierta, sin ventana o con ella minimizada.
     NoWindow,
-    Window { id: isize, rect: Rect },
+    /// `framed`: todavía tiene barra de título o bordes que se le pueden quitar.
+    Window { id: isize, rect: Rect, framed: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,8 @@ impl Status {
 struct Current {
     id: isize,
     tries: u8,
+    /// Veces que se le quitó el marco estando ya en su sitio.
+    unframed: u8,
     /// Desde cuándo está en su sitio.
     fits_since: Option<Duration>,
 }
@@ -114,13 +117,13 @@ impl Placement {
     }
 
     /// Apunta lo visto a esa hora, contada desde que se abrió el juego. Verdadero si hay que mover
-    /// ahora la ventana a su zona.
+    /// ahora la ventana a su zona o quitarle el marco.
     pub fn look(&mut self, seen: Seen, at: Duration) -> bool {
         if self.ended {
             return false;
         }
-        let (id, rect) = match seen {
-            Seen::Window { id, rect } => (id, rect),
+        let (id, rect, framed) = match seen {
+            Seen::Window { id, rect, framed } => (id, rect, framed),
             Seen::NoWindow => {
                 self.out_of_sight(at);
                 self.gone_since = None;
@@ -146,7 +149,7 @@ impl Placement {
         self.gone_since = None;
         self.seen_since.get_or_insert(at);
         if self.current.is_none_or(|current| current.id != id) {
-            self.current = Some(Current { id, tries: 0, fits_since: None });
+            self.current = Some(Current { id, tries: 0, unframed: 0, fits_since: None });
             self.status = Status::Waiting;
         }
         let Some(current) = &mut self.current else { return false };
@@ -154,7 +157,10 @@ impl Placement {
             // La que se dejó donde estaba también puede volver sola.
             current.fits_since.get_or_insert(at);
             self.status = Status::Placed;
-            return false;
+            // El juego puede volver a ponerse el marco: no se le insiste para siempre.
+            let ask = framed && self.on_screen && current.unframed < TRIES;
+            current.unframed += u8::from(ask);
+            return ask;
         }
         if self.status == Status::Moved || self.status == Status::Refused {
             return false;
@@ -216,7 +222,18 @@ mod tests {
     const ELSEWHERE: Rect = Rect { x: 100, y: 100, w: 800, h: 600 };
 
     fn window(id: isize, rect: Rect) -> Seen {
-        Seen::Window { id, rect }
+        Seen::Window { id, rect, framed: false }
+    }
+
+    #[test]
+    fn a_window_in_place_loses_its_frame_without_insisting() {
+        let framed = |_| Seen::Window { id: 1, rect: ZONE, framed: true };
+        let mut placement = Placement::new(ZONE);
+        assert_eq!(watch(&mut placement, 0..60, framed), usize::from(TRIES));
+        assert_eq!(placement.status(), Status::Placed);
+        // Una ventana nueva empieza de cero, y sin marco no hay nada que hacer.
+        assert_eq!(watch(&mut placement, 60..70, |_| window(2, ZONE)), 0);
+        assert!(placement.look(Seen::Window { id: 3, rect: ZONE, framed: true }, Duration::from_secs(70)));
     }
 
     /// Mira cada segundo y cuenta cuántas veces se pidió moverla.

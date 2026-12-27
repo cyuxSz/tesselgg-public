@@ -13,7 +13,8 @@ pub fn physical_memory() -> Option<(u64, u64)> {
     Some((status.ullTotalPhys, status.ullAvailPhys))
 }
 
-/// DXGI enumera primero el adaptador de la pantalla principal. El presupuesto de
+/// La de la tarjeta con más memoria: en una portátil, la primera suele ser la integrada y los juegos
+/// usan la otra. El presupuesto de
 /// QueryVideoMemoryInfo es del proceso, no la memoria libre del equipo.
 #[cfg(windows)]
 pub fn dedicated_video_memory() -> Option<u64> {
@@ -23,16 +24,17 @@ pub fn dedicated_video_memory() -> Option<u64> {
 
     // SAFETY: se pide la interfaz de la fábrica fuera de DllMain y se usa en este hilo.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    for index in 0.. {
-        // SAFETY: la fábrica sigue viva y DXGI devuelve un error al terminar la lista.
-        let adapter = unsafe { factory.EnumAdapters1(index) }.ok()?;
+    // SAFETY: la fábrica sigue viva y DXGI devuelve un error al terminar la lista.
+    (0..)
+        .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
         // SAFETY: la interfaz sigue viva y la descripción se devuelve por valor.
-        let desc = unsafe { adapter.GetDesc1() }.ok()?;
-        if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 == 0 {
-            return (desc.DedicatedVideoMemory > 0).then_some(desc.DedicatedVideoMemory as u64);
-        }
-    }
-    None
+        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .filter(|desc| {
+            desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 == 0
+        })
+        .map(|desc| desc.DedicatedVideoMemory as u64)
+        .max()
+        .filter(|bytes| *bytes > 0)
 }
 
 #[cfg(not(windows))]

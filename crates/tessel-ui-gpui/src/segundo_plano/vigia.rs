@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tessel_core::store_paths::{self, Destination};
 use tessel_win32_ffi::{
+    game_window,
     process_list::{self, ProcessTable},
     registry::{self, Hive},
 };
@@ -36,6 +37,8 @@ pub struct Seguimiento {
     steam: Option<u32>,
     /// Se abrió un programa y no la tienda.
     por_programa: bool,
+    /// Se abrió una copia por jugador.
+    varias: bool,
 }
 
 /// Lo que necesita otro proceso para seguir mirando el mismo juego.
@@ -44,6 +47,7 @@ pub struct Cedido {
     familia: Familia,
     steam: Option<u32>,
     por_programa: bool,
+    varias: bool,
 }
 
 /// El seguimiento en curso, para poder cederlo desde otro hilo.
@@ -51,13 +55,27 @@ pub struct Cedido {
 pub struct Rastro(Arc<Mutex<Seguimiento>>);
 
 impl Rastro {
-    fn mirar(&self) -> Vista {
+    /// Sigue donde lo dejó otro proceso.
+    pub(super) fn retomar(cedido: Cedido) -> Self {
+        Self(Arc::new(Mutex::new(Seguimiento::retomar(cedido))))
+    }
+
+    pub(super) fn mirar(&self) -> Vista {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).mirar()
+    }
+
+    pub(super) fn varias(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).varias()
+    }
+
+    /// Mira los procesos: no es para el hilo de la interfaz.
+    pub(super) fn cerrar(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).cerrar();
     }
 
     pub fn ceder(&self) -> Cedido {
         let este = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        Cedido { familia: este.familia.clone(), steam: este.steam, por_programa: este.por_programa }
+        este.ceder()
     }
 }
 
@@ -73,18 +91,38 @@ impl Seguimiento {
         } else {
             Familia::default()
         };
-        Self { hijos: Vec::new(), familia, tabla, steam, por_programa: false }
+        Self { hijos: Vec::new(), familia, tabla, steam, por_programa: false, varias: false }
     }
 
     /// Sigue donde lo dejó otro proceso. Los programas abiertos se reconocen por su número y su hora.
     pub(super) fn retomar(cedido: Cedido) -> Self {
-        let Cedido { familia, steam, por_programa } = cedido;
-        Self { hijos: Vec::new(), familia, tabla: ProcessTable::default(), steam, por_programa }
+        let Cedido { familia, steam, por_programa, varias } = cedido;
+        Self { hijos: Vec::new(), familia, tabla: ProcessTable::default(), steam, por_programa, varias }
+    }
+
+    pub(super) fn ceder(&self) -> Cedido {
+        Cedido {
+            familia: self.familia.clone(),
+            steam: self.steam,
+            por_programa: self.por_programa,
+            varias: self.varias,
+        }
+    }
+
+    pub(super) fn varias(&self) -> bool {
+        self.varias
+    }
+
+    /// Les pide a todas las copias que se cierren, como con su X.
+    pub(super) fn cerrar(&mut self) {
+        self.mirar_procesos();
+        game_window::close(&self.familia.abiertos());
     }
 
     pub fn con_hijos(mut self, hijos: impl IntoIterator<Item = Child>) -> Self {
         self.hijos.extend(hijos);
         self.por_programa = !self.hijos.is_empty();
+        self.varias = self.hijos.len() > 1;
         for hijo in &self.hijos {
             // Mientras se sujeta, su número no puede ser de otro, aunque ya se haya cerrado.
             self.familia.registrar(hijo.id(), process_list::started(hijo.id()));
@@ -100,6 +138,10 @@ impl Seguimiento {
         if !self.por_programa && !self.familia.tiene_carpeta() {
             return steam.unwrap_or(Vista::NoSeSabe);
         }
+        self.mirar_procesos()
+    }
+
+    fn mirar_procesos(&mut self) -> Vista {
         // Si no se puede preguntar por él, se suelta y queda lo que diga la lista de procesos.
         self.hijos.retain_mut(|hijo| matches!(hijo.try_wait(), Ok(None)));
         let propios: Vec<u32> = self.hijos.iter().map(Child::id).collect();

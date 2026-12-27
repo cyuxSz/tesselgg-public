@@ -19,14 +19,18 @@ use crate::{
     views::theme::ThemePalette,
 };
 
-use tessel_core::{hardware::{self, Memory}, scanners::GameSource};
+use tessel_core::{
+    hardware::{self, Memory},
+    scanners::GameSource,
+    split_screen::{Layout, Monitor, SplitLayouts},
+};
 
 use super::{
     color_alpha,
     split_editor::SplitEditorView,
     u7_data::{steam_app_id_for_u7, store_id_for_u7},
 };
-pub use layout::{DockSpace, Panel, split_grid_for_players, topbar_seats};
+pub use layout::{DockSpace, Panel, topbar_seats};
 pub use motion::{
     DOCK_RAIL_WIDTH, DOCK_TRANSITION_MS, DOCK_WIDTH, DockWidthMotion, MULTI_TRANSITION_MS,
     MultiExpandMotion, SeatsMotion,
@@ -243,6 +247,38 @@ pub(super) struct LugarTablero {
     desplazado: (f32, f32),
 }
 
+/// La miniatura del acomodo.
+#[derive(Clone, Debug)]
+struct Preview {
+    /// Ancho entre alto de todas las pantallas juntas.
+    shape: f32,
+    /// Jugador y su zona: izquierda, arriba, ancho y alto, de 0 a 1.
+    zones: Vec<(u8, [f32; 4])>,
+}
+
+impl Preview {
+    fn of(layout: &Layout) -> Option<Self> {
+        let left = layout.monitors().map(|m| m.x).min()?;
+        let top = layout.monitors().map(|m| m.y).min()?;
+        let w = (layout.monitors().map(|m| m.x + m.w).max()? - left).max(1) as f32;
+        let h = (layout.monitors().map(|m| m.y + m.h).max()? - top).max(1) as f32;
+        let zones = layout.desktop_zones().into_iter().map(|(player, zone)| {
+            let (x, y) = ((zone.x - left) as f32, (zone.y - top) as f32);
+            (player, [x / w, y / h, zone.w as f32 / w, zone.h as f32 / h])
+        });
+        Some(Self { shape: w / h, zones: zones.collect() })
+    }
+
+    /// El que se usará al jugar. Donde no se ven las pantallas, uno de muestra.
+    fn read(dir: Option<&Path>, game: &str, players: u8) -> Option<Self> {
+        let screens = super::split_editor::connected_screens().unwrap_or_else(|| {
+            vec![Monitor { id: "muestra".into(), x: 0, y: 0, w: 1920, h: 1080, primary: true }]
+        });
+        let (saved, _) = SplitLayouts::open_typed(dir);
+        Self::of(&saved.layout_for(game, players, &screens)?.layout)
+    }
+}
+
 pub struct SessionDockView {
     stores: AppStores,
     command_tx: flume::Sender<BackendCommand>,
@@ -253,6 +289,9 @@ pub struct SessionDockView {
     scroll: ScrollHandle,
     pub(super) audio_expanded: bool,
     menu: bool,
+    /// Cómo quedará la pantalla de ese juego con esos jugadores. Sin `Preview`, se está leyendo.
+    preview: Option<((String, u8), Option<Preview>)>,
+    preview_task: Option<Task<()>>,
     /// De cerrado a abierto.
     motion: DockWidthMotion,
     /// De pequeño a completo.
@@ -383,7 +422,9 @@ impl SessionDockView {
             memory_request: None,
             memory_task: None,
             role: SessionRole::Host,
-            launch_mode: LaunchMode::MultiInstance,
+            launch_mode: LaunchMode::SplitScreen,
+            preview: None,
+            preview_task: None,
             ram_gb: 8,
             cpu_threads: 6,
         }
@@ -393,7 +434,41 @@ impl SessionDockView {
         self.home_focus = Some(focus);
     }
 
-    pub(super) fn set_split_editor(&mut self, editor: Entity<SplitEditorView>) {
+    /// Lee el acomodo en otro hilo cuando cambia el juego o los jugadores.
+    fn check_preview(&mut self, cx: &mut Context<Self>) {
+        let players = self.stores.players(cx);
+        let game = self.stores.selected_game(cx).map(|game| game.canonical_id.clone()).unwrap_or_default();
+        if players < 2 || self.preview.as_ref().is_some_and(|((g, p), _)| *g == game && *p == players) {
+            return;
+        }
+        let dir = self.stores.split_dir.clone();
+        let key = (game.clone(), players);
+        // Mientras, sigue la anterior.
+        let before = self.preview.take().and_then(|(_, preview)| preview);
+        self.preview = Some((key, before));
+        let read = cx.background_executor().spawn(async move { Preview::read(dir.as_deref(), &game, players) });
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((_, preview)) = &mut this.preview {
+                    *preview = read;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn set_split_editor(&mut self, editor: Entity<SplitEditorView>, cx: &mut Context<Self>) {
+        // Al cerrarse pudo guardar otro acomodo.
+        cx.observe(&editor, |this, editor, cx| {
+            if !editor.read(cx).is_open()
+                && let Some((key, _)) = &mut this.preview
+            {
+                key.1 = 0;
+                cx.notify();
+            }
+        })
+        .detach();
         self.split_editor = Some(editor);
     }
 
@@ -798,6 +873,7 @@ impl Render for SessionDockView {
         let p = self.palette(cx);
         let style = self.stores.theme_atmosphere.read(cx).dock_style;
         self.check_memory(cx, hardware::memory);
+        self.check_preview(cx);
         let state = self.stores.session.read(cx).dock;
         let players = usize::from(self.stores.players(cx));
         let max = self
@@ -1339,11 +1415,22 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn split_grid_matches_session_layouts() {
-        assert_eq!(split_grid_for_players(1), (1, 1));
-        assert_eq!(split_grid_for_players(2), (2, 1));
-        assert_eq!(split_grid_for_players(4), (2, 2));
-        assert_eq!(split_grid_for_players(8), (4, 2));
+    fn the_preview_shows_the_real_layout() {
+        let screen = |id: &str, x, w, h| Monitor { id: id.into(), x, y: 0, w, h, primary: x == 0 };
+        // En una pantalla de 16:10, dos jugadores van uno sobre otro.
+        let one = [screen("a", 0, 2560, 1600)];
+        let layout = Layout::equal(&one, 2).unwrap();
+        let preview = Preview::of(&layout).unwrap();
+        assert_eq!(preview.shape, 1.6);
+        assert_eq!(preview.zones, [(0, [0., 0., 1., 0.5]), (1, [0., 0.5, 1., 0.5])]);
+        // Con dos pantallas, las dos se ven en su sitio.
+        let two = [screen("a", 0, 1000, 1000), screen("b", -1000, 1000, 1000)];
+        for players in 2..=8 {
+            let preview = Preview::of(&Layout::equal(&two, players).unwrap()).unwrap();
+            assert_eq!((preview.shape, preview.zones.len()), (2., usize::from(players)));
+            let area: f32 = preview.zones.iter().map(|(_, [_, _, w, h])| w * h).sum();
+            assert!((area - 1.).abs() < 0.01, "{players}: {area}");
+        }
     }
 
     #[::core::prelude::v1::test]

@@ -6,16 +6,18 @@ pares! {
     pub const ACOMODAR_PANTALLAS = ("Arrange screens", "Acomodar pantallas");
     pub const NOTA_ACOMODO = (
         if cfg!(windows) {
-            "When you play, one copy opens per player and each window goes to its zone. Some games do not allow it."
+            "When you play, one copy opens per player and each window fills its zone, without bars. Some games do not allow it. Ctrl+Shift+F4 closes every copy; Alt+F4, only one."
         } else {
             "TesselGG does not move game windows here yet: for now it only saves the layout."
         },
         if cfg!(windows) {
-            "Al jugar se abre una copia por jugador y cada ventana va a su zona. Algunos juegos no lo permiten."
+            "Al jugar se abre una copia por jugador y cada ventana llena su zona, sin barras. Algunos juegos no lo permiten. Ctrl+Shift+F4 cierra todas las copias; Alt+F4, solo una."
         } else {
             "Aquí TesselGG todavía no mueve las ventanas del juego: por ahora solo guarda el acomodo."
         }
     );
+    pub const COPIAS_ABIERTAS = ("The copies of the game are open", "Las copias del juego están abiertas");
+    pub const CERRAR_COPIAS = ("Close all", "Cerrar todas");
     pub const VENTANAS_EN_SU_LUGAR = ("Every window is in place", "Cada ventana está en su lugar");
     pub const NO_SE_VEN_PANTALLAS = ("your screens cannot be read", "no se pueden ver tus pantallas");
     pub const SIN_ACOMODO = (

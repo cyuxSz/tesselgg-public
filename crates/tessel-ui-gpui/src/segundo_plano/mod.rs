@@ -24,6 +24,7 @@ use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window, WindowVisibility}
 use sha2::{Digest, Sha256};
 use tessel_win32_ffi::{
     background_window::{self, Place},
+    hotkeys::Hotkey,
     process_list,
     tray::{self, Tray, TrayEvent, TrayTexts},
 };
@@ -34,10 +35,12 @@ use relevo::Vigilante;
 use vigia::Rastro;
 pub(crate) use partida::Estado;
 
-fn textos(idioma: crate::idioma::Idioma) -> TrayTexts {
+/// `varias`: hay una copia del juego por jugador, y se pueden cerrar todas a la vez.
+fn textos(idioma: crate::idioma::Idioma, varias: bool) -> TrayTexts {
     TrayTexts {
         tip: "TesselGG",
         open: crate::idioma::tablero::BANDEJA_ABRIR.get(idioma),
+        close: varias.then(|| crate::idioma::tablero::BANDEJA_CERRAR_COPIAS.get(idioma)),
         quit: crate::idioma::tablero::BANDEJA_SALIR.get(idioma),
     }
 }
@@ -67,11 +70,68 @@ struct SegundoPlano {
     minimizada_por_la_app: bool,
     /// El juego en curso, para que otro proceso lo siga mirando.
     rastro: Option<Rastro>,
+    /// Con varias copias abiertas, el atajo que las cierra.
+    atajo: Option<Hotkey>,
+    /// Hay una copia abierta por jugador.
+    varias: bool,
     /// `None` si la app no se puede cerrar y volver igual, como en una muestra.
     despedida: Option<Despedida>,
 }
 
 impl Global for SegundoPlano {}
+
+impl SegundoPlano {
+    /// Apunta el juego en curso, o que ya no hay ninguno.
+    fn seguir(&mut self, rastro: Option<Rastro>) {
+        self.varias = rastro.as_ref().is_some_and(Rastro::varias);
+        if !self.varias {
+            self.atajo = None;
+        } else if self.atajo.is_none()
+            && let Some(rastro) = rastro.clone()
+        {
+            self.atajo = Hotkey::close_copies(move || rastro.cerrar());
+        }
+        self.rastro = rastro;
+    }
+}
+
+/// Hay varias copias del juego abiertas y se pueden cerrar juntas.
+pub fn hay_copias(cx: &App) -> bool {
+    cx.try_global::<SegundoPlano>().is_some_and(|plano| plano.varias)
+}
+
+/// Les pide a todas las copias que se cierren. Cada una puede guardar o preguntar antes.
+pub fn cerrar_copias(cx: &mut App) {
+    if let Some(rastro) = cx.default_global::<SegundoPlano>().rastro.clone().filter(|_| hay_copias(cx)) {
+        cx.background_executor().spawn(async move { rastro.cerrar() }).detach();
+    }
+}
+
+/// La app volvió con el juego todavía abierto: se sigue mirando para poder cerrar sus copias. No vuelve a
+/// esconder la ventana.
+pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
+    let rastro = Rastro::retomar(cedido.0);
+    let plano = cx.default_global::<SegundoPlano>();
+    let turno = plano.control.turno();
+    plano.seguir(Some(rastro.clone()));
+    cx.spawn(async move |cx| {
+        let mut nada = 0;
+        while nada < 2 {
+            cx.background_executor().timer(vigia::CADA_JUGANDO).await;
+            let rastro = rastro.clone();
+            let vista = cx.background_executor().spawn(async move { rastro.mirar() }).await;
+            nada = if vista == partida::Vista::NoCorre { nada + 1 } else { 0 };
+            if cx.update(|app| app.default_global::<SegundoPlano>().control.turno() != turno) {
+                return;
+            }
+        }
+        cx.update(|app| {
+            app.default_global::<SegundoPlano>().seguir(None);
+            app.refresh_windows();
+        });
+    })
+    .detach();
+}
 
 /// Distinta para cada carpeta de datos, así que una copia portátil no se mezcla con la instalada.
 fn clave(datos: Option<&Path>) -> String {
@@ -192,7 +252,9 @@ fn despedirse(cx: &mut App) -> Option<(String, Rastro, String)> {
 
 /// Empieza un lanzamiento: los avisos de los anteriores dejan de contar.
 pub fn nuevo_turno(cx: &mut App) -> u64 {
-    cx.default_global::<SegundoPlano>().control.lanzar()
+    let plano = cx.default_global::<SegundoPlano>();
+    plano.seguir(None);
+    plano.control.lanzar()
 }
 
 /// El del último lanzamiento.
@@ -204,7 +266,7 @@ pub fn turno(cx: &mut App) -> u64 {
 pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     if turno == plano.control.turno() {
-        plano.rastro = Some(rastro);
+        plano.seguir((!estado.es_final()).then_some(rastro));
     }
     match plano.control.aviso(turno, estado, ajuste) {
         Orden::Nada => {}
@@ -219,7 +281,7 @@ pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &
 pub fn avisar(texto: &str, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     if let Some(icono) = &plano.icono {
-        icono.notify(textos(crate::idioma::actual()).tip, texto);
+        icono.notify(textos(crate::idioma::actual(), false).tip, texto);
     } else if plano.control.oculta()
         && let Some(ventana) = plano.ventana
     {
@@ -229,9 +291,10 @@ pub fn avisar(texto: &str, cx: &mut App) {
 
 /// Pone el ícono sin detener la interfaz y, solo si quedó puesto, esconde la ventana.
 fn poner_icono(turno: u64, cx: &mut App) {
-    let clave = cx.default_global::<SegundoPlano>().clave.clone();
+    let plano = cx.default_global::<SegundoPlano>();
+    let (clave, varias) = (plano.clave.clone(), plano.varias);
     let (tx, eventos) = flume::unbounded();
-    let textos = textos(crate::idioma::actual());
+    let textos = textos(crate::idioma::actual(), varias);
     let icono = cx.background_executor().spawn(async move {
         Tray::show(&clave, textos, move |evento| {
             let _ = tx.send(evento);
@@ -283,6 +346,7 @@ fn del_icono(evento: TrayEvent, cx: &mut App) {
     match evento {
         TrayEvent::Open | TrayEvent::Wake => mostrar(cx),
         TrayEvent::Takeover => {}
+        TrayEvent::CloseCopies => cerrar_copias(cx),
         TrayEvent::Quit => {
             // Pasa por el cierre normal, que guarda y puede avisar de un problema.
             if let Some(hwnd) = cx.default_global::<SegundoPlano>().hwnd {

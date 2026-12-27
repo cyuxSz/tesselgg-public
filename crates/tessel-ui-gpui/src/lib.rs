@@ -384,6 +384,8 @@ struct Vuelta {
     /// Puede ponerse delante sin quitarle el foco a otro programa.
     activar: bool,
     lugar: Option<Lugar>,
+    /// El juego, si sigue abierto.
+    partida: Option<segundo_plano::relevo::Partidas>,
 }
 
 impl Vuelta {
@@ -394,7 +396,8 @@ impl Vuelta {
             Motivo::Termino => tessel_win32_ffi::background_window::focus_is_free(),
             Motivo::SinIcono => false,
         };
-        Self { motivo, activar, lugar }
+        // Va en la línea siguiente: se lee después de `lugar`.
+        Self { motivo, activar, lugar, partida: segundo_plano::relevo::recibir() }
     }
 
     fn ventana(&self) -> Option<LugarVentana> {
@@ -716,6 +719,13 @@ pub fn run_app() {
                             });
                             let on_launch = theme_for_games.read(app).on_launch;
                             segundo_plano::aviso(turno, estado, rastro, on_launch, app);
+                            let termino = estado.es_final() && turno == segundo_plano::turno(app);
+                            session.update(app, |session, cx| {
+                                if termino {
+                                    session.game_ended();
+                                }
+                                cx.notify();
+                            });
                         }
                         bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
@@ -753,10 +763,13 @@ pub fn run_app() {
                 .filter(|vuelta| !vuelta.activar)
                 .map(|vuelta| (vuelta.motivo, vuelta.ventana()));
             let vuelve = vuelta.is_some();
-            let lugar = vuelta.and_then(|vuelta| vuelta.lugar);
+            let (lugar, partida) = vuelta.map_or((None, None), |vuelta| (vuelta.lugar, vuelta.partida));
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 warn_before_closing(settings_writer.clone(), &stores, window, cx);
                 segundo_plano::conectar(own_data.as_deref(), window, cx);
+                if let Some(partida) = partida {
+                    segundo_plano::retomar(partida, cx);
+                }
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
                     tessel_win32_ffi::window_ops::apply_window_theme(

@@ -543,6 +543,11 @@ impl SessionStore {
         }
     }
 
+    /// El juego se cerró: que sus ventanas estén en su lugar ya no dice nada. Un problema sí se queda.
+    pub fn game_ended(&mut self) {
+        self.last_launch.take_if(|launch| launch.state == LaunchState::Done);
+    }
+
     /// Una carátula buena borra el error de la anterior del mismo juego.
     pub fn finish_cover(&mut self, game_id: String, error: Option<String>) {
         match error {

@@ -264,25 +264,6 @@ pub fn topbar_seats(players: usize) -> (usize, usize) {
     }
 }
 
-pub fn split_grid_for_players(player_count: usize) -> (usize, usize) {
-    match player_count.clamp(1, 8) {
-        1 => (1, 1),
-        2 => (2, 1),
-        3 | 4 => (2, 2),
-        5 | 6 => (3, 2),
-        _ => (4, 2),
-    }
-}
-
-/// Columnas que ocupa cada pantalla; la última llena el hueco que sobre.
-pub fn split_spans(player_count: usize) -> Vec<usize> {
-    let players = player_count.clamp(1, 8);
-    let (cols, rows) = split_grid_for_players(players);
-    let mut spans = vec![1; players];
-    spans[players - 1] += cols * rows - players;
-    spans
-}
-
 /// Cómo se reparten las secciones del tablero completo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrangement {
@@ -566,17 +547,6 @@ mod tests {
         assert_eq!(topbar_seats(5), (5, 0));
         assert_eq!(topbar_seats(6), (4, 2));
         assert_eq!(topbar_seats(8), (4, 4));
-    }
-
-    #[test]
-    fn split_view_fills_the_screen_from_one_to_eight() {
-        for players in 1..=8 {
-            let (cols, rows) = split_grid_for_players(players);
-            let spans = split_spans(players);
-            assert_eq!(spans.len(), players);
-            assert_eq!(spans.iter().sum::<usize>(), cols * rows);
-            assert!(spans.iter().all(|span| *span <= cols));
-        }
     }
 
     #[test]
