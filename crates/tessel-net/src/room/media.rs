@@ -120,6 +120,8 @@ struct State {
     entered: usize,
     /// Alguien necesita un cuadro que se vea solo.
     key: bool,
+    /// Las veces que alguien dejó de ir al día desde que se preguntó.
+    late: u32,
 }
 
 /// Los cuadros enviados que el invitado aún no enseña. Se mide el tiempo y no cuántos son: con una red lejana
@@ -294,11 +296,18 @@ impl Sharing {
         std::mem::take(&mut state.key) || state.viewers.values().any(ready)
     }
 
+    /// Cuántas veces alguien se atrasó desde la última pregunta: su conexión, o su equipo, no puede con tanto.
+    pub fn take_late(&self) -> u32 {
+        std::mem::take(&mut guard(&self.0.hub.0).late)
+    }
+
     /// No espera a nadie.
     pub fn video(&self, video: &Video) {
         let packed: Arc<[u8]> = pack(video).into();
         let now = Instant::now();
-        for viewer in guard(&self.0.hub.0).viewers.values_mut() {
+        let mut state = guard(&self.0.hub.0);
+        let State { viewers, late, .. } = &mut *state;
+        for viewer in viewers.values_mut() {
             if viewer.behind && !video.key {
                 continue;
             }
@@ -306,7 +315,9 @@ impl Sharing {
             let mut flight = guard(&viewer.flight);
             viewer.behind =
                 flight.late(now) || packed.len() > MAX_MEDIA || viewer.queue.try_send(packed.clone()).is_err();
-            if !viewer.behind {
+            if viewer.behind {
+                *late += 1;
+            } else {
                 flight.sent.push_back(now);
             }
         }
@@ -501,6 +512,8 @@ mod tests {
             guard(&state.viewers[&2].flight).sent.len() as u64
         };
         assert!((1..=MAX_FLYING as u64).contains(&sent));
+        // Se cuenta una vez, no por cada cuadro que se le salta.
+        assert_eq!((sharing.take_late(), sharing.take_late()), (1, 0));
         for number in 0..sent {
             assert_eq!(slow.next(), Some(Event::Video(video(number, number == 0))));
         }

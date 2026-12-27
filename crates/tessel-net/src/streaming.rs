@@ -65,6 +65,52 @@ impl Quality {
     }
 }
 
+/// Cuánto pesa la imagen: baja si alguien no puede con ella y vuelve poco a poco. Es una sola imagen para todos,
+/// así que manda la conexión más lenta.
+pub struct Rate {
+    max: u32,
+    bits: u32,
+    changed: Instant,
+    late: Option<Instant>,
+}
+
+impl Rate {
+    /// Con menos ya no se distingue el juego.
+    const MIN: u32 = 2_000_000;
+    /// Un atraso suelto es una pausa de la red, no falta de sitio.
+    const AGAIN: Duration = Duration::from_secs(5);
+    /// Lo que tarda en notarse un cambio.
+    const SETTLE: Duration = Duration::from_secs(1);
+    const CALM: Duration = Duration::from_secs(10);
+
+    pub fn new(max: u32, now: Instant) -> Self {
+        Self { max, bits: max, changed: now, late: None }
+    }
+
+    pub fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// `late` son los atrasos desde la vez anterior. Verdadero si el peso cambió.
+    pub fn update(&mut self, late: u32, now: Instant) -> bool {
+        let before = self.bits;
+        if late > 0 {
+            let again = self.late.replace(now).is_some_and(|last| now.saturating_duration_since(last) < Self::AGAIN);
+            if again && now.saturating_duration_since(self.changed) >= Self::SETTLE {
+                self.bits = (self.bits / 10 * 7).max(Self::MIN.min(self.max));
+                self.changed = now;
+            }
+        } else {
+            let since = self.late.map_or(self.changed, |late| late.max(self.changed));
+            if self.bits < self.max && now.saturating_duration_since(since) >= Self::CALM {
+                self.bits = (self.bits + self.max / 20).min(self.max);
+                self.changed = now;
+            }
+        }
+        self.bits != before
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamError {
     /// Este sistema no sabe capturar una ventana.
@@ -196,6 +242,7 @@ fn send_video(
     let step = Duration::from_secs(1) / quality.fps();
     let mut image = Image::default();
     let mut encoder: Option<(Encoder, u32, u32)> = None;
+    let mut rate = Rate::new(quality.bits(), start);
     let (mut due, mut sent) = (start, start);
     while !stop.load(Ordering::SeqCst) && sharing.on() {
         let now = Instant::now();
@@ -208,12 +255,18 @@ fn send_video(
         if image.data.is_empty() || sharing.viewers().is_empty() {
             continue;
         }
+        if rate.update(sharing.take_late(), now)
+            && let Some((encoder, ..)) = &mut encoder
+        {
+            // Un códec que no sepa sigue igual: se saltan cuadros, como antes.
+            encoder.set_bits(rate.bits());
+        }
         let mut key = sharing.key_wanted();
         if !new && !key && sent.elapsed() < REPEAT {
             continue;
         }
         if encoder.as_ref().is_none_or(|(_, width, height)| (*width, *height) != (image.width, image.height)) {
-            let made = Encoder::new(image.width, image.height, quality.fps(), quality.bits())?;
+            let made = Encoder::new(image.width, image.height, quality.fps(), rate.bits())?;
             encoder = Some((made, image.width, image.height));
             key = true;
         }
@@ -440,6 +493,38 @@ impl Drop for View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_weight_follows_the_slowest_connection() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut rate = Rate::new(8_000_000, start);
+        // Una pausa suelta de vez en cuando no la baja.
+        for secs in [2, 9, 20] {
+            assert!(!rate.update(1, at(secs)));
+        }
+        assert!(rate.update(1, at(22)));
+        assert_eq!(rate.bits(), 5_600_000);
+        // Lo que ya iba en camino no cuenta dos veces.
+        assert!(!rate.update(1, at(22)));
+        // Nunca menos de lo que se entiende.
+        for secs in 23..40 {
+            rate.update(1, at(secs));
+        }
+        assert_eq!(rate.bits(), Rate::MIN);
+        // Con calma vuelve, despacio y sin pasarse.
+        assert!(!rate.update(0, at(48)));
+        assert!(rate.update(0, at(49)) && !rate.update(0, at(50)));
+        assert_eq!(rate.bits(), 2_400_000);
+        for secs in 50..400 {
+            rate.update(0, at(secs));
+        }
+        assert_eq!(rate.bits(), 8_000_000);
+        // Una que ya empieza por debajo del mínimo no sube al bajar.
+        let mut small = Rate::new(1_000_000, start);
+        small.update(1, at(2));
+        assert!(!small.update(1, at(3)));
+    }
 
     #[test]
     fn sound_returns_after_the_output_is_missing_or_lost() {
