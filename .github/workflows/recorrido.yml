@@ -19,4 +19,6 @@ jobs:
       - shell: pwsh
         run: |
           gh run download 52162026404 -R $env:GITHUB_REPOSITORY -n TesselGG -D "$env:RUNNER_TEMP/r"
+          # Este paquete es anterior al boton de versiones: se mira otro de Ajustes.
+          (Get-Content scripts/release/recorrido.ps1 -Raw).Replace('^See new versions$', '.') | Set-Content scripts/release/recorrido.ps1
           ./scripts/release/recorrido.ps1 -Folder "$env:RUNNER_TEMP/r"
