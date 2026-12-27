@@ -1,0 +1,22 @@
+name: Comprobar el recorrido
+on: { push: { branches: ['nube/recorrido'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  empaquetado:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: port/version-09, persist-credentials: false }
+      - run: python3 -B -m unittest discover -v -s tests/release -p test_local_release.py
+  recorrido:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: port/version-09, persist-credentials: false }
+      - shell: pwsh
+        run: |
+          gh run download 52162026404 -R $env:GITHUB_REPOSITORY -n TesselGG -D "$env:RUNNER_TEMP/r"
+          ./scripts/release/recorrido.ps1 -Folder "$env:RUNNER_TEMP/r"
