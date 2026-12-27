@@ -18,12 +18,12 @@ use tessel_core::{
 
 use super::{cambiar_boton, mapeo_de, poner_mapeo, ruta_simple, teso_de};
 use crate::{
+    idioma::{self, Idioma},
     state::{CambioBoton, SeatProfile},
     teso::Teso,
 };
 
 pub const EXTENSION: &str = "tesselprofile";
-const YA_NO_EXISTE: &str = "Ese perfil ya no existe";
 
 /// Lo que el usuario tenía en los ajustes antes de que hubiera perfiles.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,10 +64,12 @@ pub enum Cambio {
 
 impl Cambio {
     /// Devuelve lo que haya que avisar.
-    pub fn aplicar(&self, indice: &mut ProfileIndex) -> Result<Option<String>> {
+    pub fn aplicar(&self, indice: &mut ProfileIndex, idioma: Idioma) -> Result<Option<String>> {
         let buscar = |indice: &mut ProfileIndex, id: &str| -> Result<usize> {
             let mut perfiles = indice.store.profiles.iter();
-            perfiles.position(|p| p.id == id).context(YA_NO_EXISTE)
+            perfiles
+                .position(|p| p.id == id)
+                .context(idioma::teso::PERFIL_YA_NO_EXISTE.get(idioma))
         };
         match self {
             Self::Crear(perfil) => indice.store.upsert((**perfil).clone()),
@@ -88,8 +90,7 @@ impl Cambio {
                 let entendido = |codigo: &str| Teso::desde_codigo(codigo).is_ok();
                 if indice.store.profiles[i].set_teso(&teso.codigo(), entendido) {
                     return Ok(Some(
-                        "Esta versión no entendía el Teso anterior: quedó guardado dentro del perfil."
-                            .to_owned(),
+                        idioma::teso::TESO_ANTERIOR_GUARDADO.get(idioma).to_owned(),
                     ));
                 }
             }
@@ -99,7 +100,10 @@ impl Cambio {
             }
             Self::Quitar(id) => {
                 let i = buscar(indice, id)?;
-                ensure!(indice.store.profiles.len() > 1, "Tiene que quedar al menos un perfil");
+                ensure!(
+                    indice.store.profiles.len() > 1,
+                    idioma::teso::MINIMO_UN_PERFIL.get(idioma)
+                );
                 indice.store.profiles.remove(i);
                 indice.active = indice.active_profile().map(|p| p.id.clone());
             }
@@ -110,7 +114,7 @@ impl Cambio {
 
 /// La primera vez, el Teso y el mapeo de los ajustes pasan al perfil del usuario. Nunca pisan los
 /// de un perfil que ya tenga los suyos.
-fn adoptar(indice: &mut ProfileIndex, ajustes: &Adopcion) -> Result<()> {
+fn adoptar(indice: &mut ProfileIndex, ajustes: &Adopcion, idioma: Idioma) -> Result<()> {
     if indice.active.is_some() {
         return Ok(());
     }
@@ -122,7 +126,7 @@ fn adoptar(indice: &mut ProfileIndex, ajustes: &Adopcion) -> Result<()> {
     let sirve = |p: &PlayerProfile| nada_que_traer || sin_datos(p) || ya_traido(p);
     let perfiles = &mut indice.store.profiles;
     if !perfiles.first().is_some_and(sirve) {
-        perfiles.push(PlayerProfile::new("Mi perfil", 0));
+        perfiles.push(PlayerProfile::new(idioma::teso::MI_PERFIL.get(idioma), 0));
     }
     let i = if perfiles.first().is_some_and(sirve) { 0 } else { perfiles.len() - 1 };
     if sin_datos(&perfiles[i]) {
@@ -171,14 +175,18 @@ pub enum Pedido {
 pub enum Resultado {
     /// Avisos de la apertura.
     Abierto(Vec<String>),
-    NoAbre(String),
+    /// Con los avisos de lo que sí se hizo, como apartar un índice dañado: no se repiten.
+    NoAbre {
+        error: String,
+        avisos: Vec<String>,
+    },
     /// Con lo que haya que decir.
     Hecho(Option<String>),
     Fallo(String),
     /// Partidas y respaldos de un perfil.
     Cuenta { id: String, cuenta: Result<(usize, usize), String> },
-    /// Nombre del perfil importado.
-    Importado(String),
+    /// El perfil como quedó guardado.
+    Importado(Box<PlayerProfile>),
     Conflicto {
         paquete: PathBuf,
         conflicto: Box<ProfileConflict>,
@@ -197,8 +205,8 @@ pub struct Respuesta {
     pub resultado: Resultado,
 }
 
-fn texto(error: &anyhow::Error) -> String {
-    ruta_simple(&format!("{error:#}"))
+fn texto(error: &anyhow::Error, idioma: Idioma) -> String {
+    ruta_simple(&idioma::errores::formatear_anyhow(idioma, error))
 }
 
 impl Carpetas {
@@ -212,50 +220,73 @@ impl Carpetas {
         })
     }
 
-    fn abrir(&self) -> Result<Vec<String>> {
+    /// Deja en `avisos` lo que haya que decir, también si después falla.
+    fn abrir(&self, avisos: &mut Vec<String>, idioma: Idioma) -> Result<Foto> {
         let abiertos = open_profiles(&self.perfiles, self.anterior.as_deref())?;
+        avisos.extend(
+            abiertos
+                .typed_notices
+                .iter()
+                .map(|aviso| ruta_simple(&idioma::errores::aviso_migracion(idioma, aviso))),
+        );
         if let Some(ajustes) = &self.adopcion {
-            ProfileStore::edit(&self.perfiles, |indice| adoptar(indice, ajustes))
-                .context("No se pudieron pasar tu Teso y tu mapeo al perfil")?;
+            ProfileStore::edit(&self.perfiles, |indice| adoptar(indice, ajustes, idioma))
+                .context(idioma::teso::NO_PASAR_TESO_MAPEO.get(idioma))?;
         }
-        Ok(abiertos.notices.iter().map(|aviso| ruta_simple(aviso)).collect())
+        self.foto()
     }
 
-    pub fn atender(&self, pedido: Pedido) -> (Option<Foto>, Resultado) {
+    pub fn atender(&self, pedido: Pedido, idioma: Idioma) -> (Option<Foto>, Resultado) {
         let resultado = match pedido {
-            Pedido::Abrir => match self.abrir().and_then(|avisos| Ok((self.foto()?, avisos))) {
-                Ok((foto, avisos)) => return (Some(foto), Resultado::Abierto(avisos)),
-                Err(error) => return (None, Resultado::NoAbre(texto(&error))),
-            },
-            pedido => self.hacer(pedido).unwrap_or_else(|error| Resultado::Fallo(texto(&error))),
+            Pedido::Abrir => {
+                let mut avisos = Vec::new();
+                return match self.abrir(&mut avisos, idioma) {
+                    Ok(foto) => (Some(foto), Resultado::Abierto(avisos)),
+                    Err(error) => (
+                        None,
+                        Resultado::NoAbre {
+                            error: texto(&error, idioma),
+                            avisos,
+                        },
+                    ),
+                };
+            }
+            pedido => self
+                .hacer(pedido, idioma)
+                .unwrap_or_else(|error| Resultado::Fallo(texto(&error, idioma))),
         };
         (self.foto().ok(), resultado)
     }
 
-    fn hacer(&self, pedido: Pedido) -> Result<Resultado> {
+    fn hacer(&self, pedido: Pedido, idioma: Idioma) -> Result<Resultado> {
         let dir = &self.perfiles;
         Ok(match pedido {
-            Pedido::Abrir => bail!("Los perfiles ya se abrieron"),
-            Pedido::Cambiar(cambio) => {
-                Resultado::Hecho(ProfileStore::edit(dir, |indice| cambio.aplicar(indice))?.1)
-            }
+            Pedido::Abrir => bail!(idioma::teso::PERFILES_YA_ABIERTOS.get(idioma)),
+            Pedido::Cambiar(cambio) => Resultado::Hecho(
+                ProfileStore::edit(dir, |indice| cambio.aplicar(indice, idioma))?.1,
+            ),
             Pedido::Contar(id) => {
                 let cuenta = count_saves(dir, &id)
                     .and_then(|partidas| Ok((partidas, list_rollbacks(dir, &id)?.len())))
-                    .map_err(|error| texto(&error));
+                    .map_err(|error| texto(&error, idioma));
                 Resultado::Cuenta { id, cuenta }
             }
             Pedido::Exportar { id, destino } => {
-                let (destino, confirmado) = self.destino(destino)?;
+                let (destino, confirmado) = self.destino(destino, idioma)?;
                 let store = ProfileStore::load(dir)?;
-                let perfil = store.profiles.iter().find(|p| p.id == id).context(YA_NO_EXISTE)?;
+                let perfil = store
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .context(idioma::teso::PERFIL_YA_NO_EXISTE.get(idioma))?;
                 let exportar = if confirmado { export_tesselprofile } else { export_tesselprofile_new };
                 let partidas = exportar(dir, perfil, &destino)?;
-                Resultado::Hecho(Some(format!(
-                    "{} se exportó con {} en {}",
-                    perfil.nickname,
-                    contar(partidas, "archivo de partida", "archivos de partida"),
-                    ruta_simple(&destino.display().to_string())
+                let destino_texto = ruta_simple(&destino.display().to_string());
+                Resultado::Hecho(Some(idioma::teso::perfil_exportado(
+                    idioma,
+                    &perfil.nickname,
+                    partidas,
+                    &destino_texto,
                 )))
             }
             Pedido::Importar { paquete, eleccion } => {
@@ -264,22 +295,24 @@ impl Carpetas {
                     Some((eleccion, visto)) => {
                         ensure!(
                             eleccion != ImportChoice::Replace || !pierde_teso(&visto),
-                            "No se importó: el Teso del perfil de esta PC es de una versión más nueva \
-                             de TesselGG y reemplazarlo lo borraría. Puedes agregar el paquete como nuevo"
+                            idioma::teso::NO_IMPORTA_PIERDE_TESO.get(idioma)
                         );
                         import_tesselprofile_confirmed(dir, &paquete, &mut store, eleccion, &visto)
                     }
                     None => import_tesselprofile_safe(dir, &paquete, &mut store, None),
                 };
                 match importado {
-                    Ok(perfil) => Resultado::Importado(perfil.nickname),
+                    Ok(perfil) => Resultado::Importado(Box::new(perfil)),
                     Err(error) => match error.downcast::<ProfileConflict>() {
                         Ok(conflicto) => Resultado::Conflicto {
                             paquete,
-                            locales: count_saves(dir, &conflicto.id).map_err(|e| texto(&e)),
+                            locales: count_saves(dir, &conflicto.id)
+                                .map_err(|e| texto(&e, idioma)),
                             conflicto: Box::new(conflicto),
                         },
-                        Err(error) => return Err(error.context("No se importó")),
+                        Err(error) => {
+                            return Err(error.context(idioma::teso::NO_SE_IMPORTO.get(idioma)));
+                        }
                     },
                 }
             }
@@ -288,7 +321,7 @@ impl Carpetas {
                 let lista = rutas.iter().filter_map(|ruta| {
                     Some(Respaldo {
                         archivo: ruta.file_name()?.to_str()?.to_owned(),
-                        fecha: fecha(rollback_time(ruta)?),
+                        fecha: fecha(rollback_time(ruta)?, idioma),
                     })
                 });
                 Resultado::Respaldos { lista: lista.collect(), id }
@@ -296,53 +329,50 @@ impl Carpetas {
             Pedido::Restaurar { id, archivo } => {
                 let store = ProfileStore::load_after_import_recovery(dir)?;
                 let partidas = restore_rollback(dir, &id, &archivo, &store)?;
-                Resultado::Hecho(Some(format!(
-                    "Respaldo restaurado con {}. Lo que había antes quedó en un respaldo nuevo.",
-                    contar(partidas, "archivo de partida", "archivos de partida")
-                )))
+                Resultado::Hecho(Some(idioma::teso::respaldo_restaurado(idioma, partidas)))
             }
             Pedido::Revisada(partida) => {
                 ProfileStore::dismiss_recovered_save(dir, &partida)?;
-                Resultado::Hecho(Some("Listo. La partida sigue en su carpeta.".to_owned()))
+                Resultado::Hecho(Some(idioma::teso::REVISADA_OK.get(idioma).to_owned()))
             }
             Pedido::Limpiar(copias) => {
                 let borradas = ProfileStore::clean_kept_copies(dir, &copias)?;
-                let borradas = contar(borradas, "copia borrada", "copias borradas");
-                Resultado::Hecho(Some(format!("{borradas}.")))
+                Resultado::Hecho(Some(idioma::teso::copias_borradas(idioma, borradas)))
             }
         })
     }
 
     /// Completa la extensión y dice si el selector ya preguntó por ese nombre exacto: solo entonces
     /// se puede reemplazar. Nunca deja escribir dentro de la carpeta de perfiles.
-    fn destino(&self, elegido: PathBuf) -> Result<(PathBuf, bool)> {
+    fn destino(&self, elegido: PathBuf, idioma: Idioma) -> Result<(PathBuf, bool)> {
         let con_extension = elegido.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION));
         let destino = if con_extension {
             elegido
         } else {
-            let mut nombre = elegido.file_name().context("Falta el nombre del archivo")?.to_owned();
+            let mut nombre = elegido
+                .file_name()
+                .context(idioma::teso::FALTA_NOMBRE_ARCHIVO.get(idioma))?
+                .to_owned();
             nombre.push(format!(".{EXTENSION}"));
             elegido.with_file_name(nombre)
         };
         let carpeta = destino.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let carpeta = carpeta.canonicalize().context("No se encuentra la carpeta elegida")?;
+        let carpeta = carpeta
+            .canonicalize()
+            .context(idioma::teso::CARPETA_ELEGIDA_NO_EXISTE.get(idioma))?;
         ensure!(
             !carpeta.starts_with(self.perfiles.canonicalize()?),
-            "Elige una carpeta que no sea la de los perfiles"
+            idioma::teso::CARPETA_NO_PERFILES.get(idioma)
         );
         Ok((destino, con_extension))
     }
 }
 
-pub fn contar(n: usize, uno: &str, varios: &str) -> String {
-    format!("{n} {}", if n == 1 { uno } else { varios })
-}
-
 /// Fecha y hora de esta PC.
-fn fecha(segundos: u64) -> String {
+fn fecha(segundos: u64, idioma: Idioma) -> String {
     let momento = i64::try_from(segundos).ok().and_then(|s| jiff::Timestamp::from_second(s).ok());
     momento.map_or_else(
-        || "Fecha desconocida".to_owned(),
+        || idioma::teso::FECHA_DESCONOCIDA.get(idioma).to_owned(),
         |m| m.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%d/%m/%Y %H:%M:%S").to_string(),
     )
 }
@@ -351,7 +381,7 @@ fn fecha(segundos: u64) -> String {
 pub(super) type Pendiente = Option<(u64, String)>;
 
 pub(super) enum Mensaje {
-    Pedido(u64, Pedido),
+    Pedido(u64, Pedido, Idioma),
     /// Contesta cuando ya se atendió todo lo anterior.
     Terminar(Sender<Pendiente>),
 }
@@ -364,8 +394,8 @@ pub(super) fn arrancar(carpetas: Carpetas) -> std::io::Result<(Sender<Mensaje>, 
         let mut fallo: Pendiente = None;
         while let Ok(mensaje) = rx.recv() {
             match mensaje {
-                Mensaje::Pedido(turno, pedido) => {
-                    let (foto, resultado) = carpetas.atender(pedido);
+                Mensaje::Pedido(turno, pedido, idioma) => {
+                    let (foto, resultado) = carpetas.atender(pedido, idioma);
                     if let Resultado::Fallo(error) = &resultado {
                         fallo = Some((turno, error.clone()));
                     }

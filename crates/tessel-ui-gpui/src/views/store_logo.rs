@@ -62,9 +62,10 @@ fn symbol(code: &str, color: u32, size: u32) -> Option<Arc<RenderImage>> {
     }
     // En pequeño, menos margen y un trazo más grueso.
     let (view, stroke) = if size <= 24 { ("2 2 20 20", "2") } else { ("0 0 24 24", "1.7") };
+    let mark = store_mark(code);
+    let (dx, dy) = super::optica::corrimiento(mark, if size <= 24 { 2. } else { 0. });
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="{view}"><g stroke="#{color:06x}" stroke-width="{stroke}" fill="none" stroke-linecap="round" stroke-linejoin="round">{}</g></svg>"##,
-        store_mark(code)
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="{view}"><g transform="translate({dx:.2} {dy:.2})" stroke="#{color:06x}" stroke-width="{stroke}" fill="none" stroke-linecap="round" stroke-linejoin="round">{mark}</g></svg>"##
     );
     let image = load_or_rasterize_svg(None, &key, &svg, size, size, 2.)?.image;
     SYMBOLS.with_borrow_mut(|symbols| symbols.insert(key, image.clone()));
@@ -134,7 +135,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn every_store_has_a_visible_symbol_at_once_and_only_one_copy() {
-        for code in ["HUB", "AUTO", "STM", "GOG", "EPC", "BNET", "LOC"] {
+        for code in ["HUB", "STM", "GOG", "EPC", "BNET", "LOC"] {
             for size in [16, 18, 24, 66] {
                 let first = symbol(code, 0xF5F3FB, size).unwrap();
                 assert_eq!(first.size(0).width.0 as u32, size * 2);

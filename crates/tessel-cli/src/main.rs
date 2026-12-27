@@ -552,17 +552,20 @@ fn run_cli_checks(args: &[String]) -> Option<Result<(), String>> {
             let (Some(dir), Some(zip_path)) = (args.get(2), args.get(3)) else {
                 return Some(Err(USAGE.into()));
             };
+            let dir_path = Path::new(dir);
             let choice = match args.get(4).map(String::as_str) {
                 None => None,
                 Some("--reemplazar") => Some(ImportChoice::Replace),
                 Some("--agregar-como-nuevo") => Some(ImportChoice::AddAsNew),
                 Some(_) => return Some(Err(USAGE.into())),
             };
-            let dir_path = Path::new(dir);
             // En la carpeta que usa la ventana también hay que traer antes los perfiles anteriores.
-            let shared = storage_paths(args)
-                .is_ok_and(|paths| resolved(&paths.profiles_dir) == resolved(dir_path));
-            let legacy = shared.then(legacy_profiles_dir);
+            let own = storage_paths(args).ok().map(|paths| paths.profiles_dir);
+            let shared = own.filter(|own| resolved(own) == resolved(dir_path));
+            let legacy = shared.is_some().then(legacy_profiles_dir);
+            // Por su ruta de siempre: preparar `profiles/x/..` crearía `x` dentro, y la carpeta ya no
+            // estaría vacía para traerlos.
+            let dir_path = shared.as_deref().unwrap_or(dir_path);
             let mut store = match open_profiles(dir_path, legacy.as_deref()) {
                 Ok((store, notices)) => {
                     for notice in notices {

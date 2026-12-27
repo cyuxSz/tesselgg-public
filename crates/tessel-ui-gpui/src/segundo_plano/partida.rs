@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use tessel_win32_ffi::process_list::{FileTime, ProcessInfo};
 
 /// Un programa que se cierra antes solo abría otro, o falló al empezar.
@@ -27,6 +28,9 @@ pub enum Vista {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Estado {
     Esperando,
+    /// Se vio algo del juego y ya no queda nada, sin que llegara a contar como abierto. Se sigue mirando:
+    /// un lanzador puede cerrarse y su juego tardar.
+    SeCerro,
     Jugando,
     /// Estaba abierto y ya no hay forma de saber si sigue.
     Desconocido,
@@ -48,11 +52,20 @@ pub struct Partida {
     estado: Estado,
     /// Desde cuándo se ve lo que haría cambiar de estado.
     desde: Option<Instant>,
+    /// Ya se vio algo del juego, aunque se cerrara enseguida.
+    visto: bool,
+    /// Desde cuándo no queda nada de lo que se vio antes de que contara como abierto.
+    vacio: Option<Instant>,
 }
 
 impl Partida {
     pub fn new(ahora: Instant) -> Self {
-        Self { inicio: ahora, estado: Estado::Esperando, desde: None }
+        Self { inicio: ahora, estado: Estado::Esperando, desde: None, visto: false, vacio: None }
+    }
+
+    /// La de un juego que ya se sabe que está abierto.
+    pub fn en_marcha(ahora: Instant) -> Self {
+        Self { inicio: ahora, estado: Estado::Jugando, desde: None, visto: true, vacio: None }
     }
 
     pub fn estado(&self) -> Estado {
@@ -61,19 +74,32 @@ impl Partida {
 
     /// Apunta lo visto y devuelve el estado solo si cambió.
     pub fn ver(&mut self, vista: Vista, ahora: Instant) -> Option<Estado> {
+        let esperando = matches!(self.estado, Estado::Esperando | Estado::SeCerro);
+        if esperando && vista != Vista::NoCorre {
+            // Lo que se cuenta sin nada abierto vuelve a empezar.
+            self.vacio = None;
+        }
+        self.visto |= vista == Vista::Corre;
         let mut dura = |plazo| {
             let desde = *self.desde.get_or_insert(ahora);
             ahora.saturating_duration_since(desde) >= plazo
         };
         let nuevo = match (self.estado, vista) {
-            (Estado::Esperando, Vista::Corre) if dura(CONFIRMAR) => Estado::Jugando,
-            (Estado::Esperando, Vista::Corre) => return None,
-            (Estado::Esperando, _) => {
+            (Estado::Esperando | Estado::SeCerro, Vista::Corre) if dura(CONFIRMAR) => Estado::Jugando,
+            (Estado::Esperando | Estado::SeCerro, Vista::Corre) => return None,
+            (Estado::Esperando | Estado::SeCerro, _) => {
                 self.desde = None;
-                if ahora.saturating_duration_since(self.inicio) < PLAZO {
+                if ahora.saturating_duration_since(self.inicio) >= PLAZO {
+                    Estado::NoEmpezo
+                } else if self.visto && vista == Vista::NoCorre {
+                    let vacio = *self.vacio.get_or_insert(ahora);
+                    if ahora.saturating_duration_since(vacio) < GRACIA {
+                        return None;
+                    }
+                    Estado::SeCerro
+                } else {
                     return None;
                 }
-                Estado::NoEmpezo
             }
             (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) if dura(GRACIA) => Estado::Terminado,
             (Estado::Jugando | Estado::Desconocido, Vista::NoCorre) => return None,
@@ -107,15 +133,16 @@ const AJENOS: [&str; 14] = [
 ];
 
 /// Un proceso del juego. Si termina, otro puede heredar su número.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Miembro {
     creado: Option<FileTime>,
-    /// La primera vez que ya no estaba.
+    /// Lo más tarde que pudo terminar: cuando se vio que ya no estaba o cuando nació el que heredó su
+    /// número.
     fin: Option<FileTime>,
 }
 
 /// Los procesos de un juego: el que se abrió, los que abren ellos y los de su carpeta.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Familia {
     carpeta: Option<PathBuf>,
     /// Lo que ya estaba abierto antes de lanzarlo no es de esta partida.
@@ -133,24 +160,37 @@ impl Familia {
         }
     }
 
+    /// Apunta el programa que se acaba de abrir: así cuenta lo que abra aunque se cierre antes de la
+    /// primera mirada.
+    pub fn registrar(&mut self, pid: u32, creado: Option<FileTime>) {
+        self.miembros.insert(pid, Miembro { creado, fin: None });
+    }
+
     pub fn tiene_carpeta(&self) -> bool {
         self.carpeta.is_some()
     }
 
-    /// Si queda algún proceso del juego. `propio` es el que abrimos, mientras sigue abierto.
+    /// Los procesos del juego que seguían abiertos la última vez que se miró.
+    pub fn abiertos(&self) -> Vec<u32> {
+        self.miembros.iter().filter(|(_, miembro)| miembro.fin.is_none()).map(|(pid, _)| *pid).collect()
+    }
+
+    /// Si queda algún proceso del juego. `propios` son los que abrimos, mientras siguen abiertos.
     pub fn mirar(
         &mut self,
-        propio: Option<u32>,
+        propios: &[u32],
         procesos: Option<&HashMap<u32, ProcessInfo>>,
         ahora: FileTime,
     ) -> Vista {
         let Some(procesos) = procesos else {
-            return if propio.is_some() { Vista::Corre } else { Vista::NoSeSabe };
+            return if !propios.is_empty() { Vista::Corre } else { Vista::NoSeSabe };
         };
         for (pid, miembro) in &mut self.miembros {
-            let sigue = procesos.get(pid).is_some_and(|p| p.started == miembro.creado);
-            if !sigue && propio != Some(*pid) {
-                miembro.fin.get_or_insert(ahora);
+            let actual = procesos.get(pid);
+            let sigue = actual.is_some_and(|p| p.started == miembro.creado);
+            if !sigue && !propios.contains(pid) {
+                let tope = actual.and_then(|otro| otro.started).map_or(ahora, |nace| nace.min(ahora));
+                miembro.fin = Some(miembro.fin.map_or(tope, |fin| fin.min(tope)));
             }
         }
         // El orden de la lista no dice nada: se repite hasta que no aparece ninguno más.
@@ -158,7 +198,7 @@ impl Familia {
             let nuevos: Vec<_> = procesos
                 .values()
                 .filter(|p| self.miembros.get(&p.pid).is_none_or(|m| m.fin.is_some()))
-                .filter(|p| self.es_del_juego(p, propio))
+                .filter(|p| self.es_del_juego(p, propios))
                 .map(|p| (p.pid, Miembro { creado: p.started, fin: None }))
                 .collect();
             if nuevos.is_empty() {
@@ -166,15 +206,15 @@ impl Familia {
             }
             self.miembros.extend(nuevos);
         }
-        if propio.is_some() || self.miembros.values().any(|m| m.fin.is_none()) {
+        if !propios.is_empty() || self.miembros.values().any(|m| m.fin.is_none()) {
             Vista::Corre
         } else {
             Vista::NoCorre
         }
     }
 
-    fn es_del_juego(&self, proceso: &ProcessInfo, propio: Option<u32>) -> bool {
-        if propio == Some(proceso.pid) {
+    fn es_del_juego(&self, proceso: &ProcessInfo, propios: &[u32]) -> bool {
+        if propios.contains(&proceso.pid) {
             return true;
         }
         if proceso.pid == std::process::id() || self.antes.contains(&(proceso.pid, proceso.started)) {
@@ -264,9 +304,34 @@ mod tests {
     fn a_gap_between_launcher_and_game_is_not_the_end() {
         let vistas = varias(&[(Corre, 30), (NoCorre, 4), (Corre, 30), (NoCorre, 4), (Corre, 5)]);
         assert_eq!(correr(vistas), [(3, Estado::Jugando)]);
-        // Uno que solo abre a otro y se cierra enseguida: se espera al de verdad.
+        // Uno que solo abre a otro y se cierra enseguida: se avisa, y se espera al de verdad.
         let vistas = varias(&[(Corre, 1), (NoCorre, 15), (Corre, 10)]);
-        assert_eq!(correr(vistas), [(19, Estado::Jugando)]);
+        assert_eq!(correr(vistas), [(6, Estado::SeCerro), (19, Estado::Jugando)]);
+    }
+
+    #[test]
+    fn a_game_that_closes_as_it_starts_is_told_soon_and_once() {
+        // Se dice a los cinco segundos sin nada, y el plazo entero sigue corriendo.
+        assert_eq!(
+            correr(varias(&[(Corre, 2), (NoCorre, 300)])),
+            [(2 + GRACIA.as_secs(), Estado::SeCerro), (PLAZO.as_secs(), Estado::NoEmpezo)]
+        );
+        // Una duda en medio reinicia la cuenta, y un hueco más corto no dice nada.
+        let vistas = varias(&[(Corre, 1), (NoCorre, 4), (NoSeSabe, 1), (NoCorre, 4), (Corre, 5)]);
+        assert_eq!(correr(vistas), [(13, Estado::Jugando)]);
+        // Se intenta otra vez y vuelve a cerrarse: no se repite.
+        let vistas = varias(&[(Corre, 1), (NoCorre, 10), (Corre, 2), (NoCorre, 10)]);
+        assert_eq!(correr(vistas), [(6, Estado::SeCerro)]);
+    }
+
+    #[test]
+    fn a_slow_game_is_never_taken_for_one_that_failed() {
+        // La tienda aún no abrió nada: solo se espera.
+        for nada in [NoCorre, NoSeSabe] {
+            assert_eq!(correr(varias(&[(nada, 110), (Corre, 10)])), [(113, Estado::Jugando)]);
+        }
+        // Carga despacio, pero su programa está ahí.
+        assert_eq!(correr(vec![Corre; 300]), [(3, Estado::Jugando)]);
     }
 
     #[test]
@@ -335,22 +400,45 @@ mod tests {
         // El juego vive en otra carpeta y se abre a través de uno intermedio.
         let medio = proceso(11, 10, 110, "/otra/medio.exe");
         let juego = proceso(12, 11, 120, "/otra/juego.exe");
-        assert_eq!(f.mirar(Some(10), Some(&lista(&[lanzador, medio, juego.clone()])), 200), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[juego.clone()])), 300), Corre);
+        assert_eq!(f.mirar(&[10], Some(&lista(&[lanzador, medio, juego.clone()])), 200), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[juego.clone()])), 300), Corre);
         // El número del intermedio pasa a otro programa, que abre lo suyo.
         let otro = proceso(11, 1, 350, "/otra/ajeno.exe");
         let hijo = proceso(13, 11, 360, "/otra/hijo.exe");
-        assert_eq!(f.mirar(None, Some(&lista(&[juego, otro.clone(), hijo.clone()])), 400), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[otro, hijo])), 500), NoCorre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[juego, otro.clone(), hijo.clone()])), 400), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[otro, hijo])), 500), NoCorre);
     }
 
     #[test]
     fn a_child_born_just_before_its_parent_ended_still_counts() {
         let mut f = familia(&[]);
-        assert_eq!(f.mirar(Some(10), Some(&lista(&[proceso(10, 1, 100, "/x/l.exe")])), 200), Corre);
+        assert_eq!(f.mirar(&[10], Some(&lista(&[proceso(10, 1, 100, "/x/l.exe")])), 200), Corre);
         // Entre una mirada y otra abrió el juego y se cerró.
-        assert_eq!(f.mirar(None, Some(&lista(&[proceso(12, 10, 210, "/x/j.exe")])), 300), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[])), 400), NoCorre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[proceso(12, 10, 210, "/x/j.exe")])), 300), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[])), 400), NoCorre);
+    }
+
+    #[test]
+    fn a_launcher_gone_before_the_first_look_still_counts() {
+        let juego = proceso(12, 10, 110, "/x/j.exe");
+        let mut f = familia(&[]);
+        f.registrar(10, Some(100));
+        assert_eq!(f.mirar(&[], Some(&lista(&[juego.clone()])), 200), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[])), 300), NoCorre);
+        // Sin apuntarlo no se sabría de quién es.
+        assert_eq!(familia(&[]).mirar(&[], Some(&lista(&[juego])), 200), NoCorre);
+    }
+
+    #[test]
+    fn children_of_whoever_inherits_the_number_are_not_the_game() {
+        let mut f = familia(&[]);
+        assert_eq!(f.mirar(&[10], Some(&lista(&[proceso(10, 1, 100, "/x/l.exe")])), 200), Corre);
+        // Todo pasa entre dos miradas: el lanzador abre el juego, se cierra y otro hereda su número.
+        let juego = proceso(12, 10, 210, "/x/j.exe");
+        let otro = proceso(10, 1, 220, "/otra/ajeno.exe");
+        let hijo = proceso(13, 10, 230, "/otra/hijo.exe");
+        assert_eq!(f.mirar(&[], Some(&lista(&[juego, otro.clone(), hijo.clone()])), 300), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[otro, hijo])), 400), NoCorre);
     }
 
     #[test]
@@ -359,14 +447,14 @@ mod tests {
         let tienda = proceso(6, 1, 60, "/tienda/EpicGamesLauncher.exe");
         let mut f = familia(&[vieja.clone(), tienda.clone()]);
         // Lo que ya estaba abierto no es el juego recién lanzado.
-        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), tienda.clone()])), 100), NoCorre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[vieja.clone(), tienda.clone()])), 100), NoCorre);
         let vecino = proceso(7, 6, 105, &format!("{JUEGO} 2/juego.exe"));
-        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), vecino.clone()])), 110), NoCorre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[vieja.clone(), vecino.clone()])), 110), NoCorre);
         let juego = proceso(8, 6, 120, &en_carpeta("bin/juego.exe"));
-        assert_eq!(f.mirar(None, Some(&lista(&[vieja.clone(), vecino, juego])), 130), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[vieja, tienda])), 200), NoCorre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[vieja.clone(), vecino, juego])), 130), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[vieja, tienda])), 200), NoCorre);
         // El mismo número que uno de antes, pero más nuevo, sí cuenta.
-        assert_eq!(f.mirar(None, Some(&lista(&[proceso(5, 1, 250, &en_carpeta("j.exe"))])), 300), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[proceso(5, 1, 250, &en_carpeta("j.exe"))])), 300), Corre);
     }
 
     #[test]
@@ -378,24 +466,24 @@ mod tests {
         let web = proceso(13, 10, 120, "/web/msedge.exe");
         let fuera = [steam, suyo, web];
         let todos: Vec<_> = fuera.iter().cloned().chain([juego]).collect();
-        assert_eq!(f.mirar(Some(10), Some(&lista(&todos)), 200), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&fuera)), 300), NoCorre);
+        assert_eq!(f.mirar(&[10], Some(&lista(&todos)), 200), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&fuera)), 300), NoCorre);
     }
 
     #[test]
     fn hidden_details_are_not_invented() {
         // Sin lista solo se sabe del que abrimos.
         let mut f = familia(&[]);
-        assert_eq!(f.mirar(Some(10), None, 100), Corre);
-        assert_eq!(f.mirar(None, None, 200), NoSeSabe);
+        assert_eq!(f.mirar(&[10], None, 100), Corre);
+        assert_eq!(f.mirar(&[], None, 200), NoSeSabe);
         // Windows no deja ver la ruta del juego, pero lo abrió el nuestro.
         let mut f = familia(&[]);
         let propio = proceso(10, 1, 100, "/x/l.exe");
         let mut oculto = proceso(11, 10, 110, "/x/j.exe");
         (oculto.started, oculto.path) = (None, None);
-        assert_eq!(f.mirar(Some(10), Some(&lista(&[propio, oculto.clone()])), 200), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[oculto])), 300), Corre);
-        assert_eq!(f.mirar(None, Some(&lista(&[])), 400), NoCorre);
+        assert_eq!(f.mirar(&[10], Some(&lista(&[propio, oculto.clone()])), 200), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[oculto])), 300), Corre);
+        assert_eq!(f.mirar(&[], Some(&lista(&[])), 400), NoCorre);
     }
 
     #[test]

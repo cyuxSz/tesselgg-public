@@ -1,6 +1,6 @@
 use gpui_kit::{rgb, Rgba};
 
-use crate::ambientes::{self, AmbienteId, Esquinas, Estilo, Sombra, contraste::contraste};
+use crate::ambientes::{self, AmbienteId, Esquinas, Estilo, Sombra, contraste::{TEXTO, contraste}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ThemePalette {
@@ -132,6 +132,14 @@ impl ThemePalette {
     pub(super) fn accent_hover(&self) -> u32 {
         let lejos = if self.on_accent() == 0xFFFFFF { 0x000000 } else { 0xFFFFFF };
         mix(self.accent, lejos, 0.16)
+    }
+
+    /// `color` acercado a la tinta lo justo para que se lea sobre `fondo`.
+    pub(super) fn legible(&self, color: u32, fondo: u32) -> u32 {
+        (0..=10)
+            .map(|paso| mix(color, self.ink, paso as f32 / 10.))
+            .find(|tinta| contraste(*tinta, fondo) >= TEXTO)
+            .unwrap_or(self.ink)
     }
 
     /// La tinta que mejor se lee sobre un botón lleno del acento.
@@ -300,9 +308,10 @@ pub(super) mod buttons {
             let down = set_pressed(true);
             let up = set_pressed(false);
             let cancel = set_pressed(false);
-            let inset = self.height * 0.015 * press;
+            let height = crate::views::sofa::zona(self.height);
+            let inset = height * 0.015 * press;
             button
-                .h(px(self.height - 2. * inset))
+                .h(px(height - 2. * inset))
                 .my(px(inset))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| down(cx))
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| up(cx))
