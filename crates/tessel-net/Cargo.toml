@@ -31,3 +31,7 @@ harness = false
 [[test]]
 name = "partida_entre_procesos"
 harness = false
+
+[[test]]
+name = "mala_red"
+harness = false
