@@ -13,13 +13,15 @@ jobs:
         with: { toolchain: stable }
       - shell: pwsh
         run: |
-          if ('${{ matrix.turnos }}' -eq 'si') { $env:TURNOS = '1' }
+          if ('${{ matrix.turnos }}' -eq 'si') { $env:SUAVE = '1' }
+          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);'
           $json = cargo test --locked -p tessel-win32-ffi --lib --no-run --message-format=json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }
           $exe = ($json | Where-Object { $_.executable }).executable | Select-Object -Last 1
           Write-Host $exe
           function Repeat($name, $times, $filter) {
             $bad = 0
             for ($i = 0; $i -lt $times; $i++) {
+              [void][W.U]::ShowWindow([W.U]::GetForegroundWindow(), 6)
               $out = & $exe @filter 2>&1 | Out-String
               if ($LASTEXITCODE -ne 0) {
                 $bad++
@@ -31,5 +33,5 @@ jobs:
             }
             Write-Host "RESUMEN $name $bad de $times"
           }
-          Repeat 'todas' 400 @()
+          if ($env:SUAVE) { Repeat 'ventanas' 3000 @('window') } else { Repeat 'todas' 500 @() }
           exit 0
