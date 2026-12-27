@@ -15,10 +15,10 @@ jobs:
     env: { GH_TOKEN: '${{ github.token }}' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: port/version-09, persist-credentials: false }
+        with: { persist-credentials: false }
       - shell: pwsh
         run: |
           gh run download 52162026404 -R $env:GITHUB_REPOSITORY -n TesselGG -D "$env:RUNNER_TEMP/r"
           # Este paquete es anterior al boton de versiones: se mira otro de Ajustes.
-          (Get-Content scripts/release/recorrido.ps1 -Raw).Replace('^See new versions$', '.') | Set-Content scripts/release/recorrido.ps1
-          ./scripts/release/recorrido.ps1 -Folder "$env:RUNNER_TEMP/r"
+          (Get-Content recorrido.ps1 -Raw).Replace('^See new versions$', '.') | Set-Content recorrido.ps1
+          ./recorrido.ps1 -Folder "$env:RUNNER_TEMP/r"
