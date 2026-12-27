@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, crear, dividida, errores, general, handlers, mandos, mods, partida, sala, secciones, tablero, teso,
+    Idioma, Par, ajustes, amigos, biblioteca, crear, dividida, errores, general, handlers, mandos, mods, partida, sala, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
