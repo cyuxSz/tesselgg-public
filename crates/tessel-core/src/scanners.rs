@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::local_title;
 use crate::cover_fetch::is_store_cover_url;
 use crate::store_covers::{
     EpicCatalog, best_cover, every_steam_cover, is_plain_dir, is_plain_file, steam_covers,
@@ -445,12 +446,14 @@ fn scan_entries(
             Err(_) => continue,
         };
         if sub.is_dir() {
-            if let Some(exe) = guess_exe(&sub) {
-                let title = sub.file_name().and_then(|n| n.to_str()).unwrap_or("Local").replace('_', " ");
-                let cover = find_local_cover_in_dir(&sub);
+            if let Some((inner, exe)) = find_local_game(&sub) {
+                let folder = sub.file_name().and_then(|n| n.to_str()).unwrap_or("Local");
+                let inside = [inner.file_name(), exe.file_stem()].into_iter().flatten().filter_map(|n| n.to_str());
+                let cover = find_local_cover_in_dir(&sub).or_else(|| find_local_cover_in_dir(&inner));
                 out.push(DiscoveredGame {
-                    id: format!("local-{}", title.to_lowercase()),
-                    title,
+                    // El nombre entero: dos copias del mismo juego son dos ediciones.
+                    id: format!("local-{}", folder.replace('_', " ").to_lowercase()),
+                    title: local_title::best(folder, inside),
                     source: GameSource::LocalCustom,
                     install_dir: sub,
                     exe_path: Some(exe),
@@ -464,10 +467,43 @@ fn scan_entries(
     Ok(out)
 }
 
+/// La carpeta donde está el juego y su programa. Al descomprimir, el juego suele quedar en otra
+/// carpeta más adentro: se baja mientras haya una sola posible.
+fn find_local_game(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    const MAX_DEPTH: usize = 2;
+    let mut dir = folder.to_path_buf();
+    for _ in 0..=MAX_DEPTH {
+        if let Some(exe) = guess_exe(&dir) {
+            return Some((dir, exe));
+        }
+        let mut inner = fs::read_dir(&dir).ok()?.flatten().filter(|entry| {
+            // Un enlace no cuenta como carpeta.
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !name.starts_with(['_', '.'])
+                && !["redist", "directx", "support"].iter().any(|extra| name.contains(extra))
+        });
+        let only = inner.next()?;
+        if inner.next().is_some() {
+            return None;
+        }
+        dir = only.path();
+    }
+    None
+}
+
+/// `setup.exe`, `Setup_Juego.exe`, `install.exe`: instalan un juego, no lo abren.
+fn is_installer(file_name: &str) -> bool {
+    let name = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    ["setup", "install", "installer"].contains(&name)
+        || ["setup_", "setup-", "setup "].iter().any(|start| name.starts_with(start))
+}
+
 /// Auxiliares conocidos de informes de fallos; "crash" a secas puede ser parte del título.
 fn is_crash_helper(file_name: &str) -> bool {
     const HELPERS: &[&str] = &[
         "crashreport", "crashhandler", "crashpad", "crashsender", "crashdump", "crashupload", "crashservice",
+        "createdump",
     ];
     let compact: String = file_name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     HELPERS.iter().any(|h| compact.contains(h))
@@ -496,7 +532,10 @@ fn largest_exe(dir: &Path, locate: impl Fn(PathBuf) -> Option<PathBuf>) -> Optio
             continue;
         }
         let l = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if ["unins", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b)) || is_crash_helper(&l) {
+        if ["unins", "redist", "dxsetup", "anticheat"].iter().any(|b| l.contains(b))
+            || is_crash_helper(&l)
+            || is_installer(&l)
+        {
             continue;
         }
         let Some(p) = locate(p) else { continue; };
@@ -644,6 +683,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].exe_path, Some(game.join("CrashBandicoot.exe")));
+    }
+
+    #[test]
+    fn a_game_one_folder_deeper_is_found_with_its_clean_name() {
+        let root = tempfile::tempdir().unwrap();
+        let put = |path: &str| {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"exe").unwrap();
+        };
+        put("Data.Hall.Tycoon-Portal.com (1)/DataHall Tycoon/Hall.exe");
+        put("Data.Hall.Tycoon-Portal.com (1)/_CommonRedist/dotnet_setup.exe");
+        put("OceanBase2.OnlineFix.Site.com/OceanBase2.exe");
+        put("OceanBase2.v0.2.Site.com/OceanBase2.exe");
+        put("Star.Garden.2.v1.0-GROUP/Star.Garden.2.v1.0-GROUP/createdump.exe");
+        put("Star.Garden.2.v1.0-GROUP/Star.Garden.2.v1.0-GROUP/StarGarden2.exe");
+        put("Instalador/setup.exe");
+        put("Instalador/Setup_Juego.exe");
+        put("Varios/Uno/uno.exe");
+        put("Varios/Dos/dos.exe");
+        let mut found = scan_custom_folder(root.path());
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        let titles: Vec<_> = found.iter().map(|game| game.title.as_str()).collect();
+        assert_eq!(titles, ["DataHall Tycoon", "OceanBase 2", "OceanBase 2", "Star Garden 2"]);
+        for game in &found {
+            assert!(game.exe_path.as_ref().unwrap().starts_with(&game.install_dir));
+        }
+        assert!(found[3].exe_path.as_ref().unwrap().ends_with("StarGarden2.exe"));
+        // Las dos copias del mismo juego son una sola carta.
+        let unified = unify_discovered_games(found);
+        assert_eq!(unified.iter().map(|entry| entry.editions.len()).collect::<Vec<_>>(), [1, 2, 1]);
     }
 
     #[test]

@@ -902,7 +902,7 @@ impl Render for SessionDockView {
             let curve = |small: f32, full: f32| small + (full - small) * size;
             shell.child(table_shape(
                 curve(150., now_panel.w / 2.),
-                curve(84., 44.),
+                curve(84., layout::TABLE_CURVE),
                 p,
             ))
         } else {

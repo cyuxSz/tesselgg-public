@@ -5,6 +5,8 @@ pub mod authorized_backup;
 pub mod config;
 pub mod cover_fetch;
 mod cover_hosts;
+mod cover_search;
+mod local_title;
 pub mod delta_sync;
 pub mod handler;
 pub mod hardware;

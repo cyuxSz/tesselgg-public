@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::{self, Cursor},
     path::{Path, PathBuf},
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 use crate::cover_hosts::{PublicResolver, redirect_policy, store_of_host};
+use crate::cover_search::{Unreachable, is_search_url, steam_app, steam_covers};
 use crate::safe_store::lock_file;
 use crate::scanners::GameSource;
 use crate::store_paths::read_limited;
@@ -36,6 +37,8 @@ pub struct CoverFetchRequest {
     pub store_id: String,
     pub steam_app_id: Option<u32>,
     pub manifest_cover_url: Option<String>,
+    /// Nombre con el que buscar la portada en Steam si la tienda del juego no da ninguna.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +103,11 @@ impl From<io::Error> for CoverFetchError {
 
 pub trait CoverFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> FetchResponse;
+
+    /// Pregunta al catálogo de Steam. Sin catálogo no se encuentra nada.
+    fn search(&self, _url: &str) -> FetchResponse {
+        FetchResponse::NotFound
+    }
 }
 
 pub struct ReqwestCoverFetcher {
@@ -146,7 +154,19 @@ impl CoverFetcher for ReqwestCoverFetcher {
         if !is_valid_https_cover_url(url) {
             return FetchResponse::TransientError("invalid cover URL".to_owned());
         }
+        self.get(url)
+    }
 
+    fn search(&self, url: &str) -> FetchResponse {
+        if !is_search_url(url) {
+            return FetchResponse::TransientError("invalid search URL".to_owned());
+        }
+        self.get(url)
+    }
+}
+
+impl ReqwestCoverFetcher {
+    fn get(&self, url: &str) -> FetchResponse {
         let client = self.client.clone();
         let url_owned = url.to_owned();
 
@@ -380,7 +400,7 @@ pub fn is_store_cover_url(source: GameSource, raw: &str) -> bool {
 /// Selecciona únicamente URLs oficiales según la tienda:
 /// - Steam: CDN público oficial en prioridad `library_600x900_2x.jpg` → `library_600x900.jpg` → `header.jpg`.
 /// - Epic / GOG / Battle.net: solo si el escáner trae URL del manifiesto local.
-/// - Local: sin descarga.
+/// - Local: ninguna; su portada se busca por nombre en [`crate::cover_search`].
 pub fn candidate_urls(req: &CoverFetchRequest) -> Vec<String> {
     match req.source {
         GameSource::Steam => {
@@ -750,6 +770,25 @@ fn should_refresh_store_cover(data_dir: &Path, game_id: &str, req: &CoverFetchRe
     }
 }
 
+/// Lo que ofrece el catálogo de Steam cuando las direcciones conocidas no bastan: por su número si
+/// el juego es de Steam, y si no, por su nombre.
+fn searched_urls(
+    req: &CoverFetchRequest,
+    config: &CoverFetchConfig,
+    fetcher: &dyn CoverFetcher,
+) -> Result<Vec<String>, Unreachable> {
+    let app = match (req.source, req.title.as_deref()) {
+        (GameSource::Steam, _) => req.steam_app_id.filter(|&id| id > 0),
+        (_, Some(title)) => steam_app(fetcher, title)?,
+        (_, None) => None,
+    };
+    match app {
+        // El usuario pudo apagar las portadas de internet entre una pregunta y la otra.
+        Some(app) if config.allows_network() => steam_covers(fetcher, app),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Descarga (una sola vez) la portada oficial de un juego y la guarda de forma permanente en
 /// `<datos>/portadas/<game_id>/cover.<ext>` (sin caducidad).
 /// Los marcadores negativos `.miss` se guardan en `cache_dir` (borrable).
@@ -778,8 +817,10 @@ pub fn fetch_cover_with_fetcher(
         return CoverFetchOutcome::NegativeCached;
     }
 
-    let urls = candidate_urls(req);
-    if urls.is_empty() {
+    let mut urls = VecDeque::from(candidate_urls(req));
+    let can_search = existing.is_none() && (req.title.is_some() || req.source == GameSource::Steam);
+    let mut searched = !can_search;
+    if urls.is_empty() && !can_search {
         return match existing {
             Some(path) => CoverFetchOutcome::Cached(path),
             None => CoverFetchOutcome::SkippedNoOfficialSource,
@@ -788,14 +829,25 @@ pub fn fetch_cover_with_fetcher(
 
     let mut all_not_found = true;
 
-    for url in &urls {
+    loop {
+        let Some(url) = urls.pop_front() else {
+            if searched || !all_not_found || !config.allows_network() {
+                break;
+            }
+            searched = true;
+            match searched_urls(req, config, fetcher) {
+                Ok(found) => urls.extend(found),
+                Err(Unreachable) => all_not_found = false,
+            }
+            continue;
+        };
         let mut attempt: u8 = 0;
         loop {
             if !config.allows_network() {
                 return find_permanent_cover(data_dir, game_id)
                     .map_or(CoverFetchOutcome::SkippedDisabled, CoverFetchOutcome::Cached);
             }
-            match fetcher.fetch(url) {
+            match fetcher.fetch(&url) {
                 FetchResponse::Ok(bytes) => {
                     let meta = format!("store:{url}");
                     // Durante la descarga el usuario pudo poner la suya: se mira otra vez.
@@ -846,6 +898,10 @@ pub fn fetch_cover_with_fetcher(
 
     if let Some(current) = find_permanent_cover(data_dir, game_id) {
         return CoverFetchOutcome::Cached(current);
+    }
+
+    if !config.allows_network() {
+        return CoverFetchOutcome::SkippedDisabled;
     }
 
     if all_not_found {
@@ -954,6 +1010,7 @@ mod tests {
             store_id: "620".to_owned(),
             steam_app_id: Some(620),
             manifest_cover_url: None,
+            title: None,
         };
         let config = CoverFetchConfig {
             live: Some(Arc::clone(&live)),
@@ -1136,6 +1193,7 @@ mod tests {
             store_id: "620".into(),
             steam_app_id: Some(620),
             manifest_cover_url: None,
+            title: None,
         };
         let urls = candidate_urls(&steam);
         assert_eq!(urls.len(), 6);
@@ -1164,6 +1222,7 @@ mod tests {
                 store_id: "sample".into(),
                 steam_app_id: None,
                 manifest_cover_url: None,
+                title: None,
             };
             assert!(candidate_urls(&no_url).is_empty());
 
@@ -1173,6 +1232,7 @@ mod tests {
                 store_id: "sample".into(),
                 steam_app_id: None,
                 manifest_cover_url: Some("http://images.gog.com/cover.jpg".into()),
+                title: None,
             };
             assert!(candidate_urls(&bad_http).is_empty());
 
@@ -1181,6 +1241,7 @@ mod tests {
                 store_id: "sample".into(),
                 steam_app_id: None,
                 manifest_cover_url: Some("https://127.0.0.1/cover.jpg".into()),
+                title: None,
             };
             assert!(candidate_urls(&bad_local).is_empty());
 
@@ -1197,6 +1258,7 @@ mod tests {
                     store_id: "sample".into(),
                     steam_app_id: None,
                     manifest_cover_url: Some(url.into()),
+                    title: None,
                 };
                 let expected = if owner == src { vec![url] } else { Vec::new() };
                 assert_eq!(candidate_urls(&req), expected, "{src:?} {url}");
@@ -1209,6 +1271,7 @@ mod tests {
             store_id: "local-1".into(),
             steam_app_id: None,
             manifest_cover_url: Some("https://example.com/a.jpg".into()),
+            title: None,
         };
         assert!(candidate_urls(&local).is_empty());
     }
@@ -1282,6 +1345,7 @@ mod tests {
             store_id: "999999".into(),
             steam_app_id: Some(999999),
             manifest_cover_url: None,
+            title: None,
         };
         let cfg = CoverFetchConfig {
             backoff_base: Duration::ZERO,
@@ -1337,6 +1401,7 @@ mod tests {
             store_id: "620".into(),
             steam_app_id: Some(620),
             manifest_cover_url: None,
+            title: None,
         };
         let urls = candidate_urls(&req);
         let original_png = valid_png_bytes(120, 180);
@@ -1438,6 +1503,7 @@ mod tests {
             store_id: "epic-sample".into(),
             steam_app_id: None,
             manifest_cover_url: Some(url_v1.into()),
+            title: None,
         };
         let first = fetch_cover_with_fetcher(&data_dir, &cache_dir, "sample", &req_v1, &cfg, now, &fetcher);
         let first_path = match first {
@@ -1492,6 +1558,7 @@ mod tests {
             store_id: id.to_string(),
             steam_app_id: Some(id),
             manifest_cover_url: None,
+            title: None,
         }
     }
 
@@ -1801,6 +1868,7 @@ mod tests {
                 store_id: id.to_string(),
                 steam_app_id: Some(id),
                 manifest_cover_url: None,
+                title: None,
             };
             let first_url = candidate_urls(&req)[0].clone();
             responses.insert(first_url, vec![FetchResponse::Ok(valid_png_bytes(60, 90))]);

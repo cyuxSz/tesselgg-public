@@ -582,7 +582,7 @@ impl SettingsPopoverLayer {
             ))
             .child(switch_row(
                 idioma::ajustes::PORTADAS_TIENDA.get(idioma),
-                "",
+                idioma::ajustes::PORTADAS_TIENDA_NOTA.get(idioma),
                 switch_pill("fetch-store-covers", theme.fetch_store_covers).on_click(
                     move |_, _, cx| {
                         let mut next = true;
