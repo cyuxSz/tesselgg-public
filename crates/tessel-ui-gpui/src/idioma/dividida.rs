@@ -19,6 +19,10 @@ pares! {
     pub const COPIAS_ABIERTAS = ("The copies of the game are open", "Las copias del juego están abiertas");
     pub const CERRAR_COPIAS = ("Close all", "Cerrar todas");
     pub const VENTANAS_EN_SU_LUGAR = ("Every window is in place", "Cada ventana está en su lugar");
+    pub const NO_SE_PUDO_ACOMODAR = (
+        "TesselGG couldn't arrange the game windows. You can move them manually.",
+        "TesselGG no pudo acomodar las ventanas del juego. Puedes moverlas a mano."
+    );
     pub const NO_SE_VEN_PANTALLAS = ("your screens cannot be read", "no se pueden ver tus pantallas");
     pub const SIN_ACOMODO = (
         "there is no layout for that many players",

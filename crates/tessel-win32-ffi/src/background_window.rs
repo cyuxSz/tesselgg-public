@@ -56,7 +56,14 @@ mod native {
         let Some(window) = handle(window) else { return false };
         // SAFETY: la ventana existe y es de este programa.
         unsafe {
-            let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+            if !IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+            }
+            // Windows puede aplicar WS_MINIMIZE sin WS_VISIBLE. Solo falta mostrarla.
+            if IsIconic(window).as_bool() && !IsWindowVisible(window).as_bool() {
+                let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
+                let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags);
+            }
             IsWindowVisible(window).as_bool()
         }
     }
@@ -246,8 +253,23 @@ mod native {
                         assert_eq!(GetForegroundWindow(), other, "maximizada: {maximized}");
                     }
                     // Sin ícono, una escondida pasa a estar minimizada y nunca se pierde.
-                    hide(id);
-                    assert!(show_minimized(id) && is_minimized(id));
+                    let hidden = hide(id);
+                    let shown = show_minimized(id);
+                    let minimized = is_minimized(id);
+                    if !shown || !minimized {
+                        let mut p = WINDOWPLACEMENT {
+                            length: size_of::<WINDOWPLACEMENT>() as u32,
+                            ..Default::default()
+                        };
+                        let placement = GetWindowPlacement(window, &mut p).map(|()| (p.showCmd, p.flags));
+                        panic!(
+                            "maximizada={maximized} hide={hidden:?} show_minimized={shown} is_minimized={minimized} \
+                             ventana={window:?} auxiliar={other:?} delante={:?} válida={} visible={} \
+                             estilo={:#x} posición={:?} (showCmd, flags)={placement:?}",
+                            GetForegroundWindow(), IsWindow(Some(window)).as_bool(), IsWindowVisible(window).as_bool(),
+                            GetWindowLongW(window, GWL_STYLE), place(window),
+                        );
+                    }
                     assert!(show(id, None, true, false) && !is_minimized(id));
                     assert_eq!(IsZoomed(window).as_bool(), maximized);
                 }

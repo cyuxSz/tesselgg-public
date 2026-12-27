@@ -215,12 +215,12 @@ try {
     & $change 0
     Assert ((Get-Ids $exe).Count -eq 1 -and -not (Get-Windows $exe)) 'las ventanas nuevas quedan en su mitad sin abrir la app'
 
-    # Topes con holgura sobre lo medido: 4 MB privados, 1 MB en uso y 2 ms.
-    $little = { param($when)
+    # Topes con holgura sobre lo medido: 4 MB privados, 12 MB en uso y 5 ms acomodando; despues, 1 MB en uso y 2 ms.
+    $little = { param($when, $used)
         $playing = Measure-App $when 30
-        Assert ($playing.Private -le 8 -and $playing.Used -le 8 -and $playing.Cpu -le 10) "$when gasta lo minimo"
+        Assert ($playing.Private -le 8 -and $playing.Used -le $used -and $playing.Cpu -le 10) "$when gasta lo minimo"
     }
-    & $little 'acomodando'
+    & $little 'acomodando' 16
 
     # Pedirla a media partida, tambien desde la otra carpeta, la trae sin cerrar el juego.
     Start-Process -FilePath $other
@@ -257,7 +257,7 @@ try {
     } 60 | Out-Null
     Assert ($app.WaitForExit(90000)) 'la app se cierra tambien en la segunda partida'
     Start-Sleep -Seconds 120
-    & $little 'jugando'
+    & $little 'jugando' 8
     foreach ($window in (Get-Windows $game)) { [void][Tessel.Win]::PostMessageW($window, 0x10, 0, 0) }
     Wait-For 'la app vuelve al cerrarse el juego' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')

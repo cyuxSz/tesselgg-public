@@ -3,10 +3,9 @@
 
 use std::{
     collections::HashMap,
+    io,
     process::Child,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -32,12 +31,13 @@ pub struct Trabajo {
     estado: Mutex<Estado>,
     sigue: Box<dyn Fn() -> bool + Send + Sync>,
     avisar: Box<Avisar>,
+    turnos: io::Result<mpsc::Sender<Pendiente>>,
 }
 
 struct Estado {
     cedido: Cedido,
-    /// El hilo que lo lleva. Los de antes, al ver otro, se van.
-    hilo: u64,
+    /// Al parar, el turno anterior deja de valer.
+    turno: u64,
 }
 
 /// El último de la app, por si hay que pasárselo al vigilante.
@@ -186,75 +186,194 @@ pub fn acomodar(
     cedido: Cedido,
     sigue: impl Fn() -> bool + Send + Sync + 'static,
     avisar: impl Fn(bool, String) -> bool + Send + Sync + 'static,
-) -> Arc<Trabajo> {
-    let estado = Mutex::new(Estado { cedido, hilo: 0 });
-    let trabajo = Arc::new(Trabajo { estado, sigue: Box::new(sigue), avisar: Box::new(avisar) });
-    trabajo.seguir();
+) -> Result<Arc<Trabajo>, Pendiente> {
+    let trabajo = Arc::new(Trabajo::preparar(cedido, sigue, avisar, abrir_hilo));
+    let inicio = trabajo.seguir();
     *ULTIMO.lock().unwrap_or_else(PoisonError::into_inner) = Some(trabajo.clone());
-    trabajo
+    inicio.map(|()| trabajo)
+}
+
+fn abrir_hilo(turnos: mpsc::Receiver<Pendiente>) -> io::Result<()> {
+    thread::Builder::new().name("tessel-acomodo".to_owned()).spawn(move || {
+        for mut pendiente in turnos {
+            while pendiente.mirar() {
+                thread::sleep(CADA);
+            }
+            // Solo si se paró para el relevo puede venir otro turno.
+            let estado = pendiente.trabajo.estado();
+            if estado.cedido.acabado || estado.turno == pendiente.turno {
+                break;
+            }
+        }
+    })?;
+    Ok(())
 }
 
 impl Trabajo {
+    /// El vigilante necesita el hilo antes de decir que está listo. Hasta el «adelante» no le da turno.
+    pub(super) fn reservar(
+        cedido: Cedido,
+        avisar: impl Fn(bool, String) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Arc<Self>> {
+        let trabajo = Self::preparar(cedido, || true, avisar, abrir_hilo);
+        if let Err(error) = trabajo.turnos {
+            return Err(error);
+        }
+        Ok(Arc::new(trabajo))
+    }
+
+    fn preparar(
+        cedido: Cedido,
+        sigue: impl Fn() -> bool + Send + Sync + 'static,
+        avisar: impl Fn(bool, String) -> bool + Send + Sync + 'static,
+        abrir: impl FnOnce(mpsc::Receiver<Pendiente>) -> io::Result<()>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let turnos = abrir(rx).map(|()| tx);
+        let estado = Mutex::new(Estado { cedido, turno: 0 });
+        Self { estado, sigue: Box::new(sigue), avisar: Box::new(avisar), turnos }
+    }
+
     fn estado(&self) -> MutexGuard<'_, Estado> {
         self.estado.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Al volver, ya nadie mueve estas ventanas.
     pub fn parar(&self) {
-        self.estado().hilo += 1;
+        self.estado().turno += 1;
     }
 
     pub fn cedido(&self) -> Cedido {
         self.estado().cedido.clone()
     }
 
-    /// Empieza, o sigue después de [`Self::parar`].
-    pub fn seguir(self: &Arc<Self>) {
-        let hilo = {
-            let mut estado = self.estado();
-            if estado.cedido.acabado {
-                return;
-            }
-            estado.hilo += 1;
-            estado.hilo
+    /// Empieza o sigue después de [`Self::parar`]. Sin hilo, devuelve el turno a quien lo pidió.
+    pub fn seguir(self: &Arc<Self>) -> Result<(), Pendiente> {
+        let mut estado = self.estado();
+        if estado.cedido.acabado {
+            return Ok(());
+        }
+        estado.turno += 1;
+        let cedido = &estado.cedido;
+        // El tiempo entre un proceso y otro también cuenta.
+        let pendiente = Pendiente {
+            trabajo: self.clone(),
+            turno: estado.turno,
+            acomodo: Acomodo { copias: cedido.copias.clone(), tabla: ProcessTable::default() },
+            antes: cedido.desde + cedido.visto.elapsed().unwrap_or_default(),
+            inicio: Instant::now(),
         };
-        let trabajo = self.clone();
-        let abierto = thread::Builder::new().name("tessel-acomodo".to_owned()).spawn(move || trabajo.recorrer(hilo));
-        if let Err(error) = abierto {
-            crate::fallos::anotar(&format!("nobody is placing the windows of the copies: {error}"));
+        let Ok(turnos) = &self.turnos else { return Err(pendiente) };
+        turnos.send(pendiente).map_err(|error| error.0)
+    }
+}
+
+/// Si no se pudo abrir el hilo, la app hace las mismas miradas en los hilos que ya tiene.
+pub struct Pendiente {
+    trabajo: Arc<Trabajo>,
+    turno: u64,
+    acomodo: Acomodo,
+    antes: Duration,
+    inicio: Instant,
+}
+
+impl Pendiente {
+    pub fn en_fondo(mut self, fondo: &gpui_kit::BackgroundExecutor) {
+        let reloj = fondo.clone();
+        fondo
+            .spawn(async move {
+                if let Err(error) = &self.trabajo.turnos {
+                    crate::fallos::anotar(&format!("could not start the window placement thread: {error}"));
+                }
+                while self.mirar() {
+                    reloj.timer(CADA).await;
+                }
+            })
+            .detach();
+    }
+
+    pub fn avisar(&self) {
+        if (self.trabajo.sigue)() && self.trabajo.estado().turno == self.turno {
+            (self.trabajo.avisar)(false, dividida::NO_SE_PUDO_ACOMODAR.get(idioma::actual()).to_owned());
         }
     }
 
-    fn recorrer(&self, hilo: u64) {
-        let (mut acomodo, antes, inicio) = {
-            let cedido = &self.estado().cedido;
-            // El tiempo entre un proceso y otro también cuenta.
-            let antes = cedido.desde + cedido.visto.elapsed().unwrap_or_default();
-            (Acomodo { copias: cedido.copias.clone(), tabla: ProcessTable::default() }, antes, Instant::now())
-        };
-        while (self.sigue)() {
-            let mut estado = self.estado();
-            // Con el estado apartado, nadie puede llevárselo a medio mover.
-            if estado.hilo != hilo {
-                return;
-            }
-            let cedido = &mut estado.cedido;
-            (cedido.desde, cedido.visto) = (antes + inicio.elapsed(), SystemTime::now());
-            let ahora = problems(&acomodo.mirar(cedido.desde));
-            let cambio = ahora.is_some() && ahora != cedido.dicho;
-            if cambio {
-                cedido.dicho = ahora;
-            }
-            cedido.copias.clone_from(&acomodo.copias);
-            cedido.acabado = cedido.desde >= LIMIT || acomodo.copias.iter().all(|copia| copia.ventana.ended());
-            let acabado = cedido.acabado;
-            let mensaje = cambio.then(|| cedido.mensaje(idioma::actual())).flatten();
-            drop(estado);
-            if mensaje.is_some_and(|(bien, texto)| !(self.avisar)(bien, texto)) || acabado {
-                return;
-            }
-            thread::sleep(CADA);
+    fn mirar(&mut self) -> bool {
+        if !(self.trabajo.sigue)() {
+            return false;
         }
+        let mut estado = self.trabajo.estado();
+        // Con el estado apartado, nadie puede llevárselo a medio mover.
+        if estado.turno != self.turno {
+            return false;
+        }
+        let cedido = &mut estado.cedido;
+        (cedido.desde, cedido.visto) = (self.antes + self.inicio.elapsed(), SystemTime::now());
+        let ahora = problems(&self.acomodo.mirar(cedido.desde));
+        let cambio = ahora.is_some() && ahora != cedido.dicho;
+        if cambio {
+            cedido.dicho = ahora;
+        }
+        cedido.copias.clone_from(&self.acomodo.copias);
+        cedido.acabado = cedido.desde >= LIMIT || self.acomodo.copias.iter().all(|copia| copia.ventana.ended());
+        let acabado = cedido.acabado;
+        let mensaje = cambio.then(|| cedido.mensaje(idioma::actual())).flatten();
+        drop(estado);
+        mensaje.is_none_or(|(bien, texto)| (self.trabajo.avisar)(bien, texto)) && !acabado
+    }
+}
+
+#[cfg(test)]
+mod sin_hilo {
+    use super::*;
+
+    fn sin_hilo(cedido: Cedido) -> (Arc<Trabajo>, mpsc::Receiver<(bool, String)>) {
+        let (tx, rx) = mpsc::channel();
+        let trabajo = Trabajo::preparar(
+            cedido,
+            || true,
+            move |bien, texto| tx.send((bien, texto)).is_ok(),
+            |_| Err(io::Error::other("sin hilo")),
+        );
+        assert!(trabajo.turnos.is_err());
+        (Arc::new(trabajo), rx)
+    }
+
+    #[test]
+    fn only_the_current_turn_reports_that_nobody_can_place_the_windows() {
+        let (trabajo, rx) = sin_hilo(Acomodo::default().para("juego".to_owned(), None));
+        let anterior = trabajo.seguir().unwrap_err();
+        trabajo.parar();
+        anterior.avisar();
+        assert!(rx.try_recv().is_err());
+        trabajo.seguir().unwrap_err().avisar();
+        let (bien, texto) = rx.try_recv().unwrap();
+        let aviso = dividida::NO_SE_PUDO_ACOMODAR;
+        assert!(!bien && [aviso.en, aviso.es].contains(&texto.as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_spawn_leaves_the_same_turn_for_the_background_executor(cx: &mut gpui_kit::TestAppContext) {
+        let mut cedido = Acomodo::default().para("juego".to_owned(), None);
+        cedido.desde = LIMIT;
+        cedido.copias.push(Copia {
+            familia: Familia::new(None, None),
+            ventana: Placement::new(Rect { x: 0, y: 0, w: 480, h: 500 }),
+            tapa: None,
+        });
+        let (trabajo, rx) = sin_hilo(cedido);
+        let anterior = trabajo.seguir().unwrap_err();
+        trabajo.parar();
+        anterior.en_fondo(cx.background_executor());
+        cx.run_until_parked();
+        assert!(!trabajo.cedido().acabado && rx.try_recv().is_err());
+
+        trabajo.seguir().unwrap_err().en_fondo(cx.background_executor());
+        cx.run_until_parked();
+        let fin = trabajo.cedido();
+        assert!(fin.acabado && fin.desde >= LIMIT);
+        assert!(matches!(rx.try_recv(), Ok((false, _))));
+        assert!(trabajo.seguir().is_ok() && rx.try_recv().is_err());
     }
 }
 
@@ -315,13 +434,15 @@ mod tests {
         let cedido: Cedido = serde_json::from_str(&texto).unwrap();
         assert!(!cedido.acabado && cedido.copias.len() == 3 && cedido.juego == "juego");
         let (tx, rx) = flume::unbounded();
-        let trabajo = acomodar(cedido, || true, move |bien, texto| tx.send((bien, texto)).is_ok());
+        let Ok(trabajo) = acomodar(cedido, || true, move |bien, texto| tx.send((bien, texto)).is_ok()) else {
+            panic!("no se abrió el hilo de acomodo");
+        };
         // Parado no mira nada; al seguir, cuenta también ese rato.
         trabajo.parar();
         let parado = trabajo.cedido();
         thread::sleep(CADA * 2);
         assert_eq!(trabajo.cedido().visto, parado.visto);
-        trabajo.seguir();
+        assert!(trabajo.seguir().is_ok());
         let dicho = rx.recv_timeout(LIMIT + Duration::from_secs(20));
         let mut sitios = Vec::new();
         for hijo in &mut hijos {

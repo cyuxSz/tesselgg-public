@@ -141,6 +141,8 @@ pub enum BackendEvent {
         ok: bool,
         message: String,
     },
+    /// Sin hilo propio, la app se encarga en segundo plano.
+    AcomodoPendiente(acomodo::Pendiente),
     /// Cómo quedaron las ventanas de la pantalla dividida. Puede llegar más de una vez.
     Acomodo {
         turno: u64,
@@ -483,12 +485,15 @@ fn run_launch_command(
     // Después del resultado: los avisos del juego llegan siempre detrás.
     if let Some((turno, seguimiento)) = partida {
         if let Some((ventanas, aviso)) = ventanas {
-            let (evt_tx, vigente) = (evt_tx.clone(), Arc::clone(vigente));
+            let (avisos, vigente) = (evt_tx.clone(), Arc::clone(vigente));
             let sigue = move || vigente.load(Ordering::SeqCst) == turno;
-            acomodo::acomodar(ventanas.para(game_id.clone(), aviso), sigue, move |bien, mensaje| {
+            let resultado = acomodo::acomodar(ventanas.para(game_id.clone(), aviso), sigue, move |bien, mensaje| {
                 let game_id = game_id.clone();
-                evt_tx.send(BackendEvent::Acomodo { turno, game_id, bien, mensaje }).is_ok()
+                avisos.send(BackendEvent::Acomodo { turno, game_id, bien, mensaje }).is_ok()
             });
+            if let Err(pendiente) = resultado {
+                let _ = evt_tx.send(BackendEvent::AcomodoPendiente(pendiente));
+            }
         }
         let evt_tx = evt_tx.clone();
         vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado, rastro| {

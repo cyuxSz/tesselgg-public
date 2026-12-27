@@ -187,7 +187,13 @@ pub fn retomar_ventanas(
     cx.default_global::<SegundoPlano>().acomodando = sigue.clone();
     let (tx, avisos) = flume::unbounded();
     let vigente = sigue.clone();
-    acomodo::acomodar(cedido, move || sigue.load(Ordering::SeqCst), move |bien, texto| tx.send((bien, texto)).is_ok());
+    if let Err(pendiente) = acomodo::acomodar(
+        cedido,
+        move || sigue.load(Ordering::SeqCst),
+        move |bien, texto| tx.send((bien, texto)).is_ok(),
+    ) {
+        pendiente.en_fondo(cx.background_executor());
+    }
     cx.spawn(async move |cx| {
         while let Ok((bien, texto)) = avisos.recv_async().await {
             // Uno que quedó en la cola no habla del juego que se acaba de lanzar.
@@ -345,9 +351,12 @@ fn relevar(turno: u64, cx: &mut App) {
                 (Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), ventanas, lugar), trabajo)
             });
             let (vigilante, trabajo) = vigilante.await;
+            let fondo = cx.background_executor().clone();
             let seguir = move || {
-                if let Some(trabajo) = &trabajo {
-                    trabajo.seguir();
+                if let Some(trabajo) = &trabajo
+                    && let Err(pendiente) = trabajo.seguir()
+                {
+                    pendiente.en_fondo(&fondo);
                 }
             };
             let vigilante = match vigilante {

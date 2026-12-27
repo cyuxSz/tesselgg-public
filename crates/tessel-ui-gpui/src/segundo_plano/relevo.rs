@@ -3,7 +3,7 @@
 //! la pide, el vigilante la vuelve a abrir donde estaba.
 //!
 //! Lo que hay que recordar pasa de uno a otro por su entrada, nunca por un archivo. La app solo se
-//! cierra cuando el vigilante ya puso su ícono; si algo falla, todo sigue como si no existiera.
+//! cierra cuando el vigilante ya puso su ícono y tiene con qué acomodar las ventanas.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::{
-    acomodo::{self, acomodar},
+    acomodo,
     partida::Partida,
     NOMBRE, textos,
     vigia::{CADA_JUGANDO, Cedido, Seguimiento},
@@ -159,8 +159,9 @@ impl Vigilante {
 
     /// Desde aquí manda él: la app debe cerrarse. Falso si ya no está.
     pub fn adelante(mut self) -> bool {
-        let mandado = writeln!(self.entrada, "{ADELANTE}").and_then(|()| self.entrada.flush());
-        mandado.is_ok() && matches!(self.hijo.try_wait(), Ok(None))
+        // Después del «adelante» ya podría estar moviendo las ventanas.
+        matches!(self.hijo.try_wait(), Ok(None))
+            && writeln!(self.entrada, "{ADELANTE}").and_then(|()| self.entrada.flush()).is_ok()
     }
 
     /// Ya no hace falta. Al quedarse sin entrada quita su ícono y termina solo.
@@ -212,18 +213,22 @@ pub fn vigilar_si_toca(datos: impl FnOnce() -> Option<PathBuf>) -> bool {
     true
 }
 
-/// Lleva las ventanas de las copias y avisa por el ícono si alguna da problemas.
-fn llevar(cedido: acomodo::Cedido, icono: Notifier) -> Arc<acomodo::Trabajo> {
-    acomodar(
-        cedido,
-        || true,
-        move |bien, texto| {
-            if !bien {
-                icono.notify(NOMBRE, &texto);
-            }
-            true
-        },
-    )
+/// El vigilante no tiene los hilos de la interfaz para suplir al de acomodo.
+fn reservar(cedido: acomodo::Cedido, icono: Notifier) -> io::Result<Arc<acomodo::Trabajo>> {
+    acomodo::Trabajo::reservar(cedido, move |bien, texto| {
+        if !bien {
+            icono.notify(NOMBRE, &texto);
+        }
+        true
+    })
+}
+
+fn seguir(ventanas: &Option<Arc<acomodo::Trabajo>>) {
+    if let Some(ventanas) = ventanas
+        && let Err(pendiente) = ventanas.seguir()
+    {
+        pendiente.avisar();
+    }
 }
 
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
@@ -242,6 +247,10 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
         Ok(icono) => icono,
         Err(error) => return fallos::anotar(&format!("the watcher could not show its icon: {error}")),
     };
+    let ventanas = match ventanas.map(|cedido| reservar(cedido, icono.notifier())).transpose() {
+        Ok(ventanas) => ventanas,
+        Err(error) => return fallos::anotar(&format!("the watcher could not start window placement: {error}")),
+    };
     let mut salida = io::stdout();
     if writeln!(salida, "{LISTO}").and_then(|()| salida.flush()).is_err()
         || leer_linea(&mut entrada).as_deref() != Some(ADELANTE)
@@ -255,7 +264,8 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             let _ = tx.send((TrayEvent::CloseCopies, Instant::now()));
         })
     });
-    let ventanas = ventanas.map(|cedido| llevar(cedido, icono.notifier()));
+    seguir(&ventanas);
+    let mut acomodando = ventanas.is_some();
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
     let mut esperando = false;
@@ -292,6 +302,11 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                // Lo que hizo falta para acomodar ya no se usa en el resto de la partida.
+                if acomodando && ventanas.as_ref().is_some_and(|ventanas| ventanas.cedido().acabado) {
+                    acomodando = false;
+                    process_list::release_memory();
+                }
                 let estado = partida.ver(seguimiento.mirar(), Instant::now());
                 if estado.is_some_and(|estado| estado.es_final()) {
                     Paso::Abrir(Motivo::Termino)
@@ -320,9 +335,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                     Ok(false) => fallos::anotar("the app did not come back: it closed or took too long"),
                     Err(error) => fallos::anotar(&format!("the app could not be opened again: {error}")),
                 }
-                if let Some(ventanas) = &ventanas {
-                    ventanas.seguir();
-                }
+                seguir(&ventanas);
                 // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
                 if motivo != Motivo::Pedida {
                     vuelta.get_or_insert(Vuelta { motivo, fallos: 0, desde: Instant::now() }).fallo(motivo);

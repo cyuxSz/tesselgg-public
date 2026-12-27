@@ -710,6 +710,9 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
+                        bridge::BackendEvent::AcomodoPendiente(pendiente) => {
+                            pendiente.en_fondo(app.background_executor());
+                        }
                         // El de un lanzamiento anterior ya no dice nada del juego de ahora.
                         bridge::BackendEvent::Acomodo { turno, .. }
                             if turno != segundo_plano::turno(app) => {}
