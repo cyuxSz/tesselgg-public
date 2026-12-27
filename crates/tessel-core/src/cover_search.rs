@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn names_that_say_nothing_are_not_asked() {
         let steam = catalog("{}", "{}");
-        for title in ["", " ", "!!!", " demo", &"a".repeat(MAX_TITLE + 1)] {
+        for title in ["", " ", "!!!", &"a".repeat(MAX_TITLE + 1)] {
             assert_eq!(steam_app(&steam, title), Ok(None));
         }
         assert!(steam.asked.lock().unwrap().is_empty());

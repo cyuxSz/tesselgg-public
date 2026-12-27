@@ -54,8 +54,8 @@ fn split_final_number(word: &str) -> String {
 
 fn from_dots(name: &str) -> Option<String> {
     let mut words: Vec<&str> = name.split('.').filter(|word| !word.is_empty()).collect();
-    // Siglas como `F.E.A.R`.
-    if words.len() < 2 || words.iter().all(|word| word.chars().count() == 1) {
+    // Siglas como `F.E.A.R`, o solo un número de versión.
+    if words.len() < 2 || is_version(words[0], false) || words.iter().all(|word| word.chars().count() == 1) {
         return None;
     }
     let extra = |word: &&str| {
