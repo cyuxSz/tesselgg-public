@@ -238,7 +238,7 @@ impl Familia {
 }
 
 /// Compara sin mirar el disco. Windows no distingue mayúsculas en las rutas.
-fn esta_dentro(carpeta: &Path, ruta: &Path) -> bool {
+pub(super) fn esta_dentro(carpeta: &Path, ruta: &Path) -> bool {
     let mut partes = ruta.components();
     let igual = carpeta.components().all(|una| {
         partes.next().is_some_and(|otra| {

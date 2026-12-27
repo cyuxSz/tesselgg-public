@@ -20,6 +20,7 @@ mod rename;
 pub use rename::rename_new;
 pub mod resources;
 pub mod selected_file;
+pub mod single_window;
 pub mod tray;
 pub mod video;
 pub mod viewer;

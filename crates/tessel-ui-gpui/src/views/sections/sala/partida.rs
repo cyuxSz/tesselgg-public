@@ -1,7 +1,7 @@
 //! Compartir la ventana de un juego con la sala, y ver la que comparte otro.
 
 use tessel_net::streaming::{Broadcast, Control, Quality, Status, StreamError, View};
-use tessel_win32_ffi::{capture::Shareable, xinput::poll_xinput_slot};
+use tessel_win32_ffi::{capture::Shareable, process_list::program_path, xinput::poll_xinput_slot};
 
 use super::*;
 use crate::idioma::partida as i18n;
@@ -80,6 +80,20 @@ impl Partida {
     }
 }
 
+/// El juego que abrió la app va primero, y las ventanas de TesselGG no salen. Las demás, como estaban.
+fn ordenar(mut ventanas: Vec<Shareable>, de_tesselgg: impl Fn(u32) -> bool, del_juego: &[u32]) -> Vec<Shareable> {
+    ventanas.retain(|ventana| !de_tesselgg(ventana.pid));
+    ventanas.sort_by_key(|ventana| !del_juego.contains(&ventana.pid));
+    ventanas
+}
+
+/// Otra copia, con otros datos o en otra carpeta, también es TesselGG.
+fn de_tesselgg(pid: u32) -> bool {
+    let nombre = |ruta: std::path::PathBuf| ruta.file_name().map(|nombre| nombre.to_ascii_lowercase());
+    let suyo = program_path(pid).and_then(nombre);
+    suyo.is_some() && suyo == std::env::current_exe().ok().and_then(nombre)
+}
+
 impl SectionsView {
     /// Hace algo que puede tardar y pone lo que resulte, si sigue en la misma sala.
     fn partida_en_marcha<T: Send + 'static>(
@@ -114,7 +128,14 @@ impl SectionsView {
 
     fn elegir_ventana(&mut self, cx: &mut Context<Self>) {
         let ventanas = self.sala.partida.ventanas;
-        self.partida_en_marcha(cx, ventanas, |partida, ventanas| partida.estado = Estado::Eligiendo(ventanas));
+        let juego = crate::segundo_plano::juego_abierto(cx);
+        let buscar = move || {
+            let ventanas = ventanas();
+            let pids: Vec<u32> = ventanas.iter().map(|ventana| ventana.pid).collect();
+            let del_juego = juego.map(|juego| juego.del_juego(&pids)).unwrap_or_default();
+            ordenar(ventanas, de_tesselgg, &del_juego)
+        };
+        self.partida_en_marcha(cx, buscar, |partida, ventanas| partida.estado = Estado::Eligiendo(ventanas));
     }
 
     fn compartir(&mut self, ventana: Shareable, cx: &mut Context<Self>) {
@@ -299,6 +320,20 @@ mod tests {
 
     fn nada(view: &SectionsView) -> bool {
         matches!(view.sala.partida.estado, Estado::Nada)
+    }
+
+    #[test]
+    fn the_game_goes_first_and_tesselgg_is_not_offered() {
+        let ventana = |pid, title: &str| Shareable { id: pid as isize, pid, title: title.into() };
+        let todas = vec![ventana(1, "Navegador"), ventana(2, "TesselGG"), ventana(3, "Juego"), ventana(4, "Notas"), ventana(3, "Juego 2")];
+        let titulos = |del_juego: &[u32]| {
+            let lista = ordenar(todas.clone(), |pid| pid == 2, del_juego);
+            lista.into_iter().map(|ventana| ventana.title).collect::<Vec<_>>()
+        };
+        assert_eq!(titulos(&[3]), ["Juego", "Juego 2", "Navegador", "Notas"]);
+        assert_eq!(titulos(&[]), ["Navegador", "Juego", "Notas", "Juego 2"]);
+        assert_eq!(de_tesselgg(std::process::id()), cfg!(windows));
+        assert!(!de_tesselgg(0));
     }
 
     #[gpui_kit::test]

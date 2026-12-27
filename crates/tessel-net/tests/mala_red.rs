@@ -149,6 +149,8 @@ fn guest(bad: &str, good: &str) {
     let (all, late, worst) = (average(&delays), average(&delays[delays.len() - 50..]), *delays.iter().max().unwrap());
     println!("{} imágenes, {skipped} saltadas, {sounds} sonidos; retraso medio {all} ms, al final {late} ms, peor {worst} ms", delays.len());
     assert!(late < 1_500 && worst < 5_000, "se acumula retraso");
+    // Las pausas del repetidor son cortas: esperarlas se ve mejor que saltar a la siguiente completa.
+    assert!(skipped * 5 < delays.len() as u64, "se saltan demasiadas");
     drop((watching, guest));
     fs::write("perdido", []).unwrap();
 
