@@ -59,6 +59,7 @@ pub fn enlazar(destino: &Path, enlace: &Path) -> bool {
     let resultado = std::os::unix::fs::symlink(destino, enlace);
     #[cfg(windows)]
     if resultado.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+        assert!(std::env::var_os("CI").is_none(), "aquí sí se tienen que probar los enlaces");
         eprintln!("Windows no dio permiso para crear el enlace simbólico");
         return false;
     }

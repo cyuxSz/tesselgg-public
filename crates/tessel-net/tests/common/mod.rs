@@ -52,7 +52,7 @@ pub struct Other {
 
 impl Other {
     pub fn open(args: &[&str]) -> Self {
-        let dir = tempfile::tempdir_in(env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         for folder in ["datos", "local", "temporal"] {
             fs::create_dir(path.join(folder)).unwrap();

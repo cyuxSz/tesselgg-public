@@ -283,7 +283,8 @@ mod tests {
         #[cfg(windows)]
         fs::write(dir.path().join("mio.toml:oculto"), EJEMPLO).unwrap();
         for name in ["mio.toml:oculto", "mio.toml::$DATA", "mio.toml.", "mio.toml "] {
-            assert!(matches!(carpetas.agregar(&dir.path().join(name)), Err(Fallo::Disco(_))), "{name}");
+            let bad = Fallo::Disco(std::io::Error::from(ErrorKind::InvalidFilename).to_string());
+            assert_eq!(carpetas.agregar(&dir.path().join(name)).unwrap_err(), bad, "{name}");
         }
         assert!(carpetas.leer().unwrap().handlers.is_empty());
         // Una carpeta del usuario que es un enlace, como Documentos en otro disco, sí sirve.
