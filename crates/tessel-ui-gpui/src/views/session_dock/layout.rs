@@ -310,10 +310,29 @@ pub fn arrangement(style: DockStyle, inner_width: f32) -> Arrangement {
 /// Margen a los lados del tablero completo. La curva de la mesa se come las esquinas.
 pub fn side_padding(style: DockStyle) -> f32 {
     match style {
-        DockStyle::Mesa => 48.0,
+        DockStyle::Mesa => 60.0,
         DockStyle::Lateral => 16.0,
         DockStyle::Bandeja | DockStyle::Libro => 24.0,
     }
+}
+
+/// Alto de la curva de la mesa completa.
+pub const TABLE_CURVE: f32 = 44.0;
+/// Alto del asa, por encima del contenido.
+pub const GRIP_HEIGHT: f32 = 22.0;
+/// Aire entre la curva y las esquinas del contenido.
+const CURVE_GAP: f32 = 16.0;
+
+/// Espacio sobre el contenido del tablero completo. En la mesa, el borde es media elipse que baja
+/// hacia los lados: las esquinas quedan separadas de ella.
+pub fn top_padding(style: DockStyle, panel_width: f32, inner: f32) -> f32 {
+    const LEAST: f32 = 6.0;
+    if style != DockStyle::Mesa || panel_width <= 0.0 {
+        return LEAST;
+    }
+    let corner = (inner / panel_width).clamp(0.0, 1.0);
+    let edge = TABLE_CURVE * (1.0 - (1.0 - corner * corner).sqrt());
+    (edge + CURVE_GAP - GRIP_HEIGHT).max(LEAST)
 }
 
 /// Reparto y anchos del tablero completo.
@@ -393,6 +412,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_corners_of_the_content_stay_away_from_the_curve() {
+        for (width, _) in AREAS {
+            let inner = sections(DockStyle::Mesa, width).inner;
+            let top = GRIP_HEIGHT + top_padding(DockStyle::Mesa, width, inner);
+            // Altura de la elipse sobre la esquina del contenido.
+            let from_center = inner / 2.0 / (width / 2.0);
+            let edge = TABLE_CURVE - TABLE_CURVE * (1.0 - from_center * from_center).sqrt();
+            assert!(top - edge >= 15.9, "{width}: {top} {edge}");
+            assert!(top < 50.0, "{width}: {top}");
+        }
+        assert_eq!(top_padding(DockStyle::Bandeja, 900.0, 850.0), 6.0);
+        // Una ventana de 1280 conserva todo en una fila.
+        assert_eq!(sections(DockStyle::Mesa, 1216.0).arrangement, Arrangement::Row);
     }
 
     #[test]

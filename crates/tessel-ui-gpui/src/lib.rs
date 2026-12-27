@@ -616,6 +616,7 @@ pub fn run_app() {
                         store_id: app_id.to_string(),
                         steam_app_id: Some(app_id),
                         manifest_cover_url: None,
+                        title: None,
                     })
                 })
                 .collect();

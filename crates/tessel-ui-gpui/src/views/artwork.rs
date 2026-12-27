@@ -114,7 +114,7 @@ impl Default for RasterMemoryRuntime {
 thread_local! {
     static COVER_RUNTIME: RefCell<CoverMemoryRuntime> = RefCell::default();
     static RASTER_RUNTIME: RefCell<RasterMemoryRuntime> = RefCell::default();
-    static GAME_ICONS: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::default();
+    static GAME_ICONS: RefCell<HashMap<String, (Arc<RenderImage>, Tint)>> = RefCell::default();
     static ICON_PRINTS: RefCell<CoverLruCache<Arc<RenderImage>>> =
         RefCell::new(CoverLruCache::new(MAX_MEMORY_COVERS));
     /// Cartas ya inclinadas, por imagen y ángulo.
@@ -159,7 +159,7 @@ pub(crate) fn memory_report() -> String {
         RASTER_RUNTIME.with_borrow(|rt| weigh("dibujos", rt.vector_lru.values())),
         TILTS.with_borrow(|cache| weigh("inclinadas", cache.values())),
         ICON_PRINTS.with_borrow(|cache| weigh("con_icono", cache.values())),
-        GAME_ICONS.with_borrow(|icons| weigh("iconos", icons.values())),
+        GAME_ICONS.with_borrow(|icons| weigh("iconos", icons.values().map(|(icon, _)| icon))),
     ]
     .join(" ")
 }
@@ -670,12 +670,65 @@ fn svg_title(title: &str) -> String {
 
 /// Guarda el ícono de un juego para dibujarlo mientras no tenga portada.
 pub fn insert_game_icon(game_id: String, icon: Arc<RenderImage>) {
-    GAME_ICONS.with_borrow_mut(|icons| icons.insert(game_id, icon));
+    let tint = icon_tint(&icon);
+    GAME_ICONS.with_borrow_mut(|icons| icons.insert(game_id, (icon, tint)));
+}
+
+/// Color de fondo, en RGB, para la carta de un juego que solo tiene ícono.
+type Tint = [u8; 3];
+
+/// El color que manda en un ícono. Los grises casi no cuentan; si es lo único que hay, violeta.
+fn icon_tint(icon: &RenderImage) -> Tint {
+    const PLAIN: Tint = [0x5a, 0x4f, 0x9c];
+    let mut sum = [0f32; 3];
+    let mut weights = 0f32;
+    for pixel in icon.as_bytes(0).unwrap_or_default().chunks_exact(4) {
+        let [b, g, r, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+        let weight = f32::from(high - low) / 255. * f32::from(a) / 255.;
+        if weight < 0.15 {
+            continue;
+        }
+        for (total, c) in sum.iter_mut().zip([r, g, b]) {
+            *total += f32::from(c) * weight;
+        }
+        weights += weight;
+    }
+    // Menos de una centésima parte del ícono con color: no lo define.
+    let pixels = icon.size(0).width.0 as f32 * icon.size(0).height.0 as f32;
+    if weights < pixels * 0.01 { PLAIN } else { sum.map(|c| (c / weights).round() as u8) }
+}
+
+fn game_tint(game_id: &str) -> Option<Tint> {
+    GAME_ICONS.with_borrow(|icons| icons.get(game_id).map(|(_, tint)| *tint))
+}
+
+/// Fondo de 240×300 para poner encima un ícono: rayos y aros de su mismo color.
+fn icon_print_body([r, g, b]: Tint) -> String {
+    let shade = |k: f32| {
+        let c = |c: u8| (f32::from(c) * k).round().min(255.) as u8;
+        format!("#{:02x}{:02x}{:02x}", c(r), c(g), c(b))
+    };
+    let mut out = format!(
+        r##"<radialGradient id="icon-back" gradientUnits="userSpaceOnUse" cx="120" cy="120" r="210"><stop stop-color="{}"/><stop offset=".55" stop-color="{}"/><stop offset="1" stop-color="{}"/></radialGradient><path fill="url(#icon-back)" d="M0 0H240V300H0Z"/><g fill="#fff8ea" opacity=".07">"##,
+        shade(0.8), shade(0.42), shade(0.18)
+    );
+    for i in 0..12 {
+        let at = |turn: f32| {
+            let angle = turn * std::f32::consts::TAU / 24.;
+            (120. + 330. * angle.cos(), 120. + 330. * angle.sin())
+        };
+        let ((x1, y1), (x2, y2)) = (at(2. * i as f32), at(2. * i as f32 + 1.));
+        out.push_str(&format!(r#"<path d="M120 120L{x1:.1} {y1:.1}L{x2:.1} {y2:.1}Z"/>"#));
+    }
+    out.push_str(r##"</g><g fill="none" stroke="#fff8ea"><circle cx="120" cy="120" r="92" stroke-width="2" opacity=".28"/><circle cx="120" cy="120" r="108" stroke-width="1" opacity=".16"/></g>"##);
+    out.push_str(&svg_scan_grain());
+    out
 }
 
 /// El dibujo con el ícono del juego encima, si se conoce. Cada combinación se prepara una vez.
 fn print_with_icon(game_id: &str, key: &str, print: Arc<RenderImage>) -> Arc<RenderImage> {
-    let Some(icon) = GAME_ICONS.with_borrow(|icons| icons.get(game_id).cloned()) else {
+    let Some(icon) = GAME_ICONS.with_borrow(|icons| icons.get(game_id).map(|(icon, _)| icon.clone())) else {
         return print;
     };
     let key = format!("{key}/{:?}/{:?}", print.id, icon.id);
@@ -695,7 +748,7 @@ fn icon_over_print(print: &RenderImage, icon: &RenderImage) -> Option<Arc<Render
     // Los dos vienen en BGRA, así que se mezclan sin cambiar el orden.
     let mut canvas = pixels(print)?;
     let (w, h) = canvas.dimensions();
-    let icon = crate::bridge::store_icons::fit(&pixels(icon)?, (w * 2 / 5).max(1));
+    let icon = crate::bridge::store_icons::fit(&pixels(icon)?, (w * 11 / 20).max(1));
     // Por encima del centro, para dejar libre el título.
     let x = (i64::from(w) - i64::from(icon.width())) / 2;
     let y = (i64::from(h) * 2 / 5 - i64::from(icon.height()) / 2).max(0);
@@ -1005,7 +1058,9 @@ pub fn cover_for_spec(spec: CoverSpec<'_>, width: f32, height: f32) -> Div {
             .unwrap_or_else(|| spec.game_id.to_owned());
         (decoded, true, key)
     } else {
-        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, width, height, rx);
+        let (svg, key) = cover_print_svg_and_key(
+            spec.reference, game_tint(spec.game_id), spec.title, width, height, rx,
+        );
         let Some(svg_bitmap) =
             request_or_get_raster(&key, w, h, 2.0, svg, true, RasterPriority::High)
         else {
@@ -1248,7 +1303,9 @@ pub(crate) fn card_media(
         if loading {
             return None;
         }
-        let (svg, key) = cover_print_svg_and_key(spec.reference, spec.title, 160., 200., 8.);
+        let (svg, key) = cover_print_svg_and_key(
+            spec.reference, game_tint(spec.game_id), spec.title, 160., 200., 8.,
+        );
         request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High)
             .map(|print| print_with_icon(spec.game_id, &key, print))
     });
@@ -1462,6 +1519,7 @@ fn render_image_with_optional_fade(
 
 fn cover_print_svg_and_key(
     game: &super::u7_data::Game,
+    tint: Option<Tint>,
     title: Option<&str>,
     width: f32,
     height: f32,
@@ -1470,7 +1528,7 @@ fn cover_print_svg_and_key(
     let w = width.max(1.0).round() as u32;
     let h = height.max(1.0).round() as u32;
     let rx = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
-    let mut body = cover_print_body(game);
+    let mut body = tint.map_or_else(|| cover_print_body(game), icon_print_body);
     // En las miniaturas de la tabla no se leería, y el nombre ya está al lado.
     if let Some(title) = title.filter(|_| width >= 64.) {
         body.push_str(&svg_title(title));
@@ -1526,7 +1584,7 @@ pub fn preheat_visible_startup_rasters(
 ) {
     let mut visible_cover_keys = Vec::new();
     for game in super::u7_data::recent_games().into_iter().filter(|_| demo) {
-        let (svg, key) = cover_print_svg_and_key(game, None, 148.0, 185.0, 8.0);
+        let (svg, key) = cover_print_svg_and_key(game, None, None, 148.0, 185.0, 8.0);
         visible_cover_keys.push(key.clone());
         let _ = request_or_get_raster(&key, 148, 185, 2.0, svg, true, RasterPriority::High);
     }
@@ -1841,7 +1899,7 @@ mod tests {
         use crate::bridge::raster_cache::load_or_rasterize_svg;
         let game = crate::views::u7_data::art_for("sin-portada");
         let pixels = |title: Option<&str>| {
-            let (svg, key) = cover_print_svg_and_key(game, title, 160., 200., 8.);
+            let (svg, key) = cover_print_svg_and_key(game, None, title, 160., 200., 8.);
             let image = load_or_rasterize_svg(None, &key, &svg, 160, 200, 2.).unwrap().image;
             image.as_bytes(0).unwrap().to_vec()
         };
@@ -1854,8 +1912,28 @@ mod tests {
         }
         assert_eq!(pixels(Some("   ")), plain);
         // En la miniatura de la tabla no cabe.
-        let small = |title| cover_print_svg_and_key(game, title, 28., 35., 5.).1;
+        let small = |title| cover_print_svg_and_key(game, None, title, 28., 35., 5.).1;
         assert_eq!(small(Some("Juego")), small(None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_card_takes_the_color_of_the_icon() {
+        use crate::bridge::raster_cache::load_or_rasterize_svg;
+        let icon = |paint: fn(u32) -> [u8; 4]| {
+            let pixels = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(paint(x)));
+            crate::bridge::store_icons::render_image(pixels)
+        };
+        // Naranja con gris y blanco: manda el naranja.
+        let orange = icon_tint(&icon(|x| if x < 4 { [240, 120, 20, 255] } else { [200, 200, 200, 255] }));
+        assert_eq!(orange, [240, 120, 20]);
+        let gray = icon_tint(&icon(|_| [90, 90, 90, 255]));
+        assert_eq!(gray, icon_tint(&icon(|_| [255, 0, 0, 0])));
+        let game = crate::views::u7_data::art_for("sin-portada");
+        let (svg, key) = cover_print_svg_and_key(game, Some(orange), Some("Juego"), 160., 200., 8.);
+        assert_ne!(key, cover_print_svg_and_key(game, None, Some("Juego"), 160., 200., 8.).1);
+        let image = load_or_rasterize_svg(None, &key, &svg, 160, 200, 2.).unwrap().image;
+        let middle = &image.as_bytes(0).unwrap()[(160 * 320 + 160) * 4..][..4];
+        assert!(middle[2] > middle[1] && middle[1] > middle[0] && middle[3] == 255, "{middle:?}");
     }
 
     #[::core::prelude::v1::test]
@@ -1895,7 +1973,7 @@ mod tests {
             for (_, titles, width) in lists {
                 for i in titles.clone() {
                     let title = format!("Juego {i}");
-                    let (svg, key) = cover_print_svg_and_key(game, Some(&title), *width, 200., 8.);
+                    let (svg, key) = cover_print_svg_and_key(game, None, Some(&title), *width, 200., 8.);
                     request_or_get_raster(&key, 160, 200, 2., svg, true, RasterPriority::High);
                 }
             }
@@ -1935,7 +2013,7 @@ mod tests {
         use crate::bridge::raster_cache::{drawn_letters, parse_svg, shared_fontdb};
         let game = crate::views::u7_data::art_for("sin-portada");
         let texts = |title: &str| {
-            let (svg, _) = cover_print_svg_and_key(game, Some(title), 160., 200., 8.);
+            let (svg, _) = cover_print_svg_and_key(game, None, Some(title), 160., 200., 8.);
             // Las fuentes de siempre, que no traen estas letras.
             let (tree, complete) = parse_svg(&svg, shared_fontdb()).unwrap();
             let mut letters = Vec::new();

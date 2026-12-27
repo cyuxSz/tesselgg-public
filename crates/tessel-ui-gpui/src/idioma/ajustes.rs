@@ -35,6 +35,10 @@ pares! {
         "Store covers (internet)",
         "Portadas desde la tienda (internet)"
     );
+    pub const PORTADAS_TIENDA_NOTA = (
+        "If a store has no cover, looks up the game's name on Steam",
+        "Si la tienda no da portada, busca el nombre del juego en Steam"
+    );
     pub const JUEGOS_LOCALES = ("Local games", "Juegos locales");
     pub const ACERCA_DE = ("About", "Acerca de");
     pub const AJUSTES_AVANZADOS = ("Advanced settings", "Ajustes avanzados");

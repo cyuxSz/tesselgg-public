@@ -56,6 +56,8 @@ pub struct CloudCoverTarget {
     pub store_id: String,
     pub steam_app_id: Option<u32>,
     pub manifest_cover_url: Option<String>,
+    /// Para buscarla por nombre si la tienda no da ninguna.
+    pub title: Option<String>,
 }
 
 impl CloudCoverTarget {
@@ -65,6 +67,7 @@ impl CloudCoverTarget {
             store_id: self.store_id.clone(),
             steam_app_id: self.steam_app_id,
             manifest_cover_url: self.manifest_cover_url.clone(),
+            title: self.title.clone(),
         }
     }
 }
@@ -571,6 +574,7 @@ fn cloud_target(game: &GameCardModel) -> CloudCoverTarget {
             store_id: edition.id.clone(),
             steam_app_id: edition.steam_app_id,
             manifest_cover_url: edition.cover_url.clone(),
+            title: Some(edition.title.clone()),
         })
         .collect();
     let official = targets.iter().position(|target| !candidate_urls(&target.request()).is_empty());
@@ -580,6 +584,7 @@ fn cloud_target(game: &GameCardModel) -> CloudCoverTarget {
         store_id: game.canonical_id.clone(),
         steam_app_id: None,
         manifest_cover_url: None,
+        title: None,
     })
 }
 
@@ -738,7 +743,8 @@ fn is_foreign_cover(target: &CloudCoverTarget) -> bool {
             .is_some_and(|url| !is_store_cover_url(target.source, url))
 }
 
-/// Programas de los juegos de Battle.net sin portada: esa tienda no deja ninguna en el equipo.
+/// Programas de los juegos sin portada de Battle.net y de las carpetas locales: de su ícono sale el
+/// dibujo de la carta.
 fn icon_programs(
     games: &[GameCardModel],
     has_cover: impl Fn(&GameCardModel) -> bool,
@@ -747,7 +753,9 @@ fn icon_programs(
         .iter()
         .filter(|game| !has_cover(game))
         .filter_map(|game| {
-            let edition = game.editions.iter().find(|e| e.source == GameSource::BattleNet)?;
+            let edition = game.editions.iter().find(|e| {
+                matches!(e.source, GameSource::BattleNet | GameSource::LocalCustom) && e.exe_path.is_some()
+            })?;
             Some((game.canonical_id.clone(), edition.exe_path.clone()?))
         })
         .collect()
@@ -1533,6 +1541,7 @@ mod tests {
                 store_id: "a".into(),
                 steam_app_id: None,
                 manifest_cover_url: None,
+                title: None,
             }]),
             BackendCommand::ImportUserCover {
                 game_id: "a".into(),

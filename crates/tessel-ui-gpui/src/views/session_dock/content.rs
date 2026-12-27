@@ -223,7 +223,7 @@ impl SessionDockView {
             .justify_center()
             .flex_shrink_0()
             .w_full()
-            .h(px(22.))
+            .h(px(layout::GRIP_HEIGHT))
             .map(|el| {
                 if style == DockStyle::Lateral {
                     el.cursor_ew_resize()
@@ -763,7 +763,7 @@ impl SessionDockView {
                             .track_scroll(&self.scroll)
                             .items_center()
                             .px(px(pad))
-                            .pt(px(6.))
+                            .pt(px(layout::top_padding(style, panel.w, inner)))
                             .pb(px(16.))
                             .child(div().w(px(inner)).flex_shrink_0().child(body)),
                     )
