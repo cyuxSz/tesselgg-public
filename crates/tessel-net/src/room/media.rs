@@ -4,9 +4,12 @@
 //! A quien se atrasa se le saltan cuadros hasta uno que se vea solo: así no acumula retraso ni frena a los
 //! demás.
 
-use std::sync::{
-    atomic::AtomicBool,
-    mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    },
 };
 
 use tessel_win32_ffi::xinput::XInputPad;
@@ -23,11 +26,17 @@ const KEY: u8 = 6;
 const MAX_MEDIA: usize = 4 << 20;
 /// Lo que un invitado manda es siempre pequeño.
 const MAX_BACK: usize = 32;
-/// Cuadros enviados que el invitado aún no enseña. Con más, se atrasa.
-const MAX_FLYING: usize = 6;
-const CAUGHT_UP: usize = 1;
+/// Lo que un cuadro puede tardar en verse, además de la ida y vuelta de esa red. Con más, se atrasa. Una pausa
+/// corta cabe: saltarse cuadros por ella costaría más que esperarla.
+const LATE: Duration = Duration::from_millis(250);
+/// Con menos que esto ya está al día.
+const CAUGHT_UP: Duration = Duration::from_millis(50);
+/// La ida y vuelta, hasta que llega la primera respuesta.
+const UNKNOWN_TRIP: Duration = Duration::from_millis(500);
+/// Cuadros enviados que el invitado aún no enseña, por mucho que tarde su red.
+const MAX_FLYING: usize = 48;
 /// Cuadros y sonidos por escribir a cada invitado.
-const QUEUE: usize = 64;
+const QUEUE: usize = 128;
 const VIDEO_HEAD: usize = 14;
 /// Sin nada que enviar, avisa de que sigue ahí.
 const STILL_HERE: Duration = Duration::from_secs(1);
@@ -113,11 +122,43 @@ struct State {
     key: bool,
 }
 
+/// Los cuadros enviados que el invitado aún no enseña. Se mide el tiempo y no cuántos son: con una red lejana
+/// siempre hay varios en camino, aunque vaya al día.
+#[derive(Default)]
+struct Flight {
+    sent: VecDeque<Instant>,
+    /// La ida y vuelta más corta: lo que tarda la red cuando nada se acumula.
+    trip: Option<Duration>,
+}
+
+impl Flight {
+    fn seen(&mut self, now: Instant) {
+        if let Some(sent) = self.sent.pop_front() {
+            let took = now.saturating_duration_since(sent);
+            self.trip = Some(self.trip.map_or(took, |trip| trip.min(took)));
+        }
+    }
+
+    /// Si el más viejo espera más de `extra` sobre lo normal.
+    fn over(&self, extra: Duration, now: Instant) -> bool {
+        let limit = self.trip.unwrap_or(UNKNOWN_TRIP) + extra;
+        self.sent.front().is_some_and(|sent| now.saturating_duration_since(*sent) > limit)
+    }
+
+    fn late(&self, now: Instant) -> bool {
+        self.sent.len() >= MAX_FLYING || self.over(LATE, now)
+    }
+
+    fn caught_up(&self, now: Instant) -> bool {
+        self.sent.len() < MAX_FLYING && !self.over(CAUGHT_UP, now)
+    }
+}
+
 struct Viewer {
     id: usize,
     queue: SyncSender<Arc<[u8]>>,
     stream: TcpStream,
-    flying: Arc<AtomicUsize>,
+    flight: Arc<Mutex<Flight>>,
     /// Se le saltan cuadros hasta uno completo.
     behind: bool,
 }
@@ -154,7 +195,7 @@ impl Shared {
     /// Atiende a quien mira hasta que se va.
     pub(super) fn watch(&self, seat: u8, pass: u64, mut reader: Reader, mut writer: Writer, waiting: Waiting<'_>) {
         let (queue, pending) = mpsc::sync_channel::<Arc<[u8]>>(QUEUE);
-        let flying = Arc::new(AtomicUsize::new(0));
+        let flight = Arc::<Mutex<Flight>>::default();
         let Ok(stream) = reader.stream.try_clone() else { return };
         let (id, inputs) = {
             let members = guard(&self.members);
@@ -167,7 +208,7 @@ impl Shared {
             state.entered += 1;
             state.key = true;
             // Si ya miraba, esta conexión reemplaza a la anterior.
-            state.viewers.insert(seat, Viewer { id, queue, stream, flying: flying.clone(), behind: true });
+            state.viewers.insert(seat, Viewer { id, queue, stream, flight: flight.clone(), behind: true });
             (id, inputs)
         };
         drop(waiting);
@@ -194,9 +235,7 @@ impl Shared {
                         break;
                     }
                 }
-                Some(&SEEN) => {
-                    let _ = flying.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1));
-                }
+                Some(&SEEN) => guard(&flight).seen(Instant::now()),
                 Some(&KEY) => {
                     let mut state = guard(&self.hub.0);
                     if let Some(viewer) = state.viewers.get_mut(&seat).filter(|viewer| viewer.id == id) {
@@ -250,26 +289,25 @@ impl Sharing {
     /// Si el próximo cuadro tiene que verse solo. Preguntarlo lo da por atendido.
     pub fn key_wanted(&self) -> bool {
         let mut state = guard(&self.0.hub.0);
-        let ready = |viewer: &Viewer| viewer.behind && viewer.flying.load(Ordering::SeqCst) <= CAUGHT_UP;
+        let now = Instant::now();
+        let ready = |viewer: &Viewer| viewer.behind && guard(&viewer.flight).caught_up(now);
         std::mem::take(&mut state.key) || state.viewers.values().any(ready)
     }
 
     /// No espera a nadie.
     pub fn video(&self, video: &Video) {
         let packed: Arc<[u8]> = pack(video).into();
+        let now = Instant::now();
         for viewer in guard(&self.0.hub.0).viewers.values_mut() {
             if viewer.behind && !video.key {
                 continue;
             }
-            if viewer.flying.load(Ordering::SeqCst) >= MAX_FLYING || packed.len() > MAX_MEDIA {
-                viewer.behind = true;
-                continue;
-            }
-            // Antes de enviarlo: la respuesta puede llegar enseguida.
-            viewer.flying.fetch_add(1, Ordering::SeqCst);
-            viewer.behind = viewer.queue.try_send(packed.clone()).is_err();
-            if viewer.behind {
-                viewer.flying.fetch_sub(1, Ordering::SeqCst);
+            // Sujeto hasta anotar el envío: la respuesta puede llegar enseguida.
+            let mut flight = guard(&viewer.flight);
+            viewer.behind =
+                flight.late(now) || packed.len() > MAX_MEDIA || viewer.queue.try_send(packed.clone()).is_err();
+            if !viewer.behind {
+                flight.sent.push_back(now);
             }
         }
     }
@@ -448,24 +486,58 @@ mod tests {
         let (mut slow, mut fast) = (slow.watch().unwrap(), fast.watch().unwrap());
         until("los dos miran", || sharing.viewers() == [2, 3]);
         assert!(sharing.key_wanted());
-        for number in 0..40 {
+        for number in 0..MAX_FLYING as u64 + 10 {
             sharing.video(&video(number, number == 0));
             assert_eq!(fast.next(), Some(Event::Video(video(number, number == 0))));
             // Que la respuesta llegue antes del siguiente.
             fast.shown = false;
             guard(&fast.writer).send_bytes(&[SEEN]).unwrap();
-            until("Caro al día", || guard(&room.shared.hub.0).viewers[&3].flying.load(Ordering::SeqCst) == 0);
+            until("Caro al día", || guard(&guard(&room.shared.hub.0).viewers[&3].flight).sent.is_empty());
         }
         // El lento recibió los primeros y nada más, aunque no los haya visto.
-        for number in 0..MAX_FLYING as u64 {
+        let sent = {
+            let state = guard(&room.shared.hub.0);
+            assert!(state.viewers[&2].behind && !state.viewers[&3].behind);
+            guard(&state.viewers[&2].flight).sent.len() as u64
+        };
+        assert!((1..=MAX_FLYING as u64).contains(&sent));
+        for number in 0..sent {
             assert_eq!(slow.next(), Some(Event::Video(video(number, number == 0))));
         }
         guard(&slow.writer).send_bytes(&[SEEN]).unwrap();
         until("pide uno completo", || sharing.key_wanted());
-        sharing.video(&video(50, false));
-        sharing.video(&video(51, true));
+        sharing.video(&video(90, false));
+        sharing.video(&video(91, true));
         slow.shown = false;
-        assert_eq!(slow.next(), Some(Event::Video(video(51, true))));
+        assert_eq!(slow.next(), Some(Event::Video(video(91, true))));
+    }
+
+    #[test]
+    fn a_far_viewer_is_not_a_late_one() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // 60 por segundo y 300 ms de ida y vuelta: siempre hay unos 18 en camino.
+        let mut flight = Flight::default();
+        for ms in (0..3_000).step_by(16) {
+            while flight.sent.front().is_some_and(|sent| *sent + Duration::from_millis(300) <= at(ms)) {
+                flight.seen(at(ms));
+            }
+            assert!(!flight.late(at(ms)), "a los {ms} ms");
+            flight.sent.push_back(at(ms));
+        }
+        assert!(flight.sent.len() > 15);
+        // Una pausa de 200 ms se espera; si sigue, se atrasa y no se pone al día hasta que salen los viejos.
+        let trip = flight.trip.unwrap();
+        let oldest = *flight.sent.front().unwrap();
+        assert!(!flight.late(oldest + trip + Duration::from_millis(200)));
+        let stuck = oldest + trip + Duration::from_millis(251);
+        assert!(flight.late(stuck) && !flight.caught_up(stuck));
+        while !flight.caught_up(stuck) {
+            flight.seen(stuck);
+        }
+        assert!(flight.sent.front().is_none_or(|sent| stuck - *sent <= trip + CAUGHT_UP));
+        // Lo que tardó atrasado no cuenta como lo normal.
+        assert_eq!(flight.trip, Some(trip));
     }
 
     #[test]
