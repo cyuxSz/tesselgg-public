@@ -70,12 +70,23 @@ pub(super) fn field(p: ThemePalette, label: &'static str) -> Div {
         .text_color(rgb(p.ink_muted))
         .child(label)
 }
-pub(in crate::views) fn control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
-    base_control(p, id).hover(move |s| s.border_color(rgb(p.ink_muted)))
+/// Un botón. `label` es lo que lee un lector de pantalla: el texto que se dibuja dentro no le llega.
+pub(in crate::views) fn control(
+    p: ThemePalette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    base_control(p, id, label).hover(move |s| s.border_color(rgb(p.ink_muted)))
 }
-pub(super) fn base_control(p: ThemePalette, id: impl Into<ElementId>) -> Stateful<Div> {
+pub(super) fn base_control(
+    p: ThemePalette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
     row()
         .id(id)
+        .role(accesskit::Role::Button)
+        .aria_label(label)
         .sofa()
         .justify_center()
         .h(px(sofa::zona(34.)))
@@ -97,7 +108,8 @@ pub(super) fn segment(
     label: &'static str,
     selected: bool,
 ) -> Stateful<Div> {
-    control(p, id)
+    control(p, id, label)
+        .aria_toggled(selected.into())
         .flex_1()
         .h(px(sofa::zona(30.)))
         // Dentro de un grupo con 3 de relleno y 1 de borde.
@@ -110,6 +122,7 @@ pub(super) fn segment(
 pub(super) fn track(
     p: ThemePalette,
     id: &'static str,
+    label: &'static str,
     value: u8,
     min: u8,
     max: u8,
@@ -121,7 +134,7 @@ pub(super) fn track(
     let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let position = bounds.clone();
     let update = Rc::new(update);
-    let nudge = update.clone();
+    let (nudge, more, less) = (update.clone(), update.clone(), update.clone());
     let apply = Rc::new(move |x: Pixels, cx: &mut App| {
         if let Some(b) = position.get() {
             let fraction =
@@ -136,6 +149,13 @@ pub(super) fn track(
     div()
         .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
         .id(id)
+        .role(accesskit::Role::Slider)
+        .aria_label(label)
+        .aria_numeric_value(value.into())
+        .aria_min_numeric_value(min.into())
+        .aria_max_numeric_value(max.into())
+        .on_a11y_action(accesskit::Action::Increment, move |_, _, cx| more(value.saturating_add(step).min(max), cx))
+        .on_a11y_action(accesskit::Action::Decrement, move |_, _, cx| less(value.saturating_sub(step).max(min), cx))
         // La barra mide 18; lo demás es sitio para atinarle, sin mover lo que tiene al lado.
         .h(px(sofa::zona(18.)))
         .my(px(-sofa::margen(18.)))

@@ -179,6 +179,17 @@ mod native {
         }
     }
 
+    /// Si sigue a la vista. Windows puede dar a otra el mismo número: por eso también el proceso.
+    pub fn is_open(window: &Shareable) -> bool {
+        let handle = HWND(window.id as _);
+        let mut pid = 0;
+        // SAFETY: solo consulta, y admite un número que ya no es de nadie.
+        unsafe {
+            GetWindowThreadProcessId(handle, Some(&mut pid));
+            pid != 0 && pid == window.pid && IsWindowVisible(handle).as_bool()
+        }
+    }
+
     /// Las que alguien reconocería: visibles, con título, y que no sean de este programa.
     pub fn windows() -> Vec<Shareable> {
         unsafe extern "system" fn consider(window: HWND, list: LPARAM) -> BOOL {
@@ -212,7 +223,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{Window, windows};
+pub use native::{Window, is_open, windows};
 
 #[cfg(not(windows))]
 mod other {
@@ -227,9 +238,37 @@ mod other {
             match self.0 {}
         }
     }
+    pub fn is_open(_window: &Shareable) -> bool {
+        false
+    }
     pub fn windows() -> Vec<Shareable> {
         Vec::new()
     }
 }
 #[cfg(not(windows))]
-pub use other::{Window, windows};
+pub use other::{Window, is_open, windows};
+
+#[cfg(all(test, windows))]
+mod open_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+
+    #[test]
+    fn a_window_is_open_until_it_closes() {
+        // SAFETY: la ventana es de este hilo, que también la cierra.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE, w!("STATIC"), w!("Prueba"), WS_POPUP | WS_VISIBLE, 0, 0, 64, 64, None, None, None, None,
+            )
+            .unwrap();
+            let mut shown = Shareable { id: window.0 as isize, pid: std::process::id(), title: "Prueba".into() };
+            assert!(is_open(&shown));
+            shown.pid += 1;
+            assert!(!is_open(&shown));
+            shown.pid -= 1;
+            DestroyWindow(window).unwrap();
+            assert!(!is_open(&shown));
+        }
+    }
+}

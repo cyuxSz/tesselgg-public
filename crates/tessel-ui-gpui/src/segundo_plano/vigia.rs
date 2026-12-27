@@ -102,15 +102,19 @@ impl Rastro {
         }
     }
 
-    /// Cuáles de esos procesos son del juego. Los mira: no es para el hilo de la interfaz.
-    pub fn del_juego(&self, pids: &[u32]) -> Vec<u32> {
+    /// Cuáles de esos procesos son del juego y, si hay una copia por jugador, de quién es cada uno. Los mira: no es
+    /// para el hilo de la interfaz.
+    pub fn del_juego(&self, pids: &[u32]) -> Vec<(u32, Option<u8>)> {
         let mut este = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         este.mirar_procesos();
         let abiertos = este.familia.abiertos();
         let instalado = |pid| {
             este.instalado.as_deref().zip(process_list::program_path(pid)).is_some_and(|(carpeta, ruta)| esta_dentro(carpeta, &ruta))
         };
-        pids.iter().copied().filter(|pid| abiertos.contains(pid) || instalado(*pid)).collect()
+        pids.iter()
+            .filter(|pid| abiertos.contains(pid) || instalado(**pid))
+            .map(|pid| (*pid, este.familia.jugador(*pid)))
+            .collect()
     }
 
     /// Mira los procesos: no es para el hilo de la interfaz.
@@ -176,9 +180,12 @@ impl Seguimiento {
         self.hijos.extend(hijos);
         self.por_programa = !self.hijos.is_empty();
         self.varias = self.hijos.len() > 1;
-        for hijo in &self.hijos {
+        for (jugador, hijo) in (0..).zip(&self.hijos) {
             // Mientras se sujeta, su número no puede ser de otro, aunque ya se haya cerrado.
             self.familia.registrar(hijo.id(), process_list::started(hijo.id()));
+            if self.varias {
+                self.familia.es_de(hijo.id(), jugador);
+            }
         }
         self
     }
@@ -334,7 +341,7 @@ mod tests {
         let abrir = || Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
         let rastro = Rastro::nuevo(Seguimiento::preparar(None, None, true).con_hijos([abrir(), abrir()]));
         let pids: Vec<u32> = rastro.0.lock().unwrap().hijos.iter().map(Child::id).collect();
-        assert_eq!(rastro.del_juego(&[pids[1], std::process::id(), pids[0]]), [pids[1], pids[0]]);
+        assert_eq!(rastro.del_juego(&[pids[1], std::process::id(), pids[0]]), [(pids[1], Some(1)), (pids[0], Some(0))]);
         for quedan in [1, 0] {
             assert!(rastro.varias());
             let mut hijo = rastro.0.lock().unwrap().hijos.remove(0);
@@ -358,13 +365,37 @@ mod tests {
         assert!(espera.join().unwrap() < Duration::from_secs(30));
     }
 
+    /// Lo que decía cómo quedaron las ventanas se quita con la última copia, no antes.
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn the_board_forgets_the_windows_with_the_last_copy(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{segundo_plano, state::OnLaunch};
+        use std::process::{Command, Stdio};
+        let abrir = || Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let rastro = Rastro::nuevo(Seguimiento::preparar(None, None, true).con_hijos([abrir(), abrir()]));
+        let turno = cx.update(segundo_plano::nuevo_turno);
+        let acabo = |turno, cx: &mut gpui_kit::TestAppContext| {
+            rastro.mirar();
+            cx.update(|cx| segundo_plano::aviso(turno, Estado::Jugando, rastro.clone(), OnLaunch::Keep, cx))
+        };
+        assert!(!acabo(turno, cx));
+        for ultima in [false, true] {
+            let mut hijo = rastro.0.lock().unwrap().hijos.remove(0);
+            hijo.kill().unwrap();
+            hijo.wait().unwrap();
+            // Lo de un lanzamiento anterior no cuenta.
+            assert!(!acabo(turno - 1, cx));
+            assert_eq!(acabo(turno, cx), ultima);
+        }
+    }
+
     /// De un juego que abre Steam se conoce la carpeta, aunque no se sigan sus procesos.
     #[cfg(windows)]
     #[test]
     fn a_window_of_the_installed_game_is_recognized() {
         let yo = std::env::current_exe().unwrap();
         let aqui = Rastro::nuevo(Seguimiento::preparar(yo.parent(), Some(u32::MAX), false));
-        assert_eq!(aqui.del_juego(&[std::process::id()]), [std::process::id()]);
+        assert_eq!(aqui.del_juego(&[std::process::id()]), [(std::process::id(), None)]);
         let dir = tempfile::tempdir().unwrap();
         let otra = Rastro::nuevo(Seguimiento::preparar(Some(dir.path()), Some(u32::MAX), false));
         assert!(otra.del_juego(&[std::process::id()]).is_empty());

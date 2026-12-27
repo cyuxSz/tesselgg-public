@@ -139,6 +139,9 @@ struct Miembro {
     /// Lo más tarde que pudo terminar: cuando se vio que ya no estaba o cuando nació el que heredó su
     /// número.
     fin: Option<FileTime>,
+    /// De qué copia es, si se abrió una por jugador. Desde cero.
+    #[serde(default)]
+    jugador: Option<u8>,
 }
 
 /// Los procesos de un juego: el que se abrió, los que abren ellos y los de su carpeta.
@@ -163,7 +166,18 @@ impl Familia {
     /// Apunta el programa que se acaba de abrir: así cuenta lo que abra aunque se cierre antes de la
     /// primera mirada.
     pub fn registrar(&mut self, pid: u32, creado: Option<FileTime>) {
-        self.miembros.insert(pid, Miembro { creado, fin: None });
+        self.miembros.insert(pid, Miembro { creado, fin: None, jugador: None });
+    }
+
+    /// Ese programa, y lo que abra, es la copia de este jugador.
+    pub fn es_de(&mut self, pid: u32, jugador: u8) {
+        if let Some(miembro) = self.miembros.get_mut(&pid) {
+            miembro.jugador = Some(jugador);
+        }
+    }
+
+    pub fn jugador(&self, pid: u32) -> Option<u8> {
+        self.miembros.get(&pid)?.jugador
     }
 
     pub fn tiene_carpeta(&self) -> bool {
@@ -199,12 +213,27 @@ impl Familia {
                 .values()
                 .filter(|p| self.miembros.get(&p.pid).is_none_or(|m| m.fin.is_some()))
                 .filter(|p| self.es_del_juego(p, propios))
-                .map(|p| (p.pid, Miembro { creado: p.started, fin: None }))
+                .map(|p| (p.pid, Miembro { creado: p.started, fin: None, jugador: None }))
                 .collect();
             if nuevos.is_empty() {
                 break;
             }
             self.miembros.extend(nuevos);
+        }
+        // Lo que abre una copia es del mismo jugador. También se repite: el padre pudo salir después.
+        loop {
+            let suyos: Vec<_> = self
+                .miembros
+                .iter()
+                .filter(|(_, miembro)| miembro.fin.is_none() && miembro.jugador.is_none())
+                .filter_map(|(pid, _)| Some((*pid, self.padre(procesos.get(pid)?)?.jugador?)))
+                .collect();
+            if suyos.is_empty() {
+                break;
+            }
+            for (pid, jugador) in suyos {
+                self.es_de(pid, jugador);
+            }
         }
         if !propios.is_empty() || self.miembros.values().any(|m| m.fin.is_none()) {
             Vista::Corre
@@ -228,8 +257,12 @@ impl Familia {
         if AJENOS.iter().any(|ajeno| proceso.name.eq_ignore_ascii_case(ajeno)) {
             return false;
         }
-        // El padre pudo terminar, y su número ser ahora de otro que no tiene que ver.
-        self.miembros.get(&proceso.parent).is_some_and(|padre| match (proceso.started, padre.fin) {
+        self.padre(proceso).is_some()
+    }
+
+    /// Quien lo abrió, si es del juego. Pudo terminar, y su número ser ahora de otro que no tiene que ver.
+    fn padre(&self, proceso: &ProcessInfo) -> Option<&Miembro> {
+        self.miembros.get(&proceso.parent).filter(|padre| match (proceso.started, padre.fin) {
             (_, None) => proceso.started >= padre.creado || proceso.started.is_none(),
             (Some(creado), Some(fin)) => padre.creado.is_none_or(|p| creado >= p) && creado <= fin,
             (None, Some(_)) => false,
@@ -501,5 +534,28 @@ mod tests {
         assert!(esta_dentro(Path::new(r"C:\Juegos\Ñandú"), Path::new(r"c:\juegos\ÑANDÚ\bin\j.exe")));
         assert!(!esta_dentro(Path::new(r"C:\Juegos\Uno"), Path::new(r"C:\Juegos\Uno")));
         assert!(!esta_dentro(Path::new(r"C:\Juegos\Uno"), Path::new(r"C:\Juegos")));
+    }
+
+    #[test]
+    fn what_a_copy_opens_belongs_to_its_player() {
+        let proceso = |pid, parent, started| {
+            let info = ProcessInfo { pid, parent, name: "juego.exe".into(), started: Some(started), path: None };
+            (pid, info)
+        };
+        let mut f = Familia::default();
+        for (jugador, pid) in [(0, 10), (1, 20)] {
+            f.registrar(pid, Some(100));
+            f.es_de(pid, jugador);
+        }
+        // La primera abrió otro que abrió la ventana. El último nació antes que su supuesto padre.
+        let procesos = HashMap::from([
+            proceso(10, 1, 100),
+            proceso(12, 11, 300),
+            proceso(11, 10, 200),
+            proceso(20, 1, 100),
+            proceso(30, 20, 50),
+        ]);
+        f.mirar(&[], Some(&procesos), 400);
+        assert_eq!([10, 11, 12, 20, 30].map(|pid| f.jugador(pid)), [Some(0), Some(0), Some(0), Some(1), None]);
     }
 }

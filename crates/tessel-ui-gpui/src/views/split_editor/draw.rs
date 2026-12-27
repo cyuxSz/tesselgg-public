@@ -254,17 +254,16 @@ impl SplitEditorView {
         cx: &mut Context<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let id = id.into();
-        let el = control(p, id.clone())
+        let (id, text) = (id.into(), text.into());
+        let el = control(p, id.clone(), text.clone())
             .flex_shrink_0()
             .h(px(sofa::zona(34.)))
             .px(px(12.))
             .bg(rgb(p.surface))
             .text_size(px(12.5))
             .whitespace_nowrap()
-            .role(Role::Button)
             .focus_visible(move |s| s.border_color(rgb(p.warn)))
-            .child(text.into())
+            .child(text)
             .map(|el| {
                 if enabled {
                     el.on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))

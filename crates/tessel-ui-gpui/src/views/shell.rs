@@ -2028,6 +2028,93 @@ mod tests {
         .unwrap();
     }
 
+    /// Los botones del tablero tienen que estar en lo que lee un lector de pantalla, con nombre y pulsables.
+    #[gpui_kit::test]
+    fn a_screen_reader_finds_every_button_of_the_board(cx: &mut TestAppContext) {
+        use crate::{
+            idioma::{Idioma, tablero},
+            perfiles::PerfilesStore,
+            state::*,
+            teso::Teso,
+        };
+        use gpui_kit::base::Root;
+        use serde_json::Value;
+
+        // El árbol solo se arma si alguien lo pide, y eso se decide al empezar el programa.
+        if std::env::var("GPUI_A11Y_ACTIVE").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "views::shell::tests::a_screen_reader_finds_every_button_of_the_board",
+                    "--nocapture",
+                ])
+                .env("GPUI_A11Y_ACTIVE", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        cx.update(|cx| {
+            gpui_kit::base::init(cx);
+            bind_keys(cx);
+        });
+        let play = tablero::JUGAR.get(Idioma::En);
+        let full = [play, tablero::REDUCIR.get(Idioma::En), tablero::CERRAR.get(Idioma::En), tablero::UN_JUGADOR_MAS.get(Idioma::En)];
+        let small = [play, tablero::TODAS_LAS_OPCIONES.get(Idioma::En), tablero::CERRAR_TABLERO.get(Idioma::En)];
+        for style in [DockStyle::Mesa, DockStyle::Bandeja, DockStyle::Lateral, DockStyle::Libro] {
+            for (dock, players, expected) in [(DockState::Completo, 3, &full[..]), (DockState::Pequeno, 1, &small[..])] {
+                let theme = cx.new(|_| ThemeAtmosphereStore::default());
+                theme.update(cx, |theme, _| theme.reduce_motion = true);
+                let stores = AppStores {
+                    catalog: cx.new(|_| CatalogStore::with_samples(Idioma::En)),
+                    session: cx.new(|_| SessionStore::default()),
+                    audio_privacy: cx.new(|_| AudioPrivacyStore::with_defaults()),
+                    controller: cx.new(|_| ControllerStore::default()),
+                    theme_atmosphere: theme,
+                    perfiles: cx.new(|_| PerfilesStore::de_muestra(&Teso::default(), Idioma::En)),
+                    collections: std::rc::Rc::new(crate::collections::open(None, None, Idioma::En)),
+                    split_dir: None,
+                    nav_section: NavSection::Bibliotecas,
+                };
+                let (tx, _rx) = flume::unbounded();
+                let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+                    let startup = StartupView::Tablero { style, dock, players };
+                    let view = cx.new(|cx| MainWindow::new_with_startup(stores, tx, startup, cx));
+                    Root::new(view, window, cx)
+                });
+                cx.run_until_parked();
+                let tree = cx
+                    .update_window(handle.into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.debug_a11y_tree_json().unwrap()
+                    })
+                    .unwrap();
+                let tree: Value = serde_json::from_str(&tree).unwrap();
+                // Cada elemento lleva lo suyo en un grupo aparte, el que tiene el rol.
+                fn groups<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
+                    let inside: Vec<&Value> = match value {
+                        Value::Object(map) => map.values().collect(),
+                        Value::Array(list) => list.iter().collect(),
+                        _ => return,
+                    };
+                    if value.get("role").is_some_and(Value::is_string) {
+                        found.push(value);
+                    }
+                    inside.into_iter().for_each(|value| groups(value, found));
+                }
+                let mut nodes = Vec::new();
+                groups(&tree, &mut nodes);
+                let buttons: Vec<_> = nodes.into_iter().filter(|node| node["role"] == "Button").collect();
+                for name in expected {
+                    let button = buttons.iter().find(|button| button["label"] == *name);
+                    let button = button.unwrap_or_else(|| panic!("falta «{name}» en {style:?}: {buttons:#?}"));
+                    let actions = button["on_action"].as_array().unwrap();
+                    assert!(actions.iter().any(|action| action == "Click"), "{style:?} {button}");
+                }
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn changing_language_updates_already_drawn_views_live() {
         use crate::idioma::{self, Idioma};
