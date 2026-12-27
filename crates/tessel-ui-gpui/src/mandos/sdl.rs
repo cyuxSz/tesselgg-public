@@ -619,6 +619,102 @@ mod tests {
         assert_eq!(session.seats, players);
     }
 
+    /// De quién es lo que se pulsó, por asiento.
+    fn pressed_by_seat(session: &SessionStore, events: &[PadEvent]) -> Vec<(usize, u16)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PadEvent::Pressed { slot, buttons } => Some((session.seat_of_pad(*slot)?, *buttons)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn four_brands_sit_down_play_leave_and_come_back() {
+        let mut bench = Bench::new();
+        let mut session = SessionStore::default();
+        let brands = [
+            ("xbox uno", "xboxone", DeviceKind::Xbox),
+            ("dualsense", "ps5", DeviceKind::PlayStation),
+            ("switch pro", "switchpro", DeviceKind::Nintendo),
+            ("xbox dos", "xboxone", DeviceKind::Xbox),
+        ];
+        let mut pads: Vec<_> =
+            brands.iter().map(|(name, kind, _)| Some(bench.plug(name, kind))).collect();
+        tell(&mut session, &bench.settle());
+        assert_eq!(session.loose_pads(), [0, 1, 2, 3]);
+
+        // Se sientan en otro orden: el asiento no es el hueco del mando.
+        for (seat, pad) in [2, 0, 3, 1].into_iter().enumerate() {
+            assert_eq!(session.link_pad(pad), Link::New(seat));
+            // Volver a pulsar no da un segundo asiento.
+            assert_eq!(session.link_pad(pad), Link::Already(seat));
+            assert_eq!(session.device(seat).unwrap().kind, brands[pad].2);
+        }
+        assert!(session.loose_pads().is_empty());
+
+        // Lo que pulsa cada uno solo llega a su asiento. En el de Nintendo, el de abajo dice «B» y elige.
+        for (seat, pad) in [2, 0, 3, 1].into_iter().enumerate() {
+            let stick = pads[pad].as_ref().unwrap();
+            stick.press(Button::South, true);
+            assert_eq!(pressed_by_seat(&session, &bench.events()), [(seat, SOUTH)]);
+            stick.press(Button::South, false);
+            bench.events();
+        }
+        // Los cuatro en la misma lectura, cada uno con su palanca.
+        for (pad, stick) in pads.iter().enumerate() {
+            stick.as_ref().unwrap().press(Button::East, true);
+            stick.as_ref().unwrap().tilt(Axis::RightX, 5_000 * (pad as i16 + 1));
+        }
+        let events = bench.events();
+        let mut players = pressed_by_seat(&session, &events);
+        players.sort_unstable();
+        assert_eq!(players, [(0, EAST), (1, EAST), (2, EAST), (3, EAST)]);
+        for pad in 0..4 {
+            let right = 5_000 * (pad as i16 + 1);
+            assert!(
+                events.iter().any(|event| matches!(event,
+                    PadEvent::State { slot, state }
+                        if *slot == pad && state.east && state.thumb_rx == right)),
+                "{pad}: {events:?}"
+            );
+        }
+
+        // Se va el segundo mando con el botón y la palanca puestos: nadie cambia de asiento.
+        pads[1] = None;
+        let gone = bench.settle();
+        assert_eq!(gone, [PadEvent::Gone { slot: 1 }]);
+        tell(&mut session, &gone);
+        assert!(!session.device(3).unwrap().connected);
+        assert_eq!([2, 0, 3].map(|pad| session.seat_of_pad(pad)), [Some(0), Some(1), Some(2)]);
+        for pad in [0, 2, 3] {
+            let stick = pads[pad].as_ref().unwrap();
+            stick.press(Button::East, false);
+            bench.events();
+            stick.press(Button::East, true);
+            let seat = session.seat_of_pad(pad).unwrap();
+            assert_eq!(pressed_by_seat(&session, &bench.events()), [(seat, EAST)]);
+        }
+
+        // Vuelve suelto: ni el botón ni la palanca de antes siguen puestos.
+        pads[1] = Some(bench.plug("dualsense", "ps5"));
+        let back = bench.settle();
+        assert!(
+            back.iter().any(|event| matches!(event,
+                PadEvent::Seen { slot: 1, state, .. } if *state == NormalizedPadState::default())),
+            "{back:?}"
+        );
+        // Sin número de serie se pregunta, y al decir que sí recupera el suyo.
+        assert!(back.contains(&PadEvent::Lookalike { slot: 1 }), "{back:?}");
+        tell(&mut session, &back);
+        assert_eq!(session.unsure_pad(3), Some(1));
+        assert_eq!(session.settle_pad(1, true), Some(Link::Already(3)));
+        pads[1].as_ref().unwrap().press(Button::South, true);
+        assert_eq!(pressed_by_seat(&session, &bench.events()), [(3, SOUTH)]);
+        assert!((0..4).all(|seat| session.device(seat).unwrap().connected));
+    }
+
     #[test]
     fn who_did_not_fit_enters_when_a_slot_is_free() {
         let mut bench = Bench::new();
