@@ -535,12 +535,15 @@ mod tests {
         let mut second = |encoder: &mut Encoder, from: u64| {
             let mut bytes = 0;
             for index in from..from + 30 {
-                // Ruido distinto en cada cuadro: siempre hay de sobra que comprimir.
+                let mut random = |range: u32| {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (noise >> 16) % range
+                };
+                // Cuadros grandes con grano encima, distintos cada vez: con poco peso se pierde el grano. Con puro
+                // ruido no hay nada que quitar, y pesa lo mismo se pida lo que se pida.
+                let blocks: Vec<u32> = (0..40).map(|_| 70 + random(90)).collect();
                 let data = (0..nv12_len(width, height))
-                    .map(|_| {
-                        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        (noise >> 24) as u8
-                    })
+                    .map(|at| (blocks[(at / 16 + at / (width as usize * 16) * 7) % blocks.len()] + random(24)) as u8)
                     .collect();
                 for part in encoder.encode(&Image { width, height, data }, index * 33_333, false).unwrap() {
                     assert!(index == 0 || !part.key, "cuadro {index}");
