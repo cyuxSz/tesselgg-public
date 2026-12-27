@@ -1,0 +1,19 @@
+name: Casos extremos
+on: { push: { branches: ['nube/extremos'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  extremos:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env: { GH_TOKEN: '${{ github.token }}', PYTHONUTF8: '1' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - shell: bash
+        run: |
+          gh run download 52162026404 -R "$GITHUB_REPOSITORY" -n TesselGG -D app
+          pip install -q pillow
+          python extremos.py app
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with: { name: fotos, path: fotos }
