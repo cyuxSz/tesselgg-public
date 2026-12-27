@@ -3,6 +3,11 @@ use super::Idioma;
 pares! {
     // Bandeja del sistema (segundo_plano)
     pub const BANDEJA_ABRIR = ("Open TesselGG", "Abrir TesselGG");
+    // Tras el tabulador va el atajo de `tessel_win32_ffi::hotkeys`.
+    pub const BANDEJA_CERRAR_COPIAS = (
+        "Close every copy of the game\tCtrl+Shift+F4",
+        "Cerrar todas las copias del juego\tCtrl+Shift+F4"
+    );
     pub const BANDEJA_SALIR = ("Quit", "Salir");
 
     // Modos de lanzamiento y avisos del tablero
@@ -16,12 +21,12 @@ pares! {
     );
     pub const MULTIJUGADOR_NO_DISPONIBLE = (
         if cfg!(windows) {
-            "That launch mode is not available yet. Choose \"Split screen\", \"P2P co-op streaming\" or play solo."
+            "Choose \"Split screen\", \"P2P co-op streaming\" or play solo."
         } else {
             "Multiplayer launch is not available yet. Turn it off to play solo."
         },
         if cfg!(windows) {
-            "Ese tipo de lanzamiento aún no está disponible. Elige «Pantalla dividida», «Streaming cooperativo P2P» o juega en individual."
+            "Elige «Pantalla dividida», «Streaming cooperativo P2P» o juega en individual."
         } else {
             "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual."
         }

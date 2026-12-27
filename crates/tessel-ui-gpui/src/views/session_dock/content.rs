@@ -1036,6 +1036,7 @@ impl SessionDockView {
                 status_row(p, false).text_color(rgb(p.warn)).child(warning.clone())
             }))
             .children(self.launch_status(scene, cx))
+            .children(self.open_copies(scene, cx))
             .children(cover_status(scene))
             .child(steps)
     }
@@ -1096,6 +1097,28 @@ impl SessionDockView {
                         .child(message),
                 ),
         )
+    }
+
+    /// Cierra de una vez las copias abiertas.
+    fn open_copies(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
+        let (p, idioma) = (scene.p, scene.idioma);
+        crate::segundo_plano::hay_copias(cx).then(|| {
+            status_row(p, false)
+                .child(div().flex_1().min_w(px(0.)).child(dividida::COPIAS_ABIERTAS.get(idioma)))
+                .child(
+                    control(p, "close-copies")
+                        .flex_shrink_0()
+                        .px(px(12.))
+                        .bg(rgb(p.surface))
+                        .tooltip(dock_tooltip(tessel_win32_ffi::hotkeys::CLOSE_COPIES, p))
+                        .child(dividida::CERRAR_COPIAS.get(idioma))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            // Este botón desaparece al cerrarse.
+                            this.play_focus.focus(window, cx);
+                            crate::segundo_plano::cerrar_copias(cx);
+                        })),
+                )
+        })
     }
 
     fn launch_status(&self, scene: &Scene, cx: &mut Context<Self>) -> Option<Div> {
@@ -1544,7 +1567,6 @@ impl SessionDockView {
         if self.menu {
             for (i, mode) in [
                 LaunchMode::SplitScreen,
-                LaunchMode::MultiInstance,
                 LaunchMode::CoopStream,
             ]
             .into_iter()
@@ -1652,37 +1674,36 @@ impl SessionDockView {
             return None;
         }
         let mut extras = column().gap(px(8.));
-        if scene.multi {
-            let (cols, rows) = layout::split_grid_for_players(scene.players);
-            let screens = layout::split_spans(scene.players)
-                .into_iter()
-                .enumerate()
-                .map(|(i, span)| {
+        if scene.split
+            && let Some((_, Some(preview))) = &self.preview
+        {
+            const HEIGHT: f32 = 92.;
+            let screens = preview.zones.iter().map(|&(player, [x, y, w, h])| {
+                let seat = usize::from(player);
+                div().absolute().left(relative(x)).top(relative(y)).w(relative(w)).h(relative(h)).p(px(1.5)).child(
                     row()
-                        .col_span(span as u16)
+                        .size_full()
                         .justify_center()
                         .rounded(px(optica::radio_interior(p.radio(8.), 5.)))
-                        .bg(color_alpha(PLAYER_COLORS[i], 90))
+                        .bg(color_alpha(PLAYER_COLORS[seat % PLAYER_COLORS.len()], 90))
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(12.))
                         .text_color(rgb(0xffffff))
-                        .child(format!("P{}", i + 1))
-                });
+                        .child(format!("P{}", seat + 1)),
+                )
+            });
             extras = extras.child(
                 column()
                     .gap(px(5.))
                     .child(field(p, i18n::VISTA_DIVIDIDA.get(idioma)))
                     .child(
                         div()
-                            .grid()
-                            .grid_cols(cols as u16)
-                            .grid_rows(rows as u16)
-                            .gap(px(3.))
-                            .h(px(92.))
-                            .p(px(5.))
+                            .h(px(HEIGHT))
+                            .w(px((HEIGHT * preview.shape).min(width)))
+                            .p(px(4.))
                             .rounded(px(p.radio(8.)))
                             .bg(rgb(0x0d0a1a))
-                            .children(screens),
+                            .child(div().relative().size_full().children(screens)),
                     ),
             );
         }

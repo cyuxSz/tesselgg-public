@@ -54,6 +54,8 @@ const CADA: Duration = Duration::from_secs(1);
 struct Copia {
     familia: Familia,
     ventana: Placement,
+    /// La ventana que ya tapa la barra de tareas.
+    tapa: Option<isize>,
 }
 
 /// Las ventanas de una partida, una por jugador y en su orden.
@@ -69,7 +71,7 @@ impl Acomodo {
     pub fn agregar(&mut self, hijo: &Child, zona: Rect) {
         let mut familia = Familia::new(None, None);
         familia.registrar(hijo.id(), process_list::started(hijo.id()));
-        self.copias.push(Copia { familia, ventana: Placement::new(zona) });
+        self.copias.push(Copia { familia, ventana: Placement::new(zona), tapa: None });
     }
 
     /// Mira todas una vez, mueve las que haga falta y devuelve cómo va cada una.
@@ -82,7 +84,9 @@ impl Acomodo {
             .map(|copia| {
                 let ventana = copia.buscar(procesos);
                 let visto = match ventana {
-                    Ok(Some(ventana)) => Seen::Window { id: ventana.id, rect: de_windows(ventana.rect) },
+                    Ok(Some(ventana)) => {
+                        Seen::Window { id: ventana.id, rect: de_windows(ventana.rect), framed: ventana.framed }
+                    }
                     Ok(None) => Seen::NoWindow,
                     Err(Cerrada) => Seen::Gone,
                 };
@@ -94,7 +98,15 @@ impl Acomodo {
                     // Si no se pudo, se verá en la próxima mirada que sigue sin estar en su sitio.
                     game_window::place(ventana, a_windows(zona));
                 }
-                copia.ventana.status()
+                let estado = copia.ventana.status();
+                if let Ok(Some(ventana)) = ventana
+                    && estado == Status::Placed
+                    && copia.tapa != Some(ventana.id)
+                    && game_window::cover_taskbar(ventana)
+                {
+                    copia.tapa = Some(ventana.id);
+                }
+                estado
             })
             .collect()
     }
@@ -222,11 +234,23 @@ mod tests {
         let mut sitios = Vec::new();
         for hijo in &mut hijos {
             sitios.push(game_window::main_window(&[hijo.id()]).map(|ventana| de_windows(ventana.rect)));
+        }
+        // Se les pide a las dos a la vez y se cierran solas.
+        let pids: Vec<_> = hijos.iter().map(Child::id).collect();
+        let pedidas = game_window::close(&pids);
+        let fin = Instant::now() + Duration::from_secs(20);
+        let solas = |hijos: &mut [Child]| hijos.iter_mut().all(|hijo| matches!(hijo.try_wait(), Ok(Some(_))));
+        while !solas(&mut hijos) && Instant::now() < fin {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let cerradas = solas(&mut hijos);
+        for hijo in &mut hijos {
             let _ = hijo.kill();
             let _ = hijo.wait();
         }
         let (bien, texto) = dicho.unwrap();
         assert!(!bien && (texto.starts_with("Player 3: the game closed") || texto.starts_with("Jugador 3: el juego se cerró")), "{texto}");
         assert_eq!(sitios, [Some(zonas[0]), Some(zonas[1]), None]);
+        assert!(pedidas == 2 && cerradas, "{pedidas}");
     }
 }

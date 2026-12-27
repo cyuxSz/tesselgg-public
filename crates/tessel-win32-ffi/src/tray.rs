@@ -12,6 +12,8 @@ pub enum TrayEvent {
     Open,
     /// Otra copia del programa pide abrir esta. Si no lo hace en un rato, se abre ella.
     Wake,
+    /// «Cerrar las copias» en su menú, o su atajo.
+    CloseCopies,
     /// Se agotó la espera y la copia que lo pidió va a abrir su propia ventana.
     Takeover,
     Quit,
@@ -27,6 +29,8 @@ pub const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg
 pub struct TrayTexts {
     pub tip: &'static str,
     pub open: &'static str,
+    /// Solo con varias copias del juego abiertas.
+    pub close: Option<&'static str>,
     pub quit: &'static str,
 }
 
@@ -88,6 +92,7 @@ mod native {
     const ICON_ID: u32 = 1;
     const MENU_OPEN: usize = 1;
     const MENU_QUIT: usize = 2;
+    const MENU_CLOSE: usize = 3;
     /// El Explorador puede estar ocupado o arrancando.
     const ADD_ATTEMPTS: u32 = 5;
     const ADD_WAIT: Duration = Duration::from_millis(200);
@@ -266,6 +271,9 @@ mod native {
         let chosen = unsafe {
             let chosen = CreatePopupMenu().ok().map(|menu| {
                 let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &HSTRING::from(state.texts.open));
+                if let Some(close) = state.texts.close {
+                    let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, &HSTRING::from(close));
+                }
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from(state.texts.quit));
                 let _ = SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
                 // Sin esto el menú no se cierra al hacer clic fuera.
@@ -282,6 +290,7 @@ mod native {
         match chosen {
             MENU_OPEN => (state.on_event)(TrayEvent::Open),
             MENU_QUIT => (state.on_event)(TrayEvent::Quit),
+            MENU_CLOSE => (state.on_event)(TrayEvent::CloseCopies),
             _ => {}
         }
     }
@@ -452,7 +461,7 @@ mod native {
     mod tests {
         use super::*;
 
-        const TEXTS: TrayTexts = TrayTexts { tip: "Prueba", open: "Abrir", quit: "Salir" };
+        const TEXTS: TrayTexts = TrayTexts { tip: "Prueba", open: "Abrir", close: None, quit: "Salir" };
 
         #[test]
         fn nobody_answers_for_an_unknown_key() {

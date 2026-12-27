@@ -348,8 +348,8 @@ impl MainWindow {
         let session_dock =
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
         let split_editor = cx.new(|cx| SplitEditorView::new(stores.clone(), startup, cx));
-        session_dock.update(cx, |dock, _| {
-            dock.set_split_editor(split_editor.clone());
+        session_dock.update(cx, |dock, cx| {
+            dock.set_split_editor(split_editor.clone(), cx);
             if matches!(startup, StartupView::Dividida(_)) {
                 dock.launch_mode = LaunchMode::SplitScreen;
             }

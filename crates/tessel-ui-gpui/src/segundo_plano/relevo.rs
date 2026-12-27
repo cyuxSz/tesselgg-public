@@ -15,7 +15,9 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tessel_win32_ffi::{
-    background_window, process_list,
+    background_window,
+    hotkeys::Hotkey,
+    process_list,
     tray::{Tray, TrayEvent, WAKE_WAIT},
 };
 
@@ -90,6 +92,10 @@ pub fn recibir<T: DeserializeOwned>() -> Option<T> {
     serde_json::from_str(&leer_linea(&mut io::stdin().lock())?).ok()
 }
 
+/// El juego que sigue abierto.
+#[derive(Serialize, Deserialize)]
+pub struct Partidas(pub(super) Cedido);
+
 /// Le dice al vigilante que la app ya está en su sitio: hasta entonces él no se va.
 pub fn ya_volvi() {
     let mut salida = io::stdout();
@@ -163,6 +169,7 @@ fn del_icono(evento: TrayEvent, hace: Duration) -> Paso {
     match evento {
         TrayEvent::Wake if hace > AVISO_VIGENTE => Paso::Esperar,
         TrayEvent::Takeover => Paso::Salir,
+        TrayEvent::CloseCopies => Paso::Seguir,
         TrayEvent::Open | TrayEvent::Wake => Paso::Abrir(Motivo::Pedida),
         // Todo quedó guardado antes del relevo.
         TrayEvent::Quit => Paso::Salir,
@@ -185,8 +192,11 @@ pub fn vigilar_si_toca() -> bool {
 
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
     let Encargo { clave, idioma, partida, lugar } = encargo;
+    let mut seguimiento = Seguimiento::retomar(partida);
+    let varias = seguimiento.varias();
     let (tx, eventos) = mpsc::channel();
-    let Ok(icono) = Tray::show(&clave, textos(idioma), move |evento| {
+    let del_atajo = varias.then(|| tx.clone());
+    let Ok(icono) = Tray::show(&clave, textos(idioma, varias), move |evento| {
         let _ = tx.send((evento, Instant::now()));
     }) else {
         return;
@@ -198,7 +208,12 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
         return;
     }
     drop(entrada);
-    let mut seguimiento = Seguimiento::retomar(partida);
+    // La app lo suelta al cerrarse: hasta entonces, espera.
+    let _atajo = del_atajo.and_then(|tx| {
+        Hotkey::close_copies(move || {
+            let _ = tx.send((TrayEvent::CloseCopies, Instant::now()));
+        })
+    });
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
     let mut esperando = false;
@@ -210,6 +225,10 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
         let paso = match eventos.recv_timeout(espera) {
             Ok((TrayEvent::Open | TrayEvent::Wake, _)) if esperando => Paso::Esperar,
             Ok((TrayEvent::Takeover, _)) if !esperando => Paso::Seguir,
+            Ok((TrayEvent::CloseCopies, _)) => {
+                seguimiento.cerrar();
+                if esperando { Paso::Esperar } else { Paso::Seguir }
+            }
             Ok((evento, llego)) => {
                 // Si falla el intento de volver, quien lo pidió todavía puede abrir su copia.
                 esperando = evento == TrayEvent::Wake;
@@ -245,7 +264,10 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             Paso::Esperar => esperando = true,
             Paso::Salir => return,
             Paso::Abrir(motivo) => {
-                if reabrir(motivo, &lugar).unwrap_or(false) {
+                // Si el juego sigue, la app necesita saber cuál es.
+                let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder()));
+                let sigue = sigue.and_then(|sigue| serde_json::to_string(&sigue).ok()).unwrap_or_default();
+                if reabrir(motivo, &format!("{lugar}\n{sigue}")).unwrap_or(false) {
                     break;
                 }
                 // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
@@ -397,6 +419,7 @@ mod tests {
         assert_eq!(del_icono(TrayEvent::Wake, ESPERA_APP), Paso::Esperar);
         assert_eq!(del_icono(TrayEvent::Takeover, Duration::ZERO), Paso::Salir);
         assert_eq!(del_icono(TrayEvent::Quit, Duration::ZERO), Paso::Salir);
+        assert_eq!(del_icono(TrayEvent::CloseCopies, Duration::ZERO), Paso::Seguir);
         assert_eq!(del_icono(TrayEvent::Lost, Duration::ZERO), Paso::Abrir(Motivo::SinIcono));
     }
 }
