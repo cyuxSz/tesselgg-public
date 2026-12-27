@@ -23,6 +23,7 @@ pub mod biblioteca;
 pub mod crear;
 pub mod dividida;
 pub mod errores;
+pub mod fallos;
 pub mod general;
 pub mod handlers;
 pub mod mandos;

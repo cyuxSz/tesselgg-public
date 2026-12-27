@@ -1,0 +1,247 @@
+//! Si la app falla, deja escrito qué pasó: en Windows no hay consola donde verlo. Todo se queda en este
+//! equipo, y de cada ruta solo se escribe el nombre final: las carpetas dicen quién es el usuario.
+
+use std::{
+    fs,
+    io::{self, Write},
+    panic,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const DIR: &str = "fallos";
+/// Dice qué registro cerró la app, hasta que se avisa al abrirla otra vez.
+const PENDING: &str = "pendiente";
+const KEEP: usize = 10;
+/// Un fallo que se repite no llena el disco. El que cierra la app se escribe siempre.
+const MAX_PER_RUN: usize = 5;
+const MAX_MESSAGE: usize = 4_000;
+
+/// Desde aquí, cada fallo de este programa queda en `data_dir`. Se llama desde el hilo principal: un fallo suyo
+/// cierra la app, y los demás no.
+pub fn vigilar(data_dir: &Path) {
+    let dir = data_dir.join(DIR);
+    let main = thread::current().id();
+    let written = AtomicUsize::new(0);
+    let before = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        before(info);
+        let here = thread::current();
+        let closes = here.id() == main;
+        if written.fetch_add(1, Ordering::Relaxed) >= MAX_PER_RUN && !closes {
+            return;
+        }
+        let message = info.payload_as_str().unwrap_or("?");
+        let place = info.location().map(ToString::to_string).unwrap_or_default();
+        let text = report(message, &place, here.name().unwrap_or("?"));
+        // Ya se está fallando: si tampoco se puede escribir, no hay más que hacer.
+        let _ = save(&dir, &text, closes);
+    }));
+}
+
+fn report(message: &str, place: &str, thread: &str) -> String {
+    let message: String = without_folders(message).chars().take(MAX_MESSAGE).collect();
+    // De una dependencia sí interesa cuál es; su carpeta es la del equipo que compiló.
+    let place = place
+        .split_once("index.crates.io-")
+        .and_then(|(_, rest)| rest.split_once(['/', '\\']))
+        .map_or_else(|| without_folders(place), |(_, rest)| rest.to_owned());
+    format!(
+        "TesselGG {}\n{} {}\nthread: {thread}\nat: {place}\n\n{message}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+/// Cambia las carpetas de cada ruta completa por `[...]`. Una ruta con espacios no dice dónde acaba: ante la duda
+/// se quita de más.
+fn without_folders(text: &str) -> String {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let chars: Vec<char> = text.chars().collect();
+    let at = |i: usize| chars.get(i).copied().unwrap_or('\n');
+    let drive = |i: usize| at(i).is_ascii_alphabetic() && at(i + 1) == ':' && SEPARATORS.contains(&at(i + 2));
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let apart = i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '/' | '\\' | ':' | '.'));
+        let share = at(i) == '\\' && at(i + 1) == '\\';
+        let unix = at(i) == '/' && at(i + 1).is_alphanumeric();
+        if !(apart && (drive(i) || share || unix)) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = if drive(i) { i + 2 } else { i };
+        let mut end = start;
+        while end < chars.len() && !matches!(chars[end], '"' | '<' | '>' | '|' | '*' | '\n' | '\r' | ':') && !drive(end) {
+            end += 1;
+        }
+        let mut parts = chars[start..end].split(|c| SEPARATORS.contains(c)).filter(|part| !part.is_empty());
+        let name: String = parts.next_back().into_iter().flatten().collect();
+        let folder: String = parts.next_back().into_iter().flatten().collect();
+        out.push_str("[...]");
+        // `C:\Users\Ana`: ahí el nombre final es el del usuario.
+        if !["users", "home"].contains(&folder.to_lowercase().as_str()) {
+            out.push('/');
+            out.push_str(&name);
+        }
+        i = end;
+    }
+    out
+}
+
+fn save(dir: &Path, text: &str, closes: bool) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let (mut file, name) = (0..100)
+        .find_map(|copy| {
+            let name = format!("{now:015}-{}-{copy:02}.txt", std::process::id());
+            match fs::File::create_new(dir.join(&name)) {
+                Ok(file) => Some(Ok((file, name))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .unwrap_or_else(|| Err(io::ErrorKind::AlreadyExists.into()))?;
+    file.write_all(text.as_bytes())?;
+    if closes {
+        fs::write(dir.join(PENDING), &name)?;
+    }
+    forget_old(dir)?;
+    Ok(dir.join(name))
+}
+
+fn is_ours(name: &str) -> bool {
+    name.strip_suffix(".txt").is_some_and(|name| {
+        name.split('-').count() == 3 && name.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Solo los que escribió la app: cualquier otro archivo de esa carpeta se queda.
+fn forget_old(dir: &Path) -> io::Result<()> {
+    let mut names: Vec<String> =
+        fs::read_dir(dir)?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| is_ours(name)).collect();
+    names.sort_unstable();
+    for old in &names[..names.len().saturating_sub(KEEP)] {
+        fs::remove_file(dir.join(old))?;
+    }
+    Ok(())
+}
+
+/// El registro del fallo que cerró la app la última vez. Solo se dice una vez.
+pub fn ultimo(data_dir: &Path) -> Option<PathBuf> {
+    let dir = data_dir.join(DIR);
+    let pending = dir.join(PENDING);
+    let name = fs::read_to_string(&pending).ok()?;
+    let _ = fs::remove_file(&pending);
+    let file = dir.join(&name);
+    (is_ours(&name) && file.is_file()).then_some(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "TESSEL_PRUEBA_FALLO";
+
+    fn logs(data: &Path) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(data.join(DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| is_ours(name))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// En otro proceso: lo que se instala vale para todo el programa.
+    #[test]
+    fn a_crash_is_written_and_told_once() {
+        if let Some(data) = std::env::var_os(CHILD) {
+            let data = PathBuf::from(data);
+            vigilar(&data);
+            let other = thread::Builder::new().name("otro".into()).spawn(|| panic!("aparte")).unwrap();
+            assert!(other.join().is_err());
+            // Un fallo que no cierra la app no se anuncia.
+            assert_eq!((logs(&data).len(), ultimo(&data)), (1, None));
+            let secret = data.join("Ana").join("juego");
+            panic!("no abre {}: ni {secret:?}", secret.display());
+        }
+        let data = tempfile::tempdir().unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fallos::tests::a_crash_is_written_and_told_once", "--test-threads=1"])
+            .env(CHILD, data.path())
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        let all = logs(data.path());
+        assert_eq!(all.len(), 2, "{}", String::from_utf8_lossy(&run.stderr));
+        let first = fs::read_to_string(data.path().join(DIR).join(&all[0])).unwrap();
+        assert!(first.contains("thread: otro") && first.contains("aparte") && first.contains("fallos.rs:"), "{first}");
+        let file = ultimo(data.path()).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with(concat!("TesselGG ", env!("CARGO_PKG_VERSION"))), "{text}");
+        assert!(text.contains("no abre [...]/juego: ni \"[...]/juego\"") && !text.contains("Ana"), "{text}");
+        assert_eq!(ultimo(data.path()), None);
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn only_the_last_logs_stay_and_nothing_else_is_deleted() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join(DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("notas.txt"), "mías").unwrap();
+        fs::write(dir.join("1-2-tres.txt"), "mías").unwrap();
+        let written: Vec<PathBuf> = (0..KEEP + 3).map(|_| save(&dir, "x", false).unwrap()).collect();
+        assert_eq!(logs(data.path()).len(), KEEP);
+        assert!(written.last().unwrap().is_file());
+        assert!(dir.join("notas.txt").is_file() && dir.join("1-2-tres.txt").is_file());
+    }
+
+    #[test]
+    fn a_strange_notice_opens_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(ultimo(data.path()), None);
+        let dir = data.path().join(DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(data.path().join("ajustes.json"), "{}").unwrap();
+        for name in ["../ajustes.json", "", "1-2-3.txt", "."] {
+            fs::write(dir.join(PENDING), name).unwrap();
+            assert_eq!(ultimo(data.path()), None, "{name}");
+            assert!(!dir.join(PENDING).exists());
+        }
+    }
+
+    #[test]
+    fn a_huge_message_is_cut() {
+        assert!(report(&"ñ".repeat(100_000), "a.rs:1:1", "main").len() < MAX_MESSAGE * 2 + 200);
+    }
+
+    #[test]
+    fn folders_never_reach_the_log() {
+        for (text, clean) in [
+            (r"C:\Users\Ana\AppData\Roaming\TesselGG\ajustes.json", "[...]/ajustes.json"),
+            (r#"Os { path: "C:\\Users\\Ana\\Mis juegos\\a.exe" }"#, r#"Os { path: "[...]/a.exe" }"#),
+            (r"C:\Users\Ana", "[...]"),
+            (r"c:/users/Ana/: no", "[...]: no"),
+            (r"de D:\Ana\a.txt a E:\Ana\b.txt", "de [...]/a.txt a [...]/b.txt"),
+            (r"\\casa\Ana\juego.exe: no", "[...]/juego.exe: no"),
+            ("(/home/Ana/juegos/a.sh)", "([...]/a.sh)"),
+            ("no abre /home/Ana", "no abre [...]"),
+            // Lo que no es una ruta completa se queda igual.
+            ("https://example.com/a/b", "https://example.com/a/b"),
+            ("index 3/4: 1 / 2, y/o", "index 3/4: 1 / 2, y/o"),
+            ("", ""),
+        ] {
+            assert_eq!(without_folders(text), clean, "{text}");
+        }
+        let place = r"C:\Users\ci\.cargo\registry\src\index.crates.io-1949cf8c6b5b\gpui-0.3.16\src\app.rs:10:5";
+        let text = report("x", place, "main");
+        assert!(text.contains("at: gpui-0.3.16\\src\\app.rs:10:5\n"), "{text}");
+        assert!(report("x", r"crates\a\src\b.rs:1:2", "main").contains("at: crates\\a\\src\\b.rs:1:2\n"));
+    }
+}

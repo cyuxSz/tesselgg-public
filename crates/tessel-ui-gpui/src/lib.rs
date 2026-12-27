@@ -4,6 +4,7 @@ pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+pub mod fallos;
 mod handlers;
 pub mod idioma;
 pub mod locales;
@@ -457,6 +458,9 @@ pub fn run_app() {
     perf::init_process_start();
     let vuelta = Motivo::de_argumentos(std::env::args().skip(1)).map(Vuelta::recibir);
     let stable = resolve_user_storage_dirs();
+    if let Some((data_dir, ..)) = &stable {
+        fallos::vigilar(data_dir);
+    }
     // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
     if let Some((data_dir, ..)) = &stable
         && vuelta.is_none()
@@ -497,6 +501,10 @@ pub fn run_app() {
             .into_iter()
             .flatten()
             .reduce(|all, notice| format!("{all}\n{notice}"));
+            if !demo && let Some(file) = collections_dir.as_deref().and_then(fallos::ultimo) {
+                let notice = idioma::fallos::se_cerro(initial_idioma, &file.display().to_string());
+                settings.notice = Some(settings.notice.map_or(notice.clone(), |all| format!("{all}\n{notice}")));
+            }
 
             let catalog = cx.new(|_| {
                 let mut catalog = catalog_for_startup(demo, initial_idioma);
