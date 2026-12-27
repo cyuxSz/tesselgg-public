@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tessel_core::safe_store::write_atomic_with;
+use tessel_core::{safe_store::write_atomic_with, security::resolve_confined_path};
 use tessel_handlers::{
     catalog::CatalogError,
     apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
@@ -65,6 +65,12 @@ pub struct Lejos {
 }
 
 fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
+    // «archivo.txt:oculto» es otro contenido escondido en el mismo archivo, y Windows quita los puntos y
+    // espacios del final. Las carpetas las eligió el usuario: pueden ser enlaces suyos.
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    if name.contains(':') || name.ends_with(['.', ' ']) {
+        return Err(Fallo::Disco(std::io::Error::from(ErrorKind::InvalidFilename).to_string()));
+    }
     let mut raw = Vec::new();
     fs::File::open(file)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut raw)?;
     let text = std::str::from_utf8(&raw)
@@ -156,7 +162,9 @@ impl Carpetas {
 
 /// Los juegos que tienen el programa de un handler.
 pub fn compatibles(juegos: Vec<(String, PathBuf)>, program: &str) -> Vec<(String, PathBuf)> {
-    juegos.into_iter().filter(|(_, dir)| dir.join(program).is_file()).collect()
+    juegos.into_iter()
+        .filter(|(_, dir)| resolve_confined_path(dir, program).is_ok_and(|file| file.is_file()))
+        .collect()
 }
 
 /// Una ruta como la escribe Windows, sin el prefijo de las rutas completas.
@@ -218,6 +226,10 @@ pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
 }
 
 #[cfg(test)]
+#[path = "../../tessel-handlers/src/pruebas_rutas.rs"]
+mod pruebas_rutas;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tessel_handlers::apply::{apply, plan};
@@ -241,8 +253,13 @@ mod tests {
         assert_eq!(lista.handlers[0].version(), "1.1.0");
 
         // Uno que no sirve no se guarda ni toca el que había.
-        fs::write(&file, EJEMPLO.replace("config/red.cfg", "../red.cfg")).unwrap();
-        assert!(matches!(carpetas.agregar(&file), Err(Fallo::Rechazado(Rejected::Problems(_)))));
+        for &ruta in pruebas_rutas::RUTAS.iter().chain(&["../red.cfg"]) {
+            for original in ["configuracion-local", "bin/juego.exe", "config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+                fs::write(&file, EJEMPLO.replace(original, ruta)).unwrap();
+                assert!(matches!(carpetas.agregar(&file), Err(Fallo::Rechazado(Rejected::Problems(_)))),
+                    "{original} por {ruta}");
+            }
+        }
         fs::write(&file, vec![b'#'; MAX_BYTES + 1]).unwrap();
         assert_eq!(carpetas.agregar(&file).unwrap_err(), Fallo::Rechazado(Rejected::TooBig));
         assert_eq!(carpetas.leer().unwrap().handlers, lista.handlers);
@@ -255,6 +272,26 @@ mod tests {
 
         carpetas.quitar(lista.handlers[0].id()).unwrap();
         assert!(carpetas.leer().unwrap().handlers.is_empty());
+    }
+
+    #[test]
+    fn the_chosen_file_cannot_hide_another_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let carpetas = Carpetas::en(&dir.path().join("datos"));
+        let file = dir.path().join("mio.toml");
+        fs::write(&file, EJEMPLO).unwrap();
+        #[cfg(windows)]
+        fs::write(dir.path().join("mio.toml:oculto"), EJEMPLO).unwrap();
+        for name in ["mio.toml:oculto", "mio.toml::$DATA", "mio.toml.", "mio.toml "] {
+            let bad = Fallo::Disco(std::io::Error::from(ErrorKind::InvalidFilename).to_string());
+            assert_eq!(carpetas.agregar(&dir.path().join(name)).unwrap_err(), bad, "{name}");
+        }
+        assert!(carpetas.leer().unwrap().handlers.is_empty());
+        // Una carpeta del usuario que es un enlace, como Documentos en otro disco, sí sirve.
+        let otra = tempfile::tempdir().unwrap();
+        pruebas_rutas::unir(dir.path(), &otra.path().join("enlace"));
+        carpetas.agregar(&otra.path().join("enlace/mio.toml")).unwrap();
+        assert_eq!(carpetas.leer().unwrap().handlers.len(), 1);
     }
 
     #[test]
@@ -299,6 +336,7 @@ mod tests {
         fs::create_dir_all(bueno.join("bin")).unwrap();
         fs::create_dir_all(&otro).unwrap();
         fs::write(bueno.join("bin/juego.exe"), "").unwrap();
+        pruebas_rutas::unir(&bueno.join("bin"), &otro.join("bin"));
         let juegos = vec![("Bueno".to_owned(), bueno.clone()), ("Otro".to_owned(), otro)];
         assert_eq!(compatibles(juegos, "bin/juego.exe"), [("Bueno".to_owned(), bueno)]);
     }

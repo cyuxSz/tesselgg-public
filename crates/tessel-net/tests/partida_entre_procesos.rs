@@ -7,6 +7,9 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -20,7 +23,6 @@ fn main() {
 mod windows {
     use std::{
         io::Write,
-        net::Ipv4Addr,
         process::{Child, Command, Stdio},
         sync::mpsc,
         thread,
@@ -68,7 +70,7 @@ mod windows {
     pub fn host() {
         let mut game = open(&["juego"]);
         let window = window_of(&game);
-        let room = Room::open(Ipv4Addr::LOCALHOST, "Ana", 4).unwrap();
+        let room = Room::open(crate::common::address(), "Ana", 4).unwrap();
         let broadcast = match Broadcast::start(&room, &window, Quality::Smooth) {
             Err(StreamError::NotSupported) => return println!("este Windows no sabe capturar ventanas"),
             other => other.unwrap(),

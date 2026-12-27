@@ -19,10 +19,21 @@ EXPECTED = {
 
 
 class Policy(unittest.TestCase):
+    def test_the_only_advisory_exception_goes_away_with_its_cause(self):
+        with POLICY.open("rb") as f:
+            advisories = tomllib.load(f)["advisories"]
+        self.assertEqual(set(advisories), {"ignore"})
+        self.assertEqual([one["id"] for one in advisories["ignore"]], ["RUSTSEC-2026-0724"])
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+        old = [p["version"] for p in lock if p["name"] == "zbus"
+               and tuple(map(int, p["version"].split(".")[:2])) < (6, 9)]
+        self.assertTrue(old, "zbus is fixed: remove RUSTSEC-2026-0724 here, in deny-licenses.toml, "
+                             "in audit-workspace.ps1 and in test_audit_workspace.py")
+
     def test_license_only_exact_policy(self):
         with POLICY.open("rb") as f:
             cfg = tomllib.load(f)
-        self.assertEqual(set(cfg), {"licenses"})
+        self.assertEqual(set(cfg), {"advisories", "licenses"})
         self.assertEqual(cfg["licenses"].keys(), {"allow", "confidence-threshold", "exceptions"})
         licenses = cfg["licenses"]["allow"]
         self.assertEqual(len(licenses), len(EXPECTED))

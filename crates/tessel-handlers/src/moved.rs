@@ -293,6 +293,7 @@ pub fn forget(away: &Away, shown: Leftover, known: &[Known], store: &Path) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pruebas_rutas;
     use crate::{
         apply::{all_applied, apply, away_backups, damaged_backups, launch_options, plan, undo},
         format::Handler,
@@ -445,12 +446,7 @@ mod tests {
         let table = Table::new(None);
         table.rename("juego", "movido");
         table.rename("movido/config", "configuración aparte");
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([table.dir("movido").join("config"), table.dir("configuración aparte")])
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        pruebas_rutas::unir(&table.dir("configuración aparte"), &table.dir("movido").join("config"));
         let known = [table.known("movido", None)];
         assert!(table.find(&known).is_empty());
         assert_eq!(leftover(&table.away(), &known, &table.store()), Ok(None));

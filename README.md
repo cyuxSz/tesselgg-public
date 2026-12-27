@@ -53,8 +53,10 @@ This is what the version under review does today. It is not in `main` yet.
 - **One library.** Finds your installed games from Steam, GOG, Epic and Battle.net, plus the folders you choose.
 - **Split screen.** Opens one copy of the game per player and moves each window to its place. You arrange the screens by dragging. Some games do not allow more than one copy.
 - **Controllers per seat.** Press a button to take a seat. Made for Xbox, PlayStation and Nintendo controllers.
-- **Handlers.** Small text files that prepare a game for several players. You see every change first, and you can undo it.
-- **Same-network room.** Share a code and see who is in. It only gathers players for now: it does not share the game yet.
+- **Handlers.** A wizard helps you create a settings file for a game and choose the player count. You can review the changes before applying them and undo them later.
+- **Mods.** See installed mods the app recognizes and turn them off or back on. Changes take effect the next time you open the game.
+- **Shared game room.** Share the game window and its sound. Guests can watch or play with a controller or keyboard. For guests to play, the host PC needs ViGEmBus.
+- **Friends over the internet.** Add friends by code, see who's online and invite them to the room. On the same home network you can also join with a room code.
 - **Make it yours.** Player profiles, a cat avatar for each player, and 14 visual themes that you can copy and edit.
 
 <div align="center">
@@ -66,7 +68,7 @@ This is what the version under review does today. It is not in `main` yet.
   <sub>The library, the screen layout, a handler with its changes in view, and a room with two people. Real captures of the version in development.</sub>
 </div>
 
-**Still missing:** testing with physical controllers and with real games in split screen.
+**Still to test** are split screen with real games and physical controllers, and sound and controls when sharing a game between two PCs on different networks.
 
 ## How it works
 
@@ -94,10 +96,12 @@ There is no installer yet. To build the version in development on Windows you ne
 ```powershell
 git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
 cd C:\tesselgg
-git fetch origin pull/62/head
+git fetch origin pull/76/head
 git switch --detach FETCH_HEAD
-cargo run --release -p tessel-ui-gpui
+cargo run --release --locked
 ```
+
+`cargo run` opens the new app (`tesselgg.exe`). To open the old one, use `cargo run -p tessel-cli --bin tesselgg-cli`.
 
 The first build can take close to half an hour.
 
