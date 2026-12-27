@@ -387,6 +387,8 @@ struct Vuelta {
     lugar: Option<Lugar>,
     /// El juego, si sigue abierto.
     partida: Option<segundo_plano::relevo::Partidas>,
+    /// Cómo quedaron las ventanas de sus copias.
+    ventanas: Option<segundo_plano::acomodo::Cedido>,
 }
 
 impl Vuelta {
@@ -397,8 +399,9 @@ impl Vuelta {
             Motivo::Termino => tessel_win32_ffi::background_window::focus_is_free(),
             Motivo::SinIcono => false,
         };
-        // Va en la línea siguiente: se lee después de `lugar`.
-        Self { motivo, activar, lugar, partida: segundo_plano::relevo::recibir() }
+        // Van en las líneas siguientes: se leen después de `lugar` y en este orden.
+        let partida = segundo_plano::relevo::recibir();
+        Self { motivo, activar, lugar, partida, ventanas: segundo_plano::relevo::recibir() }
     }
 
     fn ventana(&self) -> Option<LugarVentana> {
@@ -452,14 +455,14 @@ fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> 
 }
 
 pub fn run_app() {
-    if segundo_plano::relevo::vigilar_si_toca() {
+    if segundo_plano::relevo::vigilar_si_toca(|| resolve_user_storage_dirs().map(|(data_dir, ..)| data_dir)) {
         return;
     }
     perf::init_process_start();
     let vuelta = Motivo::de_argumentos(std::env::args().skip(1)).map(Vuelta::recibir);
     let stable = resolve_user_storage_dirs();
     if let Some((data_dir, ..)) = &stable {
-        fallos::vigilar(data_dir);
+        fallos::vigilar(data_dir, fallos::Parte::App);
     }
     // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
     if let Some((data_dir, ..)) = &stable
@@ -770,13 +773,15 @@ pub fn run_app() {
                 .filter(|vuelta| !vuelta.activar)
                 .map(|vuelta| (vuelta.motivo, vuelta.ventana()));
             let vuelve = vuelta.is_some();
-            let (lugar, partida) = vuelta.map_or((None, None), |vuelta| (vuelta.lugar, vuelta.partida));
+            let (lugar, partida, ventanas) =
+                vuelta.map_or((None, None, None), |vuelta| (vuelta.lugar, vuelta.partida, vuelta.ventanas));
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 warn_before_closing(settings_writer.clone(), &stores, window, cx);
                 segundo_plano::conectar(own_data.as_deref(), window, cx);
                 if relevo_permitido {
                     segundo_plano::dejarse_encontrar(cx);
                 }
+                let jugando = partida.is_some();
                 if let Some(partida) = partida {
                     segundo_plano::retomar(partida, cx);
                 }
@@ -801,6 +806,18 @@ pub fn run_app() {
                 });
                 if let Some(lugar) = lugar {
                     view.update(cx, |view, cx| view.volver_a(lugar, cx));
+                }
+                // Después de `volver_a`, que repone lo que decía el tablero.
+                if let Some(ventanas) = ventanas {
+                    let (session, catalog) = (stores.session.clone(), stores.catalog.clone());
+                    let decir = move |juego: &str, bien, texto, cx: &mut App| {
+                        let selected = catalog.read(cx).selected_game_id.clone();
+                        session.update(cx, |session, cx| {
+                            session.finish_arranging(selected.as_deref(), juego, bien, texto);
+                            cx.notify();
+                        });
+                    };
+                    segundo_plano::retomar_ventanas(ventanas, jugando, decir, cx);
                 }
                 if let Some(writer) = settings_writer.filter(|_| relevo_permitido) {
                     let (view, ventana) = (view.clone(), Window::window_handle(window));

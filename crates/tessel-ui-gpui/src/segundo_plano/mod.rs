@@ -17,6 +17,10 @@ pub(crate) mod vigia;
 
 use std::{
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -37,10 +41,12 @@ use relevo::Vigilante;
 use vigia::Rastro;
 pub(crate) use partida::Estado;
 
+const NOMBRE: &str = "TesselGG";
+
 /// `varias`: hay una copia del juego por jugador, y se pueden cerrar todas a la vez.
 fn textos(idioma: crate::idioma::Idioma, varias: bool) -> TrayTexts {
     TrayTexts {
-        tip: "TesselGG",
+        tip: NOMBRE,
         open: crate::idioma::tablero::BANDEJA_ABRIR.get(idioma),
         close: varias.then(|| crate::idioma::tablero::BANDEJA_CERRAR_COPIAS.get(idioma)),
         quit: crate::idioma::tablero::BANDEJA_SALIR.get(idioma),
@@ -80,6 +86,8 @@ struct SegundoPlano {
     atajo: Option<Hotkey>,
     /// Hay una copia abierta por jugador.
     varias: bool,
+    /// Mientras sea verdadero, se siguen acomodando las ventanas que traía el vigilante.
+    acomodando: Arc<AtomicBool>,
     /// `None` si la app no se puede cerrar y volver igual, como en una muestra.
     despedida: Option<Despedida>,
 }
@@ -155,6 +163,34 @@ pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
             app.default_global::<SegundoPlano>().seguir(None);
             app.refresh_windows();
         });
+    })
+    .detach();
+}
+
+/// Sigue con las ventanas que acomodaba el vigilante. `decir` recibe el juego, si todo está en su lugar y el texto; lo
+/// que el vigilante ya dijo se repite, porque nadie lo ha visto en el tablero.
+pub fn retomar_ventanas(
+    cedido: acomodo::Cedido,
+    jugando: bool,
+    decir: impl Fn(&str, bool, String, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let juego = cedido.juego.clone();
+    // Terminado el juego, que estuvieran en su lugar ya no dice nada.
+    if let Some((bien, texto)) = cedido.mensaje(crate::idioma::actual()).filter(|(bien, _)| jugando || !bien) {
+        decir(&juego, bien, texto, cx);
+    }
+    if !jugando || cedido.acabado {
+        return;
+    }
+    let sigue = Arc::new(AtomicBool::new(true));
+    cx.default_global::<SegundoPlano>().acomodando = sigue.clone();
+    let (tx, avisos) = flume::unbounded();
+    acomodo::acomodar(cedido, move || sigue.load(Ordering::SeqCst), move |bien, texto| tx.send((bien, texto)).is_ok());
+    cx.spawn(async move |cx| {
+        while let Ok((bien, texto)) = avisos.recv_async().await {
+            cx.update(|app| decir(&juego, bien, texto, app));
+        }
     })
     .detach();
 }
@@ -297,10 +333,14 @@ fn relevar(turno: u64, cx: &mut App) {
             }
             let Some((clave, rastro, lugar)) = cx.update(despedirse) else { continue };
             let vigilante = cx.background_executor().spawn(async move {
-                Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), lugar)
+                let ventanas = acomodo::ultimo().filter(|cedido| !cedido.acabado);
+                Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), ventanas, lugar)
             });
-            // Sin vigilante la app sigue haciendo su trabajo: no se insiste.
-            let Ok(vigilante) = vigilante.await else { return };
+            let vigilante = match vigilante.await {
+                Ok(vigilante) => vigilante,
+                // Sin vigilante la app sigue haciendo su trabajo: no se insiste.
+                Err(error) => return crate::fallos::anotar(&format!("the watcher did not start: {error}")),
+            };
             let sobra = cx.update(|app| {
                 // Mientras tanto terminó el juego, o alguien pidió ver la ventana.
                 if !app.default_global::<SegundoPlano>().control.con_icono(turno) {
@@ -321,9 +361,6 @@ fn relevar(turno: u64, cx: &mut App) {
 }
 
 fn despedirse(cx: &mut App) -> Option<(String, Rastro, String)> {
-    if acomodo::en_curso() {
-        return None;
-    }
     let plano = cx.default_global::<SegundoPlano>();
     let (clave, rastro, lugar) = (plano.clave.clone(), plano.rastro.clone()?, plano.lugar);
     // Fuera del estado global: guardar puede necesitarlo.
@@ -337,6 +374,7 @@ fn despedirse(cx: &mut App) -> Option<(String, Rastro, String)> {
 pub fn nuevo_turno(cx: &mut App) -> u64 {
     let plano = cx.default_global::<SegundoPlano>();
     plano.seguir(None);
+    plano.acomodando.store(false, Ordering::SeqCst);
     plano.control.lanzar()
 }
 
@@ -373,7 +411,7 @@ pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &
 pub fn avisar(texto: &str, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     if let Some(icono) = &plano.icono {
-        icono.notify(textos(crate::idioma::actual(), false).tip, texto);
+        icono.notify(NOMBRE, texto);
     } else if plano.control.oculta()
         && let Some(ventana) = plano.ventana
     {

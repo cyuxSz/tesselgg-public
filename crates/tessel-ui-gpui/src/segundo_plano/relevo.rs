@@ -7,25 +7,34 @@
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
+    path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tessel_win32_ffi::{
-    background_window,
+    background_window, dpi_geometry,
     hotkeys::Hotkey,
     process_list,
-    tray::{Tray, TrayEvent, WAKE_WAIT},
+    tray::{Notifier, Tray, TrayEvent, WAKE_WAIT},
 };
 
-use crate::idioma::Idioma;
+use crate::{
+    fallos::{self, Parte},
+    idioma::{self, Idioma},
+};
 
 use super::{
+    acomodo::{self, acomodar},
     partida::Partida,
-    textos,
+    NOMBRE, textos,
     vigia::{CADA_JUGANDO, Cedido, Seguimiento},
 };
 
@@ -77,6 +86,8 @@ struct Encargo {
     clave: String,
     idioma: Idioma,
     partida: Cedido,
+    /// Si todavía se acomodan las ventanas de las copias.
+    ventanas: Option<acomodo::Cedido>,
     lugar: String,
 }
 
@@ -117,8 +128,14 @@ pub struct Vigilante {
 
 impl Vigilante {
     /// Lo abre y espera a que esté listo. Bloquea: hay que llamarla fuera del hilo de la interfaz.
-    pub fn abrir(clave: String, idioma: Idioma, partida: Cedido, lugar: String) -> io::Result<Self> {
-        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, lugar })?;
+    pub fn abrir(
+        clave: String,
+        idioma: Idioma,
+        partida: Cedido,
+        ventanas: Option<acomodo::Cedido>,
+        lugar: String,
+    ) -> io::Result<Self> {
+        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, ventanas, lugar })?;
         let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
         let preparar = |hijo: &mut Child| {
             let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
@@ -179,27 +196,75 @@ fn del_icono(evento: TrayEvent, hace: Duration) -> Paso {
 
 /// Si a esta copia la abrieron para vigilar, lo hace hasta el final y devuelve verdadero. No toca la
 /// interfaz ni el motor gráfico: hay que llamarla antes que a nada.
-pub fn vigilar_si_toca() -> bool {
+pub fn vigilar_si_toca(datos: impl FnOnce() -> Option<PathBuf>) -> bool {
     if std::env::args().nth(1).as_deref() != Some(VIGILAR) {
         return false;
     }
+    if let Some(datos) = datos() {
+        fallos::vigilar(&datos, Parte::Vigilante);
+    }
     let mut entrada = BufReader::new(io::stdin().lock());
-    if let Some(encargo) = leer_linea(&mut entrada).and_then(|linea| serde_json::from_str(&linea).ok()) {
-        vigilar(encargo, entrada);
+    match leer_linea(&mut entrada).map(|linea| serde_json::from_str(&linea)) {
+        Some(Ok(encargo)) => vigilar(encargo, entrada),
+        // Lo recibido dice a qué se juega: no se escribe.
+        Some(Err(_)) => fallos::anotar("the watcher did not understand what to watch"),
+        None => fallos::anotar("the watcher was not told what to watch"),
     }
     true
 }
 
+/// Las ventanas de las copias, mientras las acomoda el vigilante.
+struct Ventanas {
+    parar: Arc<AtomicBool>,
+    icono: Notifier,
+}
+
+impl Ventanas {
+    fn seguir(cedido: acomodo::Cedido, icono: Notifier) -> Self {
+        let parar = Arc::<AtomicBool>::default();
+        let parado = parar.clone();
+        acomodar(
+            cedido,
+            move || !parado.load(Ordering::SeqCst),
+            move |bien, texto| {
+                if !bien {
+                    icono.notify(NOMBRE, &texto);
+                }
+                true
+            },
+        );
+        Self { parar, icono }
+    }
+
+    /// Las suelta y devuelve cómo quedaron, para la app que vuelve.
+    fn soltar(&self) -> Option<acomodo::Cedido> {
+        self.parar.store(true, Ordering::SeqCst);
+        acomodo::ultimo()
+    }
+
+    /// La app no volvió: siguen a su cargo.
+    fn retomar(&mut self, cedido: Option<acomodo::Cedido>) {
+        if let Some(cedido) = cedido.filter(|cedido| !cedido.acabado) {
+            *self = Self::seguir(cedido, self.icono);
+        }
+    }
+}
+
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
-    let Encargo { clave, idioma, partida, lugar } = encargo;
+    let Encargo { clave, idioma, partida, ventanas, lugar } = encargo;
+    idioma::fijar_actual(idioma);
+    // Como la app: si no, Windows le daría las medidas de las pantallas ya escaladas. Antes de la primera ventana.
+    dpi_geometry::enable_per_monitor_v2_dpi_awareness();
     let mut seguimiento = Seguimiento::retomar(partida);
     let varias = seguimiento.varias();
     let (tx, eventos) = mpsc::channel();
     let del_atajo = varias.then(|| tx.clone());
-    let Ok(icono) = Tray::show(&clave, textos(idioma, varias), move |evento| {
+    let icono = Tray::show(&clave, textos(idioma, varias), move |evento| {
         let _ = tx.send((evento, Instant::now()));
-    }) else {
-        return;
+    });
+    let icono = match icono {
+        Ok(icono) => icono,
+        Err(error) => return fallos::anotar(&format!("the watcher could not show its icon: {error}")),
     };
     let mut salida = io::stdout();
     if writeln!(salida, "{LISTO}").and_then(|()| salida.flush()).is_err()
@@ -214,6 +279,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             let _ = tx.send((TrayEvent::CloseCopies, Instant::now()));
         })
     });
+    let mut ventanas = ventanas.map(|cedido| Ventanas::seguir(cedido, icono.notifier()));
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
     let mut esperando = false;
@@ -267,8 +333,15 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                 // Si el juego sigue, la app necesita saber cuál es.
                 let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder()));
                 let sigue = sigue.and_then(|sigue| serde_json::to_string(&sigue).ok()).unwrap_or_default();
-                if reabrir(motivo, &format!("{lugar}\n{sigue}")).unwrap_or(false) {
-                    break;
+                let cedido = ventanas.as_ref().and_then(Ventanas::soltar);
+                let como = cedido.as_ref().and_then(|cedido| serde_json::to_string(cedido).ok()).unwrap_or_default();
+                match reabrir(motivo, &format!("{lugar}\n{sigue}\n{como}")) {
+                    Ok(true) => break,
+                    Ok(false) => fallos::anotar("the app did not come back: it closed or took too long"),
+                    Err(error) => fallos::anotar(&format!("the app could not be opened again: {error}")),
+                }
+                if let Some(ventanas) = &mut ventanas {
+                    ventanas.retomar(cedido);
                 }
                 // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
                 if motivo != Motivo::Pedida {

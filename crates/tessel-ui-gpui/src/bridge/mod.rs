@@ -483,12 +483,9 @@ fn run_launch_command(
     // Después del resultado: los avisos del juego llegan siempre detrás.
     if let Some((turno, seguimiento)) = partida {
         if let Some((ventanas, aviso)) = ventanas {
-            let evt_tx = evt_tx.clone();
-            acomodo::acomodar(ventanas, turno, Arc::clone(vigente), move |bien, texto| {
-                let mensaje = match &aviso {
-                    Some(aviso) => format!("{aviso} {texto}"),
-                    None => texto,
-                };
+            let (evt_tx, vigente) = (evt_tx.clone(), Arc::clone(vigente));
+            let sigue = move || vigente.load(Ordering::SeqCst) == turno;
+            acomodo::acomodar(ventanas.para(game_id.clone(), aviso), sigue, move |bien, mensaje| {
                 let game_id = game_id.clone();
                 evt_tx.send(BackendEvent::Acomodo { turno, game_id, bien, mensaje }).is_ok()
             });

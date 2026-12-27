@@ -78,8 +78,7 @@ mod native {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             // Cualquier programa puede poner esa marca: solo vale otra copia de este.
-            let own = process_list::path(std::process::id());
-            if own.is_none() || process_list::path(pid) != own || IsHungAppWindow(window).as_bool() {
+            if !process_list::is_same_program(pid) || IsHungAppWindow(window).as_bool() {
                 return Raised::Unusable;
             }
             if !IsWindowVisible(window).as_bool() {

@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use super::{Monitor, Rect};
 
 /// Hasta cuándo se atienden las ventanas, desde que se abrió el juego.
@@ -29,7 +31,7 @@ pub enum Seen {
     Window { id: isize, rect: Rect, framed: bool },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Waiting,
     Placed,
@@ -51,7 +53,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Current {
     id: isize,
     tries: u8,
@@ -62,7 +64,7 @@ struct Current {
 }
 
 /// La ventana de un jugador.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Placement {
     zone: Rect,
     status: Status,

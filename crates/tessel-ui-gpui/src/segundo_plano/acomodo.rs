@@ -5,13 +5,14 @@ use std::{
     collections::HashMap,
     process::Child,
     sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use tessel_core::split_screen::{
     Rect,
     placement::{LIMIT, Placement, Seen, Status, on_a_screen, problems},
@@ -23,39 +24,62 @@ use tessel_win32_ffi::{
 };
 
 use super::partida::{Familia, Vista};
-use crate::idioma::{self, dividida};
+use crate::idioma::{self, Idioma, dividida};
 
-/// Cuántos hilos están acomodando ventanas.
-static EN_CURSO: AtomicUsize = AtomicUsize::new(0);
+/// El último acomodo de este proceso y quién lo lleva, por si hay que pasárselo a otro.
+static ULTIMO: Mutex<Option<(u64, Cedido)>> = Mutex::new(None);
+static SIGUIENTE: AtomicU64 = AtomicU64::new(0);
 
-/// Todavía se están acomodando ventanas: la app no se puede ir.
-pub fn en_curso() -> bool {
-    EN_CURSO.load(Ordering::SeqCst) > 0
+fn apuntado() -> MutexGuard<'static, Option<(u64, Cedido)>> {
+    ULTIMO.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Turno;
-
-impl Turno {
-    fn tomar() -> Self {
-        EN_CURSO.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for Turno {
-    fn drop(&mut self) {
-        EN_CURSO.fetch_sub(1, Ordering::SeqCst);
-    }
+/// Cómo iba el último acomodo la última vez que se miró.
+pub fn ultimo() -> Option<Cedido> {
+    apuntado().as_ref().map(|(_, cedido)| cedido.clone())
 }
 
 const CADA: Duration = Duration::from_secs(1);
 
 /// Una copia del juego y la ventana de su jugador.
+#[derive(Clone, Serialize, Deserialize)]
 struct Copia {
     familia: Familia,
     ventana: Placement,
     /// La ventana que ya tapa la barra de tareas.
     tapa: Option<isize>,
+}
+
+/// Lo que necesita otro proceso para seguir acomodando las mismas ventanas.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Cedido {
+    copias: Vec<Copia>,
+    /// Cuánto hace que se abrió el juego.
+    desde: Duration,
+    /// Lo último que se dijo de ellas.
+    dicho: Option<Vec<(Status, Vec<usize>)>>,
+    /// Ya no hay nada que acomodar.
+    pub acabado: bool,
+    pub juego: String,
+    /// Lo que hay que seguir diciendo cuando las ventanas estén en su lugar.
+    aviso: Option<String>,
+}
+
+impl Cedido {
+    /// Si todo está en su lugar, y cómo decirlo. `None` si todavía no se sabe.
+    pub fn mensaje(&self, idioma: Idioma) -> Option<(bool, String)> {
+        let problemas = self.dicho.as_ref()?;
+        let texto = if problemas.is_empty() {
+            dividida::VENTANAS_EN_SU_LUGAR.get(idioma).to_owned()
+        } else {
+            dividida::ventanas_con_problema(idioma, problemas)
+        };
+        let texto = match &self.aviso {
+            Some(aviso) => format!("{aviso} {texto}"),
+            None => texto,
+        };
+        Some((problemas.is_empty(), texto))
+    }
 }
 
 /// Las ventanas de una partida, una por jugador y en su orden.
@@ -72,6 +96,11 @@ impl Acomodo {
         let mut familia = Familia::new(None, None);
         familia.registrar(hijo.id(), process_list::started(hijo.id()));
         self.copias.push(Copia { familia, ventana: Placement::new(zona), tapa: None });
+    }
+
+    /// Listo para empezar con las copias de ese juego.
+    pub fn para(self, juego: String, aviso: Option<String>) -> Cedido {
+        Cedido { copias: self.copias, desde: Duration::ZERO, dicho: None, acabado: false, juego, aviso }
     }
 
     /// Mira todas una vez, mueve las que haga falta y devuelve cómo va cada una.
@@ -135,39 +164,37 @@ fn a_windows(rect: Rect) -> DisplayRect {
     DisplayRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
 }
 
-/// Acomoda las ventanas hasta [`LIMIT`], hasta que se cierren todas las copias o hasta que se lance otro
-/// juego. `avisar` recibe si todo está en su lugar y el texto en el idioma de ese momento, solo cuando cambia, y devuelve falso si
-/// ya nadie escucha.
+/// Acomoda las ventanas hasta [`LIMIT`], hasta que se cierren todas las copias o mientras `sigue`. `avisar` recibe
+/// si todo está en su lugar y el texto en el idioma de ese momento, solo cuando cambia, y devuelve falso si ya nadie
+/// escucha.
 pub fn acomodar(
-    mut acomodo: Acomodo,
-    turno: u64,
-    vigente: Arc<AtomicU64>,
+    mut cedido: Cedido,
+    sigue: impl Fn() -> bool + Send + 'static,
     avisar: impl Fn(bool, String) -> bool + Send + 'static,
 ) {
-    let ocupado = Turno::tomar();
+    let este = SIGUIENTE.fetch_add(1, Ordering::SeqCst);
+    *apuntado() = Some((este, cedido.clone()));
+    // Otro más nuevo no se toca.
+    let apuntar = move |cedido: &Cedido| {
+        if let Some((_, ultimo)) = apuntado().as_mut().filter(|(quien, _)| *quien == este) {
+            ultimo.clone_from(cedido);
+        }
+    };
     let _ = thread::Builder::new().name("tessel-acomodo".to_owned()).spawn(move || {
-        let _ocupado = ocupado;
-        let inicio = Instant::now();
-        let mut dicho = None;
-        while vigente.load(Ordering::SeqCst) == turno {
-            let desde = inicio.elapsed();
-            let estados = acomodo.mirar(desde);
-            let ahora = problems(&estados);
-            if ahora.is_some() && ahora != dicho {
-                dicho.clone_from(&ahora);
-                if ahora.is_some_and(|problemas| {
-                    let idioma = idioma::actual();
-                    let texto = if problemas.is_empty() {
-                        dividida::VENTANAS_EN_SU_LUGAR.get(idioma).to_owned()
-                    } else {
-                        dividida::ventanas_con_problema(idioma, &problemas)
-                    };
-                    !avisar(problemas.is_empty(), texto)
-                }) {
-                    return;
-                }
+        let (antes, inicio) = (cedido.desde, Instant::now());
+        let mut acomodo = Acomodo { copias: std::mem::take(&mut cedido.copias), tabla: ProcessTable::default() };
+        while sigue() {
+            cedido.desde = antes + inicio.elapsed();
+            let ahora = problems(&acomodo.mirar(cedido.desde));
+            let cambio = ahora.is_some() && ahora != cedido.dicho;
+            if cambio {
+                cedido.dicho = ahora;
             }
-            if desde >= LIMIT || acomodo.copias.iter().all(|copia| copia.ventana.ended()) {
+            cedido.copias.clone_from(&acomodo.copias);
+            cedido.acabado = cedido.desde >= LIMIT || acomodo.copias.iter().all(|copia| copia.ventana.ended());
+            apuntar(&cedido);
+            let escucha = !cambio || cedido.mensaje(idioma::actual()).is_none_or(|(bien, texto)| avisar(bien, texto));
+            if !escucha || cedido.acabado {
                 return;
             }
             thread::sleep(CADA);
@@ -226,10 +253,13 @@ mod tests {
         for (hijo, zona) in hijos.iter().zip(zonas) {
             acomodo.agregar(hijo, zona);
         }
+        // Lo empieza uno y lo termina otro, como al pasar de la app al vigilante.
+        acomodo.mirar(Duration::ZERO);
+        let texto = serde_json::to_string(&acomodo.para("juego".to_owned(), Some("Ojo.".to_owned()))).unwrap();
+        let cedido: Cedido = serde_json::from_str(&texto).unwrap();
+        assert!(!cedido.acabado && cedido.copias.len() == 3 && cedido.juego == "juego");
         let (tx, rx) = flume::unbounded();
-        acomodar(acomodo, 1, Arc::new(AtomicU64::new(1)), move |bien, texto| {
-            tx.send((bien, texto)).is_ok()
-        });
+        acomodar(cedido, || true, move |bien, texto| tx.send((bien, texto)).is_ok());
         let dicho = rx.recv_timeout(LIMIT + Duration::from_secs(20));
         let mut sitios = Vec::new();
         for hijo in &mut hijos {
@@ -249,7 +279,7 @@ mod tests {
             let _ = hijo.wait();
         }
         let (bien, texto) = dicho.unwrap();
-        assert!(!bien && (texto.starts_with("Player 3: the game closed") || texto.starts_with("Jugador 3: el juego se cerró")), "{texto}");
+        assert!(!bien && (texto.starts_with("Ojo. Player 3: the game closed") || texto.starts_with("Ojo. Jugador 3: el juego se cerró")), "{texto}");
         assert_eq!(sitios, [Some(zonas[0]), Some(zonas[1]), None]);
         assert!(pedidas == 2 && cerradas, "{pedidas}");
     }

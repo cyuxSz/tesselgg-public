@@ -35,7 +35,7 @@ pub struct TrayTexts {
 }
 
 #[cfg(windows)]
-pub use native::{Tray, wake};
+pub use native::{Notifier, Tray, wake};
 
 #[cfg(not(windows))]
 pub struct Tray;
@@ -54,6 +54,18 @@ impl Tray {
 #[cfg(not(windows))]
 impl Tray {
     pub fn notify(&self, _title: &str, _text: &str) {}
+    pub fn notifier(&self) -> Notifier {
+        Notifier
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+pub struct Notifier;
+
+#[cfg(not(windows))]
+impl Notifier {
+    pub fn notify(self, _title: &str, _text: &str) {}
 }
 
 /// Pide que se abra al programa escondido con esa clave. Verdadero si ya lo hizo.
@@ -136,8 +148,22 @@ mod native {
 
         /// Enseña un aviso junto al reloj, sin quitarle el foco a nadie. No espera al Explorador.
         pub fn notify(&self, title: &str, text: &str) {
+            self.notifier().notify(title, text);
+        }
+
+        pub fn notifier(&self) -> Notifier {
+            Notifier(self.window)
+        }
+    }
+
+    /// Avisa por el ícono desde otro hilo. Si el ícono ya no está, no hace nada.
+    #[derive(Clone, Copy)]
+    pub struct Notifier(isize);
+
+    impl Notifier {
+        pub fn notify(self, title: &str, text: &str) {
             // Los datos no se pueden mandar a otro hilo: se arman allí.
-            let (window, title, text) = (self.window, title.to_owned(), text.to_owned());
+            let (window, title, text) = (self.0, title.to_owned(), text.to_owned());
             let _ = thread::Builder::new().name("tessel-aviso".to_owned()).spawn(move || {
                 let mut data = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -182,8 +208,7 @@ mod native {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             // Cualquier programa puede usar ese nombre de ventana: solo vale otra copia de este.
-            let own = process_list::path(std::process::id());
-            if own.is_none() || process_list::path(pid) != own {
+            if !process_list::is_same_program(pid) {
                 return false;
             }
             // El usuario acaba de abrir esta copia: le cede a la otra el permiso de ponerse delante.
