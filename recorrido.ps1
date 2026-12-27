@@ -165,7 +165,10 @@ try {
     foreach ($place in $places) { Write-Host "copia: $($place.Left),$($place.Top) a $($place.Right),$($place.Bottom)" }
 
     Wait-For 'la app se esconde mientras se juega' { -not (Get-Windows $exe) } | Out-Null
-    Assert ($first.WaitForExit(60000)) 'la app se cierra y deja solo su vigilante'
+    # Los primeros dos minutos sigue ahi por si una copia cambia de ventana.
+    Start-Sleep -Seconds 4
+    [void](Measure-App 'escondida' 20)
+    Assert ($first.WaitForExit(180000)) 'la app se cierra y deja solo su vigilante'
     Assert ((Get-Ids $exe).Count -eq 1) 'queda un solo proceso de la app'
 
     $playing = Measure-App 'jugando' 40
