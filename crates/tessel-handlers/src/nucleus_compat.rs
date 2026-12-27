@@ -28,6 +28,11 @@ pub fn translate_nucleus_script(js: &str) -> Result<TranslatedNucleusHandler> {
         else if line.starts_with("Game.FileSymlinkExclusions") { out.symlink_exclusions.extend(all_quoted(line)); }
     }
     if out.game_name.is_empty() { bail!("No se encontró Game.GameName en el script."); }
+    for path in std::iter::once(&out.executable_name).chain(&out.symlink_exclusions) {
+        if !crate::format::is_portable_path(path) {
+            bail!("El script contiene una ruta no permitida.");
+        }
+    }
     let mut rhai = String::from("// Script Rhai generado desde Nucleus Co-Op\n");
     for arg in &out.launch_args { rhai.push_str(&format!("add_arg(\"{}\");\n", arg.replace('"', ""))); }
     if js.contains("Context.ModifySaveFile") || js.contains("Context.ReplaceLinesInTextFile") {
@@ -51,4 +56,25 @@ fn all_quoted(s: &str) -> Vec<String> {
         i += 1;
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pruebas_rutas;
+
+    #[test]
+    fn se_revisan_el_programa_y_cada_exclusion() {
+        let js = r#"Game.GameName = "Mi juego";
+Game.ExecutableName = "bin/juego.exe";
+Game.FileSymlinkExclusions = ["uno.ini", "datos/dos.txt"];"#;
+        let bueno = translate_nucleus_script(js).unwrap();
+        assert_eq!(bueno.executable_name, "bin/juego.exe");
+        assert_eq!(bueno.symlink_exclusions, ["uno.ini", "datos/dos.txt"]);
+        for &ruta in pruebas_rutas::RUTAS.iter().chain(&["../otro.exe", "C:/otro.exe"]) {
+            for original in ["bin/juego.exe", "uno.ini", "datos/dos.txt"] {
+                assert!(translate_nucleus_script(&js.replace(original, ruta)).is_err(), "{original} por {ruta}");
+            }
+        }
+    }
 }

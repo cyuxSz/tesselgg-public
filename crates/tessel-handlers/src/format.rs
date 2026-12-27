@@ -518,10 +518,14 @@ fn is_version(version: &str) -> bool {
         })
 }
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    is_safe_handler_id(id) && id.trim() == id && is_portable_path(id)
+}
+
 fn check(raw: &Raw) -> Vec<Problem> {
     let mut check = Check::default();
     // Sin espacios alrededor: el id también da nombre a la carpeta de su respaldo.
-    if !is_safe_handler_id(&raw.id) || raw.id.trim() != raw.id || !is_portable_path(&raw.id) {
+    if !valid_id(&raw.id) {
         check.add("id", Reason::BadId);
     }
     if !is_version(&raw.version) {
@@ -628,6 +632,7 @@ fn check_changes(raw: &Raw, check: &mut Check) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pruebas_rutas;
 
     const OPTIONS: &str = include_str!("../ejemplos/opciones-por-jugador.toml");
     const SETUP: &str = include_str!("../ejemplos/configuracion-local.toml");
@@ -684,6 +689,19 @@ mod tests {
         ] {
             let (field, reason) = only(SETUP, "config/video.ini", bad);
             assert_eq!((field.as_str(), reason), ("archivo[1].ruta", Reason::UnsafePath), "{bad}");
+        }
+        for &bad in pruebas_rutas::RUTAS {
+            for (original, field) in [
+                ("bin/juego.exe", "juego.programa"),
+                ("config/video.ini", "archivo[1].ruta"),
+                ("config/red.cfg", "archivo[2].ruta"),
+                ("config/tessel.txt", "archivo[3].ruta"),
+            ] {
+                let (found, reason) = only(SETUP, original, bad);
+                assert_eq!((found.as_str(), reason), (field, Reason::UnsafePath), "{bad}");
+            }
+            // El id da nombre a la carpeta de partidas separadas.
+            assert_eq!(only(SETUP, "configuracion-local", bad), ("id".into(), Reason::BadId), "{bad}");
         }
         for good in ["x.ini", "Mi juego/ajustes.INI", "a/console.cfg", ".oculto/x.json"] {
             Handler::parse(&SETUP.replace("config/video.ini", good)).unwrap();

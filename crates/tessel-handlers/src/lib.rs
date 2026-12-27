@@ -6,3 +6,6 @@ pub mod format;
 pub mod mods;
 pub mod moved;
 pub mod nucleus_compat;
+
+#[cfg(test)]
+mod pruebas_rutas;

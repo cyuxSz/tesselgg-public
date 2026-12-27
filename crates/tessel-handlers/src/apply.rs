@@ -45,7 +45,7 @@ pub struct Step {
 pub struct Plan {
     root: PathBuf,
     /// Junto a él también se buscan antitrampas.
-    program: PathBuf,
+    program: String,
     /// El id del juego en su tienda.
     game: Option<String>,
     handler: String,
@@ -97,10 +97,11 @@ impl Launch {
         if game.contains(['/', '\\']) || !crate::format::is_portable_path(game) {
             return Err(ErrorKind::InvalidData.into());
         }
-        let home = store.join(game).join(format!("jugador-{player}"));
+        let home = format!("{game}/jugador-{player}");
         let mut said = Vec::new();
         for (name, path) in SAVE_FOLDERS {
-            let folder = path.split('/').filter(|part| !part.is_empty()).fold(home.clone(), |to, part| to.join(part));
+            let relative = if path.is_empty() { home.clone() } else { format!("{home}/{path}") };
+            let folder = resolve_confined_path(store, &relative).map_err(|_| ErrorKind::InvalidData)?;
             fs::create_dir_all(&folder)?;
             said.extend(name.map(|name| (name, folder)));
         }
@@ -348,7 +349,7 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
     }
     Ok(Plan {
         root,
-        program,
+        program: handler.program().to_owned(),
         game: None,
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
@@ -695,7 +696,9 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
     refuse_files_of_others(&plan.root, plan.steps.iter().map(|step| step.path.as_str()), store, &[])?;
-    refuse_anticheat(&plan.root, &plan.program)?;
+    // Desde que se enseñó el plan pudieron cambiar el programa o una carpeta por un enlace.
+    let program = inside(&plan.root, &plan.program)?;
+    refuse_anticheat(&plan.root, &program)?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
     }
@@ -927,6 +930,7 @@ pub(crate) fn discard(dir: &Path, journal: &Journal) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pruebas_rutas;
 
     const SETUP: &str = include_str!("../ejemplos/configuracion-local.toml");
     const VIDEO: &str = "\u{feff}; ajustes\r\n[Audio]\r\nPantallaCompleta=9\r\n\r\n[video]\r\npantallacompleta = 1\r\nBrillo=3";
@@ -1032,9 +1036,9 @@ mod tests {
         assert!(own(2).iter().zip(own(3)).all(|(a, b)| a.0 == b.0 && a.1 != b.1));
         assert_eq!(own(2).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
         // Un respaldo manipulado no saca las partidas de su sitio.
-        for bad in ["../fuera", "a/b", "..", "C:"] {
+        for bad in ["../fuera", "a/b", "..", "C:"].into_iter().chain(pruebas_rutas::RUTAS.iter().copied()) {
             let bad = Launch { saves: Some(bad.to_owned()), ..launch.clone() };
-            assert!(bad.save_folders(dir.path(), 2).is_err());
+            assert_eq!(bad.save_folders(dir.path(), 2).unwrap_err().kind(), ErrorKind::InvalidData);
         }
     }
 
@@ -1511,16 +1515,81 @@ mod tests {
         table.is_original();
     }
 
-    #[cfg(unix)]
+    fn desviar_ruta(original: &str, carpeta: bool, union: bool) -> bool {
+        let mut table = Table::new();
+        let fuera = table.dir.path().join("fuera");
+        // Más abajo de lo que mira el detector de antitrampas, para probar el rechazo de la ruta.
+        let ruta = if carpeta { format!("a/b/c/paso/{original}") } else { original.to_owned() };
+        let archivo = table.game().join(&ruta);
+        if carpeta {
+            fs::create_dir_all(archivo.parent().unwrap()).unwrap();
+            if let Some(texto) = table.get(original) {
+                table.put(&ruta, &texto);
+            }
+            table.handler = Handler::parse(&SETUP.replace(original, &ruta)).unwrap();
+        }
+        let listo = table.plan().unwrap();
+        let enlace = if carpeta { table.game().join("a").join("b").join("c").join("paso") } else { archivo };
+        if enlace.exists() {
+            fs::rename(&enlace, &fuera).unwrap();
+        }
+        let externo = if carpeta { fuera.join(original) } else { fuera.clone() };
+        let antes = fs::read(&externo).ok();
+        if union {
+            pruebas_rutas::unir(&fuera, &enlace);
+        } else if !pruebas_rutas::enlazar(&fuera, &enlace) {
+            return false;
+        }
+        assert_eq!(table.plan(), Err(ApplyError::UnsafePath(ruta.clone())));
+        assert_eq!(apply(&listo, &table.store()), Err(ApplyError::UnsafePath(ruta)));
+        assert_eq!(fs::read(externo).ok(), antes);
+        assert_eq!(applied(&table.game(), &table.store()), Ok(None));
+        if carpeta || original == "bin/juego.exe" {
+            table.is_original();
+        }
+        true
+    }
+
     #[test]
     fn links_out_of_the_game_are_not_followed() {
-        let table = Table::new();
-        let out = table.dir.path().join("fuera.cfg");
-        fs::write(&out, NET).unwrap();
-        fs::remove_file(table.game().join("config/red.cfg")).unwrap();
-        std::os::unix::fs::symlink(&out, table.game().join("config/red.cfg")).unwrap();
-        assert_eq!(table.plan(), Err(ApplyError::UnsafePath("config/red.cfg".into())));
-        assert_eq!(fs::read_to_string(out).unwrap(), NET);
+        for carpeta in [false, true] {
+            for original in ["bin/juego.exe", "config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+                if !desviar_ruta(original, carpeta, false) {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn una_union_intermedia_se_rechaza_incluso_despues_del_plan() {
+        for original in ["bin/juego.exe", "config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+            assert!(desviar_ruta(original, true, true));
+        }
+    }
+
+    #[test]
+    fn las_partidas_no_siguen_enlaces_ni_uniones() {
+        let mut launch = Table::new().plan().unwrap().launch.unwrap();
+        launch.saves = Some("juego".into());
+        for union in [true, false] {
+            for parte in ["juego", "juego/jugador-2", "juego/jugador-2/AppData", "juego/jugador-2/Documents"] {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("partidas");
+                let fuera = dir.path().join("fuera");
+                let enlace = base.join(parte);
+                fs::create_dir_all(enlace.parent().unwrap()).unwrap();
+                fs::create_dir(&fuera).unwrap();
+                if union {
+                    pruebas_rutas::unir(&fuera, &enlace);
+                } else if !pruebas_rutas::enlazar(&fuera, &enlace) {
+                    break;
+                }
+                assert_eq!(launch.save_folders(&base, 2).unwrap_err().kind(), ErrorKind::InvalidData, "{parte}");
+                assert_eq!(fs::read_dir(&fuera).unwrap().count(), 0);
+            }
+        }
     }
 
     #[test]

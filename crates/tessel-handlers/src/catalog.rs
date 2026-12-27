@@ -92,7 +92,7 @@ pub fn list(web: &dyn Fetch) -> Result<Vec<Listed>, CatalogError> {
         return Err(CatalogError::BadIndex);
     }
     let good = |one: &Listed| {
-        tessel_core::security::is_safe_handler_id(&one.id)
+        crate::format::valid_id(&one.id)
             && is_portable_path(&one.program)
             && extension(&one.program) == "exe"
             && one.sha256.len() == 64
@@ -144,6 +144,7 @@ pub fn publish(files: &[Vec<u8>]) -> Result<(Vec<String>, String), Rejected> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pruebas_rutas;
     use std::collections::BTreeMap;
 
     struct Folder(BTreeMap<String, Vec<u8>>);
@@ -178,6 +179,12 @@ mod tests {
         for bad in ["../otro.exe", "C:/otro.exe", "bin/otro.dll", "CON.exe"] {
             web.0.insert(INDEX.to_owned(), index.replace(&all[0].program, bad).into());
             assert_eq!(list(&web), Ok(Vec::new()));
+        }
+        for &bad in pruebas_rutas::RUTAS {
+            for from in [&all[0].id, &all[0].program] {
+                web.0.insert(INDEX.to_owned(), index.replace(from, bad).into());
+                assert_eq!(list(&web), Ok(Vec::new()), "{from} por {bad}");
+            }
         }
         web.0.insert(INDEX.to_owned(), index.clone().into());
 
