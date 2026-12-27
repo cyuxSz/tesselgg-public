@@ -333,6 +333,7 @@ fn razon(reason: &Reason) -> String {
         Reason::UnsafePath => "is not a path inside the game folder, separated with “/”".to_owned(),
         Reason::NotAProgram => "must end in .exe".to_owned(),
         Reason::NotEditable => "can only be a settings text file".to_owned(),
+        Reason::LoadsPrograms => "decides which programs the game loads: a handler cannot touch it".to_owned(),
         Reason::UnknownPlaceholder(name) => format!("“{{{name}}}” cannot be used here"),
         Reason::Undeclared(permission) => format!("“{}” has to be declared", permission.key()),
         Reason::Unused(permission) => format!("“{}” is not needed", permission.key()),

@@ -82,6 +82,21 @@ function Close-App {
     foreach ($window in (Get-Windows $exe)) { [void][Tessel.Win]::PostMessageW($window, 0x10, 0, 0) }
     Wait-For 'la app se cierra' { -not (Get-Ids $exe) } 30 | Out-Null
 }
+# Memoria privada, memoria en uso y tiempo de procesador de todas las copias de la app.
+function Measure-App([string] $When, [int] $Seconds) {
+    $time = { (Get-Ids $exe | ForEach-Object { (Get-Process -Id $_).TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
+    $before = & $time
+    Start-Sleep -Seconds $Seconds
+    $cpu = ((& $time) - $before) / $Seconds
+    $all = Get-Ids $exe | ForEach-Object { Get-Process -Id $_ }
+    $result = [pscustomobject]@{
+        Private = [math]::Round(($all | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB, 1)
+        Used = [math]::Round(($all | Measure-Object WorkingSet64 -Sum).Sum / 1MB, 1)
+        Cpu = [math]::Round($cpu, 2)
+    }
+    Write-Host "medida, $When`: $($result.Private) MB privados, $($result.Used) MB en uso, $($result.Cpu) ms de procesador por segundo"
+    $result
+}
 function Assert([bool] $Ok, [string] $What) {
     if (-not $Ok) { throw "Mal: $What" }
     Write-Host "bien: $What"
@@ -122,6 +137,7 @@ try {
     Assert $true 'Ajustes dice como ver versiones nuevas'
     Push-Button '^Settings$'
 
+    [void](Measure-App 'biblioteca abierta' 10)
     Push-Button '^Cancha, '
     Push-Button '^All options$'
     Push-Button '^Play with friends'
@@ -151,6 +167,15 @@ try {
     Wait-For 'la app se esconde mientras se juega' { -not (Get-Windows $exe) } | Out-Null
     Assert ($first.WaitForExit(60000)) 'la app se cierra y deja solo su vigilante'
     Assert ((Get-Ids $exe).Count -eq 1) 'queda un solo proceso de la app'
+
+    $playing = Measure-App 'jugando' 40
+    Assert ($playing.Private -le 1000 -and $playing.Cpu -le 1000) 'jugando gasta lo minimo'
+
+    # Pedirla a media partida la trae sin cerrar el juego, y al volver a esconderse sigue mirando.
+    Start-Process -FilePath $exe
+    Wait-For 'la app vuelve a media partida' { Get-Windows $exe } | Out-Null
+    [void](Find-Button '^Cancha, ')
+    Assert ((Get-Windows $exe).Count -eq 1 -and (Get-Windows $game).Count -eq 2) 'vuelve sin cerrar las copias'
 
     # Ctrl+Shift+F4 cierra todas las copias.
     foreach ($key in 0x11, 0x10, 0x73) { [Tessel.Win]::keybd_event($key, 0, 0, 0) }

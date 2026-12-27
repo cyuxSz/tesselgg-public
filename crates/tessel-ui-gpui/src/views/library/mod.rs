@@ -1030,6 +1030,8 @@ impl LibraryView {
                     div()
                         .id("home-scan")
                         .sofa()
+                        .role(Role::Button)
+                        .aria_label(i18n::ESCANEAR.get(idioma))
                         .mt(px(8.))
                         .px(px(20.))
                         .py(px(10.))

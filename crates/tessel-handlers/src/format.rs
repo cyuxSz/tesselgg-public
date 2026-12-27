@@ -25,6 +25,11 @@ const MAX_PLAYERS: u8 = 8;
 const EDITABLE: &[&str] =
     &["cfg", "conf", "config", "ini", "json", "properties", "settings", "toml", "txt", "xml", "yaml", "yml"];
 
+/// También son texto, pero le dicen al juego qué programas cargar, aunque estén en otra carpeta o en otro equipo.
+const LOADERS: &[&str] = &[
+    ".exe.config", ".dll.config", ".deps.json", ".runtimeconfig.json", ".runtimeconfig.dev.json", "doorstop_config.ini",
+];
+
 /// Lo que se sabe al abrir cada copia.
 const PER_COPY: &[&str] = &["jugador", "jugadores", "ancho", "alto", "x", "y"];
 /// Los archivos los comparten todas las copias.
@@ -351,6 +356,8 @@ pub enum Reason {
     UnsafePath,
     NotAProgram,
     NotEditable,
+    /// Decide qué programas carga el juego.
+    LoadsPrograms,
     UnknownPlaceholder(String),
     /// Hace algo que no declaró.
     Undeclared(Permission),
@@ -375,6 +382,7 @@ impl fmt::Display for Reason {
             Self::UnsafePath => f.write_str("no es una ruta dentro de la carpeta del juego, separada con «/»"),
             Self::NotAProgram => f.write_str("debe terminar en .exe"),
             Self::NotEditable => write!(f, "solo puede ser un archivo de texto: {}", EDITABLE.join(", ")),
+            Self::LoadsPrograms => f.write_str("decide qué programas carga el juego: un handler no puede tocarlo"),
             Self::UnknownPlaceholder(name) => write!(f, "«{{{name}}}» no se puede usar aquí"),
             Self::Undeclared(permission) => write!(f, "falta declarar «{}»", permission.key()),
             Self::Unused(permission) => write!(f, "«{}» no hace falta", permission.key()),
@@ -576,10 +584,13 @@ fn check_changes(raw: &Raw, check: &mut Check) {
     }
     for (i, change) in raw.changes.iter().enumerate() {
         let at = |name: &str| format!("archivo[{}].{name}", i + 1);
-        if check.path(&at("ruta"), change.path())
-            && !EDITABLE.contains(&extension(change.path()).as_str())
-        {
-            check.add(&at("ruta"), Reason::NotEditable);
+        if check.path(&at("ruta"), change.path()) {
+            let path = change.path().to_lowercase();
+            if !EDITABLE.contains(&extension(&path).as_str()) {
+                check.add(&at("ruta"), Reason::NotEditable);
+            } else if LOADERS.iter().any(|end| path.ends_with(end)) {
+                check.add(&at("ruta"), Reason::LoadsPrograms);
+            }
         }
         let same = |other: &FileChange| other.path().to_lowercase() == change.path().to_lowercase();
         let created = |change: &FileChange| matches!(change, FileChange::Create { .. });
@@ -713,6 +724,18 @@ mod tests {
         for bad in ["steam_api64.dll", "abrir.bat", "x.ps1", "guardado", "x.ini.exe", "x.lnk"] {
             let (_, reason) = only(SETUP, "config/video.ini", bad);
             assert_eq!(reason, Reason::NotEditable, "{bad}");
+        }
+        for bad in [
+            "bin/juego.exe.config", "Juego.EXE.Config", "motor.dll.config", "juego.deps.json",
+            "juego.runtimeconfig.json", "juego.runtimeconfig.dev.json", "doorstop_config.ini",
+        ] {
+            for original in ["config/video.ini", "config/red.cfg", "config/tessel.txt"] {
+                let (_, reason) = only(SETUP, original, bad);
+                assert_eq!(reason, Reason::LoadsPrograms, "{bad}");
+            }
+        }
+        for good in ["config/juego.config", "deps.json", "exe.config"] {
+            Handler::parse(&SETUP.replace("config/video.ini", good)).unwrap();
         }
         let (_, reason) = only(OPTIONS, "juego.exe", "juego.bat");
         assert_eq!(reason, Reason::NotAProgram);

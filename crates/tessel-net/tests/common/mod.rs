@@ -74,6 +74,15 @@ impl Other {
         fs::write(self.dir.path().join(name), []).unwrap();
     }
 
+    pub fn clear(&self, name: &str) {
+        fs::remove_file(self.dir.path().join(name)).unwrap();
+    }
+
+    /// Lo último que escribió ahí, o nada.
+    pub fn said(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
+    }
+
     pub fn expect_signal(&mut self, name: &str, end: Instant) {
         by(end, name, || {
             assert!(self.child.try_wait().unwrap().is_none(), "el invitado terminó antes del aviso {name}");
