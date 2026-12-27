@@ -189,13 +189,11 @@ impl SectionsView {
         }
         // Un amigo llega por internet aunque no haya una red de casa.
         let sin_red = self.sala.amigos.conectado().then_some(Ipv4Addr::LOCALHOST);
-        let Some(direccion) = (self.sala.direccion)().or(sin_red) else {
-            self.sala.nota = Some(Nota::SinRed);
-            cx.notify();
-            return;
-        };
+        // Preguntarla puede tardar.
+        let direccion = self.sala.direccion;
         let nombre = self.nombre_en_sala(cx);
         self.conectar(Estado::Abriendo, cx, move || {
+            let direccion = direccion().or(sin_red).ok_or(Nota::SinRed)?;
             Room::open(direccion, &nombre, MAX_PLAYERS).map(Conexion::Anfitrion).map_err(Nota::Fallo)
         });
     }
@@ -699,8 +697,8 @@ mod tests {
             view.sala.direccion = || None;
             view.abrir_sala(cx);
         });
-        view.read_with(cx, |view, _| {
-            assert!(matches!(view.sala.nota, Some(Nota::SinRed)) && !view.en_sala());
+        hasta(cx, "avisa", |cx| {
+            view.read_with(cx, |view, _| matches!(view.sala.nota, Some(Nota::SinRed)) && !view.en_sala())
         });
         // Al arreglarse la red, se abre. Sin nombre ni perfil se entra con uno cualquiera.
         view.update(cx, |view, cx| {

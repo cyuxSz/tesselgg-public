@@ -72,6 +72,8 @@ pub fn fallo(idioma: Idioma, error: &OnlineError) -> String {
         (Idioma::Es, OnlineError::TooMany) => "Tu lista está llena. Quita a alguien primero.",
         (Idioma::En, OnlineError::InUse) => "Another TesselGG window is already connected.",
         (Idioma::Es, OnlineError::InUse) => "Otra ventana de TesselGG ya está conectada.",
+        (Idioma::En, OnlineError::Damaged(aside)) => return format!("Your friends file was damaged. A copy is in {aside}. Connect again to start a new one."),
+        (Idioma::Es, OnlineError::Damaged(aside)) => return format!("Tu archivo de amigos estaba dañado. Hay una copia en {aside}. Conéctate otra vez para empezar uno nuevo."),
         (Idioma::En, OnlineError::Failed(error)) => return format!("Could not do it: {error}"),
         (Idioma::Es, OnlineError::Failed(error)) => return format!("No se pudo: {error}"),
     };

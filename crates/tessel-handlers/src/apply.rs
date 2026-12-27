@@ -27,6 +27,8 @@ use crate::format::{FileChange, Handler, Saves, Seat, shared_text};
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const JOURNAL: &str = "respaldo.toml";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Mientras otra ventana copia los originales de otro juego.
+const OWNERS_WAIT: Duration = Duration::from_secs(15);
 
 /// Un archivo antes y después.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,7 +515,9 @@ pub(crate) fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
 /// Mientras se decide de quién es cada archivo, no decide nadie más: desde otra carpeta se puede llegar a
 /// los mismos. Va siempre antes que los candados de cada juego.
 pub(crate) fn lock_owners(store: &Path) -> Result<fs::File> {
-    lock(store, &store.join("todos"))
+    fs::create_dir_all(store).map_err(failed(store))?;
+    let path = store.join("todos.lock");
+    lock_file(&path, OWNERS_WAIT).map_err(failed(&path))
 }
 
 fn new_application(root: &Path) -> String {
@@ -993,9 +997,10 @@ mod tests {
         let from_outside = plan(&Handler::parse(&text).unwrap(), &outer, 4).unwrap();
         let inside = table.plan().unwrap();
         // Fuera de las dos carpetas.
-        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = folder.path();
         let results = std::thread::scope(|scope| {
-            let tasks = [&inside, &from_outside].map(|plan| scope.spawn(|| apply(plan, store.path())));
+            let tasks = [&inside, &from_outside].map(|plan| scope.spawn(move || apply(plan, store)));
             tasks.map(|task| task.join().unwrap())
         });
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");

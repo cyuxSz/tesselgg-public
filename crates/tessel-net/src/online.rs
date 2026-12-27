@@ -53,6 +53,8 @@ const MAX_CARD: usize = 1024;
 const MAX_FRIENDS: usize = 200;
 /// Solicitudes sin contestar que se guardan. Son de cualquiera que tenga el código.
 const MAX_REQUESTS: usize = 20;
+/// Rechazados que se recuerdan. Después se olvida al más antiguo, que podría volver a pedirlo.
+const MAX_IGNORED: usize = 500;
 /// Conexiones de quien no es amigo.
 const MAX_STRANGERS: usize = 32;
 /// Lo que puede ir en camino por un túnel. Más solo retrasaría la imagen cuando la red no da.
@@ -68,6 +70,9 @@ pub enum OnlineError {
     TooMany,
     /// Otra ventana de TesselGG ya está conectada.
     InUse,
+    /// La lista o la clave estaban dañadas y se apartaron en este archivo. La próxima vez se empieza de
+    /// cero.
+    Damaged(String),
     Failed(String),
 }
 
@@ -78,6 +83,7 @@ impl fmt::Display for OnlineError {
             Self::Yourself => f.write_str("Es tu propio código"),
             Self::TooMany => f.write_str("No caben más amigos"),
             Self::InUse => f.write_str("Otra ventana ya está conectada"),
+            Self::Damaged(aside) => write!(f, "Los datos de amigos estaban dañados; quedaron en {aside}"),
             Self::Failed(error) => f.write_str(error),
         }
     }
@@ -122,9 +128,18 @@ fn friends_file(folder: &Path) -> PathBuf {
     folder.join("amigos.toml")
 }
 
+/// Lo dañado no se toma por vacío sin decirlo.
+fn load<T: serde::de::DeserializeOwned + Default>(file: &Path) -> Result<T> {
+    let loaded = load_toml::<T>(file).map_err(failed)?;
+    match loaded.warning_notice {
+        Some(notice) => Err(OnlineError::Damaged(notice.aside.display().to_string())),
+        None => Ok(loaded.value),
+    }
+}
+
 fn identity(folder: &Path) -> Result<SecretKey> {
     let file = folder.join("identidad.toml");
-    let saved = load_toml::<Identity>(&file).map_err(failed)?.value;
+    let saved: Identity = load(&file)?;
     if let Some(bytes) = from_hex(&saved.secret) {
         return Ok(SecretKey::from_bytes(&bytes));
     }
@@ -147,8 +162,10 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 
 /// Si la última vez se quedó conectado.
 pub fn connects_by_itself(folder: &Path) -> bool {
-    let file = friends_file(folder);
-    file.exists() && load_toml::<Saved>(&file).is_ok_and(|saved| saved.value.connect)
+    let Ok(raw) = std::fs::read(friends_file(folder)) else { return false };
+    // Si está dañado, al conectar se dice. Aquí no se aparta: nadie se enteraría.
+    let saved = std::str::from_utf8(&raw).ok().and_then(|raw| toml::from_str::<Saved>(raw).ok());
+    saved.is_none_or(|saved| saved.connect)
 }
 
 // ---- Código de amigo
@@ -368,7 +385,7 @@ impl Online {
             .map_err(|error| if error.kind() == std::io::ErrorKind::TimedOut { OnlineError::InUse } else { failed(error) })?;
         let key = identity(folder)?;
         let file = friends_file(folder);
-        let mut saved = load_toml::<Saved>(&file).map_err(failed)?.value;
+        let mut saved: Saved = load(&file)?;
         saved.friends.retain(|friend| friend.id != key.public());
         saved.friends.truncate(MAX_FRIENDS);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -503,6 +520,8 @@ impl Online {
         state.saved.friends.retain(|friend| friend.id != id);
         if !state.saved.ignored.contains(&id) {
             state.saved.ignored.push(id);
+            let extra = state.saved.ignored.len().saturating_sub(MAX_IGNORED);
+            state.saved.ignored.drain(..extra);
         }
         if let Err(error) = self.shared.save(&state) {
             state.saved = before;
@@ -824,6 +843,19 @@ mod tests {
         drop(room);
         until("la sala se cierra", limit, || guest.end() == Some(End::Closed));
         until("la invitación se va", limit, || !beto.overview().friends[0].invites);
+    }
+
+    #[test]
+    fn a_damaged_friend_list_is_told_and_kept_aside() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(friends_file(folder.path()), "dañado").unwrap();
+        // Mirar si se conecta solo no lo aparta: quien conecta lo tiene que decir.
+        assert!(connects_by_itself(folder.path()));
+        let Err(OnlineError::Damaged(aside)) = Online::start(folder.path(), "Ana", Reach::SameProcess) else {
+            panic!("no se dijo");
+        };
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), "dañado");
+        assert!(Online::start(folder.path(), "Ana", Reach::SameProcess).is_ok());
     }
 
     #[test]

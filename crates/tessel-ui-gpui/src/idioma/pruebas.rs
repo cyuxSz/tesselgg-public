@@ -1339,6 +1339,7 @@ fn los_textos_de_amigos_estan_en_los_dos_idiomas() {
         assert_ne!(amigos::fallo(Idioma::En, &error), amigos::fallo(Idioma::Es, &error));
     }
     comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &OnlineError::Failed(a.into())), &[a]);
+    comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &OnlineError::Damaged(a.into())), &[a]);
     comprobar_ambos("amigos::sin_nombre", |i| amigos::sin_nombre(i, a), &[a]);
     comprobar_ambos("amigos::cuantos", |i| amigos::cuantos(i, 3, 8), &["3", "8"]);
 }
