@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     apply::hash,
-    format::{Handler, MAX_BYTES, Name, Rejected},
+    format::{Handler, MAX_BYTES, Name, Rejected, extension, is_portable_path},
 };
 
 /// Se decide al compilar. Sin ella, la aplicación no ofrece ningún catálogo.
@@ -93,6 +93,8 @@ pub fn list(web: &dyn Fetch) -> Result<Vec<Listed>, CatalogError> {
     }
     let good = |one: &Listed| {
         tessel_core::security::is_safe_handler_id(&one.id)
+            && is_portable_path(&one.program)
+            && extension(&one.program) == "exe"
             && one.sha256.len() == 64
             && [&one.name.en, &one.name.es, &one.author, &one.version].iter().all(|text| {
                 text.len() <= 256 && !text.chars().any(crate::format::hides)
@@ -118,6 +120,9 @@ pub fn download(web: &dyn Fetch, wanted: &Listed) -> Result<(Vec<u8>, Handler), 
 
 /// La lista para publicar una carpeta de handlers. Devuelve el nombre de cada archivo y la lista.
 pub fn publish(files: &[Vec<u8>]) -> Result<(Vec<String>, String), Rejected> {
+    if files.len() > MAX_LISTED {
+        return Err(Rejected::Unreadable(format!("El catálogo admite hasta {MAX_LISTED} handlers")));
+    }
     let mut all = Vec::new();
     for raw in files {
         let text = std::str::from_utf8(raw).map_err(|error| Rejected::Unreadable(error.to_string()))?;
@@ -129,7 +134,11 @@ pub fn publish(files: &[Vec<u8>]) -> Result<(Vec<String>, String), Rejected> {
     }
     let names = all.iter().map(|one| file_name(&one.id)).collect();
     let index = Index { formato: FORMAT, handlers: all };
-    Ok((names, serde_json::to_string_pretty(&index).map_err(|error| Rejected::Unreadable(error.to_string()))?))
+    let json = serde_json::to_string_pretty(&index).map_err(|error| Rejected::Unreadable(error.to_string()))?;
+    if json.len() > MAX_INDEX {
+        return Err(Rejected::Unreadable(format!("El catálogo supera los {MAX_INDEX} bytes")));
+    }
+    Ok((names, json))
 }
 
 #[cfg(test)]
@@ -146,6 +155,16 @@ mod tests {
     }
 
     #[test]
+    fn publishing_respects_both_limits() {
+        assert!(matches!(publish(&vec![Vec::new(); MAX_LISTED + 1]), Err(Rejected::Unreadable(_))));
+        let example = include_str!("../ejemplos/configuracion-local.toml").replace("TesselGG", &"a".repeat(200));
+        let files: Vec<_> = (0..MAX_LISTED)
+            .map(|n| example.replace("configuracion-local", &format!("juego-{n}")).into_bytes())
+            .collect();
+        assert!(matches!(publish(&files), Err(Rejected::Unreadable(reason)) if reason.contains("bytes")));
+    }
+
+    #[test]
     fn what_is_downloaded_is_what_was_listed() {
         let example = include_bytes!("../ejemplos/configuracion-local.toml").to_vec();
         let (names, index) = publish(&[example.clone()]).unwrap();
@@ -155,6 +174,12 @@ mod tests {
         assert_eq!(all.len(), 1);
         let (raw, handler) = download(&web, &all[0]).unwrap();
         assert_eq!((raw, handler.id()), (example.clone(), all[0].id.as_str()));
+
+        for bad in ["../otro.exe", "C:/otro.exe", "bin/otro.dll", "CON.exe"] {
+            web.0.insert(INDEX.to_owned(), index.replace(&all[0].program, bad).into());
+            assert_eq!(list(&web), Ok(Vec::new()));
+        }
+        web.0.insert(INDEX.to_owned(), index.clone().into());
 
         // Otra versión, otro contenido o una lista que promete otra cosa: no se guarda nada.
         let mut lying = all[0].clone();

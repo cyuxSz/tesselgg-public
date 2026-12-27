@@ -24,7 +24,7 @@ En las dos, quien invita comparte la ventana de su juego. Los demás la ven, la 
 - Si se puede, los equipos se conectan directo. Si el router no lo permite, todo pasa por un repetidor de iroh, cifrado de un equipo al otro. La pantalla dice «camino más lento».
 - Tus amigos pueden ver tu dirección IP.
 - A quien tiene tu código y no has aceptado no se le dice tu nombre, si juegas ni si lo rechazaste. Sí puede saber que estás conectado.
-- **Quitar** corta la conexión con esa persona, también si estaba en tu sala.
+- **Quitar** corta la conexión por internet con esa persona, también si entró así en tu sala. Si entró con el código de la sala en la misma red, sigue dentro hasta que cierres la sala.
 
 La aplicación se vuelve a conectar sola al abrirse hasta que pulses **Desconectarme**.
 

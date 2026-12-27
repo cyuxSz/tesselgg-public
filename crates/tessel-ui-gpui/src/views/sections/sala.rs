@@ -288,8 +288,9 @@ impl SectionsView {
             cx.notify();
         }
         let (cambio, viejo) = self.sala.partida.mirar(hay_partida);
-        if cambio {
-            cx.background_executor().spawn(async move { drop(viejo) }).detach();
+        if let Some(viejo) = viejo {
+            self.soltar_partida(viejo, cx);
+        } else if cambio {
             cx.notify();
         }
         true

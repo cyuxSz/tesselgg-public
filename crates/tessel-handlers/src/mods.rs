@@ -10,7 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::apply::{ApplyError, Result, failed, game_root, inside, refuse_anticheat};
+use tessel_win32_ffi::rename_new;
+
+use crate::apply::{ApplyError, Result, failed, game_root, inside, refuse_near};
 
 /// Con qué se cargan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,6 +119,7 @@ fn has_plugin(root: &Path, dir: &str, depth: u8) -> Result<bool> {
 fn files(root: &Path, dir: &str, extension: &str, loader: Loader, found: &mut Vec<Mod>) -> Result<()> {
     for entry in entries(root, dir)?.into_iter().filter(|entry| !entry.dir) {
         if let Some((stem, active)) = split(&entry.name, extension) {
+            let active = active && dir != PLUGINS_OFF;
             found.push(Mod { name: stem.to_owned(), loader, active, path: format!("{dir}/{}", entry.name) });
         }
     }
@@ -182,6 +185,10 @@ fn moves(root: &Path, item: &Mod, active: bool) -> Result<Vec<(String, String)>>
         Loader::BepInEx if inside(root, &item.path)?.is_dir() => {
             format!("{}/{name}", if active { PLUGINS } else { PLUGINS_OFF })
         }
+        Loader::BepInEx if dir == PLUGINS_OFF => {
+            let name = if split(name, "dll").is_some_and(|(_, on)| !on) { toggled(name) } else { name.to_owned() };
+            format!("{PLUGINS}/{name}")
+        }
         Loader::Smapi if active => format!("{dir}/{}", name.trim_start_matches('.')),
         Loader::Smapi => format!("{dir}/.{name}"),
         _ => format!("{dir}/{}", toggled(name)),
@@ -208,7 +215,19 @@ pub fn set_active(game_dir: &Path, item: &Mod, active: bool) -> Result<Mod> {
     if item.active == active {
         return Ok(item.clone());
     }
-    refuse_anticheat(&root, &root.join("juego"))?;
+    refuse_near(&root.join("juego"))?;
+    // Para buscar antitrampas se miran todos los proyectos, aunque no quepan en la lista de mods.
+    for project in fs::read_dir(&root).map_err(failed(&root))? {
+        let project = project.map_err(failed(&root))?;
+        let kind = project.file_type().map_err(failed(&root))?;
+        if !kind.is_dir() || is_link(&project, kind) {
+            continue;
+        }
+        let binaries = project.path().join("Binaries");
+        if binaries.is_dir() {
+            refuse_near(&binaries.join("juego"))?;
+        }
+    }
     let moves = moves(&root, item, active)?;
     let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (from, to) in &moves {
@@ -225,9 +244,9 @@ pub fn set_active(game_dir: &Path, item: &Mod, active: bool) -> Result<Mod> {
         fs::create_dir(parent).map_err(failed(parent))?;
     }
     for (done, (from, to)) in paths.iter().enumerate() {
-        if let Err(error) = fs::rename(from, to) {
+        if let Err(error) = rename_new(from, to) {
             for (from, to) in paths[..done].iter().rev() {
-                let _ = fs::rename(to, from);
+                let _ = rename_new(to, from);
             }
             return Err(failed(from)(error));
         }
@@ -312,6 +331,20 @@ mod tests {
     }
 
     #[test]
+    fn loose_plugins_in_the_disabled_folder_are_off() {
+        for name in ["Mapa.dll", "Mapa.dll.disabled"] {
+            let path = format!("{PLUGINS_OFF}/{name}");
+            let dir = game(&["BepInEx/core/base.dll", &path]);
+            let item = detect(dir.path()).unwrap().remove(0);
+            assert!(!item.active);
+            let on = set_active(dir.path(), &item, true).unwrap();
+            assert_eq!(on.path, "BepInEx/plugins/Mapa.dll");
+            assert!(!dir.path().join(path).exists());
+            assert_eq!(detect(dir.path()).unwrap(), [on]);
+        }
+    }
+
+    #[test]
     fn a_pak_moves_with_its_parts_and_nothing_else() {
         let dir = game(&[
             "Palabras/Content/Paks/juego.pak",
@@ -340,6 +373,15 @@ mod tests {
         }
         let gone = Mod { name: "otro".into(), loader: Loader::Jar, active: true, path: "mods/../otro.jar".into() };
         assert!(matches!(set_active(dir.path(), &gone, false), Err(ApplyError::ChangedMeanwhile(_))));
+        assert_eq!(tree(dir.path()), before);
+    }
+
+    #[test]
+    fn anticheat_inside_project_binaries_stops_the_change() {
+        let dir = game(&["Proyecto/Content/Paks/~mods/Mapa.pak", "Proyecto/Binaries/Win64/EasyAntiCheat/programa.exe"]);
+        let before = tree(dir.path());
+        let item = detect(dir.path()).unwrap().remove(0);
+        assert_eq!(set_active(dir.path(), &item, false), Err(ApplyError::AntiCheat("EasyAntiCheat")));
         assert_eq!(tree(dir.path()), before);
     }
 

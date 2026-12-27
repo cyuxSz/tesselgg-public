@@ -7,7 +7,7 @@ use std::{
 
 use tessel_core::split_screen::{Monitor, Origin, Rect, SplitLayouts};
 use tessel_handlers::{
-    apply::{Launch, launch_options},
+    apply::{Launch, launch_options, separates_saves},
     format::Seat,
 };
 
@@ -61,20 +61,23 @@ fn juntar(uno: Option<String>, otro: Option<String>) -> Option<String> {
     [uno, otro].into_iter().flatten().reduce(|todo, otro| format!("{todo} {otro}"))
 }
 
-/// Las opciones del handler aplicado en el juego, si se aceptaron para esta partida. Si no se pueden
-/// pasar, el juego se abre sin ellas y se dice por qué.
+/// Si el handler separa las partidas, abrir sin sus opciones las juntaría.
 pub(super) fn opciones(
     idioma: Idioma,
     reparto: &Reparto,
     juego: Option<&Path>,
     programa: Option<&Path>,
-) -> (Option<Launch>, Option<String>) {
+) -> Result<(Option<Launch>, Option<String>), String> {
     let (Some(datos), Some(juego), Some(programa)) = (&reparto.carpeta, juego, programa) else {
-        return (None, None);
+        return Ok((None, None));
     };
-    match launch_options(juego, &Carpetas::en(datos).respaldos, programa, reparto.jugadores) {
-        Ok(opciones) => (opciones, None),
-        Err(error) => (None, Some(i18n::sin_opciones(idioma, &Fallo::Juego(error)))),
+    let store = Carpetas::en(datos).respaldos;
+    match launch_options(juego, &store, programa, reparto.jugadores) {
+        Ok(opciones) => Ok((opciones, None)),
+        Err(error) if separates_saves(juego, &store).unwrap_or(true) => {
+            Err(i18n::sin_separar(idioma, &Fallo::Juego(error)))
+        }
+        Err(error) => Ok((None, Some(i18n::sin_opciones(idioma, &Fallo::Juego(error))))),
     }
 }
 
@@ -241,7 +244,7 @@ mod tests {
             (PathBuf::from("/bin/sh"), r#""-c""#, "$APPDATA")
         };
         std::fs::copy(interprete, &exe).unwrap();
-        let handler = Handler::parse(&format!(
+        let texto = format!(
             r#"formato = 1
 id = "prueba"
 version = "1.0.0"
@@ -259,16 +262,16 @@ es = "Prueba"
 programa = "juego.exe"
 jugadores = [2, 4]
 "#
-        ))
-        .unwrap();
+        );
+        let handler = Handler::parse(&texto).unwrap();
         let listo = plan(&handler, &juego, 2).unwrap();
         let con = |jugadores| Reparto { jugadores, carpeta: Some(datos.clone()) };
         let aceptadas = |jugadores| opciones(Idioma::Es, &con(jugadores), Some(&juego), Some(&exe));
         // Agregarlo o verlo no basta: solo cuenta lo aplicado.
-        assert_eq!(aceptadas(2), (None, None));
+        assert_eq!(aceptadas(2), Ok((None, None)));
         apply(&listo, &Carpetas::en(&datos).respaldos).unwrap();
 
-        let copias = abrir_copias(Idioma::Es, "juego", "Juego", &con(2), Some(pantallas()), aceptadas(2), |args, entorno| {
+        let copias = abrir_copias(Idioma::Es, "juego", "Juego", &con(2), Some(pantallas()), aceptadas(2).unwrap(), |args, entorno| {
             let abierto = super::super::open_game(
                 "Juego",
                 &tessel_core::scanners::GameSource::LocalCustom,
@@ -292,9 +295,31 @@ jugadores = [2, 4]
         assert!(salida(2).starts_with("960,0 960x1080 2/2") && salida(2).contains("jugador-2"));
         assert!(datos.join("partidas/prueba/jugador-2/Documents").is_dir());
 
-        // Con otra mesa se abre sin ellas y se dice.
-        let (ninguna, aviso) = aceptadas(3);
-        assert!(ninguna.is_none() && aviso.unwrap().contains("para 2 jugadores y ahora son 3"));
+        let abiertas = Cell::new(0);
+        let abrir = || aceptadas(3).and_then(|opciones| {
+            abrir_copias(Idioma::Es, "juego", "Juego", &con(3), Some(pantallas()), opciones, |args, entorno| {
+                abiertas.set(abiertas.get() + 1);
+                assert!(args.is_empty() && entorno.is_empty());
+                std::process::Command::new(&exe)
+                    .args(if cfg!(windows) { ["/C", "exit"] } else { ["-c", "exit"] })
+                    .spawn().map_err(|error| error.to_string())
+            })
+        });
+        let error = abrir().err().unwrap();
+        assert_eq!(abiertas.get(), 0);
+        assert!(error.contains("para 2 jugadores y ahora son 3") && error.contains("deshazlo"));
+
+        let store = Carpetas::en(&datos).respaldos;
+        tessel_handlers::apply::undo(&juego, &store, false).unwrap();
+        let texto = texto.replace(", \"separar-partidas\"", "").replace("partidas = \"separadas\"", "");
+        let handler = Handler::parse(&texto).unwrap();
+        apply(&plan(&handler, &juego, 2).unwrap(), &store).unwrap();
+        let copias = abrir().unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(copias.hijos.len(), 3);
+        assert!(copias.aviso.unwrap().contains("para 2 jugadores y ahora son 3"));
+        for mut hijo in copias.hijos {
+            assert!(hijo.wait().unwrap().success());
+        }
     }
 
     #[test]

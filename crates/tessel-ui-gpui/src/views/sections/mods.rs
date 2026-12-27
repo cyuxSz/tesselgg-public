@@ -27,6 +27,7 @@ struct Juego {
 pub(in crate::views) struct Mods {
     catalogo: Option<Entity<CatalogStore>>,
     juegos: Vec<Juego>,
+    carpetas: Vec<PathBuf>,
     leido: bool,
     /// Se está leyendo o cambiando uno: mientras, no se pulsa nada.
     ocupado: bool,
@@ -76,14 +77,24 @@ impl Mods {
 }
 
 impl SectionsView {
+    pub(super) fn biblioteca_de_mods_cambio(&mut self, cx: &mut Context<Self>) {
+        let Some(catalogo) = &self.mods.catalogo else { return };
+        let carpetas = catalogo.read(cx).games.iter().flat_map(|juego| &juego.editions).map(|edicion| &edicion.install_dir);
+        if self.mods.leido && carpetas.ne(&self.mods.carpetas) {
+            self.mods.stale();
+            cx.notify();
+        }
+    }
+
     fn leer_mods(&mut self, cx: &mut Context<Self>) {
         self.mods.leido = true;
         self.mods.ocupado = true;
-        let juegos = self.mods.catalogo.as_ref().map_or_else(Vec::new, |catalogo| {
+        let juegos: Vec<(String, PathBuf)> = self.mods.catalogo.as_ref().map_or_else(Vec::new, |catalogo| {
             let juegos = &catalogo.read(cx).games;
             let ediciones = juegos.iter().flat_map(|juego| juego.editions.iter().map(|edicion| (juego.title.clone(), edicion.install_dir.clone())));
             ediciones.collect()
         });
+        self.mods.carpetas = juegos.iter().map(|(_, dir)| dir.clone()).collect();
         self.con_mods_en_fondo(cx, move || con_mods(juegos), |mods, juegos| mods.juegos = juegos);
     }
 
@@ -223,6 +234,47 @@ impl SectionsView {
 mod tests {
     use super::{super::{Palette, Section}, *};
     use ::core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn mods_follow_folder_changes_even_during_a_read(cx: &mut TestAppContext) {
+        use crate::state::{DiscoveredGame, GameSource};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("mods")).unwrap();
+        std::fs::write(dir.path().join("mods/mapa.jar"), "x").unwrap();
+        let catalogo = cx.new(|_| CatalogStore::demo_seed());
+        let view = cx.new(|_| {
+            let mut view = SectionsView::new(Section::Mods, Palette::for_preset(&Default::default(), true));
+            view.mods = Mods::new(catalogo.clone());
+            view
+        });
+        view.update(cx, |view, cx| view.leer_mods(cx));
+        catalogo.update(cx, |catalogo, _| {
+            catalogo.games[0].editions = vec![DiscoveredGame {
+                id: "local-cubos".into(), title: "Cubos".into(), source: GameSource::LocalCustom,
+                install_dir: dir.path().to_owned(), exe_path: None, steam_app_id: None, cover_path: None, cover_url: None,
+            }];
+        });
+        view.update(cx, |view, cx| {
+            view.biblioteca_cambio(cx);
+            assert!(view.mods.ocupado && !view.mods.leido);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.mods.leido && !view.mods.ocupado);
+            let _ = view.render_own_mods(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.biblioteca_cambio(cx);
+            assert!(view.mods.leido && !view.mods.ocupado);
+            assert_eq!(view.mods.juegos[0].dir, dir.path());
+        });
+        catalogo.update(cx, |catalogo, _| catalogo.games.clear());
+        view.update(cx, |view, cx| {
+            view.biblioteca_cambio(cx);
+            assert!(!view.mods.leido);
+        });
+    }
 
     #[gpui_kit::test]
     fn a_mod_is_turned_off_and_on_from_its_switch(cx: &mut TestAppContext) {

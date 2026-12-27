@@ -12,10 +12,15 @@ pub enum TrayEvent {
     Open,
     /// Otra copia del programa pide abrir esta. Si no lo hace en un rato, se abre ella.
     Wake,
+    /// Se agotó la espera y la copia que lo pidió va a abrir su propia ventana.
+    Takeover,
     Quit,
     /// El ícono desapareció y no se pudo volver a crear.
     Lost,
 }
+
+/// Lo que se espera a que la otra copia vuelva, incluso si tiene que abrir toda la aplicación.
+pub const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 25 });
 
 /// Textos del ícono y su menú.
 #[derive(Debug, Clone, Copy)]
@@ -67,12 +72,13 @@ mod native {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{HSTRING, PCWSTR, w};
 
-    use super::{TrayEvent, TrayTexts};
+    use super::{TrayEvent, TrayTexts, WAKE_WAIT};
     use crate::process_list;
 
     const CLASS: PCWSTR = w!("TesselGG.Bandeja");
     const WM_ICON: u32 = WM_APP + 1;
     const WM_WAKE: u32 = WM_APP + 2;
+    const WM_TAKEOVER: u32 = WM_APP + 4;
     /// Lo manda [`Tray`] al soltarse. Si la ventana se cierra sin él, el ícono se perdió.
     const WM_RELEASE: u32 = WM_APP + 3;
     /// Respuesta a `WM_WAKE`: distinta de lo que contesta una ventana cualquiera.
@@ -86,9 +92,6 @@ mod native {
     const ADD_ATTEMPTS: u32 = 5;
     const ADD_WAIT: Duration = Duration::from_millis(200);
     const CLOSE_WAIT: Duration = Duration::from_secs(2);
-    /// Lo que se espera a que la otra copia se muestre. Si es un vigilante, tiene que abrir la app
-    /// entera: con menos espera se abrirían dos.
-    const WAKE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 25 });
 
     struct State {
         texts: TrayTexts,
@@ -167,7 +170,7 @@ mod native {
     /// haga: entonces quita su ícono. Verdadero si lo hizo; si no, hay que abrir esta copia.
     pub fn wake(key: &str) -> bool {
         // SAFETY: las cadenas viven durante la llamada; `answer` y `pid` son locales.
-        unsafe {
+        let target = unsafe {
             let Ok(window) = FindWindowW(CLASS, &HSTRING::from(key)) else {
                 return false;
             };
@@ -193,12 +196,15 @@ mod native {
             if answer as isize != AWAKE {
                 return false;
             }
-        }
+            window
+        };
         // Que recibiera el aviso no quiere decir que la ventana haya vuelto.
         let limit = Instant::now() + WAKE_WAIT;
         // SAFETY: las cadenas viven durante la llamada.
-        while unsafe { FindWindowW(CLASS, &HSTRING::from(key)) }.is_ok() {
+        while unsafe { FindWindowW(CLASS, &HSTRING::from(key)) }.ok() == Some(target) {
             if Instant::now() >= limit {
+                // SAFETY: solo se deja un aviso. Desde aquí ya no se espera a que desaparezca el ícono.
+                let _ = unsafe { PostMessageW(Some(target), WM_TAKEOVER, WPARAM(0), LPARAM(0)) };
                 return false;
             }
             thread::sleep(Duration::from_millis(20));
@@ -310,6 +316,10 @@ mod native {
             WM_WAKE => {
                 (state.on_event)(TrayEvent::Wake);
                 LRESULT(AWAKE)
+            }
+            WM_TAKEOVER => {
+                (state.on_event)(TrayEvent::Takeover);
+                LRESULT(0)
             }
             WM_RELEASE => {
                 state.released.set(true);
@@ -464,6 +474,7 @@ mod native {
             // Recibe el aviso pero no se muestra: quien llama abre su propia ventana.
             assert!(!wake(&key));
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Wake));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Takeover));
 
             // Un reinicio del Explorador lo vuelve a crear en lugar de darlo por perdido.
             let window = HWND(tray.window as _);

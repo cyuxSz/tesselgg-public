@@ -224,6 +224,14 @@ pub fn opciones_aplicadas(idioma: Idioma, players: u8, options: &[String]) -> St
     }
 }
 
+pub fn sin_separar(idioma: Idioma, fallo: &Fallo) -> String {
+    let motivo = self::fallo(idioma, fallo);
+    match idioma {
+        Idioma::En => format!("No copies opened because saves might be shared. {motivo}. Apply the handler again for these players or undo it."),
+        Idioma::Es => format!("No se abrió ninguna copia para evitar que se mezclen las partidas. {motivo}. Vuelve a aplicar el handler para estos jugadores o deshazlo."),
+    }
+}
+
 /// El juego se abrió, pero sin las opciones de su handler.
 pub fn sin_opciones(idioma: Idioma, fallo: &Fallo) -> String {
     let motivo = self::fallo(idioma, fallo);

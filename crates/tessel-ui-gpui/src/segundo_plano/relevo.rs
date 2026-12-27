@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tessel_win32_ffi::{
     background_window, process_list,
-    tray::{Tray, TrayEvent},
+    tray::{Tray, TrayEvent, WAKE_WAIT},
 };
 
 use crate::idioma::Idioma;
@@ -153,6 +153,7 @@ impl Vigilante {
 #[derive(Debug, PartialEq, Eq)]
 enum Paso {
     Seguir,
+    Esperar,
     Salir,
     Abrir(Motivo),
 }
@@ -160,7 +161,8 @@ enum Paso {
 /// `hace` es lo que esperó el aviso a que se atendiera.
 fn del_icono(evento: TrayEvent, hace: Duration) -> Paso {
     match evento {
-        TrayEvent::Wake if hace > AVISO_VIGENTE => Paso::Seguir,
+        TrayEvent::Wake if hace > AVISO_VIGENTE => Paso::Esperar,
+        TrayEvent::Takeover => Paso::Salir,
         TrayEvent::Open | TrayEvent::Wake => Paso::Abrir(Motivo::Pedida),
         // Todo quedó guardado antes del relevo.
         TrayEvent::Quit => Paso::Salir,
@@ -199,10 +201,24 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
     let mut seguimiento = Seguimiento::retomar(partida);
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
+    let mut esperando = false;
     process_list::release_memory();
     loop {
-        let paso = match eventos.recv_timeout(CADA_JUGANDO) {
-            Ok((evento, llego)) => del_icono(evento, llego.elapsed()),
+        // Si quitamos el ícono antes de que la otra copia se haga cargo, creerá que ya volvimos.
+        // Si se cerró sin avisar, después de la espera seguimos vigilando.
+        let espera = if esperando { WAKE_WAIT + Duration::from_secs(5) } else { CADA_JUGANDO };
+        let paso = match eventos.recv_timeout(espera) {
+            Ok((TrayEvent::Open | TrayEvent::Wake, _)) if esperando => Paso::Esperar,
+            Ok((TrayEvent::Takeover, _)) if !esperando => Paso::Seguir,
+            Ok((evento, llego)) => {
+                // Si falla el intento de volver, quien lo pidió todavía puede abrir su copia.
+                esperando = evento == TrayEvent::Wake;
+                del_icono(evento, llego.elapsed())
+            }
+            Err(RecvTimeoutError::Timeout) if esperando => {
+                esperando = false;
+                Paso::Seguir
+            }
             Err(motivo) if vuelta.is_some() => {
                 if motivo == RecvTimeoutError::Disconnected {
                     thread::sleep(CADA_JUGANDO);
@@ -226,6 +242,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
         };
         match paso {
             Paso::Seguir => {}
+            Paso::Esperar => esperando = true,
             Paso::Salir => return,
             Paso::Abrir(motivo) => {
                 if reabrir(motivo, &lugar).unwrap_or(false) {
@@ -376,8 +393,9 @@ mod tests {
     fn what_the_icon_asks_is_done() {
         assert_eq!(del_icono(TrayEvent::Open, ESPERA_APP), Paso::Abrir(Motivo::Pedida));
         assert_eq!(del_icono(TrayEvent::Wake, Duration::ZERO), Paso::Abrir(Motivo::Pedida));
-        // Quien lo pidió ya abre su propia ventana.
-        assert_eq!(del_icono(TrayEvent::Wake, ESPERA_APP), Paso::Seguir);
+        // Aún espera. Hasta que avise no se quita el ícono ni se vuelve al acabar el juego.
+        assert_eq!(del_icono(TrayEvent::Wake, ESPERA_APP), Paso::Esperar);
+        assert_eq!(del_icono(TrayEvent::Takeover, Duration::ZERO), Paso::Salir);
         assert_eq!(del_icono(TrayEvent::Quit, Duration::ZERO), Paso::Salir);
         assert_eq!(del_icono(TrayEvent::Lost, Duration::ZERO), Paso::Abrir(Motivo::SinIcono));
     }

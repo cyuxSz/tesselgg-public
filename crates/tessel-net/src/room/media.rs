@@ -133,6 +133,12 @@ impl Hub {
         guard(&self.0).inputs.is_some()
     }
 
+    fn send_pad(&self, seat: u8, id: usize, pad: XInputPad) -> bool {
+        let state = guard(&self.0);
+        state.viewers.get(&seat).is_some_and(|viewer| viewer.id == id)
+            && state.inputs.as_ref().is_some_and(|inputs| inputs.send((seat, Some(pad))).is_ok())
+    }
+
     pub(super) fn stop(&self) {
         let mut state = guard(&self.0);
         // Los números no se repiten: una conexión vieja que aún termina no debe sacar a una nueva.
@@ -184,7 +190,7 @@ impl Shared {
             match raw.first() {
                 Some(&PAD) => {
                     let Some(pad) = unpack_pad(&raw) else { break };
-                    if inputs.send((seat, Some(pad))).is_err() {
+                    if !self.hub.send_pad(seat, id, pad) {
                         break;
                     }
                 }
@@ -403,6 +409,10 @@ mod tests {
 
         let mut watching = guest.watch().unwrap();
         until("Beto mira", || sharing.viewers() == [2]);
+        let hub = &sharing.0.hub;
+        let id = guard(&hub.0).viewers[&2].id;
+        assert!(!hub.send_pad(2, id.wrapping_sub(1), XInputPad::default()));
+        assert!(inputs.try_recv().is_err());
         assert!(sharing.key_wanted());
         // Hasta el primero completo no recibe nada.
         sharing.video(&video(1, false));

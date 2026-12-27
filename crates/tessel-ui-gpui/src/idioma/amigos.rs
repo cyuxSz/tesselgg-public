@@ -17,6 +17,10 @@ pares! {
     pub const CONECTAR = ("Connect", "Conectarme");
     pub const CONECTANDO = ("Connecting…", "Conectando…");
     pub const DESCONECTAR = ("Disconnect", "Desconectarme");
+    pub const SIN_GUARDAR = (
+        "You are disconnected, but your choice could not be saved. You will connect automatically next time.",
+        "Te desconectaste, pero no se pudo guardar tu elección. La próxima vez te conectarás automáticamente."
+    );
     pub const TU_CODIGO = ("Your friend code", "Tu código de amigo");
     pub const TU_CODIGO_TEXTO = (
         "It is always the same. Whoever has it can ask to be your friend, and you decide.",

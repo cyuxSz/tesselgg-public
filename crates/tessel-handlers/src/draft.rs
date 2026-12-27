@@ -137,8 +137,12 @@ fn look(dir: &Path, path: &str, depth: usize, seen: &mut usize, found: &mut Vec<
 fn fullscreen_settings(path: &str, text: &str) -> Vec<Setting> {
     let mut section = None;
     let mut found: Vec<Setting> = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+    for line in text.lines() {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.starts_with([';', '#']) {
+            continue;
+        }
+        if let Some((name, _)) = line.strip_prefix('[').and_then(|line| line.split_once(']')) {
             section = Some(name.trim().to_owned());
             continue;
         }
@@ -235,6 +239,17 @@ impl Draft {
 mod tests {
     use super::*;
     use crate::{apply::plan, format::Permission};
+
+    #[test]
+    fn fullscreen_uses_the_same_sections_as_the_game_changes() {
+        let text = "\u{feff}[ Video ] ; ajustes\n\u{feff}Fullscreen=1\n[Otra] texto\nWindowed=0";
+        let settings = fullscreen_settings("juego.ini", text);
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].section.as_deref(), Some("Video"));
+        assert_eq!(settings[0].key, "Fullscreen");
+        assert_eq!(settings[1].section.as_deref(), Some("Otra"));
+        assert!(fullscreen_settings("juego.ini", " ;Fullscreen=1\n\u{feff}#Windowed=0").is_empty());
+    }
 
     #[test]
     fn a_written_handler_is_accepted_and_does_what_was_chosen() {

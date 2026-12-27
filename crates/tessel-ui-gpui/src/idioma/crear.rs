@@ -37,8 +37,8 @@ pares! {
     pub const TECLADOS_ABRIR = ("Hand out keyboards", "Repartir teclados");
     pub const TECLADOS_CERRAR = ("Stop", "Terminar");
     pub const TECLADOS_GUIA = (
-        "Leave this window in front while you play.\nPress Space on each keyboard to join. Then click with your mouse to add it.\nWASD moves, the mouse looks, Space is A, Enter is Start.",
-        "Deja esta ventana delante mientras juegan.\nPulsa Espacio en cada teclado para entrar. Después haz clic con tu ratón para sumarlo.\nWASD mueve, el ratón mira, Espacio es A, Intro es Start."
+        "Leave this window in front while you play.\nPress Space on each keyboard to join. Click inside to add your mouse and lock the pointer. Alt+Tab releases it.\nWASD moves, the mouse looks, Space is A, Enter is Start.",
+        "Deja esta ventana delante mientras juegan.\nPulsa Espacio en cada teclado para entrar. Haz clic dentro para sumar tu ratón y encerrar el puntero. Alt+Tab lo suelta.\nWASD mueve, el ratón mira, Espacio es A, Intro es Start."
     );
     pub const JUGADOR = ("Player", "Jugador");
     pub const CON_RATON = ("with mouse", "con ratón");

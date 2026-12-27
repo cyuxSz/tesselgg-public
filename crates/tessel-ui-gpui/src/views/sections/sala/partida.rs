@@ -18,7 +18,7 @@ enum Nota {
 enum Estado {
     #[default]
     Nada,
-    /// Leyendo ventanas, empezando a compartir o conectando para ver.
+    /// Leyendo ventanas, empezando o soltando una partida.
     Ocupado,
     Eligiendo(Vec<Shareable>),
     /// Soltarlas espera a sus hilos: siempre en segundo plano.
@@ -159,9 +159,21 @@ impl SectionsView {
     }
 
     fn dejar_partida(&mut self, cx: &mut Context<Self>) {
-        let viejo = self.sala.partida.soltar();
-        cx.background_executor().spawn(async move { drop(viejo) }).detach();
-        cx.notify();
+        if matches!(self.sala.partida.estado, Estado::Ocupado) {
+            return;
+        }
+        if let Some(viejo) = self.sala.partida.soltar() {
+            self.soltar_partida(viejo, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn soltar_partida(&mut self, viejo: Box<dyn std::any::Any + Send>, cx: &mut Context<Self>) {
+        // Si terminó sola, se sigue viendo el motivo mientras se cierran los hilos.
+        let nota = self.sala.partida.nota.take();
+        self.partida_en_marcha(cx, move || drop(viejo), |partida, ()| partida.estado = Estado::Nada);
+        self.sala.partida.nota = nota;
     }
 
     /// Botones de los que uno está elegido.
@@ -287,6 +299,30 @@ mod tests {
 
     fn nada(view: &SectionsView) -> bool {
         matches!(view.sala.partida.estado, Estado::Nada)
+    }
+
+    #[gpui_kit::test]
+    fn stopping_waits_for_the_threads_and_keeps_the_reason(cx: &mut TestAppContext) {
+        let ana = pantalla(cx, "Ana");
+        for salir in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            ana.update(cx, |view, cx| {
+                view.sala.partida.nota = Some(Nota::Termino);
+                view.soltar_partida(Box::new(tx), cx);
+                assert!(matches!(view.sala.partida.estado, Estado::Ocupado));
+                assert!(matches!(view.sala.partida.nota, Some(Nota::Termino)));
+                if salir {
+                    view.salir_de_sala(cx);
+                    assert!(nada(view));
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+            ana.read_with(cx, |view, _| {
+                assert!(nada(view));
+                assert_eq!(matches!(view.sala.partida.nota, Some(Nota::Termino)), !salir);
+            });
+        }
     }
 
     #[gpui_kit::test]

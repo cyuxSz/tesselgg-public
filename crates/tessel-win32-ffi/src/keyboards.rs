@@ -5,7 +5,8 @@
 //! jugadores; cada juego lee su mando.
 
 use std::collections::BTreeMap;
-#[cfg(not(windows))]
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 use std::io;
 
 use crate::{viewer::keys_as_pad, xinput::XInputPad};
@@ -123,17 +124,69 @@ impl Table {
 }
 
 /// Lo que cambió en los mandos desde la última vez, por jugador.
-pub fn changed(before: &mut BTreeMap<usize, XInputPad>, now: Vec<XInputPad>) -> Vec<(usize, XInputPad)> {
+pub fn changed(before: &BTreeMap<usize, XInputPad>, now: Vec<XInputPad>) -> Vec<(usize, XInputPad)> {
     now.into_iter()
         .enumerate()
-        .filter(|(player, pad)| before.insert(*player, *pad) != Some(*pad))
+        .filter(|(player, pad)| before.get(player) != Some(pad))
         .collect()
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Delivery {
+    before: BTreeMap<usize, XInputPad>,
+    retry: BTreeMap<usize, Instant>,
+    errors: BTreeMap<usize, String>,
+}
+
+#[cfg(any(windows, test))]
+impl Delivery {
+    fn update<P>(
+        &mut self,
+        now: Instant,
+        states: Vec<XInputPad>,
+        pads: &mut BTreeMap<usize, P>,
+        plug: impl Fn() -> io::Result<P>,
+        set: impl Fn(&mut P, &XInputPad) -> io::Result<()>,
+    ) -> Option<String> {
+        use std::collections::btree_map::Entry;
+
+        // Si volvió al último estado enviado, ya no queda nada pendiente de ese mando.
+        self.errors.retain(|player, _| self.before.get(player) != states.get(*player));
+        for (player, state) in changed(&self.before, states) {
+            if self.retry.get(&player).is_some_and(|next| now < *next) {
+                continue;
+            }
+            let pad = match pads.entry(player) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match plug() {
+                    Ok(pad) => entry.insert(pad),
+                    Err(error) => {
+                        self.retry.insert(player, now + Duration::from_secs(2));
+                        self.errors.insert(player, error.to_string());
+                        continue;
+                    }
+                },
+            };
+            self.retry.remove(&player);
+            match set(pad, &state) {
+                Ok(()) => {
+                    self.before.insert(player, state);
+                    self.errors.remove(&player);
+                }
+                Err(error) => {
+                    self.errors.insert(player, error.to_string());
+                }
+            }
+        }
+        self.errors.values().next().cloned()
+    }
 }
 
 #[cfg(windows)]
 mod native {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::BTreeMap,
         io,
         sync::{
@@ -154,7 +207,7 @@ mod native {
         core::{HSTRING, w},
     };
 
-    use super::{Input, Table, changed};
+    use super::{Delivery, Input, Instant, Table};
     use crate::virtual_pad::VirtualPad;
 
     /// Lo que dice la ventana, en el idioma de la aplicación.
@@ -228,13 +281,14 @@ mod native {
 
     struct Room {
         table: Table,
-        before: BTreeMap<usize, crate::xinput::XInputPad>,
+        delivery: Delivery,
         pads: BTreeMap<usize, VirtualPad>,
         words: Words,
         shared: Arc<Shared>,
     }
 
     thread_local! {
+        static CLIPPED: Cell<bool> = const { Cell::new(false) };
         /// La ventana y su mesa viven en el mismo hilo.
         static ROOM: RefCell<Option<Room>> = const { RefCell::new(None) };
     }
@@ -243,7 +297,7 @@ mod native {
 
     fn run(words: Words, shared: &Arc<Shared>, opened: &mpsc::Sender<windows::core::Result<isize>>) {
         let title = HSTRING::from(&words.title);
-        ROOM.set(Some(Room { table: Table::default(), before: BTreeMap::new(), pads: BTreeMap::new(), words, shared: shared.clone() }));
+        ROOM.set(Some(Room { table: Table::default(), delivery: Delivery::default(), pads: BTreeMap::new(), words, shared: shared.clone() }));
         // SAFETY: la ventana es de este hilo y sus datos también.
         unsafe {
             let made = (|| {
@@ -279,6 +333,7 @@ mod native {
                 }
             }
         }
+        release_cursor();
         ROOM.set(None);
         shared.closed.store(true, Ordering::SeqCst);
     }
@@ -331,22 +386,9 @@ mod native {
     impl Room {
         /// Pasa a los mandos lo que cambió. Cierto si hay que dibujar otra vez.
         fn tick(&mut self) -> bool {
-            let now = self.table.pads();
-            for (player, state) in changed(&mut self.before, now) {
-                let done = match self.pads.get_mut(&player) {
-                    Some(pad) => pad.set(&state),
-                    None => VirtualPad::plug().and_then(|mut pad| {
-                        pad.set(&state)?;
-                        self.pads.insert(player, pad);
-                        Ok(())
-                    }),
-                };
-                if let Err(error) = done {
-                    // Se vuelve a intentar con lo siguiente que pulse.
-                    self.shared.status.lock().unwrap_or_else(PoisonError::into_inner).error = Some(error.to_string());
-                }
-            }
+            let error = self.delivery.update(Instant::now(), self.table.pads(), &mut self.pads, VirtualPad::plug, VirtualPad::set);
             let mut status = self.shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+            status.error = error;
             std::mem::replace(&mut status.players, self.table.players()) != self.table.players()
         }
 
@@ -357,6 +399,37 @@ mod native {
                 text += &format!("\n{} {}{mouse}", self.words.player, n + 1);
             }
             text
+        }
+    }
+
+    fn release_cursor() {
+        if CLIPPED.replace(false) {
+            // SAFETY: sin rectángulo, Windows vuelve a dejar libre el puntero.
+            let _ = unsafe { ClipCursor(None) };
+        }
+    }
+
+    fn clip_cursor(window: HWND) {
+        let mut area = RECT::default();
+        let mut origin = POINT::default();
+        let mut current = RECT::default();
+        // SAFETY: la ventana pertenece al hilo y las coordenadas se pasan a la pantalla.
+        unsafe {
+            if GetClientRect(window, &mut area).is_err() || !ClientToScreen(window, &mut origin).as_bool()
+                || area.right <= 0 || area.bottom <= 0
+            {
+                return;
+            }
+            area.left = origin.x;
+            area.top = origin.y;
+            area.right += origin.x;
+            area.bottom += origin.y;
+            if CLIPPED.get() && (GetClipCursor(&mut current).is_err() || current == area) {
+                return;
+            }
+            if ClipCursor(Some(&area)).is_ok() {
+                CLIPPED.set(true);
+            }
         }
     }
 
@@ -390,7 +463,14 @@ mod native {
                     // Windows pide pasarlo también a su procedimiento.
                     DefWindowProcW(window, message, w, l)
                 }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    clip_cursor(window);
+                    LRESULT(0)
+                }
                 WM_TIMER => {
+                    if CLIPPED.get() {
+                        clip_cursor(window);
+                    }
                     let mut draw = false;
                     with(&mut |room| draw = room.tick());
                     if draw {
@@ -399,6 +479,7 @@ mod native {
                     LRESULT(0)
                 }
                 WM_ACTIVATE if w.0 & 0xFFFF == 0 => {
+                    release_cursor();
                     with(&mut |room| room.table.let_go());
                     LRESULT(0)
                 }
@@ -419,6 +500,7 @@ mod native {
                     LRESULT(0)
                 }
                 WM_DESTROY => {
+                    release_cursor();
                     PostQuitMessage(0);
                     LRESULT(0)
                 }
@@ -473,6 +555,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_release_is_repeated_and_plugging_waits() {
+        let mut delivery = Delivery::default();
+        let mut pads = BTreeMap::new();
+        let now = Instant::now();
+        let down = XInputPad { buttons: 1, ..Default::default() };
+        let up = XInputPad::default();
+        let ok = |_: &mut (), _: &XInputPad| Ok(());
+        let fail = || Err(io::Error::other("falló"));
+        assert!(delivery.update(now, vec![down], &mut pads, fail, ok).is_some());
+        assert!(delivery.update(now + Duration::from_secs(1), vec![down], &mut pads, || panic!(), ok).is_some());
+        let later = now + Duration::from_secs(2);
+        assert!(delivery.update(later, vec![down], &mut pads, || Ok(()), ok).is_none());
+        assert!(delivery.update(later, vec![up], &mut pads, || panic!(), |_, _| fail()).is_some());
+        assert_eq!(delivery.before[&0], down);
+        assert!(delivery.update(later, vec![up], &mut pads, || panic!(), ok).is_none());
+        assert_eq!(delivery.before[&0], up);
+    }
+
+    #[test]
     fn each_keyboard_is_its_own_pad() {
         let mut table = Table::default();
         table.take(key(7, 0x41, true));
@@ -487,10 +588,10 @@ mod tests {
         table.take(key(8, 0x41, true));
         let pads = table.pads();
         assert_eq!((pads[0].left.0, pads[1].left.0), (i16::MAX, -i16::MAX));
-        let mut before = BTreeMap::new();
-        assert_eq!(changed(&mut before, pads).len(), 2);
+        let before: BTreeMap<_, _> = changed(&BTreeMap::new(), pads).into_iter().collect();
+        assert_eq!(before.len(), 2);
         table.take(key(9, 0x41, false));
-        assert_eq!(changed(&mut before, table.pads()), [(1, XInputPad::default())]);
+        assert_eq!(changed(&before, table.pads()), [(1, XInputPad::default())]);
         table.let_go();
         assert!(table.players() == 2 && table.pads().iter().all(|pad| *pad == XInputPad::default()));
         for device in 20..30 {

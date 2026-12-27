@@ -2,7 +2,6 @@
 //! disco; la pantalla lo llama siempre desde otro hilo.
 
 use std::{
-    borrow::Cow,
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -189,25 +188,19 @@ pub struct Diferencia {
     pub mas: usize,
 }
 
-/// Si solo uno de los dos acaba en un salto de línea, se le pone a la vista: también es un cambio.
-fn con_ultimo_salto<'a>(antes: &'a str, despues: &'a str) -> (Cow<'a, str>, Cow<'a, str>) {
-    let acaba = |texto: &str| texto.ends_with('\n');
-    if antes.is_empty() || despues.is_empty() || acaba(antes) == acaba(despues) {
-        return (antes.into(), despues.into());
+/// La marca del salto se añade al mostrar la línea: el archivo puede traer una flecha escrita.
+fn lineas(texto: &str, marcar: bool) -> Vec<(&str, bool)> {
+    let mut lineas: Vec<_> = texto.lines().map(|linea| (linea, false)).collect();
+    if marcar && texto.ends_with('\n') && let Some(ultima) = lineas.last_mut() {
+        ultima.1 = true;
     }
-    let marcar = |texto: &'a str| -> Cow<'a, str> {
-        match texto.strip_suffix('\n') {
-            Some(resto) => format!("{}↵\n", resto.strip_suffix('\r').unwrap_or(resto)).into(),
-            None => texto.into(),
-        }
-    };
-    (marcar(antes), marcar(despues))
+    lineas
 }
 
 pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
-    let (antes, despues) = con_ultimo_salto(antes, despues);
-    let (a, b): (Vec<&str>, Vec<&str>) = (antes.lines().collect(), despues.lines().collect());
-    let (a, b): (Vec<&str>, Vec<&str>) = if a.len() == b.len() {
+    let marcar = !antes.is_empty() && !despues.is_empty() && antes.ends_with('\n') != despues.ends_with('\n');
+    let (a, b) = (lineas(antes, marcar), lineas(despues, marcar));
+    let (a, b): (Vec<_>, Vec<_>) = if a.len() == b.len() {
         a.into_iter().zip(b).filter(|(a, b)| a != b).unzip()
     } else {
         let inicio = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
@@ -216,7 +209,11 @@ pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
         (a[..a.len() - fin].to_vec(), b[..b.len() - fin].to_vec())
     };
     let mas = a.len().saturating_sub(MAX_LINES) + b.len().saturating_sub(MAX_LINES);
-    let corta = |lineas: Vec<&str>| lineas.into_iter().take(MAX_LINES).map(str::to_owned).collect();
+    let corta = |lineas: Vec<(&str, bool)>| {
+        lineas.into_iter().take(MAX_LINES)
+            .map(|(texto, salto)| if salto { format!("{texto}↵") } else { texto.to_owned() })
+            .collect()
+    };
     Diferencia { antes: corta(a), despues: corta(b), mas }
 }
 
@@ -319,6 +316,9 @@ mod tests {
 
     #[test]
     fn a_change_in_the_last_line_break_is_seen() {
+        let d = diferencia("a\n", "a↵");
+        assert_eq!(d.antes, ["a↵"]);
+        assert_eq!(d.despues, ["a↵"]);
         let d = diferencia("a\nb\r\n", "a\nb");
         assert_eq!((d.antes, d.despues), (vec!["b↵".to_owned()], vec!["b".to_owned()]));
     }

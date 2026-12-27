@@ -438,7 +438,7 @@ fn run_launch_command(
                 Some(reparto) => copias::sin_programa(idioma, &title, source.label(), exe)
                     .and_then(|()| {
                         let pantallas = crate::views::split_editor::connected_screens();
-                        let opciones = copias::opciones(idioma, reparto, install_dir.as_deref(), exe);
+                        let opciones = copias::opciones(idioma, reparto, install_dir.as_deref(), exe)?;
                         copias::abrir_copias(idioma, &game_id, &title, reparto, pantallas, opciones, |opciones, entorno| match open(opciones, entorno)? {
                             (Some(hijo), _) => Ok(hijo),
                             // El programa desapareció entre una copia y otra.

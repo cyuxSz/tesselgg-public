@@ -282,6 +282,7 @@ fn soltar_icono(icono: Option<Tray>, cx: &AsyncApp) {
 fn del_icono(evento: TrayEvent, cx: &mut App) {
     match evento {
         TrayEvent::Open | TrayEvent::Wake => mostrar(cx),
+        TrayEvent::Takeover => {}
         TrayEvent::Quit => {
             // Pasa por el cierre normal, que guarda y puede avisar de un problema.
             if let Some(hwnd) = cx.default_global::<SegundoPlano>().hwnd {

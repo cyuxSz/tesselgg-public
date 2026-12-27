@@ -285,10 +285,13 @@ fn read_text(root: &Path, path: &str) -> Result<Option<String>> {
 
 /// Los juegos con antitrampas no se tocan. Se mira toda la carpeta y la del programa.
 pub(crate) fn refuse_anticheat(root: &Path, program: &Path) -> Result<()> {
-    for near in [root.join("juego"), program.to_path_buf()] {
-        if let Some(found) = inspect_game_dir_for_anticheat(&near).map_err(not_saved(root))? {
-            return Err(ApplyError::AntiCheat(found.system_name));
-        }
+    refuse_near(&root.join("juego"))?;
+    refuse_near(program)
+}
+
+pub(crate) fn refuse_near(program: &Path) -> Result<()> {
+    if let Some(found) = inspect_game_dir_for_anticheat(program).map_err(not_saved(program.parent().unwrap_or(program)))? {
+        return Err(ApplyError::AntiCheat(found.system_name));
     }
     Ok(())
 }
@@ -567,6 +570,13 @@ impl From<Journal> for Applied {
             undoing: journal.undoing,
         }
     }
+}
+
+/// Si abrir sin las opciones del respaldo juntaría las partidas.
+pub fn separates_saves(game_dir: &Path, store: &Path) -> Result<bool> {
+    let root = game_root(game_dir)?;
+    let launch = load(&backup_dir(store, &root), &root)?.and_then(|journal| journal.launch);
+    Ok(launch.is_some_and(|launch| launch.saves.is_some()))
 }
 
 /// Las opciones aceptadas para abrir `exe` con esos jugadores. `None` si el juego no tiene ninguna. Se

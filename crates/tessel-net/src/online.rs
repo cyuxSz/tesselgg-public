@@ -100,10 +100,18 @@ fn failed(error: impl fmt::Display) -> OnlineError {
 // ---- Lo que se guarda
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
 struct Identity {
     /// Quien la tenga puede hacerse pasar por este equipo.
+    #[serde(deserialize_with = "read_secret")]
     secret: String,
+}
+
+fn read_secret<'de, D: serde::Deserializer<'de>>(reader: D) -> std::result::Result<String, D::Error> {
+    let secret = String::deserialize(reader)?;
+    if from_hex(&secret).is_none() {
+        return Err(serde::de::Error::custom("La clave no es válida"));
+    }
+    Ok(secret)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -695,7 +703,7 @@ async fn listen(endpoint: Endpoint, shared: Arc<Shared>) {
                             talk(&connection, &shared, id).await;
                         }
                     }
-                    ROOM => let_in(&connection, &shared, id).await,
+                    ROOM if friend() => let_in(&connection, &shared, id).await,
                     _ => {}
                 }
             };
@@ -846,6 +854,20 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_identity_is_kept_aside() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("identidad.toml");
+        for raw in ["", "secret = ''", "secret = 'otra'", &format!("secret = '{}'", "z".repeat(64))] {
+            std::fs::write(&file, raw).unwrap();
+            let Err(OnlineError::Damaged(aside)) = identity(folder.path()) else { panic!("no se dijo") };
+            assert!(!file.exists());
+            assert_eq!(std::fs::read_to_string(aside).unwrap(), raw);
+        }
+        let key = identity(folder.path()).unwrap();
+        assert_eq!(identity(folder.path()).unwrap().public(), key.public());
+    }
+
+    #[test]
     fn a_damaged_friend_list_is_told_and_kept_aside() {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(friends_file(folder.path()), "dañado").unwrap();
@@ -907,6 +929,11 @@ mod tests {
         // Invitar a quien no es amigo no hace nada.
         ana.invite(malo.endpoint.id());
         assert!(guard(&ana.shared.state).invited.is_empty());
+        // Ni siquiera se queda esperando a que el desconocido abra un canal.
+        malo.runtime.as_ref().unwrap().block_on(async {
+            let connection = malo.endpoint.connect(ana.endpoint.id(), ROOM).await.unwrap();
+            timeout(Duration::from_secs(2), connection.closed()).await.expect("no se cerró");
+        });
         // Aunque supiera el código de la sala, el túnel no lo deja llegar.
         guard(&malo.shared.state).live.get_mut(&ana.endpoint.id()).unwrap().room = Some(room.code().to_owned());
         assert!(malo.join(ana.endpoint.id(), "Malo").is_err());

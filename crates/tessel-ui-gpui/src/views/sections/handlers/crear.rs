@@ -304,7 +304,7 @@ impl SectionsView {
                     return false;
                 }
                 let error = teclados.status().error.map(|error| i18n::sin_teclados(this.idioma, &error));
-                if error.is_some() && this.handlers.sin_teclados != error {
+                if this.handlers.sin_teclados != error {
                     this.handlers.sin_teclados = error;
                     cx.notify();
                 }

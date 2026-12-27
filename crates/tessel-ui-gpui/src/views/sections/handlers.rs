@@ -127,6 +127,13 @@ impl Handlers {
         self.por_borrar = None;
     }
 
+    fn abierto(&self) -> bool {
+        matches!(self.asistente, Some(crear::Asistente::Mirado(_)))
+            || self.elegido.as_ref().is_some_and(|elegido| {
+                self.lista.handlers.iter().any(|handler| handler.id() == elegido.handler.id())
+            })
+    }
+
     fn poner(&mut self, lista: Result<Lista, Fallo>) {
         match lista {
             Ok(lista) => {
@@ -173,6 +180,7 @@ impl SectionsView {
 
     /// La biblioteca terminó de leerse o cambió: un juego que se movió puede salir ahora.
     pub fn biblioteca_cambio(&mut self, cx: &mut Context<Self>) {
+        self.biblioteca_de_mods_cambio(cx);
         // Si se está leyendo, se lee con las de antes: hay que repetirlo.
         let importa = self.handlers.ocupado || !self.handlers.lista.lejos.is_empty();
         if importa && self.conocidas(cx) != self.handlers.conocidas {
@@ -534,7 +542,7 @@ impl SectionsView {
         let asistente = self.handlers.asistente.as_ref().map(|asistente| self.render_asistente(asistente, cx));
         let catalogo = self.render_catalogo(cx);
         let teclados = self.render_teclados(cx);
-        let abierto = self.handlers.elegido.is_some() || matches!(self.handlers.asistente, Some(crear::Asistente::Mirado(_)));
+        let abierto = self.handlers.abierto();
         let nota = self.render_nota().filter(|_| !abierto).map(|nota| self.tarjeta().child(nota));
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
@@ -950,6 +958,20 @@ mod tests {
     use super::super::Palette;
     use ::core::prelude::v1::test;
     use std::fs;
+
+    #[test]
+    fn a_saved_handler_missing_from_the_list_leaves_the_notice_at_the_top() {
+        let raw = include_str!("../../../../tessel-handlers/ejemplos/configuracion-local.toml");
+        let handler = Handler::parse(raw).unwrap();
+        let mut handlers = Handlers::default();
+        handlers.elegido = Some(Elegido {
+            handler: handler.clone(), juegos: Vec::new(), juego: None, jugadores: 2, plan: None,
+        });
+        handlers.poner(Err(Fallo::Disco("falló".into())));
+        assert!(handlers.sin_leer.is_some() && !handlers.abierto());
+        handlers.lista.handlers.push(handler);
+        assert!(handlers.abierto());
+    }
 
     /// De principio a fin con un juego propio en una carpeta temporal.
     #[gpui_kit::test]

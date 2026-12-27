@@ -1266,6 +1266,7 @@ fn handler_messages_are_told_in_both_languages() {
     }
     comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
+    comprobar_ambos("handlers::sin_separar", |i| handlers::sin_separar(i, &otros), &["4", "2"]);
     comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
     let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
     for error in [
@@ -1295,6 +1296,7 @@ fn los_textos_de_crear_un_handler_estan_en_los_dos_idiomas() {
     comprobar_ambos("crear::ajuste", |i| crear::ajuste(i, a, b, c, d), &[a, b, c, d]);
     comprobar_ambos("crear::del_catalogo", |i| crear::del_catalogo(i, a, b, c), &[a, b, c]);
     comprobar_ambos("crear::cuantos", |i| crear::cuantos(i, 3, 41), &["3", "41"]);
+    comprobar_ambos("crear::TECLADOS_GUIA", |i| crear::TECLADOS_GUIA.get(i).to_owned(), &["Alt+Tab"]);
     comprobar_ambos("crear::sin_teclados", |i| crear::sin_teclados(i, a), &[a]);
     use tessel_handlers::catalog::CatalogError;
     for error in [CatalogError::Network(a.into()), CatalogError::BadIndex, CatalogError::Changed] {

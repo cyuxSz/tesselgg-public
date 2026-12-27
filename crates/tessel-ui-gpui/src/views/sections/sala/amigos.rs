@@ -29,6 +29,7 @@ pub(super) struct Amigos {
     pub(super) codigo: String,
     copiado: bool,
     nota: Option<OnlineError>,
+    sin_guardar: bool,
     /// Se pulsó **Quitar** una vez.
     quitando: Option<EndpointId>,
     /// A quien se invita en cuanto abra la sala.
@@ -46,6 +47,7 @@ impl Default for Amigos {
             codigo: String::new(),
             copiado: false,
             nota: None,
+            sin_guardar: false,
             quitando: None,
             por_invitar: None,
             alcance: Reach::Internet,
@@ -104,6 +106,7 @@ impl SectionsView {
         let Some(carpeta) = amigos.carpeta.clone().filter(|_| matches!(amigos.linea, Linea::Apagada)) else { return };
         amigos.turno += 1;
         amigos.linea = Linea::Conectando;
+        amigos.sin_guardar = false;
         amigos.nota = None;
         let (turno, alcance) = (amigos.turno, amigos.alcance);
         let hecho = cx.background_executor().spawn(async move { Online::start(&carpeta, &nombre, alcance).map(Arc::new) });
@@ -140,11 +143,19 @@ impl SectionsView {
         amigos.vista = Overview::default();
         (amigos.nota, amigos.quitando, amigos.por_invitar, amigos.copiado) = (None, None, None, false);
         if let Linea::Encendida(online) = std::mem::take(&mut amigos.linea) {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = online.forget_connection();
-                })
-                .detach();
+            let turno = amigos.turno;
+            let hecho = cx.background_executor().spawn(async move { online.forget_connection() });
+            cx.spawn(async move |this, cx| {
+                if hecho.await.is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.sala.amigos.turno == turno {
+                            this.sala.amigos.sin_guardar = true;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -292,6 +303,7 @@ impl SectionsView {
                         .child(self.texto(i18n::TEXTO.get(idioma), p.ink))
                         .child(self.texto(i18n::PRIVACIDAD.get(idioma), p.ink_muted))
                         .children(nota)
+                        .when(amigos.sin_guardar, |el| el.child(self.texto(i18n::SIN_GUARDAR.get(idioma), p.danger)))
                         .child(fila().child(self.boton_si(listo, "amigos-conectar", texto.get(idioma), true, cx, Self::conectar_amigos))),
                 );
             }
@@ -470,6 +482,18 @@ mod tests {
         ana.update(cx, |view, cx| view.desconectar_amigos(cx));
         hasta(cx, "se recuerda", |_| !connects_by_itself(&una.path().join("amigos")));
         assert!(!ana.read_with(cx, |view, _| view.sala.amigos.conectado()));
+    }
+
+    #[gpui_kit::test]
+    fn disconnecting_still_works_when_the_choice_cannot_be_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let view = conectada(cx, "Ana", dir.path());
+        let file = dir.path().join("amigos/amigos.toml");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        view.update(cx, |view, cx| view.desconectar_amigos(cx));
+        hasta(cx, "se avisa", |cx| view.read_with(cx, |view, _| view.sala.amigos.sin_guardar));
+        view.read_with(cx, |view, _| assert!(!view.sala.amigos.conectado()));
     }
 
     #[gpui_kit::test]

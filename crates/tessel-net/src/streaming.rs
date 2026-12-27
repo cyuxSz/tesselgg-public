@@ -299,6 +299,23 @@ pub enum Control {
     Pad(u32),
 }
 
+/// Mientras llega sonido, vuelve a buscar una salida si no hay ninguna.
+fn play_sound<S>(
+    speaker: &mut Option<S>,
+    next: &mut Option<Instant>,
+    now: Instant,
+    open: impl FnOnce() -> Option<S>,
+    play: impl FnOnce(&mut S) -> bool,
+) {
+    if speaker.is_none() && next.is_none_or(|when| now >= when) {
+        *next = Some(now + Duration::from_secs(2));
+        *speaker = open();
+    }
+    if speaker.as_mut().is_some_and(|output| !play(output)) {
+        *speaker = None;
+    }
+}
+
 /// La partida de otro, en su propia ventana. Al soltarla se cierra.
 pub struct View {
     stop: Arc<AtomicBool>,
@@ -321,12 +338,9 @@ impl View {
         let ended = view.ended.clone();
         view.run("tessel-altavoz", move || {
             // Sin altavoces se ve igual: lo que llega se tira.
-            let mut speaker = Speaker::open().ok();
+            let (mut speaker, mut next) = (None, None);
             while let Ok(data) = heard.recv() {
-                if speaker.as_mut().is_some_and(|speaker| speaker.play(&data).is_err()) {
-                    // Cambiaron de altavoces o de auriculares.
-                    speaker = Speaker::open().ok();
-                }
+                play_sound(&mut speaker, &mut next, Instant::now(), || Speaker::open().ok(), |output| output.play(&data).is_ok());
             }
         })
         .map_err(failed)?;
@@ -426,6 +440,21 @@ impl Drop for View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_returns_after_the_output_is_missing_or_lost() {
+        let (mut speaker, mut next) = (None, None);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        play_sound(&mut speaker, &mut next, start, || None, |_| panic!());
+        play_sound(&mut speaker, &mut next, at(1), || panic!(), |_| panic!());
+        play_sound(&mut speaker, &mut next, at(2), || Some(0), |n| { *n += 1; true });
+        assert_eq!(speaker, Some(1));
+        play_sound(&mut speaker, &mut next, at(3), || panic!(), |_| false);
+        assert_eq!(speaker, None);
+        play_sound(&mut speaker, &mut next, at(4), || Some(2), |_| true);
+        assert_eq!(speaker, Some(2));
+    }
 
     #[test]
     fn each_place_has_its_pad_until_it_leaves_and_a_cut_lets_go() {
