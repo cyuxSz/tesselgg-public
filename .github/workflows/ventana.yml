@@ -5,7 +5,7 @@ jobs:
   repetir:
     runs-on: windows-latest
     timeout-minutes: 45
-    strategy: { fail-fast: false, matrix: { turnos: ['no', 'si'] } }
+    strategy: { fail-fast: false, matrix: { turnos: ['si'] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -27,7 +27,7 @@ jobs:
                 $bad++
                 if ($bad -le 12) {
                   Write-Host "FALLO $name $i"
-                  ($out -split "`n") | Where-Object { $_ -match 'FAILED|panicked|visible|max |assert|left|right|DELANTE' } | ForEach-Object { Write-Host "  $_" }
+                  ($out -split "`n") | Where-Object { $_ -match 'FAILED|panicked|visible|no pas|max |assert|left|right|DELANTE' } | ForEach-Object { Write-Host "  $_" }
                 }
               }
             }

@@ -56,7 +56,14 @@ mod native {
         let Some(window) = handle(window) else { return false };
         // SAFETY: la ventana existe y es de este programa.
         unsafe {
-            let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+            if !IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+            }
+            // Windows puede aplicar WS_MINIMIZE sin WS_VISIBLE. Solo falta mostrarla.
+            if IsIconic(window).as_bool() && !IsWindowVisible(window).as_bool() {
+                let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
+                let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags);
+            }
             IsWindowVisible(window).as_bool()
         }
     }

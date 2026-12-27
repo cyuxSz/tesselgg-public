@@ -150,6 +150,8 @@ mod native {
                 }
             };
             assert_eq!(raise(&key), Raised::Hidden);
+            // A la vista antes de minimizarla: a una escondida Windows a veces la minimiza sin mostrarla.
+            show(SW_SHOWNOACTIVATE);
             show(SW_SHOWMINNOACTIVE);
             until("se minimiza", &|| unsafe { IsWindowVisible(window).as_bool() && IsIconic(window).as_bool() });
             assert_eq!(raise(&format!("{key}-otra")), Raised::Missing);
