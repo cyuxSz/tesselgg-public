@@ -652,10 +652,15 @@ impl MainWindow {
             .aria_label(label)
             .tooltip(move |_, cx| super::theme::hint(label, cx))
             .on_click(cx.listener(move |this, _event, _window, cx| {
+                let vuelve = this.section != section;
                 this.section = section;
                 if let Some(page) = Self::secondary_section(section) {
-                    this.sections
-                        .update(cx, |view, cx| view.set_section(page, cx));
+                    this.sections.update(cx, |view, cx| {
+                        view.set_section(page, cx);
+                        if vuelve {
+                            view.releer_handlers(cx);
+                        }
+                    });
                 }
                 if section == NavSection::Mandos {
                     // El icono siempre lleva a la portada.
@@ -866,7 +871,7 @@ impl MainWindow {
         let mut search_box = div()
             .id("topbar-search")
             // Con el mando no se escribe: aquí solo se llega con Tab.
-            .tab_index(0)
+            .sofa_tab()
             .focus_visible(move |s| s.bg(super::color_alpha(palette.warn, 90)))
             .relative()
             .w(px(cur_w))

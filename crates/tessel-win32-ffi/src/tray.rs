@@ -8,8 +8,10 @@ use std::io;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
-    /// Clic en el ícono, «Abrir» en su menú u otra copia del programa que pide abrir esta.
+    /// Clic en el ícono o «Abrir» en su menú.
     Open,
+    /// Otra copia del programa pide abrir esta. Si no lo hace en un rato, se abre ella.
+    Wake,
     Quit,
     /// El ícono desapareció y no se pudo volver a crear.
     Lost,
@@ -306,7 +308,7 @@ mod native {
                 LRESULT(0)
             }
             WM_WAKE => {
-                (state.on_event)(TrayEvent::Open);
+                (state.on_event)(TrayEvent::Wake);
                 LRESULT(AWAKE)
             }
             WM_RELEASE => {
@@ -461,7 +463,7 @@ mod native {
             assert!(!wake(&format!("{key}-otra")));
             // Recibe el aviso pero no se muestra: quien llama abre su propia ventana.
             assert!(!wake(&key));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Open));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Wake));
 
             // Un reinicio del Explorador lo vuelve a crear en lugar de darlo por perdido.
             let window = HWND(tray.window as _);
@@ -476,7 +478,7 @@ mod native {
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TrayEvent::Open; 2]);
             // Al mostrarse suelta el ícono, y eso es lo que se espera.
             let restores = thread::spawn(move || {
-                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Open));
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(TrayEvent::Wake));
                 drop(tray);
                 // Soltarlo no es perderlo.
                 assert!(!rx.try_iter().any(|event| event == TrayEvent::Lost));

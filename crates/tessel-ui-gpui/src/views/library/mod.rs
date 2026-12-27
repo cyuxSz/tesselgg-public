@@ -338,6 +338,8 @@ pub struct LibraryView {
     /// La tabla de una colección, hacia los lados.
     details_scroll: ScrollHandle,
     fan_center: std::cell::Cell<Option<(usize, i32)>>,
+    /// Se acaba de volver al sitio de antes: el próximo dibujado no centra la carta.
+    fan_restored: std::cell::Cell<bool>,
     tarjeta_action_note: Option<Par>,
 }
 
@@ -364,6 +366,7 @@ impl LibraryView {
         for (handle, (x, y)) in handles.into_iter().zip(lugar.desplazados) {
             handle.set_offset(point(px(x), px(y)));
         }
+        self.fan_restored.set(!lugar.todos && !lugar.detalles);
     }
 
     pub fn new(stores: AppStores, command_tx: flume::Sender<BackendCommand>) -> Self {
@@ -392,6 +395,7 @@ impl LibraryView {
             fan_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             fan_center: Default::default(),
+            fan_restored: Default::default(),
             tarjeta_action_note: None,
         }
     }
@@ -1336,7 +1340,8 @@ impl LibraryView {
         }
 
         let center = (focused, available.round() as i32);
-        if self.fan_center.replace(Some(center)) != Some(center) {
+        let restored = self.fan_restored.take();
+        if self.fan_center.replace(Some(center)) != Some(center) && !restored {
             let scroll = self.fan_scroll.clone();
             let offset = (step * focused as f32 + width / 2. - available / 2.)
                 .clamp(0., (total - available).max(0.));

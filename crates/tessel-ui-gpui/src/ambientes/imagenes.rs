@@ -156,6 +156,10 @@ pub fn vigente(clave: Clave) -> Clave {
 pub fn guardada(clave: Clave) -> Option<(Clave, Arc<RenderImage>)> {
     ESTADO.with_borrow_mut(|estado| {
         if let Some(imagen) = estado.cache.get(&clave) {
+            // Es la que se ve: si la ventana cambia de tamaño, se agranda esta y no una más vieja.
+            if let Some(ranura) = clave.ranura() {
+                estado.ultimas.insert(ranura, clave);
+            }
             return Some((clave, imagen));
         }
         let anterior = *estado.ultimas.get(&clave.ranura()?)?;

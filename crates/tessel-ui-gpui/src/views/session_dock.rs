@@ -533,6 +533,16 @@ impl SessionDockView {
         }
     }
 
+    /// «Abrir igual» o «Reintentar». El aviso acaba de salir al pulsar «Jugar»: sin esto, pasaría por un
+    /// doble clic.
+    fn confirm_play(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let launch = self.stores.session.read(cx).last_launch.as_ref();
+        if launch.is_some_and(|launch| launch.state == LaunchState::Warned && launch.game_id == game.canonical_id) {
+            self.pressed = None;
+        }
+        self.run_play_action(game, cx);
+    }
+
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
         let now = Instant::now();

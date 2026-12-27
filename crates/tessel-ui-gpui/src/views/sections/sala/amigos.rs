@@ -404,6 +404,7 @@ impl SectionsView {
 #[cfg(test)]
 mod tests {
     use super::{super::tests::{hasta, nombres, pantalla}, *};
+    use ::core::prelude::v1::test;
 
     fn conectada(cx: &mut TestAppContext, nombre: &str, carpeta: &Path) -> Entity<SectionsView> {
         let view = pantalla(cx, nombre);

@@ -1281,6 +1281,7 @@ fn handler_messages_are_told_in_both_languages() {
     }
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(ApplyError::NotThisGame)), &[]);
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Lleno(200)), &["200"]);
     let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
     let rejected = Handler::parse(&roto).unwrap_err();

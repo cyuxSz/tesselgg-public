@@ -23,8 +23,8 @@ pares! {
     );
     pub const LEYENDO = ("Loading…", "Cargando…");
     pub const VACIO = (
-        "You have no handlers yet. Add a .toml file you trust; or create one.",
-        "Todavía no tienes handlers. Agrega un archivo .toml en el que confíes; o crea uno."
+        "You have no handlers yet. Add a .toml file you trust, or create one.",
+        "Todavía no tienes handlers. Agrega un archivo .toml en el que confíes o crea uno."
     );
     pub const TUS_HANDLERS = ("Your handlers", "Tus handlers");
     pub const APLICADOS = ("Applied to your games", "Aplicados en tus juegos");
@@ -253,6 +253,10 @@ pub fn fallo(idioma: Idioma, fallo: &Fallo) -> String {
         Fallo::Disco(error) => match idioma {
             Idioma::En => format!("Could not read or save: {error}"),
             Idioma::Es => format!("No se pudo leer o guardar: {error}"),
+        },
+        Fallo::Lleno(max) => match idioma {
+            Idioma::En => format!("There are already {max} handlers. Remove one to add another"),
+            Idioma::Es => format!("Ya hay {max} handlers. Quita uno para agregar otro"),
         },
         Fallo::Catalogo(error) => catalogo(idioma, error).to_owned(),
     }

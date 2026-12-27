@@ -431,8 +431,9 @@ pub fn scan_custom_folder(folder: &Path) -> Vec<DiscoveredGame> {
 /// juegos.
 pub fn try_scan_custom_folder(folder: &Path) -> std::io::Result<Vec<DiscoveredGame>> {
     let mut out = Vec::new();
-    for e in fs::read_dir(folder)?.flatten() {
-        let sub = e.path();
+    for e in fs::read_dir(folder)? {
+        // Si se corta a la mitad, los que faltan no es que no estén.
+        let sub = e?.path();
         if sub.is_dir() {
             if let Some(exe) = guess_exe(&sub) {
                 let title = sub.file_name().and_then(|n| n.to_str()).unwrap_or("Local").replace('_', " ");

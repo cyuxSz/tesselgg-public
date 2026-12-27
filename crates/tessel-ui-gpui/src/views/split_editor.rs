@@ -115,6 +115,8 @@ pub struct SplitEditorView {
     /// El acomodo del que se partió está guardado tal cual.
     stored: bool,
     saving: bool,
+    /// Se cierra cuando termina de escribirse lo último que se guardó, aunque el editor ya se cerrara.
+    writing: Option<flume::Receiver<()>>,
     /// Avisos y por qué no se guardó.
     notices: Vec<String>,
     failure: Option<String>,
@@ -129,7 +131,8 @@ pub struct SplitEditorView {
     back_to: Option<FocusHandle>,
     handles: RefCell<HashMap<ElementId, FocusHandle>>,
     /// Lo que recibe el foco en este dibujado y dónde está, para las flechas.
-    places: Rc<RefCell<Vec<(FocusHandle, Bounds<Pixels>)>>>,
+    /// Cierto si el control se desplaza con el contenido.
+    places: Rc<RefCell<Vec<(FocusHandle, Bounds<Pixels>, bool)>>>,
     /// El área de dibujo del último dibujado.
     area: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll: ScrollHandle,
@@ -152,6 +155,7 @@ impl SplitEditorView {
             blind: false,
             stored: false,
             saving: false,
+            writing: None,
             notices: Vec::new(),
             failure: None,
             template: None,
@@ -231,10 +235,15 @@ impl SplitEditorView {
         self.focus.focus(window, cx);
         cx.notify();
         let (turn, dir, idioma) = (self.turn, self.stores.split_dir.clone(), self.stores.idioma(cx));
+        let writing = self.writing.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let read = cx
-                .background_executor()
-                .spawn(async move { SplitLayouts::open_typed(dir.as_deref()) });
+            let read = cx.background_executor().spawn(async move {
+                // Sin esto se leería lo de antes, y lo que se guarde ahora se podría perder.
+                if let Some(writing) = writing {
+                    let _ = writing.recv_async().await;
+                }
+                SplitLayouts::open_typed(dir.as_deref())
+            });
             let (layouts, warning) = read.await;
             let warning = warning.map(|notice| errores::aviso_apertura_dividida(idioma, &notice));
             let _ = this.update(cx, |this, cx| this.loaded(turn, layouts, warning, cx));
@@ -348,6 +357,8 @@ impl SplitEditorView {
         let Some(subject) = self.subject.clone() else { return };
         let Some(mut layouts) = self.layouts.take() else { return };
         self.saving = true;
+        let (written, writing) = flume::bounded::<()>(1);
+        self.writing = Some(writing);
         self.failure = None;
         cx.notify();
         let turn = self.turn;
@@ -355,6 +366,7 @@ impl SplitEditorView {
         cx.spawn_in(window, async move |this, cx| {
             let title = subject.title.clone();
             let write = cx.background_executor().spawn(async move {
+                let _written = written;
                 let result = layouts
                     .save_typed(&subject.game, &layout)
                     .map(|notice| notice.map(|n| errores::aviso_apertura_dividida(idioma, &n)))
@@ -554,17 +566,21 @@ impl SplitEditorView {
 
     fn walk(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let places = self.places.borrow().clone();
-        let Some((_, from)) = places.iter().find(|(focus, _)| focus.is_focused(window)) else {
+        let Some((_, from, _)) = places.iter().find(|(focus, ..)| focus.is_focused(window)) else {
             // Sin pantallas a la vista no hay jugadores: queda «Cancelar».
             match places.first().filter(|_| self.blind) {
-                Some((focus, _)) => focus.focus(window, cx),
+                Some((focus, ..)) => focus.focus(window, cx),
                 None => self.regain_focus(cx),
             }
             return;
         };
-        let all: Vec<_> = places.iter().map(|(_, bounds)| *bounds).collect();
+        let all: Vec<_> = places.iter().map(|(_, bounds, _)| *bounds).collect();
         if let Some(next) = sofa::towards(from, &all, direction) {
-            places[next].0.focus(window, cx);
+            let (focus, bounds, scrolls) = &places[next];
+            focus.focus(window, cx);
+            if *scrolls {
+                sofa::bring(&self.scroll, px(0.), bounds);
+            }
             cx.notify();
         }
     }

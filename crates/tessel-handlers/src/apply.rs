@@ -8,7 +8,8 @@ use std::{
     fmt, fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub struct Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     root: PathBuf,
+    /// Junto a él también se buscan antitrampas.
+    program: PathBuf,
     /// El id del juego en su tienda.
     game: Option<String>,
     handler: String,
@@ -340,6 +343,7 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
     }
     Ok(Plan {
         root,
+        program,
         game: None,
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
@@ -437,6 +441,9 @@ fn set(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
     pub(crate) root: String,
+    /// Distinta cada vez que se aplica, aunque los cambios sean los mismos. Ausente en los respaldos de
+    /// antes.
+    application: Option<String>,
     /// El id del juego en su tienda. Ausente en los juegos locales y en los respaldos de antes.
     pub(crate) game: Option<String>,
     /// La carpeta en su disco. Ausente si no se pudo saber y en los respaldos de antes.
@@ -480,10 +487,11 @@ impl Journal {
         Applied { replaced, ..self.into() }
     }
 
-    /// Cambia si cambian los archivos, sus originales o lo que se dejó en ellos.
+    /// Cambia si se aplicó otra vez o si cambian los archivos, sus originales o lo que se dejó en ellos.
     fn mark(&self) -> String {
         let one = |entry: &Entry| format!("{:?}\n", (&entry.path, &entry.before, &entry.after));
-        hash(self.files.iter().map(one).collect::<String>().as_bytes())
+        let files: String = self.files.iter().map(one).collect();
+        hash(format!("{}\n{files}", self.application.as_deref().unwrap_or_default()).as_bytes())
     }
 }
 
@@ -500,6 +508,20 @@ pub(crate) fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
     let path = dir.with_extension("lock");
     fs::create_dir_all(store).map_err(failed(store))?;
     lock_file(&path, LOCK_WAIT).map_err(failed(&path))
+}
+
+/// Mientras se decide de quién es cada archivo, no decide nadie más: desde otra carpeta se puede llegar a
+/// los mismos. Va siempre antes que los candados de cada juego.
+pub(crate) fn lock_owners(store: &Path) -> Result<fs::File> {
+    lock(store, &store.join("todos"))
+}
+
+fn new_application(root: &Path) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let text = format!("{}\n{now}\n{}\n{next}", root.display(), std::process::id());
+    hash(text.as_bytes())[..16].to_owned()
 }
 
 pub(crate) fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
@@ -653,12 +675,13 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         return Ok(());
     }
     let dir = backup_dir(store, &plan.root);
+    let owners = lock_owners(store)?;
     let _lock = lock(store, &dir)?;
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
     refuse_files_of_others(&plan.root, plan.steps.iter().map(|step| step.path.as_str()), store, &[])?;
-    refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
+    refuse_anticheat(&plan.root, &plan.program)?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
     }
@@ -678,6 +701,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     }
     let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
+        application: Some(new_application(&plan.root)),
         game: plan.game.clone(),
         folder: folder_id(&plan.root),
         moved_from: None,
@@ -690,6 +714,8 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         files,
     };
     save(&dir, &journal)?;
+    // Ya consta qué archivos son suyos.
+    drop(owners);
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
     let mut reached = 0;
@@ -927,6 +953,52 @@ mod tests {
             assert_eq!(self.get("config/red.cfg").as_deref(), Some(NET));
             assert_eq!(self.get("config/tessel.txt"), None);
         }
+    }
+
+    #[test]
+    fn applying_the_same_again_is_not_what_was_shown() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        let shown = || applied(&game, &store).unwrap().unwrap();
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let before = shown();
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
+        apply(&table.plan().unwrap(), &store).unwrap();
+        assert_eq!(shown().paths, before.paths);
+        assert!(matches!(undo_shown(&game, &store, &before), Err(ApplyError::ChangedMeanwhile(_))));
+        assert_eq!(undo_shown(&game, &store, &shown()), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn an_anticheat_that_arrives_beside_the_program_stops_it() {
+        let mut table = Table::new();
+        table.handler = Handler::parse(&SETUP.replace("bin/juego.exe", "Juego/Binaries/Win64/juego.exe")).unwrap();
+        let near = table.game().join("Juego/Binaries/Win64");
+        fs::create_dir_all(&near).unwrap();
+        fs::write(near.join("juego.exe"), b"exe").unwrap();
+        let plan = table.plan().unwrap();
+        fs::create_dir_all(near.join("EasyAntiCheat")).unwrap();
+        assert!(matches!(apply(&plan, &table.store()), Err(ApplyError::AntiCheat(_))));
+        table.is_original();
+    }
+
+    #[test]
+    fn two_folders_cannot_take_the_same_file_at_once() {
+        let table = Table::new();
+        let outer = table.dir.path().to_path_buf();
+        let text = SETUP
+            .replace("bin/juego.exe", "juego/bin/juego.exe")
+            .replace("config/", "juego/config/");
+        let from_outside = plan(&Handler::parse(&text).unwrap(), &outer, 4).unwrap();
+        let inside = table.plan().unwrap();
+        // Fuera de las dos carpetas.
+        let store = tempfile::tempdir().unwrap();
+        let results = std::thread::scope(|scope| {
+            let tasks = [&inside, &from_outside].map(|plan| scope.spawn(|| apply(plan, store.path())));
+            tasks.map(|task| task.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
     }
 
     #[test]

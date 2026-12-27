@@ -152,7 +152,12 @@ mod native {
         // SAFETY: la ventana existe y es de este programa.
         unsafe {
             put_back(window, place);
+            let front = GetForegroundWindow();
             let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
+            // Windows solo lo impide si se usó el teclado o el ratón hace poco. Con mando, no.
+            if !front.is_invalid() && front != window && GetForegroundWindow() == window {
+                let _ = SetForegroundWindow(front);
+            }
             IsWindowVisible(window).as_bool()
         }
     }

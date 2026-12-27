@@ -35,6 +35,9 @@ const ADELANTE: &str = "adelante";
 const MAXIMO: u64 = 64 * 1024 * 1024;
 /// Lo que se espera a que la app que vuelve tenga su ventana. Menos de lo que otra copia espera al ícono.
 const ESPERA_APP: Duration = Duration::from_secs(20);
+/// Otra copia que pide abrir esta espera 25 segundos y luego se abre ella. Con más retraso que este ya no
+/// da tiempo, y quedarían dos.
+const AVISO_VIGENTE: Duration = Duration::from_secs(4);
 /// Entre un intento fallido de volver y el siguiente. Después solo queda el ícono.
 const REINTENTOS: [Duration; 4] =
     [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
@@ -154,9 +157,11 @@ enum Paso {
     Abrir(Motivo),
 }
 
-fn del_icono(evento: TrayEvent) -> Paso {
+/// `hace` es lo que esperó el aviso a que se atendiera.
+fn del_icono(evento: TrayEvent, hace: Duration) -> Paso {
     match evento {
-        TrayEvent::Open => Paso::Abrir(Motivo::Pedida),
+        TrayEvent::Wake if hace > AVISO_VIGENTE => Paso::Seguir,
+        TrayEvent::Open | TrayEvent::Wake => Paso::Abrir(Motivo::Pedida),
         // Todo quedó guardado antes del relevo.
         TrayEvent::Quit => Paso::Salir,
         TrayEvent::Lost => Paso::Abrir(Motivo::SinIcono),
@@ -180,7 +185,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
     let Encargo { clave, idioma, partida, lugar } = encargo;
     let (tx, eventos) = mpsc::channel();
     let Ok(icono) = Tray::show(&clave, textos(idioma), move |evento| {
-        let _ = tx.send(evento);
+        let _ = tx.send((evento, Instant::now()));
     }) else {
         return;
     };
@@ -197,7 +202,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
     process_list::release_memory();
     loop {
         let paso = match eventos.recv_timeout(CADA_JUGANDO) {
-            Ok(evento) => del_icono(evento),
+            Ok((evento, llego)) => del_icono(evento, llego.elapsed()),
             Err(motivo) if vuelta.is_some() => {
                 if motivo == RecvTimeoutError::Disconnected {
                     thread::sleep(CADA_JUGANDO);
@@ -369,8 +374,11 @@ mod tests {
 
     #[test]
     fn what_the_icon_asks_is_done() {
-        assert_eq!(del_icono(TrayEvent::Open), Paso::Abrir(Motivo::Pedida));
-        assert_eq!(del_icono(TrayEvent::Quit), Paso::Salir);
-        assert_eq!(del_icono(TrayEvent::Lost), Paso::Abrir(Motivo::SinIcono));
+        assert_eq!(del_icono(TrayEvent::Open, ESPERA_APP), Paso::Abrir(Motivo::Pedida));
+        assert_eq!(del_icono(TrayEvent::Wake, Duration::ZERO), Paso::Abrir(Motivo::Pedida));
+        // Quien lo pidió ya abre su propia ventana.
+        assert_eq!(del_icono(TrayEvent::Wake, ESPERA_APP), Paso::Seguir);
+        assert_eq!(del_icono(TrayEvent::Quit, Duration::ZERO), Paso::Salir);
+        assert_eq!(del_icono(TrayEvent::Lost, Duration::ZERO), Paso::Abrir(Motivo::SinIcono));
     }
 }

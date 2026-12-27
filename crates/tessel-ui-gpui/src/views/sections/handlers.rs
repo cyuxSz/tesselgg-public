@@ -73,8 +73,10 @@ pub(in crate::views) struct Handlers {
     ocupado: bool,
     elegido: Option<Elegido>,
     nota: Option<Nota>,
-    /// Lo que no se devolvió al deshacer, porque cambió después.
-    cambiados: Option<(PathBuf, Vec<String>)>,
+    /// La última lectura falló. Aparte de la nota: lo que se pidió antes sí pudo salir bien.
+    sin_leer: Option<Fallo>,
+    /// Lo que no se devolvió al deshacer, porque cambió después, y de qué respaldo es.
+    cambiados: Option<(PathBuf, Vec<String>, String)>,
     /// La carpeta que se eligió a mano para un respaldo sin su juego, ya comprobada.
     a_mano: Option<(PathBuf, Candidate)>,
     /// El respaldo que se pidió quitar y lo que se enseñó que se borraría. Falta confirmarlo.
@@ -118,6 +120,7 @@ impl Handlers {
     pub(super) fn stale(&mut self) {
         self.leido = false;
         self.nota = None;
+        self.sin_leer = None;
         self.elegido = None;
         self.asistente = None;
         self.a_mano = None;
@@ -129,8 +132,8 @@ impl Handlers {
             Ok(lista) => {
                 // Lo que ya no está aplicado tampoco tiene nada pendiente.
                 // Y si ya es otro respaldo, sus archivos no son los que se enseñaron.
-                self.cambiados.take_if(|(root, paths)| {
-                    !lista.aplicados.iter().any(|(dir, aplicado)| dir == root && aplicado.paths == *paths)
+                self.cambiados.take_if(|(root, _, mark)| {
+                    !lista.aplicados.iter().any(|(dir, aplicado)| dir == root && aplicado.mark == *mark)
                 });
                 self.a_mano.take_if(|(backup, _)| !lista.lejos.iter().any(|lejos| lejos.respaldo.backup == *backup));
                 // Si ya no es lo que se enseñó, se vuelve a preguntar.
@@ -140,8 +143,9 @@ impl Handlers {
                     })
                 });
                 self.lista = lista;
+                self.sin_leer = None;
             }
-            Err(fallo) => self.nota = Some(Nota::Fallo(fallo)),
+            Err(fallo) => self.sin_leer = Some(fallo),
         }
     }
 }
@@ -169,10 +173,19 @@ impl SectionsView {
 
     /// La biblioteca terminó de leerse o cambió: un juego que se movió puede salir ahora.
     pub fn biblioteca_cambio(&mut self, cx: &mut Context<Self>) {
-        if !self.handlers.lista.lejos.is_empty() && self.conocidas(cx) != self.handlers.conocidas {
+        // Si se está leyendo, se lee con las de antes: hay que repetirlo.
+        let importa = self.handlers.ocupado || !self.handlers.lista.lejos.is_empty();
+        if importa && self.conocidas(cx) != self.handlers.conocidas {
             self.handlers.leido = false;
             cx.notify();
         }
+    }
+
+    /// Se vuelve a la pantalla desde otra: mientras, un juego pudo moverse. Lo que se estaba escribiendo
+    /// sigue.
+    pub(in crate::views) fn releer_handlers(&mut self, cx: &mut Context<Self>) {
+        self.handlers.leido = false;
+        cx.notify();
     }
 
     /// Hace algo con el disco fuera de la ventana y luego lo cuenta.
@@ -190,7 +203,8 @@ impl SectionsView {
                 this.handlers.ocupado = false;
                 luego(this, resultado, cx);
                 // Sin un handler abierto, el aviso sale arriba.
-                if this.handlers.nota.is_some() && this.handlers.elegido.is_none() {
+                let aviso = this.handlers.nota.is_some() || this.handlers.sin_leer.is_some();
+                if aviso && this.handlers.elegido.is_none() {
                     this.handlers.scroll.set_offset(Point::default());
                 }
                 cx.notify();
@@ -259,8 +273,11 @@ impl SectionsView {
         let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
         self.handlers.nota = None;
-        let tarea = move || carpetas.quitar(&id).and_then(|()| carpetas.leer());
-        self.en_fondo(cx, tarea, |this, lista, _| this.handlers.poner(lista));
+        let tarea = move || (carpetas.quitar(&id), carpetas.leer());
+        self.en_fondo(cx, tarea, |this, (hecho, lista), _| {
+            this.handlers.poner(lista);
+            this.handlers.nota = hecho.err().map(Nota::Fallo);
+        });
     }
 
     fn elegir_handler(&mut self, handler: Handler, cx: &mut Context<Self>) {
@@ -368,7 +385,11 @@ impl SectionsView {
             this.handlers.poner(lista);
             match hecho {
                 Ok(paths) if paths.is_empty() => this.handlers.nota = Some(Nota::Deshecho),
-                Ok(paths) => this.handlers.cambiados = Some((root, paths)),
+                Ok(paths) => {
+                    let mut aplicados = this.handlers.lista.aplicados.iter();
+                    let suyo = aplicados.find(|(dir, _)| *dir == root).map(|(_, aplicado)| aplicado.mark.clone());
+                    this.handlers.cambiados = suyo.map(|mark| (root, paths, mark));
+                }
                 Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
             }
         });
@@ -496,11 +517,13 @@ impl SectionsView {
                 i18n::SUBTITULO.get(idioma),
             ))
             .when(disponible, |el| {
-                el.child(self.boton("handlers-create", crate::idioma::crear::BOTON.get(idioma), false, cx, Self::abrir_asistente))
-                    .child(self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
+                let crear = crate::idioma::crear::BOTON.get(idioma);
+                let crear = self.boton("handlers-create", crear, false, cx, Self::abrir_asistente);
+                let agregar = self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
                     let texto = i18n::SELECTOR.get(this.idioma);
                     this.preguntar(false, texto, cx, Self::agregar_handler);
-                }))
+                });
+                el.child(div().flex().gap(px(10.)).child(crear).child(agregar))
             });
         let page = div().flex().flex_col().w_full().max_w(px(900.)).gap(px(14.)).child(cabecera);
         if !disponible {
@@ -552,14 +575,17 @@ impl SectionsView {
 
     fn render_nota(&self) -> Option<Div> {
         let p = self.palette;
-        self.handlers.nota.as_ref().map(|nota| {
+        let nota = self.handlers.nota.as_ref().map(|nota| {
             let color = match nota {
                 Nota::Fallo(_) => p.danger,
                 Nota::SinCambios => p.ink,
                 _ => p.ok,
             };
             self.texto(nota.texto(self.idioma), color)
-        })
+        });
+        let sin_leer = self.handlers.sin_leer.as_ref().map(|error| self.texto(i18n::fallo(self.idioma, error), p.danger));
+        let hay = nota.is_some() || sin_leer.is_some();
+        hay.then(|| div().flex().flex_col().gap(px(6.)).children(nota).children(sin_leer))
     }
 
     /// El nombre y la versión de lo aplicado. Si ese handler ya se quitó, solo queda su id.
@@ -571,7 +597,7 @@ impl SectionsView {
 
     fn render_aplicado(&self, i: usize, dir: &Path, aplicado: &Applied, cx: &mut Context<Self>) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
-        let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
+        let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, ..)| root == dir);
         let todo = pendientes.is_some();
         let texto = match (todo, aplicado.undoing) {
             (true, _) => i18n::DESHACER_TODO,
@@ -590,7 +616,7 @@ impl SectionsView {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
             })
             .when(aplicado.replaced, |el| el.child(self.texto(i18n::OTRA_INSTALACION.get(idioma), p.warn)))
-            .when_some(pendientes.filter(|_| !aplicado.replaced), |el, (_, paths)| {
+            .when_some(pendientes.filter(|_| !aplicado.replaced), |el, (_, paths, _)| {
                 el.child(self.texto(i18n::cambiaron_despues(idioma, paths), p.warn))
             })
             .child(div().flex().child(self.boton(

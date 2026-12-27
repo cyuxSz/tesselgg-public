@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -179,6 +179,27 @@ fn is_local(ip: Ipv4Addr) -> bool {
 
 /// La dirección de este equipo en su red. No envía nada: solo pregunta por dónde saldría.
 pub fn local_address() -> Option<Ipv4Addr> {
+    // Sin puerta de enlace no hay por dónde salir, pero los equipos de la red sí se ven entre ellos.
+    address_by_route().or_else(|| preferred(own_addresses()))
+}
+
+/// Las direcciones de todas las conexiones de este equipo.
+fn own_addresses() -> Vec<Ipv4Addr> {
+    // Con el nombre vacío, Windows devuelve las suyas.
+    let Ok(all) = ("", 0).to_socket_addrs() else { return Vec::new() };
+    all.filter_map(|address| match address.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    })
+    .collect()
+}
+
+/// La que sirve para una sala. Las que se pone el propio equipo cuando nadie le da una, al final.
+fn preferred(all: Vec<Ipv4Addr>) -> Option<Ipv4Addr> {
+    all.into_iter().filter(|ip| is_local(*ip) && !ip.is_loopback()).min_by_key(Ipv4Addr::is_link_local)
+}
+
+fn address_by_route() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(10, 254, 254, 254), 9)).ok()?;
     match socket.local_addr().ok()?.ip() {
@@ -605,6 +626,19 @@ mod tests {
     use super::*;
 
     const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    #[test]
+    fn a_network_without_a_gateway_still_has_an_address() {
+        let [public, own, linked] = [[8, 8, 8, 8], [192, 168, 1, 7], [169, 254, 1, 2]].map(Ipv4Addr::from);
+        assert_eq!(preferred(vec![HERE, public, linked, own]), Some(own));
+        assert_eq!(preferred(vec![linked]), Some(linked));
+        assert_eq!(preferred(vec![HERE, public]), None);
+        // La que da la ruta es una de las de este equipo.
+        #[cfg(windows)]
+        if let Some(ip) = address_by_route() {
+            assert!(own_addresses().contains(&ip), "{ip} {:?}", own_addresses());
+        }
+    }
 
     fn until(what: &str, mut done: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);

@@ -2,6 +2,7 @@
 //! disco; la pantalla lo llama siempre desde otro hilo.
 
 use std::{
+    borrow::Cow,
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -33,6 +34,8 @@ pub enum Fallo {
     Rechazado(Rejected),
     Juego(ApplyError),
     Disco(String),
+    /// Ya hay tantos guardados como se leen.
+    Lleno(usize),
     Catalogo(CatalogError),
 }
 
@@ -71,6 +74,12 @@ fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
     Ok((raw, handler))
 }
 
+fn solo_toml(entradas: fs::ReadDir) -> impl Iterator<Item = PathBuf> {
+    entradas
+        .filter_map(|entrada| Some(entrada.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+}
+
 impl Carpetas {
     pub fn en(datos: &Path) -> Self {
         Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers"), conocidas: Vec::new() }
@@ -105,10 +114,7 @@ impl Carpetas {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(lista),
             Err(error) => return Err(error.into()),
         };
-        let mut archivos: Vec<PathBuf> = entradas
-            .filter_map(|entrada| Some(entrada.ok()?.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
-            .collect();
+        let mut archivos: Vec<PathBuf> = solo_toml(entradas).collect();
         archivos.sort();
         for path in archivos.into_iter().take(MAX_HANDLERS) {
             match leer_uno(&path) {
@@ -133,7 +139,12 @@ impl Carpetas {
     /// Lo mismo con uno ya comprobado, tal como está escrito.
     pub fn guardar(&self, raw: &[u8], handler: Handler) -> Result<Handler, Fallo> {
         fs::create_dir_all(&self.guardados)?;
-        write_atomic_with(&self.archivo(handler.id()), |out| Ok(out.write_all(raw)?))
+        let archivo = self.archivo(handler.id());
+        // Uno de más se guardaría sin salir nunca en la lista.
+        if !archivo.exists() && solo_toml(fs::read_dir(&self.guardados)?).count() >= MAX_HANDLERS {
+            return Err(Fallo::Lleno(MAX_HANDLERS));
+        }
+        write_atomic_with(&archivo, |out| Ok(out.write_all(raw)?))
             .map_err(|error| Fallo::Disco(error.root_cause().to_string()))?;
         Ok(handler)
     }
@@ -178,7 +189,23 @@ pub struct Diferencia {
     pub mas: usize,
 }
 
+/// Si solo uno de los dos acaba en un salto de línea, se le pone a la vista: también es un cambio.
+fn con_ultimo_salto<'a>(antes: &'a str, despues: &'a str) -> (Cow<'a, str>, Cow<'a, str>) {
+    let acaba = |texto: &str| texto.ends_with('\n');
+    if antes.is_empty() || despues.is_empty() || acaba(antes) == acaba(despues) {
+        return (antes.into(), despues.into());
+    }
+    let marcar = |texto: &'a str| -> Cow<'a, str> {
+        match texto.strip_suffix('\n') {
+            Some(resto) => format!("{}↵\n", resto.strip_suffix('\r').unwrap_or(resto)).into(),
+            None => texto.into(),
+        }
+    };
+    (marcar(antes), marcar(despues))
+}
+
 pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
+    let (antes, despues) = con_ultimo_salto(antes, despues);
     let (a, b): (Vec<&str>, Vec<&str>) = (antes.lines().collect(), despues.lines().collect());
     let (a, b): (Vec<&str>, Vec<&str>) = if a.len() == b.len() {
         a.into_iter().zip(b).filter(|(a, b)| a != b).unzip()
@@ -288,6 +315,29 @@ mod tests {
         let largo = "x\n".repeat(MAX_LINES + 3);
         let d = diferencia("", &largo);
         assert_eq!((d.despues.len(), d.mas), (MAX_LINES, 3));
+    }
+
+    #[test]
+    fn a_change_in_the_last_line_break_is_seen() {
+        let d = diferencia("a\nb\r\n", "a\nb");
+        assert_eq!((d.antes, d.despues), (vec!["b↵".to_owned()], vec!["b".to_owned()]));
+    }
+
+    #[test]
+    fn one_handler_too_many_is_refused_but_replacing_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let carpetas = Carpetas::en(dir.path());
+        let file = dir.path().join("de fuera.toml");
+        fs::write(&file, EJEMPLO).unwrap();
+        fs::create_dir_all(&carpetas.guardados).unwrap();
+        for i in 1..MAX_HANDLERS {
+            fs::write(carpetas.guardados.join(format!("a{i}.toml")), "").unwrap();
+        }
+        carpetas.agregar(&file).unwrap();
+        carpetas.agregar(&file).unwrap();
+        let id = Handler::parse(EJEMPLO).unwrap().id().to_owned();
+        fs::write(&file, EJEMPLO.replace(&id, "uno-mas")).unwrap();
+        assert_eq!(carpetas.agregar(&file).unwrap_err(), Fallo::Lleno(MAX_HANDLERS));
     }
 
     #[test]

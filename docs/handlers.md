@@ -71,7 +71,9 @@ Una sola copia se abre siempre como si no hubiera handler. Los archivos que camb
 
 Hay que declarar justo los permisos que se usan: si falta uno o sobra, el handler se rechaza.
 
-No puede tocar nada fuera de la carpeta del juego, ni programas, bibliotecas `.dll`, partidas o el registro de Windows. Tampoco usar la red.
+No puede tocar nada fuera de la carpeta del juego, ni programas, bibliotecas `.dll` o el registro de Windows. Tampoco usar la red.
+
+Sí puede cambiar cualquier archivo de texto de esa carpeta. Si el juego guarda ahí una partida en uno, también. Usa solo handlers de quien confíes y mira qué archivos toca antes de aplicarlo.
 
 ## Ejemplo
 

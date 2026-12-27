@@ -65,8 +65,10 @@ pub struct Placement {
     status: Status,
     current: Option<Current>,
     total: u8,
-    /// Cuándo se vio su primera ventana.
+    /// Desde cuándo tiene una ventana a la vista.
     seen_since: Option<Duration>,
+    /// La tuvo un rato seguido.
+    played: bool,
     gone_since: Option<Duration>,
     ended: bool,
     /// Su zona sigue dentro de una pantalla.
@@ -81,6 +83,7 @@ impl Placement {
             current: None,
             total: 0,
             seen_since: None,
+            played: false,
             gone_since: None,
             ended: false,
             on_screen: true,
@@ -105,6 +108,11 @@ impl Placement {
         self.ended
     }
 
+    /// Dejó de verse su ventana. El tiempo sin ninguna no cuenta como jugado.
+    fn out_of_sight(&mut self, at: Duration) {
+        self.played |= self.seen_since.take().is_some_and(|since| at.saturating_sub(since) >= SETTLED);
+    }
+
     /// Apunta lo visto a esa hora, contada desde que se abrió el juego. Verdadero si hay que mover
     /// ahora la ventana a su zona.
     pub fn look(&mut self, seen: Seen, at: Duration) -> bool {
@@ -114,6 +122,7 @@ impl Placement {
         let (id, rect) = match seen {
             Seen::Window { id, rect } => (id, rect),
             Seen::NoWindow => {
+                self.out_of_sight(at);
                 self.gone_since = None;
                 if at >= LIMIT && self.status == Status::Waiting {
                     self.status = Status::Missing;
@@ -121,13 +130,13 @@ impl Placement {
                 return false;
             }
             Seen::Gone => {
+                self.out_of_sight(at);
                 let gone = *self.gone_since.get_or_insert(at);
                 // Después de `LIMIT` ya no se vuelve a mirar: o se dice ahora o no se dice.
                 if at.saturating_sub(gone) >= GONE || at >= LIMIT {
                     self.ended = true;
                     // Con la ventana un rato a la vista, la cerró quien jugaba.
-                    let played = self.seen_since.is_some_and(|first| gone.saturating_sub(first) >= SETTLED);
-                    if !played || self.status == Status::Waiting {
+                    if !self.played || self.status == Status::Waiting {
                         self.status = Status::Closed;
                     }
                 }
@@ -150,13 +159,15 @@ impl Placement {
         if self.status == Status::Moved || self.status == Status::Refused {
             return false;
         }
-        if current.fits_since.take().is_some_and(|since| at.saturating_sub(since) >= SETTLED) {
-            self.status = Status::Moved;
+        let fits_since = current.fits_since.take();
+        if !self.on_screen {
+            // Ahí no se vería, y si estaba en su sitio la movió Windows. No gasta intentos: la pantalla
+            // puede volver.
+            self.status = Status::NoScreen;
             return false;
         }
-        if !self.on_screen {
-            // Ahí no se vería. No gasta intentos: la pantalla puede volver.
-            self.status = Status::NoScreen;
+        if fits_since.is_some_and(|since| at.saturating_sub(since) >= SETTLED) {
+            self.status = Status::Moved;
             return false;
         }
         if at >= LIMIT || current.tries >= TRIES || self.total >= TOTAL_TRIES {
@@ -304,6 +315,36 @@ mod tests {
         watch(&mut refused, 0..5, |_| window(1, ZONE));
         watch(&mut refused, 5..15, |_| Seen::Gone);
         assert_eq!((refused.status(), refused.ended()), (Status::Closed, true));
+    }
+
+    #[test]
+    fn time_without_a_window_is_not_time_played() {
+        // El lanzador se ve un momento, no hay nada durante un minuto y el juego se cierra al abrirse.
+        let mut one = Placement::new(ZONE);
+        watch(&mut one, 0..1, |_| window(1, ELSEWHERE));
+        watch(&mut one, 1..60, |_| Seen::NoWindow);
+        watch(&mut one, 60..61, |_| window(2, ZONE));
+        watch(&mut one, 61..70, |_| Seen::Gone);
+        assert_eq!((one.status(), one.ended()), (Status::Closed, true));
+        // Minimizarlo después de jugar un rato no borra lo jugado.
+        let mut played = Placement::new(ZONE);
+        watch(&mut played, 0..60, |_| window(1, ZONE));
+        watch(&mut played, 60..62, |_| Seen::NoWindow);
+        watch(&mut played, 62..70, |_| Seen::Gone);
+        assert_eq!((played.status(), played.ended()), (Status::Placed, true));
+    }
+
+    #[test]
+    fn a_window_moved_because_its_screen_left_comes_back_with_it() {
+        let mut one = Placement::new(ZONE);
+        watch(&mut one, 0..60, |_| window(1, ZONE));
+        one.set_screen(false);
+        assert_eq!(watch(&mut one, 60..70, |_| window(1, ELSEWHERE)), 0);
+        assert_eq!(one.status(), Status::NoScreen);
+        one.set_screen(true);
+        assert!(one.look(window(1, ELSEWHERE), Duration::from_secs(70)));
+        assert!(!one.look(window(1, ZONE), Duration::from_secs(71)));
+        assert_eq!(one.status(), Status::Placed);
     }
 
     #[test]
