@@ -17,7 +17,8 @@ pub(crate) mod vigia;
 
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window, WindowVisibility};
@@ -26,6 +27,7 @@ use tessel_win32_ffi::{
     background_window::{self, Place},
     hotkeys::Hotkey,
     process_list,
+    single_window::{self, Raised},
     tray::{self, Tray, TrayEvent, TrayTexts},
 };
 
@@ -51,6 +53,10 @@ const RECORTAR_TRAS: Duration = Duration::from_secs(2);
 /// había algo a medias.
 const RELEVAR_TRAS: Duration = Duration::from_secs(5);
 const RELEVAR_CADA: Duration = Duration::from_secs(20);
+/// Lo que puede tardar otra copia en abrir su ventana, o en guardar y cerrarse.
+const ABRIENDO: Duration = Duration::from_secs(10);
+/// Y en enseñarla, una vez abierta.
+const APARECIENDO: Duration = Duration::from_secs(2);
 
 /// Guarda lo pendiente y devuelve lo que hace falta para volver, ya en texto. `None` si ahora no se
 /// puede cerrar la app sin perder algo.
@@ -114,14 +120,34 @@ pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     let turno = plano.control.turno();
     plano.seguir(Some(rastro.clone()));
+    let (tx, vistas) = flume::unbounded();
+    let mira = rastro.clone();
+    // Termina cuando ya nadie recibe lo que ve.
+    let _ = thread::Builder::new().name("tessel-partida".to_owned()).spawn(move || {
+        loop {
+            mira.esperar(vigia::CADA_JUGANDO);
+            if tx.send(mira.mirar()).is_err() {
+                return;
+            }
+        }
+    });
     cx.spawn(async move |cx| {
         let mut nada = 0;
         while nada < 2 {
-            cx.background_executor().timer(vigia::CADA_JUGANDO).await;
-            let rastro = rastro.clone();
-            let vista = cx.background_executor().spawn(async move { rastro.mirar() }).await;
+            let Ok(vista) = vistas.recv_async().await else { break };
             nada = if vista == partida::Vista::NoCorre { nada + 1 } else { 0 };
-            if cx.update(|app| app.default_global::<SegundoPlano>().control.turno() != turno) {
+            let sigue = cx.update(|app| {
+                let plano = app.default_global::<SegundoPlano>();
+                if plano.control.turno() != turno {
+                    return false;
+                }
+                if plano.varias != rastro.varias() {
+                    plano.seguir(Some(rastro.clone()));
+                    app.refresh_windows();
+                }
+                true
+            });
+            if !sigue {
                 return;
             }
         }
@@ -163,6 +189,63 @@ fn ruta_real(ruta: &Path) -> PathBuf {
 /// Si hay otra copia escondida con esos datos, le pide que se muestre. Verdadero si ya se muestra.
 pub fn mostrar_la_escondida(datos: &Path) -> bool {
     tray::wake(&clave(Some(datos)))
+}
+
+/// Si hay otra copia abierta con esos datos, la trae delante. Verdadero si esta ya no hace falta. También espera
+/// a una que se está abriendo o cerrando: dos a la vez se pisarían los ajustes.
+pub fn traer_la_abierta(datos: &Path) -> bool {
+    let clave = clave(Some(datos));
+    una_sola(
+        || single_window::raise(&clave),
+        || {
+            // Es de este programa hasta que termine, y entonces la suelta Windows.
+            single_window::claim(&clave).map(std::mem::forget).is_some()
+        },
+        Instant::now,
+        thread::sleep,
+    )
+}
+
+fn una_sola(
+    traer: impl Fn() -> Raised,
+    apartar: impl Fn() -> bool,
+    ahora: impl Fn() -> Instant,
+    dormir: impl Fn(Duration),
+) -> bool {
+    let inicio = ahora();
+    let mut escondida = None;
+    loop {
+        match traer() {
+            Raised::Yes => return true,
+            Raised::Unusable => return false,
+            Raised::Hidden => {
+                if ahora() - *escondida.get_or_insert_with(&ahora) >= APARECIENDO {
+                    return false;
+                }
+            }
+            Raised::Missing => {
+                if apartar() || ahora() - inicio >= ABRIENDO {
+                    return false;
+                }
+            }
+        }
+        dormir(Duration::from_millis(50));
+    }
+}
+
+/// Otra copia que use los mismos datos podrá encontrar esta ventana.
+pub fn dejarse_encontrar(cx: &mut App) {
+    let plano = cx.default_global::<SegundoPlano>();
+    // Si la abrió el vigilante, nadie la había apartado todavía.
+    single_window::claim(&plano.clave).map(std::mem::forget);
+    if let Some(hwnd) = plano.hwnd {
+        single_window::mark(hwnd, &plano.clave);
+    }
+}
+
+/// El juego que abrió la app, si sigue abierto.
+pub fn juego_abierto(cx: &App) -> Option<Rastro> {
+    cx.try_global::<SegundoPlano>()?.rastro.clone()
 }
 
 /// Recuerda la ventana. Hay que llamarla al crearla.
@@ -266,8 +349,13 @@ pub fn turno(cx: &mut App) -> u64 {
 pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &mut App) {
     let plano = cx.default_global::<SegundoPlano>();
     if turno == plano.control.turno() {
+        let habia = plano.varias;
         plano.seguir((!estado.es_final()).then_some(rastro));
+        if plano.varias != habia {
+            cx.refresh_windows();
+        }
     }
+    let plano = cx.default_global::<SegundoPlano>();
     match plano.control.aviso(turno, estado, ajuste) {
         Orden::Nada => {}
         Orden::PonerIcono => poner_icono(turno, cx),
@@ -495,5 +583,39 @@ mod tests {
         assert_eq!(clave(Some(&nueva)), antes);
         // Nadie escondido con esos datos: se abre una copia normal.
         assert!(!mostrar_la_escondida(&una));
+    }
+
+    #[test]
+    fn a_second_copy_waits_for_the_first_and_never_for_long() {
+        use std::cell::Cell;
+        let inicio = Instant::now();
+        // Lo que se ve en cada momento, y desde cuándo está libre: si esta copia sobra, y a los cuántos ms.
+        let probar = |traer: &dyn Fn(u64) -> Raised, libre: u64| {
+            let reloj = Cell::new(Duration::ZERO);
+            let ms = || reloj.get().as_millis() as u64;
+            let sobra = una_sola(
+                || traer(ms()),
+                || ms() >= libre,
+                || inicio + reloj.get(),
+                |espera| reloj.set(reloj.get() + espera),
+            );
+            (sobra, ms())
+        };
+        const NUNCA: u64 = u64::MAX;
+        assert_eq!(probar(&|_| Raised::Missing, 0), (false, 0));
+        assert_eq!(probar(&|_| Raised::Yes, NUNCA), (true, 0));
+        // Dos clics seguidos: la primera todavía no tiene ventana.
+        let tarda = |ms: u64| match ms {
+            0..900 => Raised::Missing,
+            900..1000 => Raised::Hidden,
+            _ => Raised::Yes,
+        };
+        assert_eq!(probar(&tarda, NUNCA), (true, 1000));
+        // La primera se estaba cerrando.
+        assert_eq!(probar(&|_| Raised::Missing, 700), (false, 700));
+        // No contesta, no aparece o no se ve: se abre esta.
+        assert_eq!(probar(&|_| Raised::Unusable, NUNCA), (false, 0));
+        assert_eq!(probar(&|_| Raised::Missing, NUNCA), (false, 10_000));
+        assert_eq!(probar(&|_| Raised::Hidden, NUNCA), (false, 2_000));
     }
 }

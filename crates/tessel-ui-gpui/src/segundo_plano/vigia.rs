@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -20,12 +20,15 @@ use tessel_win32_ffi::{
     registry::{self, Hive},
 };
 
-use super::partida::{Estado, Familia, Partida, Vista, vista_de_steam};
+use super::partida::{Estado, Familia, Partida, Vista, esta_dentro, vista_de_steam};
 
 /// Nunca más de una mirada por segundo.
 const CADA: Duration = Duration::from_secs(1);
 /// Con el juego en marcha basta con menos.
 pub(super) const CADA_JUGANDO: Duration = Duration::from_secs(2);
+/// Recién pedido que se cierren las copias se mira más seguido, y solo un momento.
+const CADA_CERRANDO: Duration = Duration::from_millis(250);
+const CERRANDO: Duration = Duration::from_secs(5);
 
 /// Cómo se sabe si un juego está abierto.
 pub struct Seguimiento {
@@ -39,6 +42,8 @@ pub struct Seguimiento {
     por_programa: bool,
     /// Se abrió una copia por jugador.
     varias: bool,
+    /// Dónde está instalado, aunque de si está abierto informe Steam.
+    instalado: Option<PathBuf>,
 }
 
 /// Lo que necesita otro proceso para seguir mirando el mismo juego.
@@ -48,29 +53,71 @@ pub struct Cedido {
     steam: Option<u32>,
     por_programa: bool,
     varias: bool,
+    instalado: Option<PathBuf>,
+}
+
+/// Cuándo se pidió por última vez que se cerraran las copias.
+#[derive(Default)]
+struct Cierre {
+    pedido: Mutex<Option<Instant>>,
+    cambio: Condvar,
+}
+
+fn reciente(pedido: &Option<Instant>) -> bool {
+    pedido.is_some_and(|pedido| pedido.elapsed() < CERRANDO)
 }
 
 /// El seguimiento en curso, para poder cederlo desde otro hilo.
 #[derive(Clone)]
-pub struct Rastro(Arc<Mutex<Seguimiento>>);
+pub struct Rastro(Arc<Mutex<Seguimiento>>, Arc<Cierre>);
 
 impl Rastro {
+    fn nuevo(seguimiento: Seguimiento) -> Self {
+        Self(Arc::new(Mutex::new(seguimiento)), Arc::default())
+    }
+
     /// Sigue donde lo dejó otro proceso.
     pub(super) fn retomar(cedido: Cedido) -> Self {
-        Self(Arc::new(Mutex::new(Seguimiento::retomar(cedido))))
+        Self::nuevo(Seguimiento::retomar(cedido))
     }
 
     pub(super) fn mirar(&self) -> Vista {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).mirar()
     }
 
+    /// Se abrió una copia por jugador y, la última vez que se miró, quedaba alguna.
     pub(super) fn varias(&self) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).varias()
+        let este = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        este.varias() && este.queda_algo()
+    }
+
+    /// Espera hasta la próxima mirada. Si piden cerrar las copias, no espera más.
+    pub(super) fn esperar(&self, cuanto: Duration) {
+        let pedido = self.1.pedido.lock().unwrap_or_else(PoisonError::into_inner);
+        if reciente(&pedido) {
+            drop(pedido);
+            thread::sleep(CADA_CERRANDO.min(cuanto));
+        } else {
+            drop(self.1.cambio.wait_timeout_while(pedido, cuanto, |pedido| !reciente(pedido)));
+        }
+    }
+
+    /// Cuáles de esos procesos son del juego. Los mira: no es para el hilo de la interfaz.
+    pub fn del_juego(&self, pids: &[u32]) -> Vec<u32> {
+        let mut este = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        este.mirar_procesos();
+        let abiertos = este.familia.abiertos();
+        let instalado = |pid| {
+            este.instalado.as_deref().zip(process_list::program_path(pid)).is_some_and(|(carpeta, ruta)| esta_dentro(carpeta, &ruta))
+        };
+        pids.iter().copied().filter(|pid| abiertos.contains(pid) || instalado(*pid)).collect()
     }
 
     /// Mira los procesos: no es para el hilo de la interfaz.
     pub(super) fn cerrar(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).cerrar();
+        *self.1.pedido.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.1.cambio.notify_all();
     }
 
     pub fn ceder(&self) -> Cedido {
@@ -83,21 +130,22 @@ impl Seguimiento {
     /// Se prepara antes de lanzar, para distinguir lo que ya estaba abierto. `por_programa` dice si se
     /// va a abrir un programa o a pedirle el juego a la tienda.
     pub fn preparar(carpeta: Option<&Path>, steam: Option<u32>, por_programa: bool) -> Self {
+        let instalado = carpeta.and_then(carpeta_local);
         // De un juego que abre Steam ya informa Steam.
-        let carpeta = carpeta.filter(|_| por_programa || steam.is_none()).and_then(carpeta_local);
+        let carpeta = instalado.clone().filter(|_| por_programa || steam.is_none());
         let mut tabla = ProcessTable::default();
         let familia = if por_programa || carpeta.is_some() {
             Familia::new(carpeta, tabla.refresh())
         } else {
             Familia::default()
         };
-        Self { hijos: Vec::new(), familia, tabla, steam, por_programa: false, varias: false }
+        Self { hijos: Vec::new(), familia, tabla, steam, por_programa: false, varias: false, instalado }
     }
 
     /// Sigue donde lo dejó otro proceso. Los programas abiertos se reconocen por su número y su hora.
     pub(super) fn retomar(cedido: Cedido) -> Self {
-        let Cedido { familia, steam, por_programa, varias } = cedido;
-        Self { hijos: Vec::new(), familia, tabla: ProcessTable::default(), steam, por_programa, varias }
+        let Cedido { familia, steam, por_programa, varias, instalado } = cedido;
+        Self { hijos: Vec::new(), familia, tabla: ProcessTable::default(), steam, por_programa, varias, instalado }
     }
 
     pub(super) fn ceder(&self) -> Cedido {
@@ -106,11 +154,16 @@ impl Seguimiento {
             steam: self.steam,
             por_programa: self.por_programa,
             varias: self.varias,
+            instalado: self.instalado.clone(),
         }
     }
 
     pub(super) fn varias(&self) -> bool {
         self.varias
+    }
+
+    fn queda_algo(&self) -> bool {
+        !self.hijos.is_empty() || !self.familia.abiertos().is_empty()
     }
 
     /// Les pide a todas las copias que se cierren, como con su X.
@@ -166,42 +219,46 @@ fn leer_steam(app_id: u32) -> Vista {
 }
 
 /// Mira hasta que el juego termina, no empieza, o se lanza otro (`vigente` deja de ser `turno`).
-/// `avisar` recibe solo los cambios, con el seguimiento por si hay que cederlo, y devuelve falso si ya nadie escucha.
+/// `avisar` recibe solo los cambios, también si aparecen o dejan de quedar varias copias, con el seguimiento por si hay que cederlo, y devuelve falso si ya nadie escucha.
 pub fn vigilar(
     seguimiento: Seguimiento,
     turno: u64,
     vigente: Arc<AtomicU64>,
     avisar: impl Fn(Estado, &Rastro) -> bool + Send + 'static,
 ) {
-    let rastro = Rastro(Arc::new(Mutex::new(seguimiento)));
+    let rastro = Rastro::nuevo(seguimiento);
     // Si no arranca, la app sigue como si no se supiera nada: la ventana no se esconde.
     let _ = thread::Builder::new().name("tessel-partida".to_owned()).spawn(move || {
         seguir(
-            || rastro.mirar(),
+            || (rastro.mirar(), rastro.varias()),
             || vigente.load(Ordering::SeqCst) == turno,
             Instant::now,
-            thread::sleep,
+            |cuanto| rastro.esperar(cuanto),
             |estado| avisar(estado, &rastro),
         );
     });
 }
 
 fn seguir(
-    mut mirar: impl FnMut() -> Vista,
+    mut mirar: impl FnMut() -> (Vista, bool),
     sigue_vigente: impl Fn() -> bool,
     ahora: impl Fn() -> Instant,
     mut dormir: impl FnMut(Duration),
     avisar: impl Fn(Estado) -> bool,
 ) {
     let mut partida = Partida::new(ahora());
+    let mut habia = None;
     while sigue_vigente() {
-        let vista = mirar();
-        if let Some(estado) = partida.ver(vista, ahora())
+        let (vista, varias) = mirar();
+        let cambio = partida.ver(vista, ahora());
+        let jugando = !matches!(partida.estado(), Estado::Esperando | Estado::SeCerro);
+        // El juego se da por terminado un poco después, pero de las copias ya no queda ninguna.
+        let copias = jugando && habia.replace(varias).is_some_and(|habia| habia != varias);
+        if let Some(estado) = cambio.or_else(|| copias.then(|| partida.estado()))
             && (!sigue_vigente() || !avisar(estado) || estado.es_final())
         {
             return;
         }
-        let jugando = !matches!(partida.estado(), Estado::Esperando | Estado::SeCerro);
         dormir(if jugando { CADA_JUGANDO } else { CADA });
     }
 }
@@ -217,7 +274,7 @@ mod tests {
         let reloj = Cell::new(Duration::ZERO);
         let (vistos, esperas) = (RefCell::default(), RefCell::new(Vec::new()));
         seguir(
-            || vista(reloj.get().as_secs()),
+            || (vista(reloj.get().as_secs()), false),
             || reloj.get().as_secs() < vigente_hasta,
             || inicio + reloj.get(),
             |espera| {
@@ -247,6 +304,72 @@ mod tests {
         assert!(esperas[..33].iter().all(|espera| *espera == CADA));
     }
 
+    /// Las copias se dejan de anunciar en cuanto no queda ninguna, sin esperar al final de la partida.
+    #[test]
+    fn the_last_copy_is_told_before_the_game_is_over() {
+        let inicio = Instant::now();
+        let reloj = Cell::new(Duration::ZERO);
+        let vistos = RefCell::new(Vec::new());
+        let abiertas = || reloj.get().as_secs() < 20;
+        seguir(
+            || (if abiertas() { Vista::Corre } else { Vista::NoCorre }, abiertas()),
+            || true,
+            || inicio + reloj.get(),
+            |espera| reloj.set(reloj.get() + espera),
+            |estado| {
+                vistos.borrow_mut().push((estado, abiertas()));
+                true
+            },
+        );
+        assert_eq!(
+            vistos.into_inner(),
+            [(Estado::Jugando, true), (Estado::Jugando, false), (Estado::Terminado, false)]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_count_while_one_is_open_and_closing_them_hurries_the_look() {
+        use std::process::{Command, Stdio};
+        let abrir = || Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let rastro = Rastro::nuevo(Seguimiento::preparar(None, None, true).con_hijos([abrir(), abrir()]));
+        let pids: Vec<u32> = rastro.0.lock().unwrap().hijos.iter().map(Child::id).collect();
+        assert_eq!(rastro.del_juego(&[pids[1], std::process::id(), pids[0]]), [pids[1], pids[0]]);
+        for quedan in [1, 0] {
+            assert!(rastro.varias());
+            let mut hijo = rastro.0.lock().unwrap().hijos.remove(0);
+            hijo.kill().unwrap();
+            hijo.wait().unwrap();
+            assert_eq!(rastro.mirar() == Vista::Corre, quedan > 0);
+        }
+        assert!(!rastro.varias());
+        // Si la app se cierra ahora, quien siga sabe que las hubo.
+        assert!(rastro.ceder().varias);
+
+        let otro = rastro.clone();
+        let espera = thread::spawn(move || {
+            let inicio = Instant::now();
+            otro.esperar(Duration::from_secs(60));
+            otro.esperar(Duration::from_secs(60));
+            inicio.elapsed()
+        });
+        thread::sleep(Duration::from_millis(100));
+        rastro.cerrar();
+        assert!(espera.join().unwrap() < Duration::from_secs(30));
+    }
+
+    /// De un juego que abre Steam se conoce la carpeta, aunque no se sigan sus procesos.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_of_the_installed_game_is_recognized() {
+        let yo = std::env::current_exe().unwrap();
+        let aqui = Rastro::nuevo(Seguimiento::preparar(yo.parent(), Some(u32::MAX), false));
+        assert_eq!(aqui.del_juego(&[std::process::id()]), [std::process::id()]);
+        let dir = tempfile::tempdir().unwrap();
+        let otra = Rastro::nuevo(Seguimiento::preparar(Some(dir.path()), Some(u32::MAX), false));
+        assert!(otra.del_juego(&[std::process::id()]).is_empty());
+    }
+
     #[test]
     fn launching_another_game_stops_the_previous_watcher() {
         let (estados, esperas) = recorrer(|_| Vista::Corre, 50);
@@ -273,7 +396,7 @@ mod tests {
         use std::process::{Command, Stdio};
         let seguimiento = Seguimiento::preparar(None, None, true);
         let hijo = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn();
-        let rastro = Rastro(Arc::new(Mutex::new(seguimiento.con_hijos([hijo.unwrap()]))));
+        let rastro = Rastro::nuevo(seguimiento.con_hijos([hijo.unwrap()]));
         assert_eq!(rastro.mirar(), Vista::Corre);
         let texto = serde_json::to_string(&rastro.ceder()).unwrap();
         let mut otro = Seguimiento::retomar(serde_json::from_str(&texto).unwrap());

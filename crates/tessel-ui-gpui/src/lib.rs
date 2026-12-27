@@ -465,7 +465,7 @@ pub fn run_app() {
     if let Some((data_dir, ..)) = &stable
         && vuelta.is_none()
         && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some())
-        && segundo_plano::mostrar_la_escondida(data_dir)
+        && (segundo_plano::mostrar_la_escondida(data_dir) || segundo_plano::traer_la_abierta(data_dir))
     {
         return;
     }
@@ -775,6 +775,9 @@ pub fn run_app() {
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 warn_before_closing(settings_writer.clone(), &stores, window, cx);
                 segundo_plano::conectar(own_data.as_deref(), window, cx);
+                if relevo_permitido {
+                    segundo_plano::dejarse_encontrar(cx);
+                }
                 if let Some(partida) = partida {
                     segundo_plano::retomar(partida, cx);
                 }
