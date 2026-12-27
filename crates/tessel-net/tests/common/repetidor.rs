@@ -29,6 +29,15 @@ pub struct Relay {
 
 impl Relay {
     pub fn open(ip: Ipv4Addr, code: &str) -> Self {
+        Self::start(ip, code, None)
+    }
+
+    /// Sin pausas, pero por aquí solo caben `limit` bytes por segundo en cada sentido.
+    pub fn narrow(ip: Ipv4Addr, code: &str, limit: u32) -> Self {
+        Self::start(ip, code, Some(limit))
+    }
+
+    fn start(ip: Ipv4Addr, code: &str, limit: Option<u32>) -> Self {
         let runtime = Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let listener = runtime.block_on(TcpListener::bind((ip, 0))).unwrap();
         let (target, code) = redirect(ip, code, listener.local_addr().unwrap().port());
@@ -41,8 +50,8 @@ impl Relay {
                 host.set_nodelay(true).unwrap();
                 let (from_guest, to_guest) = guest.into_split();
                 let (from_host, to_host) = host.into_split();
-                tokio::spawn(pipe(from_guest, to_host, seed, is_cut.clone()));
-                tokio::spawn(pipe(from_host, to_guest, seed + 1, is_cut.clone()));
+                tokio::spawn(pipe(from_guest, to_host, seed, limit, is_cut.clone()));
+                tokio::spawn(pipe(from_host, to_guest, seed + 1, limit, is_cut.clone()));
                 seed += 2;
             }
         });
@@ -55,7 +64,13 @@ impl Relay {
     }
 }
 
-async fn pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut seed: u32, mut is_cut: watch::Receiver<bool>) {
+async fn pipe(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    mut seed: u32,
+    limit: Option<u32>,
+    mut is_cut: watch::Receiver<bool>,
+) {
     // Lo que va en camino: la espera de un trozo no frena la lectura del siguiente.
     let (tx, mut rx) = mpsc::channel::<(Instant, Vec<u8>)>(256);
     let read = async move {
@@ -68,10 +83,13 @@ async fn pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut seed: u32, mu
             }
             data.truncate(len);
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let again = if (seed >> 16) % 50 == 0 { 200 } else { 0 };
+            let again = if limit.is_none() && (seed >> 16) % 50 == 0 { 200 } else { 0 };
             let delay = Duration::from_millis(40 + u64::from((seed >> 8) % 21) + again);
             // Nada adelanta a lo que salió antes.
             due = due.max(Instant::now() + delay);
+            if let Some(limit) = limit {
+                due += Duration::from_secs_f64(len as f64 / f64::from(limit));
+            }
             if tx.send((due, data)).await.is_err() {
                 return;
             }

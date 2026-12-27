@@ -290,6 +290,14 @@ mod native {
             }
         }
 
+        /// Cambia el peso desde el próximo cuadro, sin empezar de nuevo. Falso si el códec no sabe.
+        pub fn set_bits(&mut self, bits_per_second: u32) -> bool {
+            self.settings.as_ref().is_some_and(|settings| {
+                // SAFETY: el valor vive durante la llamada.
+                unsafe { settings.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bits_per_second)) }.is_ok()
+            })
+        }
+
         /// `time_us` crece de un cuadro al siguiente. Con `key`, este se puede ver sin los anteriores.
         pub fn encode(&mut self, image: &Image, time_us: u64, key: bool) -> io::Result<Vec<Encoded>> {
             if (image.width, image.height) != (self.width, self.height) || image.data.len() != nv12_len(self.width, self.height) {
@@ -414,6 +422,9 @@ mod other {
         pub fn new(_width: u32, _height: u32, _fps: u32, _bits_per_second: u32) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
         }
+        pub fn set_bits(&mut self, _bits_per_second: u32) -> bool {
+            match self.0 {}
+        }
         pub fn encode(&mut self, _image: &Image, _time_us: u64, _key: bool) -> io::Result<Vec<Encoded>> {
             match self.0 {}
         }
@@ -513,6 +524,41 @@ mod tests {
             assert!(seen >= 14, "desde {start}: {seen}");
         }
         assert!(encoder.encode(&Image::default(), 0, false).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_weight_changes_without_starting_again() {
+        let (width, height) = (640, 360);
+        let mut encoder = Encoder::new(width, height, 30, 6_000_000).unwrap();
+        let mut noise = 1u32;
+        let mut second = |encoder: &mut Encoder, from: u64| {
+            let mut bytes = 0;
+            for index in from..from + 30 {
+                let mut random = |range: u32| {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (noise >> 16) % range
+                };
+                // Cuadros grandes con grano encima, distintos cada vez: con poco peso se pierde el grano. Con puro
+                // ruido no hay nada que quitar, y pesa lo mismo se pida lo que se pida.
+                let blocks: Vec<u32> = (0..40).map(|_| 70 + random(90)).collect();
+                let data = (0..nv12_len(width, height))
+                    .map(|at| (blocks[(at / 16 + at / (width as usize * 16) * 7) % blocks.len()] + random(24)) as u8)
+                    .collect();
+                for part in encoder.encode(&Image { width, height, data }, index * 33_333, false).unwrap() {
+                    assert!(index == 0 || !part.key, "cuadro {index}");
+                    bytes += part.data.len();
+                }
+            }
+            bytes
+        };
+        second(&mut encoder, 0);
+        let before = second(&mut encoder, 30);
+        assert!(encoder.set_bits(1_500_000));
+        second(&mut encoder, 60);
+        let after = second(&mut encoder, 90);
+        println!("un segundo: {before} bytes a 6 Mb/s y {after} a 1.5 Mb/s");
+        assert!(after * 2 < before, "{before} y luego {after}");
     }
 
     #[cfg(windows)]
