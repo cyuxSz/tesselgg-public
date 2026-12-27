@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
-pub mod actions;
 pub mod ambientes;
 pub mod bridge;
 pub mod collections;
 pub mod fonts;
+mod handlers;
+pub mod idioma;
+pub mod locales;
 mod mandos;
 pub mod perf;
 pub mod perfiles;
@@ -21,10 +23,12 @@ use std::{
 
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use segundo_plano::relevo::Motivo;
 use state::{
     AppStores, AudioPrivacyStore, CatalogStore, ControllerStore, DockState, DockStyle, GameSource,
     SessionStore,
 };
+use views::{EstadoVentana, Lugar, LugarVentana};
 
 pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -63,8 +67,14 @@ pub enum StartupView {
     Ajustes,
     /// Ajustes con el selector de ambientes abierto.
     AjustesAmbientes,
+    /// Ajustes con el aviso de la primera carpeta de juegos.
+    AjustesLocales,
+    /// El selector de ambientes con el resultado de una acción encima.
+    AjustesAviso,
     Filtros,
     Sofa,
+    /// El modo sofá con el tablero completo.
+    SofaTablero,
     /// Editor de «Tu Teso» en una de sus pestañas: `teso` o `teso-<pestaña>`.
     Teso(u8),
     /// Todos los animales, mandos y tamaños.
@@ -74,6 +84,8 @@ pub enum StartupView {
     Perfiles(u8),
     /// Tablero completo con los perfiles de cada asiento a la vista.
     DockPerfiles,
+    /// Editor de Vista dividida: `dividida-<caso>`, siempre con pantallas de muestra.
+    Dividida(u8),
     /// `tablero-<estilo>-<tamaño>-<jugadores>`, siempre con juegos de muestra.
     Tablero {
         style: DockStyle,
@@ -110,13 +122,17 @@ impl StartupView {
             "audio" => Self::Audio,
             "ajustes" => Self::Ajustes,
             "ajustes-ambientes" => Self::AjustesAmbientes,
+            "ajustes-locales" => Self::AjustesLocales,
+            "ajustes-aviso" => Self::AjustesAviso,
             "filtros" => Self::Filtros,
             "sofa" => Self::Sofa,
+            "sofa-tablero" => Self::SofaTablero,
             "teso" => Self::Teso(0),
             "teso-hoja" => Self::TesoHoja,
             "dock-perfiles" => Self::DockPerfiles,
             _ => Self::teso_from_name(name)
                 .or_else(|| Self::perfiles_from_name(name))
+                .or_else(|| Self::dividida_from_name(name))
                 .or_else(|| Self::board_from_name(name))
                 .unwrap_or(Self::Biblioteca),
         }
@@ -135,6 +151,12 @@ impl StartupView {
         };
         let i = views::teso::DIALOGOS.iter().position(|d| *d == dialogo)?;
         Some(Self::Perfiles(i as u8))
+    }
+
+    fn dividida_from_name(name: &str) -> Option<Self> {
+        let sample = name.strip_prefix("dividida-")?;
+        let i = views::split_editor::SAMPLES.iter().position(|(name, _)| *name == sample)?;
+        Some(Self::Dividida(i as u8))
     }
 
     fn board_from_name(name: &str) -> Option<Self> {
@@ -164,9 +186,9 @@ impl StartupView {
         })
     }
 
-    /// Las vistas del tablero traen su juego de muestra aunque falte `--demo`.
+    /// Las vistas del tablero y de Vista dividida traen su juego de muestra aunque falte `--demo`.
     fn needs_samples(self) -> bool {
-        matches!(self, Self::Tablero { .. })
+        matches!(self, Self::Tablero { .. } | Self::Dividida(_))
     }
 
     /// Vistas de captura que fuerzan un tema o sirven para probar: no deben pisar los ajustes guardados.
@@ -180,8 +202,10 @@ impl StartupView {
                 | Self::AmbienteRetro
                 | Self::AmbienteVaporwave
                 | Self::Sofa
+                | Self::SofaTablero
                 | Self::Teso(_)
                 | Self::TesoHoja
+                | Self::Dividida(_)
                 | Self::Tablero { .. }
         )
     }
@@ -206,8 +230,6 @@ impl StartupView {
 /// Carpetas de datos, portadas y rásteres.
 type StorageDirs = (PathBuf, PathBuf, PathBuf);
 
-const TEMPORARY_SESSION: &str = "No se encontró tu carpeta de usuario. Esta sesión es temporal: \
-     los ajustes, las colecciones y las portadas no se conservarán.";
 const TEMP_DIR_ATTEMPTS: usize = 16;
 
 fn resolve_user_storage_dirs() -> Option<StorageDirs> {
@@ -228,15 +250,16 @@ fn open_storage(
         let loaded = settings::load(&dirs.0);
         return (Some(dirs), loaded);
     }
+    let idioma = idioma::Idioma::default();
     let random_name = || format!("tesselgg-{:032x}", rand::random::<u128>());
     let (dirs, notice) = match create_private_dir(temp_base, random_name) {
         Ok(temp) => (
             Some(with_cache(temp.join("data"), temp.join("cache"))),
-            TEMPORARY_SESSION.to_owned(),
+            idioma::general::SESION_TEMPORAL.get(idioma).to_owned(),
         ),
         Err(error) => (
             None,
-            format!("{TEMPORARY_SESSION} Tampoco se pudo crear una carpeta temporal: {error}"),
+            idioma::general::sesion_temporal_sin_carpeta(idioma, &error.to_string()),
         ),
     };
     let loaded = settings::Loaded {
@@ -285,12 +308,28 @@ fn storage_dirs(
     }
 }
 
-fn startup_view_from_process() -> StartupView {
+fn startup_view_from_process() -> (StartupView, (f32, f32)) {
     let name = std::env::args()
         .find_map(|arg| arg.strip_prefix("--vista=").map(str::to_owned))
         .or_else(|| std::env::var("TESSEL_VISTA").ok())
         .unwrap_or_else(|| "biblioteca".to_owned());
-    StartupView::from_name(&name)
+    let (name, size) = split_window_size(&name);
+    (StartupView::from_name(name), size)
+}
+
+const WINDOW_SIZE: (f32, f32) = (1280., 800.);
+
+/// `--vista=<nombre>+<ancho>x<alto>` abre la ventana con ese tamaño, para las capturas. Un tamaño
+/// que no se entiende o no cabe en ninguna pantalla no cuenta.
+fn split_window_size(name: &str) -> (&str, (f32, f32)) {
+    let Some((view, size)) = name.split_once('+') else {
+        return (name, WINDOW_SIZE);
+    };
+    let size = size.split_once('x').and_then(|(w, h)| {
+        let side = |text: &str| text.parse::<u16>().ok().filter(|v| (400..=8000).contains(v));
+        Some((side(w)?.into(), side(h)?.into()))
+    });
+    (view, size.unwrap_or(WINDOW_SIZE))
 }
 
 /// `--ambiente=<id>`, `--ambiente=<id>:claro` u `:oscuro`: para capturas y para probar un archivo.
@@ -320,12 +359,12 @@ impl ForcedAtmosphere {
 }
 
 /// Los juegos de muestra solo existen con `--demo`; sin él se anuncia el primer escaneo.
-fn catalog_for_startup(demo: bool) -> CatalogStore {
+fn catalog_for_startup(demo: bool, idioma: idioma::Idioma) -> CatalogStore {
     if demo {
-        return CatalogStore::with_samples();
+        return CatalogStore::with_samples(idioma);
     }
     let mut catalog = CatalogStore::default();
-    catalog.begin_scan();
+    catalog.begin_scan(idioma);
     catalog
 }
 
@@ -339,6 +378,67 @@ fn session_for_startup(explicit_demo: bool) -> SessionStore {
     session
 }
 
+/// La app que vuelve después de un juego.
+struct Vuelta {
+    motivo: Motivo,
+    /// Puede ponerse delante sin quitarle el foco a otro programa.
+    activar: bool,
+    lugar: Option<Lugar>,
+}
+
+impl Vuelta {
+    fn recibir(motivo: Motivo) -> Self {
+        let lugar = segundo_plano::relevo::recibir();
+        let activar = match motivo {
+            Motivo::Pedida => true,
+            Motivo::Termino => tessel_win32_ffi::background_window::focus_is_free(),
+            Motivo::SinIcono => false,
+        };
+        Self { motivo, activar, lugar }
+    }
+
+    fn ventana(&self) -> Option<LugarVentana> {
+        self.lugar.as_ref()?.ventana
+    }
+
+    /// Enseña la ventana sin ponerla delante.
+    fn mostrar_detras(motivo: Motivo, ventana: Option<LugarVentana>, hwnd: isize) {
+        use tessel_win32_ffi::background_window::{self, Place};
+        let place = ventana
+            .and_then(|ventana| ventana.pixeles)
+            .map(|[left, top, right, bottom]| Place { left, top, right, bottom });
+        let maximizada = ventana.is_some_and(|ventana| ventana.estado != EstadoVentana::Normal);
+        if motivo == Motivo::SinIcono {
+            background_window::show_minimized(hwnd);
+            // Minimizada no se dibuja, y es el primer dibujo el que la descubre.
+            tessel_win32_ffi::window_ops::set_window_cloaked(hwnd, false);
+        } else if maximizada {
+            background_window::show_maximized(hwnd, place);
+        } else {
+            background_window::show(hwnd, place, false, false);
+        }
+    }
+}
+
+/// Prepara la app para irse mientras se juega: guarda todo y apunta dónde estaba el usuario. `None` si
+/// ahora se perdería algo.
+fn preparar_relevo(
+    view: &Entity<views::MainWindow>,
+    writer: &settings::SettingsWriter,
+    stores: &AppStores,
+    ventana: AnyWindowHandle,
+    place: Option<tessel_win32_ffi::background_window::Place>,
+    cx: &mut App,
+) -> Option<String> {
+    let mut lugar = view.read(cx).lugar(cx)?;
+    let bounds = ventana.update(cx, |_, window, _| window.window_bounds()).ok()?;
+    let pixeles = place.map(|place| [place.left, place.top, place.right, place.bottom]);
+    lugar.ventana = Some(LugarVentana::de(bounds, pixeles));
+    writer.flush(stores.theme_atmosphere.read(cx).clone()).ok()?;
+    stores.perfiles.read(cx).terminar().ok()?;
+    serde_json::to_string(&lugar).ok()
+}
+
 /// Abierta sin pedir nada especial. Una vista de captura o de prueba siempre abre su propia ventana.
 fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> bool {
     !forced_view
@@ -348,27 +448,35 @@ fn is_plain_start(args: impl IntoIterator<Item = String>, forced_view: bool) -> 
 }
 
 pub fn run_app() {
+    if segundo_plano::relevo::vigilar_si_toca() {
+        return;
+    }
     perf::init_process_start();
+    let vuelta = Motivo::de_argumentos(std::env::args().skip(1)).map(Vuelta::recibir);
     let stable = resolve_user_storage_dirs();
     // Escondida junto al reloj con estos mismos datos: se muestra esa y no se abre otra.
     if let Some((data_dir, ..)) = &stable
+        && vuelta.is_none()
         && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some())
         && segundo_plano::mostrar_la_escondida(data_dir)
     {
         return;
     }
-    let startup_view = startup_view_from_process();
+    let (startup_view, window_size) = startup_view_from_process();
     let explicit_demo = std::env::args().any(|arg| arg == "--demo");
     let demo = startup_view.needs_samples() || explicit_demo;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::base::init(cx);
+            views::bind_keys(cx);
             fonts::register(cx);
 
             // En una sesión temporal no se confirma un guardado que se perdería al cerrar.
             let collections_dir = stable.as_ref().map(|(data_dir, ..)| data_dir.clone());
             let (storage, mut settings) = open_storage(stable, &std::env::temp_dir());
+            let initial_idioma = settings.theme.idioma;
+            idioma::fijar_actual(initial_idioma);
 
             if let Some((data_dir, ..)) = &storage {
                 ambientes::carga::usar_carpeta(ambientes::carga::carpeta(data_dir));
@@ -378,13 +486,20 @@ pub fn run_app() {
             if let Some(forced) = &forced {
                 forced.apply(&mut settings.theme);
             }
-            let atmospheres = ambientes::carga::recargar();
-            settings.notice = [settings.notice, atmospheres.aviso_si_falta(&settings.theme.atmosphere)]
-                .into_iter()
-                .flatten()
-                .reduce(|all, notice| format!("{all}\n{notice}"));
+            let atmospheres = ambientes::carga::recargar(initial_idioma);
+            settings.notice = [
+                settings.notice,
+                atmospheres.aviso_si_falta(&settings.theme.atmosphere, initial_idioma),
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(|all, notice| format!("{all}\n{notice}"));
 
-            let catalog = cx.new(|_| catalog_for_startup(demo));
+            let catalog = cx.new(|_| {
+                let mut catalog = catalog_for_startup(demo, initial_idioma);
+                catalog.capture_only = startup_view.needs_samples() && !explicit_demo;
+                catalog
+            });
             let session = cx.new(|_| {
                 let mut session = session_for_startup(explicit_demo);
                 session.notice = settings.notice;
@@ -401,12 +516,14 @@ pub fn run_app() {
                 collections_dir.as_deref().filter(|_| !startup_view.overrides_theme()),
                 adopcion,
                 &settings.theme.teso,
+                initial_idioma,
                 &session,
                 cx,
             );
             let theme_atmosphere = cx.new(|_| settings.theme);
             let theme_for_games = theme_atmosphere.clone();
             let own_data = collections_dir.clone();
+            let split_dir = split_dir(collections_dir.as_deref(), demo, startup_view);
             let mut settings_writer = None;
             if let Some((data_dir, ..)) = &storage
                 && settings.writable
@@ -419,6 +536,7 @@ pub fn run_app() {
             let collections = collections::open(
                 collections_dir.as_deref(),
                 collections::previous_file().as_deref(),
+                initial_idioma,
             );
             if let Some(notice) = &collections.notice {
                 session.update(cx, |session, _| session.add_notice(notice));
@@ -444,9 +562,11 @@ pub fn run_app() {
                 theme_atmosphere,
                 perfiles,
                 collections: std::rc::Rc::new(collections),
-                nav_section: startup_view.nav_section(demo),
+                split_dir,
+                nav_section: startup_view.nav_section(explicit_demo),
             };
 
+            perf::watch_memory(cx);
             teso::imagenes::arrancar(cx);
             ambientes::imagenes::arrancar(cx);
             let (raster_dispatcher, raster_rx) = bridge::raster_cache::start_raster_workers(raster_dir);
@@ -484,6 +604,7 @@ pub fn run_app() {
 
             let startup_tx = command_tx.clone();
             let initial_fetch_covers = stores.theme_atmosphere.read(cx).fetch_store_covers;
+            let initial_folders = locales::rutas(stores.theme_atmosphere.read(cx));
             let demo_cloud_targets: Vec<bridge::CloudCoverTarget> = views::u7_data::GAMES
                 .iter()
                 .filter(|g| demo && !g.installed && g.store == "steam")
@@ -574,9 +695,26 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
-                        bridge::BackendEvent::Partida { turno, estado } => {
+                        // El de un lanzamiento anterior ya no dice nada del juego de ahora.
+                        bridge::BackendEvent::Acomodo { turno, .. }
+                            if turno != segundo_plano::turno(app) => {}
+                        bridge::BackendEvent::Acomodo { game_id, bien, mensaje, .. } => {
+                            if !bien {
+                                segundo_plano::avisar(&mensaje, app);
+                            }
+                            let selected = catalog.read(app).selected_game_id.clone();
+                            session.update(app, |session, cx| {
+                                session.finish_arranging(selected.as_deref(), &game_id, bien, mensaje);
+                                cx.notify();
+                            });
+                        }
+                        bridge::BackendEvent::Partida { turno, estado, rastro } => {
+                            controller.update(app, |controller, cx| {
+                                controller.game_changed(turno, estado);
+                                cx.notify();
+                            });
                             let on_launch = theme_for_games.read(app).on_launch;
-                            segundo_plano::aviso(turno, estado, on_launch, app);
+                            segundo_plano::aviso(turno, estado, rastro, on_launch, app);
                         }
                         bridge::BackendEvent::CoverImportFinished { game_id, error } => {
                             session.update(app, |session, cx| {
@@ -590,11 +728,12 @@ pub fn run_app() {
             .detach();
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.0), px(800.0)),
-                    cx,
-                ))),
+                window_bounds: Some(
+                    vuelta.as_ref().and_then(|vuelta| vuelta.ventana()?.bounds()).unwrap_or_else(|| {
+                        let tamano = size(px(window_size.0), px(window_size.1));
+                        WindowBounds::Windowed(Bounds::centered(None, tamano, cx))
+                    }),
+                ),
                 titlebar: Some(TitlebarOptions {
                     title: Some("TesselGG".into()),
                     // La app dibuja su propia barra; ver `render_window_controls`.
@@ -606,8 +745,16 @@ pub fn run_app() {
                 ..Default::default()
             };
 
+            let relevo_permitido = own_data.is_some()
+                && is_plain_start(std::env::args().skip(1), std::env::var_os("TESSEL_VISTA").is_some());
+            let detras = vuelta
+                .as_ref()
+                .filter(|vuelta| !vuelta.activar)
+                .map(|vuelta| (vuelta.motivo, vuelta.ventana()));
+            let vuelve = vuelta.is_some();
+            let lugar = vuelta.and_then(|vuelta| vuelta.lugar);
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                warn_before_closing(settings_writer, &stores, window, cx);
+                warn_before_closing(settings_writer.clone(), &stores, window, cx);
                 segundo_plano::conectar(own_data.as_deref(), window, cx);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
@@ -628,6 +775,23 @@ pub fn run_app() {
                         cx,
                     )
                 });
+                if let Some(lugar) = lugar {
+                    view.update(cx, |view, cx| view.volver_a(lugar, cx));
+                }
+                if let Some(writer) = settings_writer.filter(|_| relevo_permitido) {
+                    let (view, ventana) = (view.clone(), Window::window_handle(window));
+                    segundo_plano::permitir_relevo(
+                        move |place, cx| preparar_relevo(&view, &writer, &stores, ventana, place, cx),
+                        cx,
+                    );
+                }
+                if let Some((motivo, sitio)) = detras
+                    && let Some(hwnd) = window_hwnd(window)
+                {
+                    // Fuera de esta actualización: Windows avisa a la ventana antes de volver.
+                    cx.spawn(async move |_| Vuelta::mostrar_detras(motivo, sitio, hwnd)).detach();
+                    return view;
+                }
                 // Activa la ventana mientras está oculta por DWMWA_CLOAK para que GPUI dibuje y
                 // presente el primer frame opaco antes de mostrarla al usuario.
                 window.activate_window();
@@ -637,7 +801,10 @@ pub fn run_app() {
             // Arranca el precalentamiento de portadas visibles y el escaneo de bibliotecas justo
             // tras abrir la ventana para no competir con la inicialización D3D11 ni el primer frame.
             cx.spawn(async move |cx| {
-                let _ = open_task.await;
+                let abierta = open_task.await.is_ok();
+                if vuelve && abierta {
+                    segundo_plano::relevo::ya_volvi();
+                }
                 let _ = cx.update(|_| {
                     views::artwork::preheat_visible_startup_rasters(
                         &initial_palette,
@@ -648,6 +815,10 @@ pub fn run_app() {
                     .send_async(bridge::BackendCommand::SetFetchStoreCovers(
                         initial_fetch_covers,
                     ))
+                    .await;
+                // Antes del escaneo, para que las incluya.
+                let _ = startup_tx
+                    .send_async(bridge::BackendCommand::SetLocalFolders(initial_folders))
                     .await;
                 // El modo de muestra es el de las capturas de referencia: nunca lleva logos ajenos.
                 if !demo {
@@ -671,6 +842,11 @@ pub fn run_app() {
         });
 }
 
+/// Dónde se guardan los acomodos de Vista dividida. Las muestras no leen ni escriben los del usuario.
+fn split_dir(data_dir: Option<&Path>, demo: bool, view: StartupView) -> Option<PathBuf> {
+    data_dir.filter(|_| !demo && !view.overrides_theme()).map(Path::to_owned)
+}
+
 /// Abre los perfiles en otro hilo. Sin una carpeta estable no hay perfiles, y los de muestra solo
 /// existen con `--demo`.
 fn open_profiles(
@@ -678,13 +854,14 @@ fn open_profiles(
     data_dir: Option<&Path>,
     adopcion: Option<perfiles::Adopcion>,
     teso: &teso::Teso,
+    idioma: idioma::Idioma,
     session: &Entity<SessionStore>,
     cx: &mut App,
 ) -> Entity<perfiles::PerfilesStore> {
     let (store, respuestas) = match data_dir {
-        _ if demo => (perfiles::PerfilesStore::de_muestra(teso), None),
+        _ if demo => (perfiles::PerfilesStore::de_muestra(teso, idioma), None),
         None => (perfiles::PerfilesStore::sin_carpeta(), None),
-        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion)),
+        Some(dir) => perfiles::PerfilesStore::abrir(profile_dirs(dir, adopcion), idioma),
     };
     let store = cx.new(|_| store);
     let Some(respuestas) = respuestas else {
@@ -776,14 +953,16 @@ fn warn_before_closing(
     let perfiles = stores.perfiles.clone();
     let session = stores.session.clone();
     window.on_window_should_close(cx, move |_, cx| {
-        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(theme.read(cx).clone()));
+        let current = theme.read(cx).clone();
+        let idioma = current.idioma;
+        let settings = writer.as_ref().map_or(Ok(()), |writer| writer.flush(current));
         let flushed = settings.and(perfiles.read(cx).terminar());
-        let shown = session.read(cx).notice.as_deref();
-        let Some(notice) = settings::closing_notice(flushed, shown) else {
+        let shown = session.read(cx).visible_notice();
+        let Some(notice) = settings::closing_notice(flushed, shown, idioma) else {
             return true;
         };
         session.update(cx, |session, cx| {
-            session.notice = Some(notice);
+            session.notice_first(notice);
             cx.notify();
         });
         // «Salir» desde el ícono: el aviso no se vería con la ventana escondida.
@@ -799,9 +978,9 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn samples_need_the_demo_flag() {
-        let real = catalog_for_startup(false);
+        let real = catalog_for_startup(false, idioma::Idioma::En);
         assert!(real.games.is_empty() && real.is_scanning && !real.demo);
-        let demo = catalog_for_startup(true);
+        let demo = catalog_for_startup(true, idioma::Idioma::En);
         assert_eq!(demo.games.len(), 14);
         assert!(!demo.is_scanning && demo.demo);
     }
@@ -829,25 +1008,37 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn startup_views_work_with_and_without_demo() {
-        for (name, section) in [
-            ("handlers", NavSection::Handlers),
-            ("mods", NavSection::Mods),
-            ("amigos", NavSection::Amigos),
-            ("doctor", NavSection::Doctor),
-        ] {
-            let view = StartupView::from_name(name);
-            assert_eq!(view.nav_section(true), section);
-            assert_eq!(view.nav_section(false), NavSection::Bibliotecas);
+        let mods = StartupView::from_name("mods");
+        assert_eq!(mods.nav_section(true), NavSection::Mods);
+        assert_eq!(mods.nav_section(false), NavSection::Mods);
+        for demo in [false, true] {
+            assert_eq!(StartupView::from_name("doctor").nav_section(demo), NavSection::Doctor);
+            assert_eq!(StartupView::from_name("amigos").nav_section(demo), NavSection::Amigos);
         }
+        let handlers = StartupView::from_name("handlers");
+        assert_eq!(handlers.nav_section(false), NavSection::Handlers);
+        assert_eq!(handlers.nav_section(true), NavSection::Handlers);
         let pads = StartupView::from_name("mandos");
         assert_eq!(pads.nav_section(false), NavSection::Mandos);
         let add = StartupView::from_name("amigos-agregar");
         assert_eq!(add, StartupView::AmigosAgregar);
         assert_eq!(add.nav_section(true), NavSection::Amigos);
-        assert_eq!(add.nav_section(false), NavSection::Bibliotecas);
+        assert_eq!(add.nav_section(false), NavSection::Amigos);
         let picker = StartupView::from_name("ajustes-ambientes");
         assert_eq!(picker, StartupView::AjustesAmbientes);
         assert!(!picker.overrides_theme());
+        for (name, expected) in [
+            ("ajustes", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800x600", ("ajustes", (800., 600.))),
+            ("ajustes+1900x1000", ("ajustes", (1900., 1000.))),
+            ("ajustes+", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+800", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+0x600", ("ajustes", WINDOW_SIZE)),
+            ("ajustes+-800x600", ("ajustes", WINDOW_SIZE)),
+            ("", ("", WINDOW_SIZE)),
+        ] {
+            assert_eq!(split_window_size(name), expected, "{name}");
+        }
         // Fuerza un ancho de tarjetas: no puede guardarse encima del elegido.
         let slim = StartupView::from_name("coleccion-steam-delgado");
         assert_eq!(slim, StartupView::ColeccionSteamDelgado);
@@ -906,6 +1097,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn split_views_bring_their_samples_and_never_touch_the_saved_layouts() {
+        let names = ["1p2", "2p4", "3p8", "tomado", "borde", "adaptada", "sin-monitores"];
+        assert_eq!(views::split_editor::SAMPLES.map(|(name, _)| name), names);
+        let data = Path::new("datos");
+        for (i, name) in names.iter().enumerate() {
+            let view = StartupView::from_name(&format!("dividida-{name}"));
+            assert_eq!(view, StartupView::Dividida(i as u8));
+            assert!(view.overrides_theme() && view.needs_samples());
+            assert_eq!(split_dir(Some(data), false, view), None);
+        }
+        for bad in ["dividida", "dividida-", "dividida-4p9"] {
+            assert_eq!(StartupView::from_name(bad), StartupView::Biblioteca, "{bad}");
+        }
+        let normal = StartupView::Biblioteca;
+        assert_eq!(split_dir(Some(data), false, normal), Some(data.to_owned()));
+        assert_eq!(split_dir(Some(data), true, normal), None);
+        assert_eq!(split_dir(None, false, normal), None);
+    }
+
+    #[::core::prelude::v1::test]
     fn profile_views_open_each_dialog() {
         for (i, dialogo) in views::teso::DIALOGOS.iter().enumerate() {
             let name = if dialogo.is_empty() { "perfiles".to_owned() } else { format!("perfiles-{dialogo}") };
@@ -952,7 +1163,8 @@ mod tests {
 
         let (first, settings) = open_storage(None, base.path());
         assert!(!settings.writable);
-        assert_eq!(settings.notice.unwrap(), TEMPORARY_SESSION);
+        let temporary = idioma::general::SESION_TEMPORAL.get(idioma::Idioma::default());
+        assert_eq!(settings.notice.unwrap(), temporary);
         let (second, _) = open_storage(None, base.path());
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(first.0.starts_with(base.path()) && first.0.parent().unwrap().is_dir());
@@ -967,7 +1179,8 @@ mod tests {
         let (dirs, settings) = open_storage(None, &blocked);
         assert!(dirs.is_none() && !settings.writable);
         let notice = settings.notice.unwrap();
-        assert!(notice.starts_with(TEMPORARY_SESSION) && notice.len() > TEMPORARY_SESSION.len());
+        let temporary = idioma::general::SESION_TEMPORAL.get(idioma::Idioma::default());
+        assert!(notice.starts_with(temporary) && notice.len() > temporary.len());
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 1);
     }
 

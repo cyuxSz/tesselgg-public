@@ -1,7 +1,7 @@
 //! Pinta el estilo de un ambiente: la escena de fondo, la textura y el remate de paneles y barras.
 //! Todo va detrás del contenido y nunca ocupa sitio: no mueve ni tapa nada.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui_kit::*;
 
@@ -10,7 +10,7 @@ use crate::ambientes::{
     Adorno, Fondo, Movimiento, Textura, Trazo,
     contraste::Tintas,
     dibujo::{Capa, LOSETA, MARGEN, Subida, tiene_capa_movil},
-    imagenes::{Clave, pedir},
+    imagenes::{Clave, guardada, pedir, soltar_escena, vigente},
 };
 
 /// Cuánto se aparta la capa que se mueve; menos que lo que sobresale.
@@ -51,17 +51,83 @@ fn capa(p: ThemePalette, cual: Capa) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let (w, h) = (bounds.size.width.into(), bounds.size.height.into());
-            if let Some((clave, imagen)) = pedir(Clave::new(p, cual, w, h, window.scale_factor())) {
-                let entera = Bounds::new(
-                    bounds.origin,
-                    size(px(clave.ancho as f32), px(clave.alto as f32)),
-                );
-                let _ = window.paint_image(entera, entera, nada(), imagen, 0, false);
+            let escala = window.scale_factor();
+            let clave = |cual, area: Bounds<Pixels>| {
+                Clave::new(p, cual, area.size.width.into(), area.size.height.into(), escala)
+            };
+            let pedida = clave(cual, bounds);
+            let lista = pedir(pedida);
+            // Al pasar de quieto a animado, o al revés, se ve lo de antes hasta que está lo nuevo.
+            if cual == Capa::Junta {
+                if lista.is_none() {
+                    for (cual, area) in [(Capa::Fija, bounds), (Capa::Movil, bounds.dilate(px(MARGEN)))] {
+                        let pedida = clave(cual, area);
+                        pintar_capa(guardada(pedida), &pedida, area, window);
+                    }
+                }
+            } else {
+                let junta = clave(Capa::Junta, bounds);
+                if let Some(antes) = guardada(junta) {
+                    if cual == Capa::Fija {
+                        pintar_capa(Some(antes), &junta, bounds, window);
+                    }
+                    return;
+                }
             }
+            pintar_capa(lista, &pedida, bounds, window);
         },
     )
     .size_full()
+}
+
+fn pintar_capa(
+    lista: Option<(Clave, Arc<RenderImage>)>,
+    pedida: &Clave,
+    area: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let Some((clave, imagen)) = lista else { return };
+    // Si la ventana creció y aún está la imagen de antes, se agranda para no dejar hueco.
+    let factor = clave.cubrir(pedida);
+    let lado = |v: u32| px(v as f32 * factor);
+    let entera = Bounds::new(area.origin, size(lado(clave.ancho), lado(clave.alto)));
+    let _ = window.paint_image(entera, entera, nada(), imagen, 0, false);
+}
+
+/// Un fondo sin escena no guarda las imágenes de la que hubo.
+fn sin_escena() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, cx| {
+            for imagen in soltar_escena() {
+                cx.drop_image(imagen, Some(window));
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// Qué se pinta de la escena de un ambiente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Escena {
+    Nada,
+    Entera(Capa),
+    /// La capa fija y, encima, la que se mueve: pide un cuadro tras otro.
+    Animada,
+}
+
+fn escena(p: &ThemePalette, quieto: bool) -> Escena {
+    if p.estilo.fondo == Fondo::Liso || p.estilo.fondo_pct == 0 {
+        // No hay nada que dibujar: una imagen vacía pesaría lo que la ventana entera.
+        Escena::Nada
+    } else if !tiene_capa_movil(p.estilo.fondo) {
+        Escena::Entera(Capa::Fija)
+    } else if quieto || p.estilo.movimiento == Movimiento::Quieto {
+        Escena::Entera(Capa::Junta)
+    } else {
+        Escena::Animada
+    }
 }
 
 /// La escena del ambiente, detrás de toda la ventana. `quieto` no registra ninguna animación.
@@ -73,20 +139,21 @@ pub fn fondo(p: ThemePalette, intensidad_pct: u8, quieto: bool) -> Div {
     // Sube pronto: a media intensidad la escena ya se reconoce.
     let falta = 1. - f32::from(intensidad_pct.min(100)) / 100.;
     let opacidad = 1. - falta * falta;
-    let raiz = raiz.opacity(opacidad).child(capa(p, Capa::Fija));
-    let raiz = if tiene_capa_movil(p.estilo.fondo) {
-        let movil = move |x: f32, y: f32| {
-            div()
-                .absolute()
-                .left(px(x - MARGEN))
-                .right(px(-x - MARGEN))
-                .top(px(y - MARGEN))
-                .bottom(px(-y - MARGEN))
-        };
-        let movimiento = p.estilo.movimiento;
-        if quieto || movimiento == Movimiento::Quieto {
-            raiz.child(movil(0., 0.).child(capa(p, Capa::Movil)))
-        } else {
+    let movimiento = p.estilo.movimiento;
+    let raiz = raiz.opacity(opacidad);
+    let raiz = match escena(&p, quieto) {
+        Escena::Nada => raiz.child(sin_escena()),
+        Escena::Entera(cual) => raiz.child(capa(p, cual)),
+        Escena::Animada => {
+            let raiz = raiz.child(capa(p, Capa::Fija));
+            let movil = move |x: f32, y: f32| {
+                div()
+                    .absolute()
+                    .left(px(x - MARGEN))
+                    .right(px(-x - MARGEN))
+                    .top(px(y - MARGEN))
+                    .bottom(px(-y - MARGEN))
+            };
             raiz.child(movil(0., 0.).child(capa(p, Capa::Movil)).with_animation(
                 "ambiente-movil",
                 Animation::new(Duration::from_secs(p.estilo.movimiento_s.into())).repeat(),
@@ -100,8 +167,6 @@ pub fn fondo(p: ThemePalette, intensidad_pct: u8, quieto: bool) -> Div {
                 },
             ))
         }
-    } else {
-        raiz
     };
     raiz.child(
         canvas(
@@ -223,10 +288,21 @@ fn sitio_de_barras(escena: Option<&Subida>, x: f32, y: f32, w: f32) -> ([f32; 5]
 
 /// Las franjas de la escena que se ve en esta ventana, si las tiene.
 fn franjas(p: &ThemePalette, window: &Window) -> Option<Subida> {
+    if p.estilo.fondo != Fondo::Barras {
+        return None;
+    }
     let v = window.viewport_size();
-    // La escena se dibuja un poco más grande que la ventana.
-    let escena = Clave::new(*p, Capa::Fija, v.width.into(), v.height.into(), window.scale_factor());
-    (p.estilo.fondo == Fondo::Barras).then(|| Subida::new(escena.ancho as f32, escena.alto as f32))
+    // La escena se dibuja un poco más grande que la ventana, y al cambiar de tamaño se sigue viendo
+    // la anterior hasta que llega la nueva.
+    let pedida = Clave::new(
+        *p,
+        Capa::Fija,
+        v.width.into(),
+        v.height.into(),
+        window.scale_factor(),
+    );
+    let escena = vigente(pedida);
+    Some(Subida::new(escena.ancho as f32, escena.alto as f32).agrandada(escena.cubrir(&pedida)))
 }
 
 /// Remate de 5 puntos de alto a lo largo de un filo.
@@ -614,6 +690,26 @@ mod tests {
             assert_eq!(inicio, (0., 0., 1.));
             assert!((inicio.0 - fin.0).abs() < 0.01 && (inicio.1 - fin.1).abs() < 0.01);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_invisible_scene_is_neither_drawn_nor_animated() {
+        let mut animadas = 0;
+        for ambiente in crate::ambientes::Catalogo::de_fabrica().ambientes {
+            for oscuro in ambiente.variantes() {
+                let mut p = ambiente.paleta(oscuro);
+                animadas += usize::from(escena(&p, false) == Escena::Animada);
+                assert_ne!(escena(&p, true), Escena::Animada);
+                let textura = p.estilo.textura_pct;
+                p.estilo.fondo_pct = 0;
+                assert_eq!(escena(&p, false), Escena::Nada, "{}", ambiente.nombre(crate::idioma::Idioma::Es));
+                // La textura es aparte: sigue.
+                assert_eq!(p.estilo.textura_pct, textura);
+                p.estilo.fondo_pct = 1;
+                assert_eq!(escena(&p, false) == Escena::Nada, p.estilo.fondo == Fondo::Liso);
+            }
+        }
+        assert!(animadas > 0);
     }
 
     #[::core::prelude::v1::test]

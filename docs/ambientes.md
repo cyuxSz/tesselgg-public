@@ -125,4 +125,4 @@ La app mide el contraste al cargar: el texto (`ink`, `ink_muted`, `accent_text`,
 4. Corre `cargo test -p tessel-ui-gpui`.
 5. Abre un pull request con una captura de la biblioteca y otra de Ajustes.
 
-Para ver un ambiente sin cambiar tus ajustes: `tesselgg-gpui --ambiente=bahia-nocturna:oscuro` (o `:claro`).
+Para ver un ambiente sin cambiar tus ajustes: `tesselgg --ambiente=bahia-nocturna:oscuro` (o `:claro`).

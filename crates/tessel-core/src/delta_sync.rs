@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 use crate::authorized_backup::ordinary;
+use crate::profiles::ProfileError;
+use crate::reason::Because;
 use crate::safe_store::{publish, save_toml};
-use crate::zip_guard::ZipExtractPolicy;
-use anyhow::{ensure, Context, Result};
+use crate::zip_guard::{ZipExtractPolicy, ZipPaths};
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -34,7 +36,7 @@ impl Write for HashWriter {
 pub(crate) fn list_saves(saves_dir: &Path) -> Result<Vec<SaveFile>> {
     let mut files = Vec::new();
     if saves_dir.try_exists()? {
-        ordinary(saves_dir).with_context(|| format!("La carpeta de partidas no es local: {}", saves_dir.display()))?;
+        ordinary(saves_dir).because_with(|| ProfileError::SavesDirNotLocal(saves_dir.to_path_buf()))?;
         walk_saves(saves_dir, "", &mut files)?;
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -44,9 +46,9 @@ fn walk_saves(dir: &Path, prefix: &str, out: &mut Vec<SaveFile>) -> Result<()> {
     for ent in fs::read_dir(dir)? {
         let ent = ent?;
         let path = ent.path();
-        let meta = ordinary(&path).with_context(|| format!("La partida no es un archivo local normal: {}", path.display()))?;
+        let meta = ordinary(&path).because_with(|| ProfileError::SaveNotOrdinary(path.clone()))?;
         let name = ent.file_name();
-        let name = name.to_str().with_context(|| format!("Nombre de partida no compatible: {}", path.display()))?;
+        let name = name.to_str().because_with(|| ProfileError::SaveNameUnsupported(path.clone()))?;
         let rel = format!("{prefix}{name}");
         if meta.is_dir() { walk_saves(&path, &format!("{rel}/"), out)?; } else { out.push(SaveFile { rel, path, size: meta.len() }); }
     }
@@ -65,8 +67,24 @@ pub fn scan_saves_manifest(profile_id: &str, saves_dir: &Path) -> Result<SaveMan
 }
 pub fn load_baseline_manifest(pdir: &Path) -> SaveManifest { fs::read_to_string(pdir.join("last_synced_manifest.toml")).ok().and_then(|r| toml::from_str(&r).ok()).unwrap_or_default() }
 pub(crate) fn save_baseline_manifest(pdir: &Path, m: &SaveManifest) -> Result<()> { save_toml(&pdir.join("last_synced_manifest.toml"), m) }
+/// Falla mientras hay una importación en curso: copiaría partidas a medio cambiar.
 pub fn create_rollback_snapshot(pdir: &Path) -> Result<Option<PathBuf>> {
+    let parent = pdir.parent().because(ProfileError::ProfileNoParentDir)?;
+    // El de una ruta relativa de un solo nombre está vacío: es la carpeta actual.
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let root = parent.canonicalize()?;
+    let _guard = crate::profiles::lock_and_recover(&root)?;
     create_rollback_snapshot_in(pdir, pdir, false)
+}
+
+fn check_saves(files: &[SaveFile], policy: ZipExtractPolicy, reserved: usize) -> Result<()> {
+    policy.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), reserved)?;
+    let mut paths = ZipPaths::default();
+    for file in files {
+        paths.add(Path::new(&file.rel), false)
+            .because_with(|| ProfileError::SaveNameUnsupported(file.path.clone()))?;
+    }
+    paths.check_parents()
 }
 
 /// Con `keep_empty`, no tener partidas también es un estado al que se puede volver.
@@ -75,10 +93,10 @@ pub(crate) fn create_rollback_snapshot_in(pdir: &Path, output_dir: &Path, keep_e
     let files = list_saves(&saves)?;
     if files.is_empty() && !keep_empty { return Ok(None); }
     // Un respaldo que después no se pudiera restaurar no protege nada. Se comprueba antes de leer.
-    ZipExtractPolicy::LOCAL_ROLLBACK.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), 0)?;
+    check_saves(&files, ZipExtractPolicy::LOCAL_ROLLBACK, 0)?;
 
-    // Two imports in the same second must not replace the earlier recovery point.
-    let zpath = output_dir.join(format!("rollback_{}_{:016x}.zip", unix_now(), rand::random::<u64>()));
+    let order = crate::profiles::next_snapshot_order(pdir)?;
+    let zpath = output_dir.join(format!("rollback_{}_{order}_{:016x}.zip", unix_now(), rand::random::<u64>()));
     let file = File::create_new(&zpath)?;
     if let Err(error) = write_rollback(file, &files) {
         let _ = fs::remove_file(&zpath);
@@ -114,10 +132,11 @@ fn bundle_save_options(data: &[u8]) -> Result<SimpleFileOptions> {
 /// profile.toml y manifest.toml también cuentan para el tope de entradas del importador.
 const BUNDLE_METADATA_ENTRIES: usize = 2;
 
-/// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla.
-pub fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
+/// Escribe un paquete con todas las partidas del perfil, o ninguno si algo falla. Quien llama
+/// mantiene el bloqueo de importación.
+pub(crate) fn write_full_bundle(pdir: &Path, profile_id: &str, profile_toml: &str, out: &Path, replace: bool) -> Result<usize> {
     let files = list_saves(&pdir.join("saves"))?;
-    ZipExtractPolicy::PROFILE_STRICT.check_fits(files.iter().map(|f| (f.rel.as_str(), f.size)), BUNDLE_METADATA_ENTRIES)?;
+    check_saves(&files, ZipExtractPolicy::PROFILE_STRICT, BUNDLE_METADATA_ENTRIES)?;
     publish(out, replace, |file| {
         let mut manifest = SaveManifest { profile_id: profile_id.into(), generated_at_unix: unix_now(), files: BTreeMap::new() };
         let mut zip = ZipWriter::new(file);

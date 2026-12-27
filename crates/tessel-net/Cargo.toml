@@ -16,7 +16,22 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 toml.workspace = true
 tessel-core = { path = "../tessel-core", version = "=0.0.1" }
 tessel-win32-ffi = { path = "../tessel-win32-ffi", version = "=0.0.1" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "sala_entre_procesos"
+harness = false
+
+[[test]]
+name = "partida_entre_procesos"
+harness = false
+
+[[test]]
+name = "mala_red"
+harness = false

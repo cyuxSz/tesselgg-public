@@ -8,10 +8,13 @@ use std::{
 };
 
 use gpui_kit::RenderImage;
-use image::{Frame, ImageReader, Limits};
+use image::{Frame, ImageReader, Limits, imageops::FilterType};
 
-/// 64 portadas 300×450 RGBA/BGRA ≈ 34.6 MB en RAM.
-pub const MAX_MEMORY_COVERS: usize = 64;
+use super::thumbnails::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
+
+/// Lo mínimo que se conserva. Cada portada de 300×450 pesa 0.5 MB, y otro tanto su textura: las
+/// listas largas piden sitio para las que dibujan y el resto vuelve del disco.
+pub const MAX_MEMORY_COVERS: usize = 24;
 const MAX_DECODE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_DIMENSION: u32 = 4096;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -44,7 +47,7 @@ impl<V: Clone> CoverLruCache<V> {
         self.max_entries
     }
 
-    /// Cambia el límite. Si baja, lo que sobra sale con la próxima entrada.
+    /// Cambia el límite. Si baja, lo que sobra sale con la próxima entrada o con `trim`.
     pub fn set_capacity(&mut self, max_entries: usize) {
         self.max_entries = max_entries.max(1);
     }
@@ -73,7 +76,11 @@ impl<V: Clone> CoverLruCache<V> {
     pub fn insert(&mut self, key: String, value: V) -> Vec<String> {
         self.touch(&key);
         self.entries.insert(key, value);
+        self.trim()
+    }
 
+    /// Expulsa lo menos reciente hasta caber en el límite y devuelve sus claves en orden.
+    pub fn trim(&mut self) -> Vec<String> {
         let mut evicted = Vec::new();
         while self.entries.len() > self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
@@ -87,6 +94,10 @@ impl<V: Clone> CoverLruCache<V> {
         evicted
     }
 
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -96,6 +107,26 @@ impl<V: Clone> CoverLruCache<V> {
     pub fn take_all(&mut self) -> Vec<V> {
         self.order.clear();
         self.entries.drain().map(|(_, value)| value).collect()
+    }
+
+    /// Expulsa lo menos reciente hasta pesar `limit`, sin tocar lo que `keep` diga.
+    pub fn trim_weight(&mut self, limit: usize, weigh: impl Fn(&V) -> usize, keep: impl Fn(&str) -> bool) {
+        let mut total: usize = self.entries.values().map(&weigh).sum();
+        let entries = &mut self.entries;
+        self.order.retain(|key| {
+            if total <= limit || keep(key) {
+                return true;
+            }
+            total -= entries.remove(key).map_or(0, |value| weigh(&value));
+            false
+        });
+    }
+
+    /// Quita las entradas cuya clave empieza así, menos `keep`.
+    pub fn forget_others(&mut self, prefix: &str, keep: &str) {
+        let gone = |key: &str| key != keep && key.starts_with(prefix);
+        self.entries.retain(|key, _| !gone(key));
+        self.order.retain(|key| !gone(key));
     }
 
     fn touch(&mut self, key: &str) {
@@ -111,7 +142,8 @@ impl<V: Clone> Default for CoverLruCache<V> {
 }
 
 /// Decodifica una imagen desde disco fuera del hilo de UI aplicando `image::Limits`
-/// y convirtiendo RGBA → BGRA como espera `gpui_kit::RenderImage`.
+/// y convirtiendo RGBA → BGRA como espera `gpui_kit::RenderImage`. Mientras no hay miniatura llega la
+/// portada original: se deja a su tamaño, que a 600×900 pesaría cuatro veces más.
 pub fn decode_cover_render_image(path: &Path) -> Option<Arc<RenderImage>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_DECODE_FILE_BYTES {
@@ -125,7 +157,10 @@ pub fn decode_cover_render_image(path: &Path) -> Option<Arc<RenderImage>> {
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
 
-    let decoded = reader.decode().ok()?;
+    let mut decoded = reader.decode().ok()?;
+    if decoded.width() > THUMBNAIL_WIDTH && decoded.height() > THUMBNAIL_HEIGHT {
+        decoded = decoded.resize_to_fill(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, FilterType::Triangle);
+    }
     let mut rgba = decoded.into_rgba8();
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -191,19 +226,50 @@ mod tests {
     }
 
     #[test]
-    fn default_lru_capacity_is_64_entries() {
+    fn default_lru_keeps_only_a_few_entries() {
         let mut cache: CoverLruCache<usize> = CoverLruCache::default();
         assert_eq!(cache.capacity(), MAX_MEMORY_COVERS);
-        assert_eq!(MAX_MEMORY_COVERS, 64);
+        assert_eq!(MAX_MEMORY_COVERS, 24);
 
         for i in 0..80 {
             cache.insert(format!("cover-{i}"), i);
         }
-        assert_eq!(cache.len(), 64);
-        assert!(!cache.contains_key("cover-0"));
-        assert!(!cache.contains_key("cover-15"));
-        assert!(cache.contains_key("cover-16"));
+        assert_eq!(cache.len(), 24);
+        assert!(!cache.contains_key("cover-55"));
+        assert!(cache.contains_key("cover-56"));
         assert!(cache.contains_key("cover-79"));
+        // Al volver a una pantalla con menos portadas, lo que sobra sale sin esperar a otra.
+        cache.set_capacity(2);
+        assert_eq!(cache.trim().len(), 22);
+        assert!(cache.contains_key("cover-78") && cache.contains_key("cover-79"));
+    }
+
+    #[test]
+    fn weight_is_trimmed_from_the_oldest_but_never_what_is_shown() {
+        let mut cache = CoverLruCache::new(9);
+        for (key, weight) in [("a", 4), ("b", 4), ("c", 4), ("d", 4)] {
+            cache.insert(key.to_owned(), weight);
+        }
+        cache.trim_weight(16, |w| *w, |_| false);
+        assert_eq!(cache.len(), 4);
+        cache.trim_weight(8, |w| *w, |key| key == "a");
+        assert!(cache.contains_key("a") && cache.contains_key("d"));
+        assert_eq!((cache.len(), cache.order.len()), (2, 2));
+        // Lo que se ve se queda aunque pase del límite.
+        cache.trim_weight(1, |w| *w, |_| true);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn a_new_cover_of_a_game_replaces_only_its_old_ones() {
+        let mut cache = CoverLruCache::new(5);
+        for key in ["a::vieja", "a::nueva", "ab::vieja"] {
+            cache.insert(key.to_owned(), 0);
+        }
+        cache.forget_others("a::", "a::nueva");
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("a::nueva") && cache.contains_key("ab::vieja"));
+        assert_eq!(cache.order.len(), 2);
     }
 
     #[test]
@@ -222,7 +288,12 @@ mod tests {
         let img = image::RgbImage::from_pixel(16, 24, image::Rgb([180, 60, 20]));
         img.save_with_format(&good, image::ImageFormat::Jpeg)
             .unwrap();
-        assert!(decode_cover_render_image(&good).is_some());
+        assert_eq!(decode_cover_render_image(&good).unwrap().size(0).width.0, 16);
+        // Una original grande ocupa lo mismo que una miniatura.
+        let big = dir.join("grande.jpg");
+        image::RgbImage::from_pixel(600, 900, image::Rgb([180, 60, 20])).save(&big).unwrap();
+        let big = decode_cover_render_image(&big).unwrap();
+        assert_eq!(big.as_bytes(0).unwrap().len(), 300 * 450 * 4);
 
         let bad: PathBuf = dir.join("bad.jpg");
         fs::write(&bad, b"not an image").unwrap();

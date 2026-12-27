@@ -413,8 +413,11 @@ impl<S: PadSource> PadPoller<S> {
                 match self.source.read(i) {
                     Some(state) => {
                         // Pudo desconectarse vibrando: si no obedece, la parada sigue pendiente.
+                        // También si vibraba en otro hueco: eso solo lo sabe la fuente.
                         if self.source.rumble(i, 0) {
                             slot.rumble_until = None;
+                        } else {
+                            slot.rumble_until.get_or_insert(now);
                         }
                         *slot = Slot {
                             state: Some(state),
@@ -998,6 +1001,28 @@ mod tests {
         // Ya detenido, no se insiste.
         let orders = bench.fake.orders();
         assert!(bench.at(3060).is_empty());
+        assert_eq!(bench.fake.orders(), orders);
+    }
+
+    #[test]
+    fn a_failed_stop_is_retried_even_in_a_slot_that_never_rumbled() {
+        // El mando vibraba en otro hueco y vuelve en el 2.
+        let mut bench = Bench::new();
+        bench.fake.set(2, Some(pad(0)));
+        bench.fake.0.lock().unwrap().motors[2] = 900;
+        bench.fake.refuse(2);
+        // Los otros huecos no gastan rechazos: están vacíos y no se les pide nada.
+        bench.at(0);
+        bench.at(10);
+        assert_eq!(bench.fake.motors()[2], 900);
+        let stopped = PadEvent::Rumble {
+            slot: 2,
+            status: RumbleStatus::Stopped,
+        };
+        assert!(bench.at(20).contains(&stopped));
+        assert_eq!(bench.fake.motors()[2], 0);
+        let orders = bench.fake.orders();
+        bench.at(30);
         assert_eq!(bench.fake.orders(), orders);
     }
 

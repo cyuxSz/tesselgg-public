@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+use crate::idioma::{self, Idioma};
+
 pub(super) fn es_enlace(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -20,12 +22,12 @@ pub(super) fn es_enlace(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn revisar(meta: &fs::Metadata) -> Result<(), String> {
+fn revisar(meta: &fs::Metadata, idioma: Idioma) -> Result<(), String> {
     if es_enlace(meta) {
-        return Err("la carpeta es un enlace: usa una carpeta de verdad".to_owned());
+        return Err(idioma::ajustes::AMB_CARPETA_ENLACE.get(idioma).to_owned());
     }
     if !meta.is_dir() {
-        return Err("no es una carpeta".to_owned());
+        return Err(idioma::ajustes::AMB_NO_ES_CARPETA.get(idioma).to_owned());
     }
     Ok(())
 }
@@ -34,27 +36,30 @@ pub(super) struct Carpeta(sistema::Abierta);
 
 impl Carpeta {
     /// `None` si aún no existe.
-    pub(super) fn abrir(dir: &Path) -> Result<Option<Self>, String> {
-        let no_se_pudo = |error: io::Error| format!("no se pudo abrir: {error}");
+    pub(super) fn abrir(dir: &Path, idioma: Idioma) -> Result<Option<Self>, String> {
+        let no_se_pudo =
+            |error: io::Error| idioma::ajustes::amb_no_se_pudo_abrir(idioma, &error.to_string());
         // Esta primera mirada da el motivo claro; la que protege es la de la carpeta ya abierta.
         match fs::symlink_metadata(dir) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(no_se_pudo(error)),
-            Ok(meta) => revisar(&meta)?,
+            Ok(meta) => revisar(&meta, idioma)?,
         }
         let abierta = sistema::Abierta::abrir(dir).map_err(no_se_pudo)?;
-        revisar(&abierta.metadata().map_err(no_se_pudo)?)?;
+        revisar(&abierta.metadata().map_err(no_se_pudo)?, idioma)?;
         Ok(Some(Self(abierta)))
     }
 
-    pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
-        self.0.nombres()
+    /// Deja de leer poco después de pasar de `tope`: la carpeta puede tener cualquier cosa.
+    pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
+        self.0.nombres(tope)
     }
 
     /// Abre un archivo normal para leerlo. Nunca sigue un enlace ni espera a una tubería.
-    pub(super) fn leer(&self, nombre: &OsStr) -> Result<File, String> {
-        let enlace = || "es un enlace: copia aquí el archivo de verdad".to_owned();
-        let no_se_pudo = |error: io::Error| format!("no se pudo leer: {error}");
+    pub(super) fn leer(&self, nombre: &OsStr, idioma: Idioma) -> Result<File, String> {
+        let enlace = || idioma::ajustes::AMB_ARCHIVO_ENLACE.get(idioma).to_owned();
+        let no_se_pudo =
+            |error: io::Error| idioma::ajustes::amb_no_se_pudo_leer(idioma, &error.to_string());
         let archivo = match self.0.leer(nombre) {
             Ok(archivo) => archivo,
             Err(error) if sistema::rechazo_enlace(&error) => return Err(enlace()),
@@ -65,7 +70,7 @@ impl Carpeta {
             return Err(enlace());
         }
         if !meta.is_file() {
-            return Err("no es un archivo".to_owned());
+            return Err(idioma::ajustes::AMB_NO_ES_ARCHIVO.get(idioma).to_owned());
         }
         Ok(archivo)
     }
@@ -75,8 +80,9 @@ impl Carpeta {
         self.0.crear(nombre)
     }
 
-    pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-        self.0.borrar(nombre)
+    /// Quita un `archivo` recién creado. Si otro programa puso el suyo con ese nombre, lo respeta.
+    pub(super) fn descartar(&self, nombre: &OsStr, archivo: File) -> io::Result<()> {
+        self.0.descartar(nombre, archivo)
     }
 }
 
@@ -84,7 +90,7 @@ impl Carpeta {
 mod sistema {
     use super::*;
     use rustix::{
-        fs::{AtFlags, CWD, Dir, Mode, OFlags, openat, unlinkat},
+        fs::{AtFlags, CWD, Dir, Mode, OFlags, fstat, openat, statat, unlinkat},
         io::Errno,
     };
     use std::os::unix::ffi::OsStrExt;
@@ -102,13 +108,16 @@ mod sistema {
             self.0.metadata()
         }
 
-        pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
+        pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
             let mut nombres = Vec::new();
             for entrada in Dir::read_from(&self.0)? {
                 let entrada = entrada?;
                 let nombre = entrada.file_name().to_bytes();
                 if nombre != b"." && nombre != b".." {
                     nombres.push(OsStr::from_bytes(nombre).to_owned());
+                }
+                if nombres.len() > tope {
+                    break;
                 }
             }
             Ok(nombres)
@@ -128,8 +137,15 @@ mod sistema {
             Ok(openat(&self.0, nombre, modo, Mode::from_raw_mode(0o666))?.into())
         }
 
-        pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-            Ok(unlinkat(&self.0, nombre, AtFlags::empty())?)
+        pub(super) fn descartar(&self, nombre: &OsStr, archivo: File) -> io::Result<()> {
+            let (suyo, actual) = (
+                fstat(&archivo)?,
+                statat(&self.0, nombre, AtFlags::SYMLINK_NOFOLLOW)?,
+            );
+            if (suyo.st_dev, suyo.st_ino) == (actual.st_dev, actual.st_ino) {
+                unlinkat(&self.0, nombre, AtFlags::empty())?;
+            }
+            Ok(())
         }
     }
 
@@ -171,8 +187,8 @@ mod sistema {
             self.0.metadata()
         }
 
-        pub(super) fn nombres(&self) -> io::Result<Vec<OsString>> {
-            open_dir::names(&self.0)
+        pub(super) fn nombres(&self, tope: usize) -> io::Result<Vec<OsString>> {
+            open_dir::names(&self.0, tope)
         }
 
         pub(super) fn leer(&self, nombre: &OsStr) -> io::Result<File> {
@@ -183,8 +199,8 @@ mod sistema {
             open_dir::create(&self.0, nombre)
         }
 
-        pub(super) fn borrar(&self, nombre: &OsStr) -> io::Result<()> {
-            open_dir::remove(&self.0, nombre)
+        pub(super) fn descartar(&self, _: &OsStr, archivo: File) -> io::Result<()> {
+            open_dir::discard(&archivo)
         }
     }
 

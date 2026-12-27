@@ -42,6 +42,10 @@ impl Editor {
     pub fn puede_rehacer(&self) -> bool {
         !self.adelante.is_empty()
     }
+    /// Ese Teso ya está en disco: desde ahora solo cuenta como cambio lo que se aparte de él.
+    pub fn marcar_guardado(&mut self, teso: Teso) {
+        self.guardado = teso;
+    }
     pub fn cambiado(&self) -> bool {
         self.actual != self.guardado
     }
@@ -332,6 +336,21 @@ mod tests {
         let mut llena = con_adornos(12);
         assert!(!llena.duplicar());
         assert_eq!(llena.elegido(), Some(11));
+    }
+
+    #[test]
+    fn a_saved_one_is_no_longer_a_change() {
+        let mut editor = con_adornos(2);
+        let guardado = editor.actual().clone();
+        editor.cambiar_parte(Parte::Color, 1);
+        // Llega la respuesta de lo que se guardó antes del último cambio.
+        editor.marcar_guardado(guardado.clone());
+        assert!(editor.cambiado());
+        editor.deshacer();
+        assert!(!editor.cambiado());
+        editor.cambiar_parte(Parte::Color, 1);
+        editor.restablecer();
+        assert_eq!(editor.actual(), &guardado);
     }
 
     #[test]

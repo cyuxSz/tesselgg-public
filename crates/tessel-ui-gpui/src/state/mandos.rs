@@ -9,39 +9,22 @@ use tessel_input::{
 };
 
 use super::SessionStore;
+use crate::idioma::{self, Idioma};
+use crate::segundo_plano::Estado;
 use crate::teso::Mando;
 
-/// Lo que dice un asiento libre. En inglés: «Press to link your device».
-pub const LINK_HINT: &str = "Toca para vincular el dispositivo";
-pub const RECONNECT_HINT: &str = "Reconecta el mando";
-pub const CONFIRM_HINT: &str = "¿Es el mismo mando? Pulsa un botón";
-pub const SEATS_FULL: &str =
-    "Los ocho asientos están ocupados. Desvincula un dispositivo para sumar este mando.";
-pub const PADS_UNAVAILABLE: &str = "Leer mandos aún no está disponible en este sistema.";
-/// Que TesselGG vea un mando no hace que un juego lo acepte.
-pub const GAMES_NOTE: &str = "TesselGG reconoce tu mando, pero un juego que solo acepta mandos de \
-                              Xbox puede necesitar Steam Input.";
-
 /// Lo que se le dice al usuario. `None`: ya se ve en la sección Mandos.
-pub fn notice_text(notice: PadNotice) -> Option<&'static str> {
+pub fn notice_text(notice: PadNotice, idioma: Idioma) -> Option<&'static str> {
     Some(match notice {
         PadNotice::Unavailable => return None,
-        PadNotice::OnlyXbox => {
-            "No arrancó la lectura completa de mandos. Por ahora solo funcionan los de tipo Xbox."
-        }
-        PadNotice::Twins => {
-            "Se conectó un mando igual a otro que falta y no se puede saber si es el mismo. Pulsa \
-             un botón para sentarlo, y desvincula el asiento que sobre."
-        }
-        PadNotice::TooMany => {
-            "Ya hay ocho mandos conectados. Para usar otro, desconecta uno y vuelve a conectar el \
-             nuevo."
-        }
+        PadNotice::OnlyXbox => idioma::mandos::AVISO_SOLO_XBOX.get(idioma),
+        PadNotice::Twins => idioma::mandos::AVISO_GEMELOS.get(idioma),
+        PadNotice::TooMany => idioma::mandos::AVISO_DEMASIADOS.get(idioma),
     })
 }
 
 /// Tipo de dispositivo detectado. De aquí salen el dibujo y los nombres de los botones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceKind {
     KeyboardMouse,
     Xbox,
@@ -72,18 +55,18 @@ impl From<PhysicalGamepadModel> for DeviceKind {
 }
 
 impl DeviceKind {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, idioma: Idioma) -> &'static str {
         match self {
-            Self::KeyboardMouse => "Teclado y ratón",
-            Self::Xbox => "Mando tipo Xbox",
-            Self::PlayStation => "Mando PlayStation",
-            Self::Nintendo => "Mando Nintendo",
-            Self::JoyConPair => "Par de Joy-Con",
-            Self::JoyConLeft => "Joy-Con izquierdo",
-            Self::JoyConRight => "Joy-Con derecho",
-            Self::Handheld => "Consola portátil",
-            Self::Phone => "Teléfono",
-            Self::Generic => "Mando genérico",
+            Self::KeyboardMouse => idioma::mandos::DISP_TECLADO_RATON.get(idioma),
+            Self::Xbox => idioma::mandos::DISP_XBOX.get(idioma),
+            Self::PlayStation => idioma::mandos::DISP_PLAYSTATION.get(idioma),
+            Self::Nintendo => idioma::mandos::DISP_NINTENDO.get(idioma),
+            Self::JoyConPair => idioma::mandos::DISP_JOYCON_PAR.get(idioma),
+            Self::JoyConLeft => idioma::mandos::DISP_JOYCON_IZQ.get(idioma),
+            Self::JoyConRight => idioma::mandos::DISP_JOYCON_DER.get(idioma),
+            Self::Handheld => idioma::mandos::DISP_PORTATIL.get(idioma),
+            Self::Phone => idioma::mandos::DISP_TELEFONO.get(idioma),
+            Self::Generic => idioma::mandos::DISP_GENERICO.get(idioma),
         }
     }
 
@@ -174,7 +157,8 @@ impl SessionStore {
         let Some(slot) = self.pads.get_mut(pad) else {
             return;
         };
-        *slot = Some(kind);
+        let arrived = slot.replace(kind) != Some(kind);
+        let doubtful = std::mem::take(&mut self.doubtful[pad]);
         if self.unsure[pad] {
             return;
         }
@@ -184,18 +168,84 @@ impl SessionStore {
                 pad: Some(pad),
                 connected: true,
             });
+        } else if arrived {
+            self.ask_waiting(pad, kind, doubtful);
         }
+    }
+
+    /// Puede ser el que otro asiento sigue esperando: uno que rechazó a un mando parecido, del mismo
+    /// tipo, y por el que a este no se le ha preguntado. Con `any`, cualquiera que espere uno así, aunque
+    /// recuerde otro hueco. Verdadero si ahora falta confirmarlo ahí.
+    fn ask_waiting(&mut self, pad: usize, kind: DeviceKind, any: bool) -> bool {
+        let found = self.seats.iter().enumerate().position(|(i, seat)| {
+            let waits = |device: SeatDevice| {
+                device.kind == kind
+                    && !device.connected
+                    && match device.pad {
+                        None => seat.reserved || any,
+                        Some(old) => any && self.pads[old].is_none(),
+                    }
+            };
+            !self.has_refused(pad, i) && seat.device.is_some_and(waits)
+        });
+        let Some(seat) = found.map(|i| &mut self.seats[i]) else { return false };
+        seat.reserved = true;
+        if let Some(old) = seat.device.as_mut().and_then(|device| device.pad.replace(pad)) {
+            self.forget_doubt(old);
+        }
+        self.unsure[pad] = true;
+        true
+    }
+
+    /// Ese mando ya dijo que no es el de ese asiento.
+    fn has_refused(&self, pad: usize, seat: usize) -> bool {
+        1_u32.checked_shl(seat as u32).is_none_or(|bit| self.refused[pad] & bit != 0)
+    }
+
+    /// `pad` no es el de `seat`, y a otro mando sin confirmar se le iba a preguntar por un asiento que
+    /// podría ser el suyo: cambian de pregunta. Pasa al volver de un juego con dos mandos iguales que el
+    /// sistema da en otro orden. Verdadero si cambiaron.
+    fn trade_doubts(&mut self, pad: usize, kind: DeviceKind, seat: usize) -> bool {
+        let found = self.seats.iter().enumerate().find_map(|(i, other)| {
+            let device = other.device.filter(|device| device.kind == kind)?;
+            let theirs = device.pad.filter(|&theirs| theirs != pad && self.unsure[theirs])?;
+            let fits = i != seat && !self.has_refused(pad, i) && !self.has_refused(theirs, seat);
+            fits.then_some((i, theirs))
+        });
+        let Some((other, theirs)) = found else { return false };
+        for (seat, pad) in [(other, pad), (seat, theirs)] {
+            // Ya no es el hueco que recordaba: si se van sin contestar, espera a uno así.
+            self.seats[seat].reserved = true;
+            if let Some(device) = &mut self.seats[seat].device {
+                device.pad = Some(pad);
+            }
+        }
+        self.unsure[pad] = true;
+        // Lo que se le estaba preguntando era por el otro asiento.
+        self.dismiss_question(theirs);
+        true
     }
 
     /// Se fue un mando. El asiento lo espera.
     pub fn pad_gone(&mut self, pad: usize) {
         if let Some(slot) = self.pads.get_mut(pad) {
             *slot = None;
+            self.refused[pad] = 0;
+            self.doubtful[pad] = false;
         }
         self.dismiss_question(pad);
-        for device in self.seats.iter_mut().filter_map(|seat| seat.device.as_mut()) {
-            if device.pad == Some(pad) {
+        for seat in &mut self.seats {
+            if let Some(device) = seat
+                .device
+                .as_mut()
+                .filter(|device| device.pad == Some(pad))
+            {
                 device.connected = false;
+                if seat.reserved {
+                    // Se fue sin contestar: el asiento puede preguntarle a otro.
+                    device.pad = None;
+                    self.unsure[pad] = false;
+                }
             }
         }
     }
@@ -213,11 +263,13 @@ impl SessionStore {
     }
 
     /// El mando de ese hueco parece el de antes, pero no hay prueba. El asiento lo espera hasta que
-    /// alguien lo confirme.
+    /// alguien lo confirme. Si ese hueco no es de ningún asiento, puede ser el de otro que espera.
     pub fn pad_lookalike(&mut self, pad: usize) {
         self.pad_gone(pad);
         if self.seat_of_pad(pad).is_some() {
             self.unsure[pad] = true;
+        } else if let Some(doubtful) = self.doubtful.get_mut(pad) {
+            *doubtful = true;
         }
     }
 
@@ -235,9 +287,28 @@ impl SessionStore {
         }
     }
 
-    /// La pregunta ya se dibujó: desde ahora se puede contestar.
-    pub fn question_shown(&mut self, pad: usize) {
-        self.asked |= self.asking == Some(pad);
+    /// Esa pregunta (`question_id`) ya se dibujó: desde ahora se puede contestar. Si ya se está
+    /// haciendo otra, aunque sea sobre el mismo hueco, no cuenta para ella.
+    pub fn question_shown(&mut self, question: u64) {
+        self.asked |= self.asking.is_some() && self.question_id == question;
+    }
+
+    fn has_question(&self) -> bool {
+        self.asking
+            .is_some_and(|pad| self.seat_of_pad(pad).is_some() && self.pads[pad].is_some())
+    }
+
+    /// El aviso que está a la vista: mientras se le pregunta algo a un mando, ninguno.
+    pub fn visible_notice(&self) -> Option<&str> {
+        self.notice.as_deref().filter(|_| !self.has_question())
+    }
+
+    /// Un aviso que no puede esperar su turno. El mando sin confirmar vuelve a preguntar cuando
+    /// pulse otro botón.
+    pub fn notice_first(&mut self, notice: String) {
+        self.asking = None;
+        self.asked = false;
+        self.notice = Some(notice);
     }
 
     /// El mando conectado que falta confirmar en ese asiento.
@@ -247,28 +318,27 @@ impl SessionStore {
     }
 
     /// Qué le falta a un asiento que espera su mando.
-    pub fn waiting_hint(&self, seat: usize) -> &'static str {
-        if self.unsure_pad(seat).is_some() { CONFIRM_HINT } else { RECONNECT_HINT }
+    pub fn waiting_hint(&self, seat: usize, idioma: Idioma) -> &'static str {
+        if self.unsure_pad(seat).is_some() {
+            idioma::mandos::PISTA_CONFIRMAR.get(idioma)
+        } else {
+            idioma::mandos::PISTA_RECONECTAR.get(idioma)
+        }
     }
 
     /// La pregunta que se está haciendo, con los símbolos de ese mando.
-    pub fn question(&self) -> Option<String> {
+    pub fn question(&self, idioma: Idioma) -> Option<String> {
         let pad = self.asking?;
         let seat = self.seat_of_pad(pad)?;
         let [same, other] = self.shown_labels(self.pads[pad]?);
-        Some(format!(
-            "¿Este mando es el de P{}? Parece el mismo, pero otro igual se vería así. Pulsa {same} \
-             si lo es, o {other} para sentarlo aparte.",
-            seat + 1
-        ))
+        Some(idioma::mandos::pregunta_mismo_mando(idioma, seat + 1, same, other))
     }
 
     /// Un mando sin confirmar pulsó un botón. La primera vez solo se pregunta; cuando la pregunta
     /// a la vista es la suya, el botón de abajo dice que sí y el de la derecha que es otro.
     pub fn unsure_pressed(&mut self, pad: usize, buttons: u16) -> Option<Link> {
         if self.asking != Some(pad) {
-            self.asking = Some(pad);
-            self.asked = false;
+            self.ask(pad);
             return None;
         }
         // Otra pulsación que llegó a la vez: nadie había visto la pregunta.
@@ -276,26 +346,46 @@ impl SessionStore {
             return None;
         }
         match (buttons & SOUTH != 0, buttons & EAST != 0) {
-            (true, false) => Some(self.settle_pad(pad, true)),
-            (false, true) => Some(self.settle_pad(pad, false)),
+            (true, false) => self.settle_pad(pad, true),
+            (false, true) => {
+                let link = self.settle_pad(pad, false);
+                if link.is_none() {
+                    self.ask(pad);
+                }
+                link
+            }
             _ => None,
         }
     }
 
-    /// Alguien dijo si el mando sin confirmar es el de su asiento. Si es otro, toma uno libre.
-    pub fn settle_pad(&mut self, pad: usize, same: bool) -> Link {
+    fn ask(&mut self, pad: usize) {
+        self.asking = Some(pad);
+        self.asked = false;
+        self.question_id += 1;
+    }
+
+    /// Alguien dijo si el mando sin confirmar es el de su asiento. Si es otro, puede ser el que espera
+    /// otro asiento, y falta confirmarlo ahí (`None`); si no, toma uno libre.
+    pub fn settle_pad(&mut self, pad: usize, same: bool) -> Option<Link> {
         if self.unsure[pad]
             && let Some(kind) = self.pads[pad]
             && let Some(seat) = self.seat_of_pad(pad)
         {
             self.forget_doubt(pad);
+            self.seats[seat].reserved = !same;
             if same {
                 self.pad_seen(pad, kind);
-            } else if let Some(device) = &mut self.seats[seat].device {
-                device.pad = None;
+            } else {
+                if let Some(device) = &mut self.seats[seat].device {
+                    device.pad = None;
+                }
+                self.refused[pad] |= 1_u32.checked_shl(seat as u32).unwrap_or(0);
+                if self.ask_waiting(pad, kind, true) || self.trade_doubts(pad, kind, seat) {
+                    return None;
+                }
             }
         }
-        self.link_pad(pad)
+        Some(self.link_pad(pad))
     }
 
     /// El mando pulsó un botón: toma el primer asiento libre.
@@ -326,14 +416,11 @@ impl SessionStore {
     }
 
     /// El usuario eligió jugar con teclado y ratón. Solo hay uno: si otro lo usa, no se lo quita.
-    pub fn link_keyboard(&mut self, seat: usize) -> Result<(), String> {
+    pub fn link_keyboard(&mut self, seat: usize, idioma: Idioma) -> Result<(), String> {
         match self.keyboard_seat() {
             Some(owner) if owner == seat => return Ok(()),
             Some(owner) => {
-                return Err(format!(
-                    "El teclado y el ratón ya los usa P{}. Desvincúlalos ahí primero.",
-                    owner + 1
-                ));
+                return Err(idioma::mandos::teclado_en_uso(idioma, owner + 1));
             }
             None => {}
         }
@@ -345,13 +432,16 @@ impl SessionStore {
         if self.sit(seat, device) {
             Ok(())
         } else {
-            Err("Ese asiento ya tiene un dispositivo.".to_owned())
+            Err(idioma::mandos::ASIENTO_OCUPADO.get(idioma).to_owned())
         }
     }
 
     fn sit(&mut self, seat: usize, device: SeatDevice) -> bool {
         match self.seats.get_mut(seat) {
-            Some(slot) if slot.device.is_none() => slot.device = Some(device),
+            Some(slot) if slot.device.is_none() => {
+                slot.device = Some(device);
+                slot.reserved = false;
+            }
             _ => return false,
         }
         // En grupo, quien se suma aparece en la mesa.
@@ -366,6 +456,10 @@ impl SessionStore {
             && let Some(pad) = slot.device.take().and_then(|device| device.pad)
         {
             self.forget_doubt(pad);
+        }
+        // Lo que ese asiento espere después ya es otra pregunta.
+        if let Some(bit) = 1_u32.checked_shl(seat as u32) {
+            self.refused.iter_mut().for_each(|refused| *refused &= !bit);
         }
     }
 
@@ -433,6 +527,9 @@ pub struct ControllerStore {
     window_active: bool,
     /// El lanzamiento en curso: los mandos son del juego hasta que se vuelva a esta ventana.
     playing: Option<u64>,
+    /// El lanzamiento que devolvió los mandos porque se cerró al empezar. Si su juego aparece, los
+    /// recupera.
+    returned: Option<u64>,
     /// Cambia cada vez que se deja de leer.
     turn: u64,
 }
@@ -476,6 +573,7 @@ impl ControllerStore {
     pub fn set_window_active(&mut self, active: bool) {
         if active && !self.window_active {
             self.playing = None;
+            self.returned = None;
         }
         self.window_active = active;
         self.sync();
@@ -483,6 +581,7 @@ impl ControllerStore {
 
     pub fn game_launched(&mut self, launch: u64) {
         self.playing = Some(launch);
+        self.returned = None;
         self.sync();
     }
 
@@ -493,8 +592,25 @@ impl ControllerStore {
         }
     }
 
+    /// Cambió lo que se sabe del juego de ese lanzamiento. Al terminar, los mandos vuelven, aunque el
+    /// juego nunca le haya quitado el foco a esta ventana. También si se cerró al empezar, sin esperar a
+    /// darlo por perdido: si aparece después, vuelven a ser suyos.
+    pub(crate) fn game_changed(&mut self, launch: u64, estado: Estado) {
+        let ours = self.playing == Some(launch);
+        match estado {
+            Estado::SeCerro if ours => {
+                self.back_from_game();
+                self.returned = Some(launch);
+            }
+            Estado::Jugando if self.returned == Some(launch) => self.game_launched(launch),
+            _ if estado.es_final() && ours => self.back_from_game(),
+            _ => {}
+        }
+    }
+
     /// El usuario volvió a usar esta ventana.
     pub fn back_from_game(&mut self) {
+        self.returned = None;
         if self.playing.take().is_some() {
             self.sync();
         }
@@ -536,33 +652,35 @@ impl ControllerStore {
     }
 
     /// Por qué no se puede probar la vibración de un asiento, o `None` si se puede.
-    pub fn rumble_blocked(&self, device: Option<SeatDevice>) -> Option<&'static str> {
+    pub fn rumble_blocked(&self, device: Option<SeatDevice>, idioma: Idioma) -> Option<&'static str> {
         match device {
-            None => Some("Vincula un mando para probar la vibración."),
+            None => Some(idioma::mandos::VIBRAR_VINCULA.get(idioma)),
             Some(d) if d.kind == DeviceKind::KeyboardMouse => {
-                Some("El teclado y el ratón no vibran.")
+                Some(idioma::mandos::VIBRAR_TECLADO.get(idioma))
             }
-            Some(d) if !d.connected => {
-                Some("El mando está desconectado. Reconéctalo para probarlo.")
-            }
-            Some(d) if d.pad.is_none() => Some("Es un mando de muestra: no puede vibrar."),
-            _ if self.reader.is_none() => Some(PADS_UNAVAILABLE),
+            Some(d) if !d.connected => Some(idioma::mandos::VIBRAR_DESCONECTADO.get(idioma)),
+            Some(d) if d.pad.is_none() => Some(idioma::mandos::VIBRAR_MUESTRA.get(idioma)),
+            _ if self.reader.is_none() => Some(idioma::mandos::MANDOS_NO_DISPONIBLES.get(idioma)),
             _ => None,
         }
     }
 
-    pub fn rumble_text(&self, device: Option<SeatDevice>) -> &'static str {
-        if let Some(why) = self.rumble_blocked(device) {
+    pub fn rumble_text(&self, device: Option<SeatDevice>, idioma: Idioma) -> &'static str {
+        if let Some(why) = self.rumble_blocked(device, idioma) {
             return why;
         }
         let pad = device.and_then(|d| d.pad);
         match pad.and_then(|pad| self.rumble[pad]) {
-            None => "Vibra un momento y se detiene sola.",
-            Some(RumbleStatus::Started) => "Vibrando…",
-            Some(RumbleStatus::Stopped) => "Listo: el mando recibió la vibración y ya se detuvo.",
-            Some(RumbleStatus::NotConnected) => "No se pudo: el mando no está conectado.",
-            Some(RumbleStatus::Unsupported) => "Este mando no tiene vibración.",
-            Some(RumbleStatus::Failed) => "No se pudo: este mando no aceptó la vibración.",
+            // SDL lo pasa a otro modo para que vibre, y así se queda hasta apagarlo.
+            None if device.is_some_and(|d| d.kind == DeviceKind::PlayStation) => {
+                idioma::mandos::VIBRAR_LISTO_BT.get(idioma)
+            }
+            None => idioma::mandos::VIBRAR_LISTO.get(idioma),
+            Some(RumbleStatus::Started) => idioma::mandos::VIBRAR_EN_CURSO.get(idioma),
+            Some(RumbleStatus::Stopped) => idioma::mandos::VIBRAR_HECHO.get(idioma),
+            Some(RumbleStatus::NotConnected) => idioma::mandos::VIBRAR_NO_CONECTADO.get(idioma),
+            Some(RumbleStatus::Unsupported) => idioma::mandos::VIBRAR_NO_SOPORTADO.get(idioma),
+            Some(RumbleStatus::Failed) => idioma::mandos::VIBRAR_RECHAZADO.get(idioma),
         }
     }
 }
@@ -619,12 +737,12 @@ impl SeatProfile {
         }
     }
 
-    pub fn label(&self) -> String {
-        match self.pad.len() + self.keyboard.len() {
-            0 => "Perfil predeterminado".to_owned(),
-            1 => "Perfil propio · 1 cambio".to_owned(),
-            n => format!("Perfil propio · {n} cambios"),
-        }
+    pub fn label(&self, idioma: Idioma) -> String {
+        idioma::mandos::resumen_perfil_propio(idioma, self.pad.len() + self.keyboard.len())
+    }
+
+    pub fn label_without_profile(&self, idioma: Idioma) -> String {
+        idioma::mandos::resumen_sin_perfil(idioma, self.pad.len() + self.keyboard.len())
     }
 }
 
@@ -808,7 +926,7 @@ mod tests {
     #[test]
     fn two_pads_at_once_get_different_seats() {
         let mut table = Table::new();
-        table.session.link_keyboard(0).unwrap();
+        table.session.link_keyboard(0, Idioma::Es).unwrap();
         table.first_pads([IDLE, IDLE, None, None]);
         table.first_pads([PRESS, PRESS, None, None]);
         assert_eq!(table.links, [Link::New(1), Link::New(2)]);
@@ -896,7 +1014,10 @@ mod tests {
             session.link_pad(pad);
         }
         session.pad_lookalike(0);
-        assert_eq!((session.unsure_pad(0), session.waiting_hint(0)), (None, RECONNECT_HINT));
+        assert_eq!(
+            (session.unsure_pad(0), session.waiting_hint(0, Idioma::Es)),
+            (None, idioma::mandos::PISTA_RECONECTAR.get(Idioma::Es))
+        );
         session.pad_seen(0, DeviceKind::PlayStation);
         session
     }
@@ -906,16 +1027,19 @@ mod tests {
         const NORTH: u16 = 0x8000;
         let mut session = in_doubt();
         // Está conectado y tiene sitio, pero todavía no lo maneja.
-        assert_eq!((session.unsure_pad(0), session.waiting_hint(0)), (Some(0), CONFIRM_HINT));
+        assert_eq!(
+            (session.unsure_pad(0), session.waiting_hint(0, Idioma::Es)),
+            (Some(0), idioma::mandos::PISTA_CONFIRMAR.get(Idioma::Es))
+        );
         assert!(!session.device(0).unwrap().connected && session.device(1).unwrap().connected);
-        assert!(session.loose_pads().is_empty() && session.question().is_none());
+        assert!(session.loose_pads().is_empty() && session.question(Idioma::Es).is_none());
         // La primera pulsación nunca contesta: nadie había visto la pregunta.
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(1);
+        session.question_shown(session.question_id - 1);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
-        let question = session.question().unwrap();
+        session.question_shown(session.question_id);
+        let question = session.question(Idioma::Es).unwrap();
         assert!(question.contains("P1") && question.contains('✕') && question.contains('○'));
         // Ni otro botón ni los dos a la vez son una respuesta.
         for buttons in [NORTH, SOUTH | EAST, 0] {
@@ -924,27 +1048,224 @@ mod tests {
         }
         assert_eq!(session.unsure_pressed(0, SOUTH), Some(Link::Already(0)));
         assert!(session.device(0).unwrap().connected);
-        assert!(session.question().is_none() && session.unsure == [false; MAX_PADS]);
+        assert!(session.question(Idioma::Es).is_none() && session.unsure == [false; MAX_PADS]);
     }
 
     #[test]
     fn a_lookalike_that_is_another_sits_apart() {
         let mut session = in_doubt();
         session.unsure_pressed(0, EAST);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         assert_eq!(session.unsure_pressed(0, EAST), Some(Link::New(2)));
         // El asiento sigue esperando al suyo, y el nuevo no lo toca.
         let waiting = session.device(0).unwrap();
         assert!(!waiting.connected && waiting.pad.is_none());
-        assert_eq!((session.seat_of_pad(0), session.waiting_hint(0)), (Some(2), RECONNECT_HINT));
+        assert_eq!(
+            (session.seat_of_pad(0), session.waiting_hint(0, Idioma::Es)),
+            (Some(2), idioma::mandos::PISTA_RECONECTAR.get(Idioma::Es))
+        );
         assert!(session.device(2).unwrap().connected);
         // Sin asientos libres se queda suelto, y no recupera el dudoso.
         let mut session = in_doubt();
         for seat in &mut session.seats[2..] {
             seat.device = Some(SeatDevice { kind: DeviceKind::Generic, pad: None, connected: false });
         }
-        assert_eq!(session.settle_pad(0, false), Link::Full);
+        assert_eq!(session.settle_pad(0, false), Some(Link::Full));
         assert_eq!((session.loose_pads(), session.seat_of_pad(0)), (vec![0], None));
+    }
+
+    #[test]
+    fn a_seat_that_said_no_still_recognizes_its_own_pad() {
+        let mut session = in_doubt();
+        assert_eq!(session.settle_pad(0, false), Some(Link::New(2)));
+        // Uno de otro tipo no puede ser el suyo; uno igual se pregunta, aunque llegue a otro hueco.
+        session.pad_seen(4, DeviceKind::Xbox);
+        assert_eq!(
+            (session.unsure_pad(0), session.loose_pads()),
+            (None, vec![4])
+        );
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.unsure_pad(0), Some(5));
+        assert!(!session.device(0).unwrap().connected);
+        // Si se va sin contestar, se le puede preguntar a otro.
+        session.pad_gone(5);
+        assert_eq!(
+            (session.unsure_pad(0), session.unsure),
+            (None, [false; MAX_PADS])
+        );
+        session.pad_seen(6, DeviceKind::PlayStation);
+        assert_eq!(session.settle_pad(6, true), Some(Link::Already(0)));
+        assert!(session.device(0).unwrap().connected);
+        assert_eq!(session.seat_of_pad(0), Some(2));
+        // Confirmado, el siguiente igual ya no es de nadie.
+        session.pad_seen(7, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [4, 7]);
+        // Y si se desvincula, no queda ninguna reserva.
+        let mut session = in_doubt();
+        session.settle_pad(0, false);
+        session.unlink(0);
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [5]);
+    }
+
+    #[test]
+    fn saying_no_asks_about_the_next_seat_that_waits_for_one_like_it() {
+        // P1 y P2 rechazaron cada uno a otro mando igual y siguen esperando al suyo.
+        let waiting = || {
+            let mut session = SessionStore::default();
+            for pad in [0, 1] {
+                session.pad_seen(pad, DeviceKind::PlayStation);
+                session.link_pad(pad);
+                session.pad_lookalike(pad);
+                session.pad_seen(pad, DeviceKind::PlayStation);
+            }
+            for pad in [0, 1] {
+                while session.settle_pad(pad, false).is_none() {}
+                session.unlink(session.seat_of_pad(pad).unwrap());
+                session.pad_gone(pad);
+            }
+            session.pad_seen(5, DeviceKind::PlayStation);
+            session
+        };
+        let mut session = waiting();
+        assert_eq!(session.unsure_pad(0), Some(5));
+        session.unsure_pressed(5, EAST);
+        session.question_shown(session.question_id);
+        // «Es otro»: antes de sentarlo aparte se pregunta por P2, y esa pregunta hay que verla.
+        assert_eq!(session.unsure_pressed(5, EAST), None);
+        assert_eq!((session.unsure_pad(0), session.unsure_pad(1)), (None, Some(5)));
+        assert!(session.question(Idioma::Es).unwrap().contains("P2"));
+        assert_eq!(session.unsure_pressed(5, SOUTH), None);
+        session.question_shown(session.question_id);
+        assert_eq!(session.unsure_pressed(5, SOUTH), Some(Link::Already(1)));
+        assert!(session.device(1).unwrap().connected && !session.device(0).unwrap().connected);
+
+        // Si tampoco es ese, no se vuelve a preguntar por el primero: se sienta aparte.
+        let mut session = waiting();
+        assert_eq!(session.settle_pad(5, false), None);
+        assert_eq!(session.settle_pad(5, false), Some(Link::New(2)));
+        assert!(session.unsure_pad(0).is_none() && session.unsure_pad(1).is_none());
+        // Al volver a conectarse, sí.
+        session.unlink(2);
+        session.pad_gone(5);
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.unsure_pad(0), Some(5));
+    }
+
+    /// Dos iguales y sin número, sentados, que se fueron a la vez.
+    fn twins_away() -> SessionStore {
+        let mut session = SessionStore::default();
+        for pad in [0, 1] {
+            session.pad_seen(pad, DeviceKind::Xbox);
+            session.link_pad(pad);
+        }
+        for pad in [0, 1] {
+            session.pad_gone(pad);
+        }
+        session.set_player_count(2);
+        session
+    }
+
+    fn returns(session: &mut SessionStore, pad: usize) {
+        session.pad_lookalike(pad);
+        session.pad_seen(pad, DeviceKind::Xbox);
+    }
+
+    #[test]
+    fn twins_that_left_together_are_asked_until_each_has_its_seat() {
+        // El segundo en irse vuelve primero, al hueco del otro.
+        let mut session = twins_away();
+        returns(&mut session, 0);
+        assert_eq!(session.unsure_pad(0), Some(0));
+        assert_eq!(session.settle_pad(0, false), None);
+        // P2 lo esperaba en otro hueco: también se le pregunta.
+        assert_eq!((session.unsure_pad(0), session.unsure_pad(1)), (None, Some(0)));
+        assert_eq!(session.settle_pad(0, true), Some(Link::Already(1)));
+        returns(&mut session, 1);
+        assert_eq!(session.unsure_pad(0), Some(1));
+        assert_eq!(session.settle_pad(1, true), Some(Link::Already(0)));
+        assert_eq!((session.seat_of_pad(0), session.seat_of_pad(1)), (Some(1), Some(0)));
+        assert_eq!((session.player_count, session.device(2)), (2, None));
+
+        // Vuelven los dos antes de contestar, cada uno en el hueco del otro: cambian de pregunta.
+        let mut session = twins_away();
+        returns(&mut session, 0);
+        returns(&mut session, 1);
+        assert_eq!(session.settle_pad(0, false), None);
+        assert_eq!((session.unsure_pad(0), session.unsure_pad(1)), (Some(1), Some(0)));
+        assert_eq!(session.settle_pad(0, true), Some(Link::Already(1)));
+        assert_eq!(session.settle_pad(1, true), Some(Link::Already(0)));
+        assert_eq!((session.player_count, session.device(2)), (2, None));
+    }
+
+    #[test]
+    fn a_lookalike_that_nobody_confirms_changes_nothing() {
+        let mut session = twins_away();
+        // Uno que sigue jugando.
+        session.pad_seen(2, DeviceKind::PlayStation);
+        session.link_pad(2);
+        session.set_player_count(3);
+        let playing = session.device(2);
+        for pad in [0, 1] {
+            returns(&mut session, pad);
+        }
+        assert_eq!((session.device(2), session.player_count, session.device(3)), (playing, 3, None));
+        assert!([0, 1].iter().all(|&seat| !session.device(seat).unwrap().connected));
+        // Ni ocupa un asiento ni se da por suelto.
+        assert!(session.loose_pads().is_empty());
+        assert_eq!(session.connected_pads(), 3);
+    }
+
+    #[test]
+    fn a_lookalike_in_a_slot_of_nobody_is_asked_about_whoever_waits() {
+        // El hueco 3 era de uno igual que no estaba sentado.
+        let mut session = twins_away();
+        returns(&mut session, 3);
+        assert_eq!(session.unsure_pad(0), Some(3));
+        // Se va sin contestar, y al volver se le pregunta otra vez.
+        session.pad_gone(3);
+        assert!(session.unsure_pad(0).is_none() && !session.unsure[3]);
+        returns(&mut session, 3);
+        assert_eq!(session.settle_pad(3, true), Some(Link::Already(0)));
+        assert!(session.device(0).unwrap().connected);
+        // Uno que sí se sabe que es otro no molesta a quien espera.
+        session.pad_seen(4, DeviceKind::Xbox);
+        assert_eq!((session.loose_pads(), session.unsure_pad(1)), (vec![4], None));
+        // Ni uno de otro tipo.
+        session.pad_lookalike(5);
+        session.pad_seen(5, DeviceKind::PlayStation);
+        assert_eq!(session.loose_pads(), [4, 5]);
+    }
+
+    #[test]
+    fn a_late_frame_does_not_count_for_the_next_question() {
+        let mut session = in_doubt();
+        session.unsure_pressed(0, SOUTH);
+        let first = session.question_id;
+        // Se va y vuelve antes de que llegue el aviso de que la primera se dibujó.
+        session.pad_gone(0);
+        session.pad_seen(0, DeviceKind::PlayStation);
+        session.unsure_pressed(0, SOUTH);
+        session.question_shown(first);
+        assert_eq!(session.unsure_pressed(0, SOUTH), None);
+        session.question_shown(session.question_id);
+        assert_eq!(session.unsure_pressed(0, SOUTH), Some(Link::Already(0)));
+    }
+
+    #[test]
+    fn a_notice_under_a_question_has_not_been_seen() {
+        let mut session = in_doubt();
+        session.notice = Some("antes".to_owned());
+        assert_eq!(session.visible_notice(), Some("antes"));
+        session.unsure_pressed(0, SOUTH);
+        assert_eq!(session.visible_notice(), None);
+        // El de cerrar sin guardar no espera, y el mando sigue sin confirmar.
+        session.notice_first("cierre".to_owned());
+        assert_eq!(
+            (session.visible_notice(), session.question(Idioma::Es)),
+            (Some("cierre"), None)
+        );
+        assert_eq!(session.unsure_pad(0), Some(0));
     }
 
     #[test]
@@ -953,14 +1274,14 @@ mod tests {
         session.pad_lookalike(1);
         session.pad_seen(1, DeviceKind::Xbox);
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         // El segundo no contesta por el primero: ahora la pregunta es la suya.
         assert_eq!(session.unsure_pressed(1, SOUTH), None);
-        assert!(session.question().unwrap().contains("P2"));
+        assert!(session.question(Idioma::Es).unwrap().contains("P2"));
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
         // Haberla visto antes no vale para la nueva.
         assert_eq!(session.unsure_pressed(0, SOUTH), None);
-        session.question_shown(0);
+        session.question_shown(session.question_id);
         assert_eq!(session.unsure_pressed(0, SOUTH), Some(Link::Already(0)));
         assert!(!session.device(1).unwrap().connected);
     }
@@ -971,8 +1292,8 @@ mod tests {
         let mut session = in_doubt();
         session.unsure_pressed(0, SOUTH);
         session.pad_gone(0);
-        assert!(session.question().is_none() && session.unsure_pad(0).is_none());
-        assert_eq!(session.waiting_hint(0), RECONNECT_HINT);
+        assert!(session.question(Idioma::Es).is_none() && session.unsure_pad(0).is_none());
+        assert_eq!(session.waiting_hint(0, Idioma::Es), idioma::mandos::PISTA_RECONECTAR.get(Idioma::Es));
         session.pad_seen(0, DeviceKind::PlayStation);
         assert!(!session.device(0).unwrap().connected && session.unsure_pad(0) == Some(0));
         // Confirmar a uno que ya no está no lo da por conectado.
@@ -986,7 +1307,7 @@ mod tests {
             let mut session = in_doubt();
             session.unsure_pressed(0, SOUTH);
             end(&mut session);
-            assert!(session.question().is_none() && !session.unsure[0]);
+            assert!(session.question(Idioma::Es).is_none() && !session.unsure[0]);
             session.pad_seen(0, DeviceKind::PlayStation);
             assert_eq!(session.link_pad(0), Link::New(seat));
         }
@@ -1004,7 +1325,7 @@ mod tests {
     fn the_sofa_hints_follow_the_pad_in_use() {
         let mut session = SessionStore::default();
         assert_eq!(session.sofa_labels(), ["A", "B"]);
-        session.link_keyboard(0).unwrap();
+        session.link_keyboard(0, Idioma::Es).unwrap();
         for (pad, kind) in [DeviceKind::PlayStation, DeviceKind::Nintendo, DeviceKind::JoyConRight]
             .into_iter()
             .enumerate()
@@ -1038,9 +1359,9 @@ mod tests {
         assert!(store.apply(&PadEvent::Notice(PadNotice::Twins)));
         store.no_source();
         assert!(store.unavailable && store.reader.is_none());
-        assert_eq!(notice_text(PadNotice::Unavailable), None);
+        assert_eq!(notice_text(PadNotice::Unavailable, Idioma::Es), None);
         for notice in [PadNotice::OnlyXbox, PadNotice::Twins, PadNotice::TooMany] {
-            assert!(notice_text(notice).is_some());
+            assert!(notice_text(notice, Idioma::Es).is_some());
         }
     }
 
@@ -1062,10 +1383,10 @@ mod tests {
     #[test]
     fn the_keyboard_sits_only_when_chosen_and_only_once() {
         let mut session = SessionStore::default();
-        session.link_keyboard(2).unwrap();
+        session.link_keyboard(2, Idioma::Es).unwrap();
         assert_eq!(session.connected_pads(), 0);
-        assert!(session.link_keyboard(2).is_ok());
-        assert!(session.link_keyboard(0).unwrap_err().contains("P3"));
+        assert!(session.link_keyboard(2, Idioma::Es).is_ok());
+        assert!(session.link_keyboard(0, Idioma::Es).unwrap_err().contains("P3"));
         assert!(session.device(0).is_none());
         session.unlink(2);
         session.pad_seen(1, DeviceKind::Xbox);
@@ -1073,8 +1394,8 @@ mod tests {
         for pad in [1, 0, 9] {
             assert!(!session.link_pad_to(3, pad), "{pad}");
         }
-        assert!(session.link_keyboard(0).is_err());
-        assert!(session.link_keyboard(99).is_err());
+        assert!(session.link_keyboard(0, Idioma::Es).is_err());
+        assert!(session.link_keyboard(99, Idioma::Es).is_err());
     }
 
     #[test]
@@ -1171,6 +1492,66 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_ends_or_never_starts_gives_the_pads_back() {
+        // Se cerró antes de quitarle el foco a esta ventana: sin esto solo la despierta el ratón.
+        for final_ in [Estado::Terminado, Estado::NoEmpezo] {
+            let mut store = ControllerStore::default();
+            store.set_window_active(true);
+            store.game_launched(2);
+            for sigue in [Estado::Esperando, Estado::Jugando, Estado::Desconocido] {
+                store.game_changed(2, sigue);
+                assert!(!store.reading(), "{sigue:?}");
+            }
+            // El de antes no dice nada del de ahora.
+            store.game_changed(1, final_);
+            assert!(!store.reading());
+            store.game_changed(2, final_);
+            assert!(store.reading(), "{final_:?}");
+        }
+    }
+
+    #[test]
+    fn a_game_that_closes_as_it_starts_lends_the_pads_until_it_appears() {
+        let lent = || {
+            let mut store = ControllerStore::default();
+            store.set_window_active(true);
+            store.game_launched(2);
+            store.game_changed(1, Estado::SeCerro);
+            assert!(!store.reading(), "el de antes no dice nada del de ahora");
+            store.game_changed(2, Estado::SeCerro);
+            assert!(store.reading());
+            store
+        };
+        // Era un lanzador: su juego aparece después.
+        let mut store = lent();
+        store.game_changed(1, Estado::Jugando);
+        assert!(store.reading());
+        store.game_changed(2, Estado::Jugando);
+        assert!(!store.reading());
+        store.game_changed(2, Estado::Terminado);
+        assert!(store.reading());
+        // No aparece nunca.
+        let mut store = lent();
+        store.game_changed(2, Estado::NoEmpezo);
+        assert!(store.reading());
+        // El usuario ya volvió a usar esta ventana: son suyos hasta que pierda el foco.
+        let mut store = lent();
+        store.back_from_game();
+        store.game_changed(2, Estado::Jugando);
+        assert!(store.reading());
+        let mut store = lent();
+        store.set_window_active(false);
+        store.set_window_active(true);
+        store.game_changed(2, Estado::Jugando);
+        assert!(store.reading());
+        // Se lanzó otro.
+        let mut store = lent();
+        store.game_launched(3);
+        store.game_changed(2, Estado::SeCerro);
+        assert!(!store.reading());
+    }
+
+    #[test]
     fn what_was_on_its_way_before_a_pause_does_not_count_after_it() {
         let mut store = ControllerStore::default();
         store.set_window_active(true);
@@ -1208,17 +1589,17 @@ mod tests {
             (device(DeviceKind::KeyboardMouse, None, true), "no vibran"),
             (device(DeviceKind::Xbox, Some(0), false), "desconectado"),
             (device(DeviceKind::Xbox, None, true), "muestra"),
-            (real, PADS_UNAVAILABLE),
+            (real, idioma::mandos::MANDOS_NO_DISPONIBLES.get(Idioma::Es)),
         ] {
-            assert!(store.rumble_text(device).contains(why), "{why}");
-            assert!(store.rumble_blocked(device).is_some());
+            assert!(store.rumble_text(device, Idioma::Es).contains(why), "{why}");
+            assert!(store.rumble_blocked(device, Idioma::Es).is_some());
         }
         store.attach(PadReader::start(Fake::default(), |_, _| {}).unwrap());
-        assert_eq!(store.rumble_blocked(real), None);
+        assert_eq!(store.rumble_blocked(real, Idioma::Es), None);
         store.apply(&PadEvent::Rumble { slot: 0, status: RumbleStatus::Failed });
-        assert!(store.rumble_text(real).contains("no aceptó"));
+        assert!(store.rumble_text(real, Idioma::Es).contains("no aceptó"));
         store.apply(&PadEvent::Rumble { slot: 0, status: RumbleStatus::Unsupported });
-        assert!(store.rumble_text(real).contains("no tiene vibración"));
+        assert!(store.rumble_text(real, Idioma::Es).contains("no tiene vibración"));
         // Un hueco que no existe no rompe nada.
         assert!(store.apply(&PadEvent::Rumble { slot: 99, status: RumbleStatus::NotConnected }));
     }

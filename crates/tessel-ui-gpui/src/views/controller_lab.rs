@@ -12,6 +12,7 @@ use super::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
+use crate::idioma::{Idioma, mandos as i18n};
 use crate::state::{AppStores, CambioBoton, DeviceKind, GlyphScheme, Remaps};
 use crate::views::theme::{ThemePalette, shape};
 use tessel_input::{controller_profiles::NormalizedPadState, gamepad::{RumbleStatus, stick_position}};
@@ -146,32 +147,32 @@ fn default_remap(button: &str) -> &'static str {
     }
 }
 
-fn button_title(button: &str) -> String {
+fn button_title(button: &str, idioma: Idioma) -> String {
     match button {
-        "A" => "Botón A · Confirmar".to_owned(),
-        "B" => "Botón B · Cancelar".to_owned(),
-        "X" => "Botón X · Acción 1".to_owned(),
-        "Y" => "Botón Y · Acción 2".to_owned(),
-        "LS" => "Stick izquierdo · Movimiento".to_owned(),
-        "RS" => "Stick derecho · Cámara".to_owned(),
-        "DPad Up" => "Cruceta arriba · Menú".to_owned(),
-        "DPad Down" => "Cruceta abajo · Pausa".to_owned(),
-        "DPad Left" => "Cruceta izquierda".to_owned(),
-        "DPad Right" => "Cruceta derecha".to_owned(),
-        "LT" => "Gatillo izquierdo · Disparo".to_owned(),
-        "LB" => "Bumper izquierdo".to_owned(),
-        "RB" => "Bumper derecho".to_owned(),
-        "RT" => "Gatillo derecho · Disparo".to_owned(),
-        "View" => "View · Menú".to_owned(),
-        "Menu" => "Menu · Pausa".to_owned(),
-        "KeyA" => "Tecla A".into(),
-        "Shift" => "Mayúsculas".into(),
-        "Esc" => "Escape".into(),
-        "Touch" => "Panel táctil".into(),
-        "Wheel" => "Rueda".into(),
-        "L" => "Clic izquierdo".into(),
-        "R" => "Clic derecho".into(),
-        _ => format!("Botón {button}"),
+        "A" => i18n::BTN_A.get(idioma).to_owned(),
+        "B" => i18n::BTN_B.get(idioma).to_owned(),
+        "X" => i18n::BTN_X.get(idioma).to_owned(),
+        "Y" => i18n::BTN_Y.get(idioma).to_owned(),
+        "LS" => i18n::BTN_LS.get(idioma).to_owned(),
+        "RS" => i18n::BTN_RS.get(idioma).to_owned(),
+        "DPad Up" => i18n::BTN_DPAD_UP.get(idioma).to_owned(),
+        "DPad Down" => i18n::BTN_DPAD_DOWN.get(idioma).to_owned(),
+        "DPad Left" => i18n::BTN_DPAD_LEFT.get(idioma).to_owned(),
+        "DPad Right" => i18n::BTN_DPAD_RIGHT.get(idioma).to_owned(),
+        "LT" => i18n::BTN_LT.get(idioma).to_owned(),
+        "LB" => i18n::BTN_LB.get(idioma).to_owned(),
+        "RB" => i18n::BTN_RB.get(idioma).to_owned(),
+        "RT" => i18n::BTN_RT.get(idioma).to_owned(),
+        "View" => i18n::BTN_VIEW.get(idioma).to_owned(),
+        "Menu" => i18n::BTN_MENU.get(idioma).to_owned(),
+        "KeyA" => i18n::BTN_KEY_A.get(idioma).to_owned(),
+        "Shift" => i18n::BTN_SHIFT.get(idioma).to_owned(),
+        "Esc" => i18n::BTN_ESC.get(idioma).to_owned(),
+        "Touch" => i18n::BTN_TOUCH.get(idioma).to_owned(),
+        "Wheel" => i18n::BTN_WHEEL.get(idioma).to_owned(),
+        "L" => i18n::BTN_L_CLICK.get(idioma).to_owned(),
+        "R" => i18n::BTN_R_CLICK.get(idioma).to_owned(),
+        _ => i18n::boton_generico(idioma, button),
     }
 }
 
@@ -511,9 +512,10 @@ impl ControllerLabView {
     }
 
     fn test_rumble(&self, cx: &mut Context<Self>) {
+        let idioma = self.stores.idioma(cx);
         let device = self.seat.and_then(|seat| self.stores.session.read(cx).device(seat));
         self.stores.controller.update(cx, |controller, cx| {
-            if controller.rumble_blocked(device).is_none()
+            if controller.rumble_blocked(device, idioma).is_none()
                 && let Some(pad) = device.and_then(|device| device.pad)
             {
                 let sent = controller.reader.as_ref().is_some_and(|reader| reader.rumble(pad));
@@ -622,6 +624,7 @@ impl ControllerLabView {
     }
 
     fn render_header(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let seat = self.seat.unwrap_or(0);
         let device = self.stores.session.read(cx).device(seat);
         let (status, alert) = self.seat_status(seat, cx);
@@ -631,7 +634,7 @@ impl ControllerLabView {
             options = Some(
                 Self::pill(
                     "controller-lab-swap".into(),
-                    "Intercambiar ABXY",
+                    i18n::LAB_INTERCAMBIAR_ABXY.get(idioma),
                     self.swap_abxy,
                     p,
                 )
@@ -661,7 +664,7 @@ impl ControllerLabView {
                             .child(
                                 Self::pill(
                                     "controller-lab-back".into(),
-                                    "←  Volver al tablero",
+                                    i18n::LAB_VOLVER_TABLERO.get(idioma),
                                     false,
                                     p,
                                 )
@@ -670,7 +673,7 @@ impl ControllerLabView {
                             .child(
                                 Self::pill(
                                     "controller-lab-cover".into(),
-                                    "Todos los mandos",
+                                    i18n::LAB_TODOS_MANDOS.get(idioma),
                                     false,
                                     p,
                                 )
@@ -682,7 +685,7 @@ impl ControllerLabView {
                                 div()
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child(format!("Controller Lab · P{}", seat + 1)),
+                                    .child(i18n::lab_titulo(idioma, seat + 1)),
                             ),
                     )
                     .child(
@@ -692,7 +695,7 @@ impl ControllerLabView {
                                 el.child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(device.kind.label()),
+                                        .child(device.kind.label(idioma)),
                                 )
                             })
                             .child(
@@ -727,7 +730,7 @@ impl ControllerLabView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .rounded(px(5.))
+            .rounded(px(p.radio(5.)))
             .bg(rgb(if selected { p.accent } else { p.surface_2 }))
             .font_weight(FontWeight::BOLD)
             .text_size(px(11.))
@@ -746,7 +749,7 @@ impl ControllerLabView {
             .gap(px(8.))
             .px(px(6.))
             .when(selected, |e| e.bg(color_alpha(p.accent, 60)))
-            .rounded(px(5.));
+            .rounded(px(p.radio(5.)));
         if right {
             row.child(chip).child(text)
         } else {
@@ -769,7 +772,7 @@ impl ControllerLabView {
             .id(SharedString::from(format!("layout-key-{button}")))
             .sofa()
             .h(px(27.))
-            .rounded(px(5.))
+            .rounded(px(p.radio(5.)))
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(hover)))
             .child(self.key_cap(label, action, self.selected() == button || self.pressed(button), right, p))
@@ -786,23 +789,28 @@ impl ControllerLabView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let idioma = self.stores.idioma(cx);
         let k = self.scale;
-        let action = self.remaps.get(button).cloned().unwrap_or_else(|| {
-            if self.layout != InputLayout::Controller {
-                return default_remap(button).to_owned();
-            }
-            if FACES.contains(&button) {
-                return format!("Botón {label}");
-            }
-            button_title(button)
-                .split(" · ")
-                .next()
-                .unwrap_or(button)
-                .to_owned()
-        });
+        let action = self
+            .remaps
+            .get(button)
+            .map(|act| i18n::etiqueta_accion(idioma, act).to_owned())
+            .unwrap_or_else(|| {
+                if self.layout != InputLayout::Controller {
+                    return i18n::etiqueta_accion(idioma, default_remap(button)).to_owned();
+                }
+                if FACES.contains(&button) {
+                    return i18n::boton_generico(idioma, label);
+                }
+                button_title(button, idioma)
+                    .split(" · ")
+                    .next()
+                    .unwrap_or(button)
+                    .to_owned()
+            });
         let compact = k < 0.70;
         let action = if compact {
-            self.action(button)
+            i18n::etiqueta_accion(idioma, self.action(button))
         } else {
             &action
         };
@@ -1046,10 +1054,18 @@ impl ControllerLabView {
             art.hits
                 .push((bumper, sx as f32, (sy + 10) as f32, 58., 20.));
         }
+        let idioma = self.stores.idioma(cx);
         let chips = match scheme {
             GlyphScheme::Nintendo => ["ZL", "L", "−", "ZR", "R", "+"],
-            GlyphScheme::PlayStation => ["L2", "L1", "Crear", "R2", "R1", "Opc."],
-            _ => ["LT", "LB", "View", "RT", "RB", "Menú"],
+            GlyphScheme::PlayStation => [
+                "L2",
+                "L1",
+                i18n::LAB_CREAR.get(idioma),
+                "R2",
+                "R1",
+                i18n::LAB_OPC.get(idioma),
+            ],
+            _ => ["LT", "LB", "View", "RT", "RB", i18n::LAB_MENU.get(idioma)],
         };
         self.diagram(
             art,
@@ -1196,6 +1212,7 @@ impl ControllerLabView {
     }
 
     fn render_input_stage(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let layout = self.layout;
         let drawing = match layout {
             InputLayout::Controller => self.render_controller(p, cx),
@@ -1228,44 +1245,55 @@ impl ControllerLabView {
                         .child(title.to_owned()),
                 );
             for &(key, chip) in rows {
+                let shown_action = i18n::etiqueta_accion(idioma, self.action(key));
                 group =
-                    group.child(self.key_cap_interactive(key, chip, self.action(key), true, p, cx));
+                    group.child(self.key_cap_interactive(key, chip, shown_action, true, p, cx));
             }
             group
         };
         if layout == InputLayout::KeyboardMouse {
             columns = columns
                 .child(column(
-                    "MOVIMIENTO",
+                    i18n::LAB_GRP_MOVIMIENTO.get(idioma),
                     &[("W", "W"), ("KeyA", "A"), ("S", "S"), ("D", "D")],
                 ))
                 .child(column(
-                    "ACCIONES",
-                    &[("Shift", "Shift"), ("Space", "Espacio"), ("E", "E")],
+                    i18n::LAB_GRP_ACCIONES.get(idioma),
+                    &[
+                        ("Shift", "Shift"),
+                        ("Space", i18n::LAB_ESPACIO.get(idioma)),
+                        ("E", "E"),
+                    ],
                 ))
-                .child(column("SISTEMA", &[("Esc", "Esc")]))
-                .child(column("RATÓN", &[("L", "L"), ("R", "R"), ("Wheel", "↕")]));
+                .child(column(i18n::LAB_GRP_SISTEMA.get(idioma), &[("Esc", "Esc")]))
+                .child(column(
+                    i18n::LAB_GRP_RATON.get(idioma),
+                    &[("L", "L"), ("R", "R"), ("Wheel", "↕")],
+                ));
         } else {
             if matches!(layout, InputLayout::Controller | InputLayout::Mobile) {
-                columns = columns.child(column("STICK IZQUIERDO", &[("LS", "LS")]));
+                columns = columns.child(column(i18n::LAB_GRP_STICK_IZQ.get(idioma), &[("LS", "LS")]));
             }
             if layout != InputLayout::Mobile && !self.body.single() {
                 let rows: Vec<_> = DIRECTIONS.into_iter().zip(ARROWS).collect();
-                columns = columns.child(column("CRUCETA", &rows));
+                columns = columns.child(column(i18n::LAB_GRP_CRUCETA.get(idioma), &rows));
             }
             if layout != InputLayout::Controller {
-                columns = columns.child(column("SISTEMA", &[("View", "−"), ("Menu", "+")]));
+                columns = columns.child(column(
+                    i18n::LAB_GRP_SISTEMA.get(idioma),
+                    &[("View", "−"), ("Menu", "+")],
+                ));
             }
             if layout == InputLayout::Controller && !self.body.single() {
-                columns = columns.child(column("STICK DERECHO", &[("RS", "RS")]));
+                columns = columns.child(column(i18n::LAB_GRP_STICK_DER.get(idioma), &[("RS", "RS")]));
             } else if layout == InputLayout::Mobile {
-                columns = columns.child(column("PANEL TÁCTIL", &[("Touch", "↔")]));
+                columns = columns.child(column(i18n::LAB_GRP_TACTIL.get(idioma), &[("Touch", "↔")]));
             }
             let faces: Vec<_> = FACES
                 .into_iter()
                 .zip(labels.iter().map(String::as_str))
                 .collect();
-            columns = columns.child(column("BOTONES FRONTALES", &faces));
+            columns = columns.child(column(i18n::LAB_GRP_FRONTALES.get(idioma), &faces));
         }
         div()
             .flex_1()
@@ -1279,16 +1307,18 @@ impl ControllerLabView {
             .child(columns)
     }
 
-    /// Con qué botones de este mando se maneja el modo sofá.
-    fn sofa_hint(&self) -> Option<String> {
-        (matches!(self.layout, InputLayout::Controller | InputLayout::Generic)).then(|| {
+    /// Ayuda al pie del Controller Lab, con los botones del modo sofá si es mando.
+    fn footer_help(&self, idioma: Idioma) -> String {
+        if matches!(self.layout, InputLayout::Controller | InputLayout::Generic) {
             let labels = self.labels();
-            let side = if self.body.single() { " Este Joy-Con se usa en horizontal." } else { "" };
-            format!("{side} En el modo sofá, {} elige y {} vuelve.", labels[0], labels[1])
-        })
+            i18n::lab_ayuda_sofa(idioma, self.body.single(), &labels[0], &labels[1])
+        } else {
+            i18n::lab_ayuda_simple(idioma).to_owned()
+        }
     }
 
     fn render_inspector(&self, p: &ThemePalette, cx: &mut Context<Self>) -> Div {
+        let idioma = self.stores.idioma(cx);
         let selected = self.selected();
         let current = self.action(selected);
         let mut actions = div().flex().flex_col().gap(px(3.));
@@ -1299,7 +1329,7 @@ impl ControllerLabView {
                 div()
                     .id(SharedString::from(format!("remap-action-{action}")))
                     .sofa()
-                    .h(px(30.))
+                    .h(px(super::sofa::zona(30.)))
                     .px(px(9.))
                     .flex()
                     .items_center()
@@ -1312,7 +1342,7 @@ impl ControllerLabView {
                             .text_color(rgb(p.accent_text))
                             .font_weight(FontWeight::BOLD)
                     })
-                    .child(action)
+                    .child(i18n::etiqueta_accion(idioma, action))
                     .when(active, |e| {
                         e.child(line_icon(
                             r#"<path d="m5 12 5 5 9-10"/>"#,
@@ -1324,9 +1354,9 @@ impl ControllerLabView {
             );
         }
         let title = if let Some(i) = FACES.iter().position(|&key| key == selected) {
-            format!("Botón {}", self.labels()[i])
+            i18n::boton_generico(idioma, &self.labels()[i])
         } else {
-            button_title(selected)
+            button_title(selected, idioma)
                 .split(" · ")
                 .next()
                 .unwrap_or(selected)
@@ -1334,11 +1364,11 @@ impl ControllerLabView {
         };
         let device = self.seat.and_then(|seat| self.stores.session.read(cx).device(seat));
         let controller = self.stores.controller.read(cx);
-        let can_rumble = controller.rumble_blocked(device).is_none();
+        let can_rumble = controller.rumble_blocked(device, idioma).is_none();
         let unsure = self.seat.and_then(|seat| self.stores.session.read(cx).unsure_pad(seat));
         let feedback = match unsure {
-            Some(_) => "Confirma antes que es el mismo mando.",
-            None => controller.rumble_text(device),
+            Some(_) => i18n::LAB_CONFIRMA_MISMO_MANDO.get(idioma),
+            None => controller.rumble_text(device, idioma),
         };
         let label = |s: &'static str| {
             div()
@@ -1363,7 +1393,7 @@ impl ControllerLabView {
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(16.))
-                    .child("Inspector y remapeo"),
+                    .child(i18n::LAB_INSPECTOR_REMAPEO.get(idioma)),
             )
             .child(
                 div()
@@ -1376,15 +1406,15 @@ impl ControllerLabView {
                             .mt(px(3.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(15.))
-                            .child(current.to_owned()),
+                            .child(i18n::etiqueta_accion(idioma, current).to_owned()),
                     ),
             )
-            .child(label("ACCIONES RÁPIDAS"))
+            .child(label(i18n::LAB_ACCIONES_RAPIDAS.get(idioma)))
             .child(actions)
             .child(
                 Self::pill(
                     "controller-reset-remap".into(),
-                    "Restablecer predeterminado",
+                    i18n::LAB_RESTABLECER.get(idioma),
                     false,
                     p,
                 )
@@ -1394,7 +1424,7 @@ impl ControllerLabView {
             .child(
                 Self::pill(
                     "controller-test-haptics".into(),
-                    "Probar vibración",
+                    i18n::LAB_PROBAR_VIBRACION.get(idioma),
                     can_rumble,
                     p,
                 )
@@ -1415,6 +1445,7 @@ impl ControllerLabView {
 impl Render for ControllerLabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let idioma = self.stores.idioma(cx);
         if let Some(seat) = self.seat {
             self.follow_seat(seat, cx);
         }
@@ -1444,8 +1475,7 @@ impl Render for ControllerLabView {
                     .child(self.render_inspector(&p,cx).when(stacked,|e|e.w_full())))
                 .child(div().px(px(18.)).py(px(9.)).border_t_2().border_color(rgb(p.border))
                     .text_size(px(12.)).text_color(rgb(p.ink_muted))
-                    .child(format!("Selecciona un control en el diagrama o en la lista para cambiar su asignación.{}",
-                        self.sofa_hint().unwrap_or_default()))) })
+                    .child(self.footer_help(idioma))) })
     }
 }
 

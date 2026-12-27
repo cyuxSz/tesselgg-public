@@ -6,7 +6,8 @@
 //! Atomicity here is about errors/process death, not loss of power.
 use super::profile_import_dir;
 use crate::delta_sync::create_rollback_snapshot_in;
-use anyhow::{Context, Result, bail, ensure};
+use crate::reason::Because;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ const SAVES: &str = "saves";
 const BASELINE: &str = "last_synced_manifest.toml";
 const INDEX: &str = "profiles.toml";
 const RETIRED: &str = ".tessel-import-retired-";
+/// A retired import already emptied, of which only the records may be left.
+const DELETED: &str = ".tessel-import-deleted-";
 const CONFLICT: &str = "conflict-";
 const EXPECTED: &str = "expected-index";
 /// Lists, inside a retired import, the saves the user still has to be told about.
@@ -41,8 +44,7 @@ pub(super) fn ordinary(path: &Path, directory: bool) -> Result<bool> {
         use std::os::windows::fs::MetadataExt;
         ensure!(
             meta.file_attributes() & 0x400 == 0,
-            "Ruta no local: {}",
-            path.display()
+            super::ProfileError::NonLocalPath(path.to_path_buf())
         );
     }
     ensure!(
@@ -51,8 +53,7 @@ pub(super) fn ordinary(path: &Path, directory: bool) -> Result<bool> {
         } else {
             meta.is_file()
         },
-        "Tipo de archivo inesperado: {}",
-        path.display()
+        super::ProfileError::UnexpectedFileType(path.to_path_buf())
     );
     Ok(true)
 }
@@ -83,8 +84,7 @@ fn copy_saves(src: &Path, dst: &Path) -> Result<()> {
         } else {
             ensure!(
                 ordinary(&from, false)?,
-                "Partida desaparecida: {}",
-                from.display()
+                super::ProfileError::MissingSave(from.clone())
             );
             fs::copy(&from, &to)?;
         }
@@ -108,8 +108,7 @@ fn saves_image(saves: &Path) -> Result<Option<SavesImage>> {
             } else {
                 ensure!(
                     ordinary(&path, false)?,
-                    "Partida desaparecida: {}",
-                    path.display()
+                    super::ProfileError::MissingSave(path.clone())
                 );
                 let mut hash = Sha256::new();
                 std::io::copy(&mut File::open(&path)?, &mut hash)?;
@@ -161,24 +160,31 @@ impl Plan {
         // The journal records just the generated filename, not a supplied path.
         ensure!(
             snapshot_time(name).is_some(),
-            "El diario contiene un nombre de respaldo inválido"
+            super::ProfileError::JournalInvalidBackupName
         );
         Ok(Some((next.join(name), live.join(name))))
     }
 }
 
-/// Creation time in a generated backup filename; `None` for any other name.
 pub(super) fn snapshot_time(name: &str) -> Option<u64> {
-    let (time, nonce) = name
-        .strip_prefix("rollback_")?
-        .strip_suffix(".zip")?
-        .split_once('_')?;
-    let valid = time.bytes().all(|b| b.is_ascii_digit())
-        && nonce.len() == 16
-        && nonce
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if valid { time.parse().ok() } else { None }
+    snapshot_key(name).map(|(_, time)| time)
+}
+
+// Los dos formatos anteriores no guardaban el orden de creación.
+pub(super) fn snapshot_key(name: &str) -> Option<(u64, u64)> {
+    let mut fields = name.strip_prefix("rollback_")?.strip_suffix(".zip")?.split('_');
+    let decimal = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u64>().ok() } else { None }
+    };
+    let time = decimal(fields.next()?)?;
+    let Some(second) = fields.next() else { return Some((0, time)); };
+    let (order, nonce) = match fields.next() {
+        None => (0, second),
+        Some(nonce) => (decimal(second).filter(|n| *n > 0)?, nonce),
+    };
+    let valid = fields.next().is_none() && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then_some((order, time))
 }
 
 fn new_sibling(root: &Path, label: &str) -> PathBuf {
@@ -214,7 +220,7 @@ pub(super) fn lock_existing(root: &Path) -> Result<Option<File>> {
         return Ok(None);
     }
     let guard = File::options().read(true).write(true).open(path)?;
-    guard.try_lock().context("Hay una importación activa")?;
+    crate::safe_store::try_lock(&guard).because(super::ProfileError::ActiveImport)?;
     Ok(Some(guard))
 }
 
@@ -241,9 +247,8 @@ pub(super) fn lock_and_recover(root: &Path) -> Result<File> {
             Err(e) => return Err(e.into()),
         }
     };
-    guard
-        .try_lock()
-        .context("Ya hay una importación activa o el sistema no permite bloquearla")?;
+    crate::safe_store::try_lock(&guard)
+        .because(super::ProfileError::ActiveImportOrLockUnavailable)?;
     recover(root)?;
     reclaim_abandoned_builds(root);
     Ok(guard)
@@ -291,7 +296,7 @@ fn noticed_saves(retired: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for name in fs::read_to_string(notice)?.lines() {
         // Only the generated names, never a path taken from the file.
-        ensure!(name == "next" || is_conflict(name), "Aviso de partidas recuperadas inválido");
+        ensure!(name == "next" || is_conflict(name), super::ProfileError::InvalidRecoveredNotice);
         let saves = retired.join(name).join(SAVES);
         if ordinary(&saves, true)? {
             found.push(saves);
@@ -368,7 +373,7 @@ fn owns_retired(path: &Path, name: &str) -> Result<bool> {
     let backup = plan.rollback_archive.as_deref();
     ensure!(
         backup.is_none_or(|name| snapshot_time(name).is_some()),
-        "El diario contiene un nombre de respaldo inválido"
+        super::ProfileError::JournalInvalidBackupName
     );
     let slot = |name: &str| match name {
         SAVES => Some(true),
@@ -403,28 +408,60 @@ fn owns_retired(path: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete one of `kept_copies`. The records go last: if a save cannot be deleted, what is left
-/// is still recognized and can be retried.
+/// Delete one of `kept_copies`. The records go last: if anything else cannot be deleted, what is
+/// left is still recognized and can be retried. They do not go one by one, because without one of
+/// them the others would never be recognized: the directory changes its name first.
 pub(super) fn delete_copy(copy: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(copy)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
+        } else if ![OWNER, PLAN, EXPECTED]
+            .map(Some)
+            .contains(&entry.file_name().to_str())
+        {
+            fs::remove_file(entry.path())?;
         }
     }
-    fs::remove_dir_all(copy)
+    let root = copy.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let emptied = new_sibling(root, "deleted");
+    fs::rename(copy, &emptied)?;
+    // Whatever stays is swept by the next cleanup.
+    let _ = fs::remove_dir_all(emptied);
+    Ok(())
+}
+
+/// Delete the records that an earlier `delete_copy` could not.
+pub(super) fn sweep_deleted(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| generated(name, DELETED))
+            && ordinary(&path, true).unwrap_or(false)
+            && holds_only(&path, |name| {
+                [OWNER, PLAN, EXPECTED].contains(&name).then_some(false)
+            })
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    Ok(())
 }
 
 /// Stop reporting the saves of one retired import. The saves themselves are not touched.
 pub(super) fn dismiss_recovered(root: &Path, saves: &Path) -> Result<()> {
     ensure!(
         recovered_saves(root)?.iter().any(|known| known == saves),
-        "Esa partida no está entre las recuperadas"
+        super::ProfileError::SaveNotInRecovered
     );
     let retired = saves
         .parent()
         .and_then(Path::parent)
-        .context("Ruta de partida recuperada inválida")?;
+        .because(super::ProfileError::InvalidRecoveredPath)?;
     let dismissed = saves.parent().and_then(Path::file_name);
     let notice = retired.join(NOTICE);
     let text = fs::read_to_string(&notice)?;
@@ -501,7 +538,7 @@ impl Stage {
         let original_index = read_index(root)?;
         // Taken before anything is copied, so it also covers changes during the copy.
         let original_saves = saves_image(&live.join(SAVES))
-            .context("No se pudo preparar el respaldo de las partidas")?;
+            .because(super::ProfileError::PrepareSavesBackupFailed)?;
         let plan = Plan {
             id: id.to_owned(),
             had_dir: ordinary(&live, true)?,
@@ -527,7 +564,7 @@ impl Stage {
             .scratch
             .file_name()
             .and_then(|name| name.to_str())
-            .context("Falta el nombre del directorio de preparación")?;
+            .because(super::ProfileError::MissingStageDirName)?;
         fs::write(stage.scratch.join(OWNER), name)?;
         fs::create_dir(stage.next())?;
         Ok(stage)
@@ -536,12 +573,12 @@ impl Stage {
     pub(super) fn check_store(&self, current: &super::ProfileStore) -> Result<()> {
         if let Some(raw) = &self.original_index {
             let disk: super::ProfileStore =
-                toml::from_str(raw).context("Índice de perfiles inválido")?;
+                toml::from_str(raw).because(super::ProfileError::InvalidProfileIndex)?;
             ensure!(
                 disk.profiles == current.profiles
                     || (disk.profiles.is_empty()
                         && disk.with_initial_profiles().profiles == current.profiles),
-                "El índice de perfiles cambió; recarga antes de importar"
+                super::ProfileError::IndexChangedReload
             );
         }
         Ok(())
@@ -550,7 +587,7 @@ impl Stage {
     fn check_index_unchanged(&self) -> Result<()> {
         ensure!(
             read_index(&self.root)? == self.original_index,
-            "El índice de perfiles cambió durante la importación"
+            super::ProfileError::IndexChangedDuringImport
         );
         Ok(())
     }
@@ -558,7 +595,7 @@ impl Stage {
     fn check_saves_unchanged(&self, saves: &Path) -> Result<()> {
         ensure!(
             saves_image(saves)? == self.original_saves,
-            "Las partidas cambiaron durante la importación: cierra el juego e inténtalo de nuevo"
+            super::ProfileError::SavesChangedDuringImport
         );
         Ok(())
     }
@@ -574,7 +611,7 @@ impl Stage {
             let name = zip
                 .file_name()
                 .and_then(|n| n.to_str())
-                .context("Falta el nombre del respaldo provisional")?;
+                .because(super::ProfileError::MissingTempBackupName)?;
             self.plan.rollback_archive = Some(name.to_owned());
         }
         Ok(())
@@ -608,7 +645,7 @@ impl Stage {
         self.plan.staged_saves = saves_image(&self.next.join(SAVES))?.as_ref().map(digest);
         fs::write(self.scratch.join(PLAN), toml::to_string(&self.plan)?)?;
         let active = self.root.join(ACTIVE);
-        ensure!(!ordinary(&active, true)?, "Hay otra importación pendiente");
+        ensure!(!ordinary(&active, true)?, super::ProfileError::PendingImportExists);
         fs::rename(&self.scratch, &active)?;
         self.moved = true;
         Ok(active)
@@ -638,10 +675,10 @@ impl Stage {
                 rename(&next.join(slot), &live.join(slot))?;
             }
             if let Some((staged, visible)) = self.plan.snapshot_paths(&next, live)? {
-                ensure!(ordinary(&staged, false)?, "Falta el respaldo provisional");
+                ensure!(ordinary(&staged, false)?, super::ProfileError::MissingTempBackup);
                 ensure!(
                     !ordinary(&visible, false)?,
-                    "Ya existe un respaldo con ese nombre"
+                    super::ProfileError::BackupNameExists
                 );
                 rename(&staged, &visible)?;
             }
@@ -660,7 +697,10 @@ impl Stage {
             let retired = match recover(&self.root) {
                 Ok(retired) => retired,
                 Err(undo) => {
-                    bail!("Importación detenida ({cause:#}); recuperación pendiente ({undo:#})")
+                    bail!(super::ProfileError::ImportStoppedPendingRecovery {
+                        cause: std::sync::Arc::new(cause),
+                        undo: std::sync::Arc::new(undo),
+                    })
                 }
             };
             // Best effort: the notice stays on disk even if it cannot be read back now.
@@ -668,14 +708,9 @@ impl Stage {
                 .and_then(|retired| noticed_saves(&retired).ok())
                 .and_then(|kept| kept.into_iter().next());
             if let Some(kept) = kept {
-                return Err(cause).with_context(|| {
-                    format!(
-                        "No se importó el perfil: se restauró el estado anterior. El juego guardó durante la importación y esa partida quedó en {}",
-                        kept.display()
-                    )
-                });
+                return Err(cause).because_with(|| super::ProfileError::ImportRolledBackWithSave(kept));
             }
-            return Err(cause).context("No se importó el perfil: se restauró el estado anterior");
+            return Err(cause).because(super::ProfileError::ImportRolledBack);
         }
         // Retiring cannot turn a successful commit into a reported failure. If it
         // fails, a later recovery sees the receipt and retries without rolling back.
@@ -716,7 +751,7 @@ fn new_conflict(active: &Path) -> Result<PathBuf> {
             Ok(()) => return Ok(path),
         }
     }
-    bail!("No queda sitio para apartar los datos en conflicto")
+    bail!(super::ProfileError::NoConflictSpace)
 }
 
 /// Returns where the finished import was retired, or `None` if there was nothing pending.
@@ -727,12 +762,12 @@ fn recover(root: &Path) -> Result<Option<PathBuf>> {
     }
     ensure!(
         ordinary(&active.join(PLAN), false)?,
-        "Falta el plan de recuperación"
+        super::ProfileError::MissingRecoveryPlan
     );
     let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
     let live = profile_import_dir(root, &plan.id)?;
     let next = active.join("next");
-    ensure!(ordinary(&next, true)?, "Faltan los datos de recuperación");
+    ensure!(ordinary(&next, true)?, super::ProfileError::MissingRecoveryData);
     let snapshot = plan.snapshot_paths(&next, &live)?;
     if ordinary(&next.join(INDEX), false)? {
         for (name, prior, dir) in [
@@ -755,23 +790,23 @@ fn recover(root: &Path) -> Result<Option<PathBuf>> {
             if !has_new {
                 ensure!(
                     has_target && (has_old || !prior),
-                    "Estado ambiguo al restaurar {name}"
+                    super::ProfileError::AmbiguousRestoreState(name.to_owned())
                 );
                 fs::rename(&target, &new)?;
             }
             if has_old {
-                ensure!(prior, "Copia ambigua al restaurar {name}");
+                ensure!(prior, super::ProfileError::AmbiguousRestoreCopy(name.to_owned()));
                 fs::rename(&old, &target)?;
             } else if has_new {
                 // Without a previous entry, one found now is the game's own and stays live.
-                ensure!(has_target || !prior, "Estado inesperado de {name}");
+                ensure!(has_target || !prior, super::ProfileError::UnexpectedState(name.to_owned()));
             }
         }
         if let Some((staged, visible)) = &snapshot {
             if !ordinary(staged, false)? {
                 ensure!(
                     ordinary(visible, false)?,
-                    "Falta el respaldo pendiente de revertir"
+                    super::ProfileError::MissingPendingBackup
                 );
                 fs::rename(visible, staged)?;
             }
@@ -789,19 +824,19 @@ fn recover(root: &Path) -> Result<Option<PathBuf>> {
             ordinary(&root.join(INDEX), false)?
                 && ordinary(&live.join(SAVES), true)?
                 && ordinary(&live.join(BASELINE), false)?,
-            "El destino confirmado está incompleto"
+            super::ProfileError::CommittedTargetIncomplete
         );
         if let Some((staged, visible)) = &snapshot {
             ensure!(
                 !ordinary(staged, false)? && ordinary(visible, false)?,
-                "El respaldo confirmado está incompleto"
+                super::ProfileError::CommittedBackupIncomplete
             );
         }
         // The live index may already hold later profile changes, so do not compare
         // its contents: the consumed staged index is what proves the commit.
         ensure!(
             ordinary(&active.join(EXPECTED), false)?,
-            "Falta el comprobante de la importación confirmada"
+            super::ProfileError::MissingCommitReceipt
         );
     }
     retire(root).map(Some)
@@ -810,6 +845,7 @@ fn recover(root: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use crate::profiles::{ImportChoice, PlayerProfile, ProfileStore, import_tesselprofile_safe};
     use std::io::Write;
     use std::process::{Command, Stdio, exit};
@@ -1102,9 +1138,14 @@ mod tests {
         seed(&f.0, true)?;
         let out = f.0.join("out.zip");
         let export = || crate::profiles::export_tesselprofile(&f.0, &version(true), &out);
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
         let guard = lock_and_recover(&f.0)?;
         let mut stage = prepare(&f.0)?;
         assert!(export().is_err() && !out.exists());
+        let new = f.0.join("new.zip");
+        assert!(crate::profiles::export_tesselprofile_new(&f.0, &version(true), &new).is_err());
+        assert!(!new.exists() && snapshot().is_err());
+        assert!(crate::profiles::list_rollbacks(&f.0, "local")?.is_empty());
         assert!(ProfileStore::load(&f.0)?.save(&f.0).is_err());
 
         // Stopped with the new saves published and the previous baseline still in place.
@@ -1119,6 +1160,40 @@ mod tests {
         let mut sent = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut sent)?;
         assert_eq!(sent, b"viejo");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_after_an_interrupted_import_holds_the_recovered_saves() -> Result<()> {
+        let f = Fixture::new()?;
+        seed(&f.0, true)?;
+        let guard = lock_and_recover(&f.0)?;
+        let mut stage = prepare(&f.0)?;
+        let active = stage.install_journal()?;
+        let live = stage.live.join(SAVES);
+        fs::rename(&live, active.join(SAVES))?;
+        fs::rename(active.join("next").join(SAVES), &live)?;
+        drop((stage, guard));
+        let snapshot = || crate::delta_sync::create_rollback_snapshot(&f.0.join("local"));
+        let path = after_child_exits(snapshot)?.context("no snapshot")?;
+        assert!(!active.exists());
+        let mut zip = zip::ZipArchive::new(File::open(path)?)?;
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("saves/slot")?, &mut kept)?;
+        assert_eq!(kept, b"viejo");
+        Ok(())
+    }
+
+    /// The first import ever could start while a package is being written.
+    #[test]
+    fn exporting_takes_the_lock_even_if_there_was_never_an_import() -> Result<()> {
+        let f = Fixture::new()?;
+        fs::create_dir_all(f.0.join("local").join(SAVES))?;
+        fs::write(f.0.join("local/saves/slot"), b"viejo")?;
+        assert!(!has_state(&f.0)?);
+        let out = f.0.join("out.zip");
+        assert_eq!(crate::profiles::export_tesselprofile(&f.0, &version(true), &out)?, 1);
+        assert!(f.0.join(LOCK).is_file());
         Ok(())
     }
 
@@ -1232,6 +1307,52 @@ mod tests {
     }
 
     #[test]
+    fn records_that_could_not_be_deleted_are_swept_later() -> Result<()> {
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        let root = f.0.canonicalize()?;
+        let left = root.join(format!("{DELETED}{}", "0a".repeat(16)));
+        fs::create_dir(&left)?;
+        fs::write(left.join(PLAN), b"")?;
+        // The same name with something else inside is not ours.
+        let foreign = root.join(format!("{DELETED}{}", "0b".repeat(16)));
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("tesis.docx"), b"no tocar")?;
+        let shown = [copy.clone()];
+        assert_eq!(
+            after_child_exits(|| ProfileStore::clean_kept_copies(&f.0, &shown))?,
+            1
+        );
+        assert!(!copy.exists() && !left.exists() && foreign.join("tesis.docx").is_file());
+        Ok(())
+    }
+
+    /// Windows does not delete a file that someone has open without allowing it.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_with_a_file_in_use_is_still_offered() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new()?;
+        let copy = retired_copy(&f.0)?;
+        for name in [BASELINE, PLAN] {
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(copy.join(name))?;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(copy.join(name))?;
+            assert!(delete_copy(&copy).is_err(), "{name}");
+            assert_eq!(ProfileStore::kept_copies(&f.0)?, [copy.clone()], "{name}");
+            drop(held);
+        }
+        delete_copy(&copy)?;
+        assert!(!copy.exists());
+        Ok(())
+    }
+
+    #[test]
     fn an_import_without_previous_saves_leaves_nothing_behind() -> Result<()> {
         let f = Fixture::new()?;
         seed(&f.0, false)?;
@@ -1310,9 +1431,7 @@ mod tests {
             seed_with_history(&f.0)?;
             fs::write(f.0.join("synthetic-test"), b"test")?;
             let before = live_image(&f.0)?;
-            let run = worker(&f.0, cut)?
-                .env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1")
-                .output()?;
+            let run = worker(&f.0, cut)?.env("TESSEL_FIXTURE_WITH_SNAPSHOT", "1").output()?;
             assert_eq!(run.status.code(), Some(77), "{run:?}");
             let active = f.0.join(ACTIVE);
             let plan: Plan = toml::from_str(&fs::read_to_string(active.join(PLAN))?)?;
@@ -1321,6 +1440,9 @@ mod tests {
                 .context("expected journal snapshot")?;
             assert_eq!(staged.is_file(), cut == 4);
             assert_eq!(visible.is_file(), cut >= 5);
+            // El proceso hijo debe continuar la secuencia del perfil, incluso al preparar fuera de él.
+            let key = plan.rollback_archive.as_deref().and_then(snapshot_key).unwrap();
+            assert_eq!(key.0, 2);
 
             let old_index = before
                 .get(Path::new(INDEX))
@@ -1370,9 +1492,7 @@ mod tests {
         seed_with_history(&f.0)?;
         fs::write(f.0.join("synthetic-test"), b"test")?;
         let before = live_image(&f.0)?;
-        let run = worker(&f.0, 0)?
-            .env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1")
-            .output()?;
+        let run = worker(&f.0, 0)?.env("TESSEL_FIXTURE_BEFORE_JOURNAL", "1").output()?;
         assert_eq!(run.status.code(), Some(77), "{run:?}");
         assert!(!f.0.join(ACTIVE).exists());
         assert_eq!(builds(&f.0)?.len(), 1);
@@ -1534,7 +1654,7 @@ mod tests {
             match reopen() {
                 Err(e)
                     if matches!(
-                        e.downcast_ref::<std::fs::TryLockError>(),
+                        e.root_cause().downcast_ref::<std::fs::TryLockError>(),
                         Some(std::fs::TryLockError::WouldBlock)
                     ) && Instant::now() < deadline =>
                 {
@@ -1656,7 +1776,7 @@ mod tests {
         let denied = reached.as_ref().is_ok_and(|&value| value)
             && lock_and_recover(&f.0).err().is_some_and(|err| {
                 matches!(
-                    err.downcast_ref::<std::fs::TryLockError>(),
+                    err.root_cause().downcast_ref::<std::fs::TryLockError>(),
                     Some(std::fs::TryLockError::WouldBlock)
                 )
             });

@@ -60,6 +60,27 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         self.entradas.drain().map(|(_, (valor, ..))| valor).collect()
     }
 
+    /// Saca lo que cumpla la condición y lo devuelve para liberar también su textura.
+    pub(crate) fn quitar(&mut self, sobra: impl Fn(&K) -> bool) -> Vec<V> {
+        let claves: Vec<K> = self.entradas.keys().filter(|clave| sobra(clave)).cloned().collect();
+        claves
+            .iter()
+            .filter_map(|clave| {
+                let (valor, bytes, _) = self.entradas.remove(clave)?;
+                self.bytes -= bytes;
+                Some(valor)
+            })
+            .collect()
+    }
+
+    pub(crate) fn hay(&self, cual: impl Fn(&K) -> bool) -> bool {
+        self.entradas.keys().any(cual)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Devuelve lo que salió para liberar también su textura.
     pub(crate) fn insert(&mut self, clave: K, valor: V, bytes: usize) -> Vec<V> {
         self.reloj += 1;
@@ -173,6 +194,11 @@ fn trabajar(pedidos: Receiver<Pedido>, hechos: Sender<Hecho>) {
             }
         }
     }
+}
+
+/// Lo que pesan las imágenes guardadas.
+pub(crate) fn bytes() -> usize {
+    ESTADO.with_borrow(|estado| estado.cache.bytes())
 }
 
 /// Suelta las imágenes. Lo pedido sigue en camino y se vuelve a pedir si hace falta.

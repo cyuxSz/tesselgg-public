@@ -5,7 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "tesselgg"
+name = "tesselgg-cli"
 path = "src/main.rs"
 
 [dependencies]

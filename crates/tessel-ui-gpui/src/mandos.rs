@@ -36,22 +36,22 @@ struct XInputSource {
     places: [Place; MAX_PADS],
 }
 
-/// XInput no distingue un mando de otro: el que llega a un hueco usado puede ser un sustituto. Si
-/// el cambio se hace entero durante una pausa no se nota, y el nuevo conserva el asiento: preguntar
-/// a todos al volver de cada juego molestaría mucho más.
+/// XInput no distingue un mando de otro: el que llega a un hueco usado puede ser un sustituto, así que se
+/// pregunta. Si el cambio se hace entero durante una pausa no se nota, y el nuevo conserva el asiento:
+/// preguntar a todos al volver de cada juego molestaría mucho más.
 #[derive(Clone, Copy, Default)]
 struct Place {
     /// Lo tuvo un mando que ya se fue.
     left: bool,
     here: bool,
-    stranger: bool,
+    lookalike: bool,
 }
 
 impl Place {
     /// Anota si hay un mando. Cierto si acaba de llegar a un hueco que dejó otro.
     fn note(&mut self, here: bool) -> bool {
         let back = here && self.left;
-        self.stranger |= back;
+        self.lookalike |= back;
         self.left = !here && (self.left || self.here);
         self.here = here;
         back
@@ -72,8 +72,8 @@ impl PadSource for XInputSource {
         self.notices.pop_front()
     }
 
-    fn take_stranger(&mut self, slot: usize) -> bool {
-        std::mem::take(&mut self.places[slot].stranger)
+    fn take_lookalike(&mut self, slot: usize) -> bool {
+        std::mem::take(&mut self.places[slot].lookalike)
     }
 
     fn read(&mut self, slot: usize) -> Option<NormalizedPadState> {
@@ -122,14 +122,14 @@ mod tests {
         let mut place = Place::default();
         // El primero de un hueco sin estrenar no sustituye a nadie.
         for here in [false, true, true] {
-            assert!(!place.note(here) && !place.stranger);
+            assert!(!place.note(here) && !place.lookalike);
         }
         assert!(!place.note(false));
         assert!(!place.note(false));
-        assert!(place.note(true) && place.stranger);
+        assert!(place.note(true) && place.lookalike);
         // Se avisa una vez por llegada, y no se pierde si se va antes.
         assert!(!place.note(true));
-        assert!(!place.note(false) && place.stranger);
+        assert!(!place.note(false) && place.lookalike);
     }
 
     #[test]

@@ -112,7 +112,7 @@ fn validate_components(path: &Path, absolute: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_name(name: &std::ffi::OsStr) -> io::Result<()> {
+pub(crate) fn validate_name(name: &std::ffi::OsStr) -> io::Result<()> {
     let name = name
         .to_str()
         .ok_or_else(|| invalid("invalid path encoding"))?;
