@@ -165,11 +165,16 @@ try {
     foreach ($place in $places) { Write-Host "copia: $($place.Left),$($place.Top) a $($place.Right),$($place.Bottom)" }
 
     Wait-For 'la app se esconde mientras se juega' { -not (Get-Windows $exe) } | Out-Null
-    Assert ($first.WaitForExit(60000)) 'la app se cierra y deja solo su vigilante'
+    # Los primeros dos minutos sigue ahi por si una copia cambia de ventana.
+    Start-Sleep -Seconds 4
+    # Topes con holgura sobre lo medido: 49 MB, 3 MB y 4 ms escondida; 4 MB, 1 MB y 2 ms con el vigilante.
+    $hidden = Measure-App 'escondida' 20
+    Assert ($hidden.Private -le 90 -and $hidden.Used -le 20 -and $hidden.Cpu -le 25) 'escondida gasta poco'
+    Assert ($first.WaitForExit(180000)) 'la app se cierra y deja solo su vigilante'
     Assert ((Get-Ids $exe).Count -eq 1) 'queda un solo proceso de la app'
 
     $playing = Measure-App 'jugando' 40
-    Assert ($playing.Private -le 1000 -and $playing.Cpu -le 1000) 'jugando gasta lo minimo'
+    Assert ($playing.Private -le 8 -and $playing.Used -le 8 -and $playing.Cpu -le 10) 'jugando gasta lo minimo'
 
     # Pedirla a media partida la trae sin cerrar el juego, y al volver a esconderse sigue mirando.
     Start-Process -FilePath $exe

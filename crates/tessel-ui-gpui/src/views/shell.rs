@@ -593,6 +593,7 @@ impl MainWindow {
     }
 
     fn sync_search_query(&mut self, cx: &mut Context<Self>) {
+        self.library_view.update(cx, |library, _| library.to_top());
         let query = self.query.clone();
         self.stores.catalog.update(cx, |catalog, cx| {
             catalog.search_query = query;
@@ -808,7 +809,7 @@ impl MainWindow {
                     .items_center()
                     .text_size(px(10.0))
                     .text_color(palette.muted_color())
-                    .child("v0.1"),
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
             )
     }
 
@@ -2037,6 +2038,58 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/cyuxSz/tesselgg-public/releases"));
+    }
+
+    /// Lo encontrado se enseña desde el principio, aunque la portada estuviera desplazada.
+    #[gpui_kit::test]
+    fn a_search_starts_at_the_top(cx: &mut TestAppContext) {
+        use crate::{idioma::Idioma, perfiles::PerfilesStore, state::*, teso::Teso};
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            gpui_kit::base::init(cx);
+            bind_keys(cx);
+        });
+        let theme = cx.new(|_| ThemeAtmosphereStore::default());
+        let stores = AppStores {
+            catalog: cx.new(|_| CatalogStore::with_samples(Idioma::En)),
+            session: cx.new(|_| SessionStore::default()),
+            audio_privacy: cx.new(|_| AudioPrivacyStore::with_defaults()),
+            controller: cx.new(|_| ControllerStore::default()),
+            theme_atmosphere: theme.clone(),
+            perfiles: cx.new(|_| PerfilesStore::de_muestra(&Teso::default(), Idioma::En)),
+            collections: std::rc::Rc::new(crate::collections::open(None, None, Idioma::En)),
+            split_dir: None,
+            nav_section: NavSection::Bibliotecas,
+        };
+        theme.update(cx, |theme, _| theme.reduce_motion = true);
+        let (tx, _rx) = flume::unbounded();
+        let mut shell = None;
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| {
+                MainWindow::new_with_startup(stores, tx, StartupView::Biblioteca, cx)
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        let top = |shell: &MainWindow, cx: &App| {
+            serde_json::to_value(shell.library_view.read(cx).lugar()).unwrap()["desplazados"][0][1].as_f64().unwrap()
+        };
+        cx.update_window(handle.into(), |_, _, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.library_view.update(cx, |library, _| {
+                    let mut place = serde_json::to_value(library.lugar()).unwrap();
+                    place["desplazados"][0] = serde_json::json!([0., -240.]);
+                    library.volver_a(serde_json::from_value(place).unwrap());
+                });
+                assert_eq!(top(shell, cx), -240.);
+                shell.query = "w".to_owned();
+                shell.sync_search_query(cx);
+                assert_eq!(top(shell, cx), 0.);
+            });
+        })
+        .unwrap();
     }
 
     /// Los botones del tablero tienen que estar en lo que lee un lector de pantalla, con nombre y pulsables.

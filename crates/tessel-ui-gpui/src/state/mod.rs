@@ -81,6 +81,10 @@ impl GameCardModel {
 
 /// Minúsculas y sin acentos, para comparar textos al buscar.
 pub fn fold_text(text: &str) -> String {
+    // Casi todos los títulos, y se hace con toda la biblioteca en cada dibujado.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
         .normalize(text)
         .chars()

@@ -6,6 +6,7 @@ use super::sofa::{self, SofaTarget};
 use super::theme::{ease, ease_out, mix};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -200,18 +201,18 @@ struct CollectionEntry {
     store_label: &'static str,
     installed: bool,
     reference: &'static super::u7_data::Game,
-    game: GameCardModel,
+    game: Rc<GameCardModel>,
 }
 
 impl CollectionEntry {
-    fn new(game: &GameCardModel) -> Self {
+    fn new(game: &Rc<GameCardModel>) -> Self {
         Self {
             id: game.canonical_id.clone(),
             title: game.title.clone(),
             store_label: source_label(&game.source),
             installed: game.installed,
             reference: super::u7_data::art_for(&game.canonical_id),
-            game: game.clone(),
+            game: Rc::clone(game),
         }
     }
 
@@ -224,7 +225,7 @@ impl CollectionEntry {
 }
 
 fn collection_entries(
-    games: &[GameCardModel],
+    games: &[Rc<GameCardModel>],
     collection: CollectionKind,
 ) -> Vec<CollectionEntry> {
     games
@@ -344,6 +345,10 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
+    pub(super) fn to_top(&self) {
+        self.scroll.set_offset(Point::default());
+    }
+
     pub(super) fn lugar(&self) -> LugarBiblioteca {
         LugarBiblioteca {
             coleccion: self.open_collection,
@@ -809,7 +814,7 @@ impl LibraryView {
 
     fn render_home(
         &mut self,
-        games: &[GameCardModel],
+        games: &[Rc<GameCardModel>],
         demo: bool,
         viewport: Size<Pixels>,
         dock: DockSpace,
@@ -884,7 +889,7 @@ impl LibraryView {
         for line in CollectionKind::all().chunks(cols) {
             let mut row = div().w_full().flex().gap(px(12.));
             for (&collection, width) in line.iter().zip(envelope_widths(avail, cols)) {
-                let in_pack: Vec<_> = games.iter().filter(|g| collection.matches(g)).collect();
+                let in_pack: Vec<_> = games.iter().map(Rc::as_ref).filter(|g| collection.matches(g)).collect();
                 row = row.child(self.collection_envelope(
                     collection,
                     &in_pack,
@@ -1052,7 +1057,7 @@ impl LibraryView {
 
     fn render_results(
         &self,
-        games: &[GameCardModel],
+        games: &[Rc<GameCardModel>],
         viewport: Size<Pixels>,
         dock: DockSpace,
         static_mode: bool,
@@ -1974,7 +1979,7 @@ impl LibraryView {
 
     fn render_collection(
         &mut self,
-        games: &[GameCardModel],
+        games: &[Rc<GameCardModel>],
         collection: CollectionKind,
         style: CollectionStyle,
         viewport: Size<Pixels>,
@@ -2541,8 +2546,8 @@ impl Render for LibraryView {
         let pads = self.stores.session.read(cx).connected_pads();
         let (games, total, searching, demo, selected_id, is_scanning) = {
             let catalog = self.stores.catalog.read(cx);
-            let games: Vec<GameCardModel> =
-                catalog.visible_games(pads).into_iter().cloned().collect();
+            let games: Vec<Rc<GameCardModel>> =
+                catalog.visible_games(pads).into_iter().cloned().map(Rc::new).collect();
             (
                 games,
                 catalog.games.len(),
@@ -2850,7 +2855,8 @@ mod tests {
     fn collections_only_contain_catalog_games() {
         assert!(collection_entries(&[], CollectionKind::All).is_empty());
 
-        let mut games = crate::state::CatalogStore::with_samples(Idioma::Es).games;
+        let games = crate::state::CatalogStore::with_samples(Idioma::Es).games;
+        let mut games: Vec<_> = games.into_iter().map(Rc::new).collect();
         let titles: Vec<_> = collection_entries(&games, CollectionKind::Gog)
             .into_iter()
             .map(|entry| entry.title)
@@ -2859,7 +2865,7 @@ mod tests {
 
         let entries = collection_entries(&games, CollectionKind::Gog);
         assert_eq!(total_hours_label(&entries, Idioma::Es), "220 h");
-        games.iter_mut().for_each(|game| game.hours_played = None);
+        games.iter_mut().for_each(|game| Rc::make_mut(game).hours_played = None);
         let entries = collection_entries(&games, CollectionKind::Gog);
         assert_eq!(total_hours_label(&entries, Idioma::Es), "Sin registro");
     }
