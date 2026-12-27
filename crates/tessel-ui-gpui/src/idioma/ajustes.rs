@@ -41,6 +41,11 @@ pares! {
     );
     pub const JUEGOS_LOCALES = ("Local games", "Juegos locales");
     pub const ACERCA_DE = ("About", "Acerca de");
+    pub const VER_VERSIONES = ("See new versions", "Ver versiones nuevas");
+    pub const VER_VERSIONES_NOTA = (
+        "TesselGG does not look for them by itself: this opens its page in your browser.",
+        "TesselGG no las busca por su cuenta: esto abre su página en tu navegador."
+    );
     pub const AJUSTES_AVANZADOS = ("Advanced settings", "Ajustes avanzados");
     pub const LAN_AUTOMATICO = ("Automatic LAN discovery", "Descubrimiento LAN automático");
     pub const SOLO_AUDIO_JUEGO = ("Game audio only", "Solo audio del juego");

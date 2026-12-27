@@ -308,6 +308,22 @@ pub(super) fn acerca_de(p: ThemePalette, idioma: Idioma) -> Div {
         .child(div().text_color(rgb(p.ink_muted)).child(responsabilidad(idioma)))
 }
 
+const VERSIONES: &str = "https://github.com/cyuxSz/tesselgg-public/releases";
+
+/// Qué versión es esta y dónde ver las nuevas. La app no pregunta sola: solo abre la página si se pulsa.
+pub(super) fn version(p: ThemePalette, idioma: Idioma) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().font_weight(FontWeight::BOLD).child(concat!("TesselGG ", env!("CARGO_PKG_VERSION"))))
+        .child(
+            boton(p, "ver-versiones", idioma::ajustes::VER_VERSIONES.get(idioma), false)
+                .on_click(|_, _, cx| cx.open_url(VERSIONES)),
+        )
+        .child(div().text_color(rgb(p.ink_muted)).child(idioma::ajustes::VER_VERSIONES_NOTA.get(idioma)))
+}
+
 fn boton(p: ThemePalette, id: &'static str, texto: &'static str, lleno: bool) -> Stateful<Div> {
     div()
         .id(id)

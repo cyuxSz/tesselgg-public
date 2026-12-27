@@ -598,7 +598,11 @@ impl SettingsPopoverLayer {
             .child(section(idioma::ajustes::JUEGOS_LOCALES.get(idioma)).child(
                 self.aviso_local.seccion(p, stores, command_tx, cx),
             ))
-            .child(section(idioma::ajustes::ACERCA_DE.get(idioma)).child(locales::acerca_de(p, idioma)))
+            .child(
+                section(idioma::ajustes::ACERCA_DE.get(idioma))
+                    .child(locales::version(p, idioma))
+                    .child(locales::acerca_de(p, idioma)),
+            )
             // LAN, audio y privacidad aún no actúan: solo en la demostración.
             .when(demo, |el| el.child(
                 div()

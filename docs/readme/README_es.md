@@ -51,11 +51,11 @@ TesselGG quiere juntar todo eso: eliges un juego, sientas a todos y a jugar.
 Esto es lo que ya hace la versión en revisión. Todavía no está en `main`.
 
 - **Una sola biblioteca.** Encuentra tus juegos instalados de Steam, GOG, Epic y Battle.net, y los de las carpetas que elijas.
-- **Pantalla dividida.** Abre una copia del juego por jugador y lleva cada ventana a su lugar. Las pantallas se acomodan arrastrando. Algunos juegos no permiten más de una copia.
+- **Pantalla dividida.** Abre una copia del juego por jugador y lleva cada ventana a su lugar, sin su barra de título. Las pantallas se acomodan arrastrando, y Ctrl+Shift+F4 cierra todas las copias. Algunos juegos no permiten más de una copia.
 - **Un mando por asiento.** Pulsa un botón para sentarte. Hecho para mandos de Xbox, PlayStation y Nintendo.
 - **Handlers.** El asistente te ayuda a crear un archivo de configuración para un juego y elegir cuántas personas van a jugar. Puedes revisar los cambios antes de aplicarlos y deshacerlos después.
 - **Mods.** Puedes ver los mods instalados que reconoce la app, apagarlos y volver a encenderlos. El cambio se aplica al abrir de nuevo el juego.
-- **Sala.** Comparte la ventana del juego y su sonido. Los invitados pueden mirar o jugar con mando o teclado. Para que puedan jugar, la PC que comparte necesita ViGEmBus.
+- **Sala.** Comparte la ventana del juego y su sonido. Los invitados pueden mirar o jugar con mando o teclado. Si una conexión va lenta, la calidad de la imagen baja y vuelve sola. Para que puedan jugar, la PC que comparte necesita ViGEmBus.
 - **Amigos por internet.** Agrega amigos por código, mira quién está en línea e invítalos a la sala. En la misma red de casa también puedes entrar con un código de sala.
 - **A tu gusto.** Perfiles de jugador, un gato para cada quien y 14 ambientes que puedes copiar y editar.
 
@@ -88,6 +88,8 @@ flowchart LR
 TesselGG no incluye, descarga ni revisa juegos. Tú eliges qué agregar, y necesitas tener derecho a usarlo.
 
 **Tus datos.** Los perfiles se quedan en tu PC, en `%APPDATA%\TesselGG` en Windows. En modo portable van en `TesselGG_Data`, junto a la app; se activa con un archivo `tesselgg.portable` o la opción `--portable`. En Unix, los que hubiera en la carpeta temporal de versiones anteriores se copian una sola vez, si solo tu cuenta pudo modificarlos. En Windows, la app avisa de dónde están. El original siempre se conserva.
+
+**Si se cierra por un fallo.** La app escribe qué pasó en la carpeta `fallos`, junto a tus perfiles, y te avisa al volver a abrirla. Guarda los últimos diez, quita las carpetas de tu PC y no envía nada. Tampoco busca versiones nuevas por su cuenta: en Ajustes › Acerca de hay un botón que abre la página de versiones.
 
 ## Pruébalo
 
