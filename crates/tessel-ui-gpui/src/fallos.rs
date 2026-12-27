@@ -66,10 +66,13 @@ fn without_folders(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let apart = i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '/' | '\\' | ':' | '.'));
+        let before = if i == 0 { ' ' } else { chars[i - 1] };
+        let apart = !(before.is_alphanumeric() || matches!(before, '/' | '\\' | ':' | '.'));
         let share = at(i) == '\\' && at(i + 1) == '\\';
-        let unix = at(i) == '/' && at(i + 1).is_alphanumeric();
-        if !(apart && (drive(i) || share || unix)) {
+        let unix = at(i) == '/' && at(i + 1).is_alphanumeric() && !drive(i + 1);
+        let url = chars[..i].ends_with(&['f', 'i', 'l', 'e', ':', '/', '/']);
+        // La unidad va detrás de una barra en `\\?\C:\` y en `file:///C:/`.
+        if !(drive(i) && !before.is_alphanumeric() || apart && (share || unix) || url && unix) {
             out.push(chars[i]);
             i += 1;
             continue;
@@ -78,6 +81,10 @@ fn without_folders(text: &str) -> String {
         let mut end = start;
         while end < chars.len() && !matches!(chars[end], '"' | '<' | '>' | '|' | '*' | '\n' | '\r' | ':') && !drive(end) {
             end += 1;
+        }
+        if share && drive(end) {
+            i = end;
+            continue;
         }
         let mut parts = chars[start..end].split(|c| SEPARATORS.contains(c)).filter(|part| !part.is_empty());
         let name: String = parts.next_back().into_iter().flatten().collect();
@@ -232,6 +239,12 @@ mod tests {
             (r"\\casa\Ana\juego.exe: no", "[...]/juego.exe: no"),
             ("(/home/Ana/juegos/a.sh)", "([...]/a.sh)"),
             ("no abre /home/Ana", "no abre [...]"),
+            // Así las da Windows al resolver un enlace, y así van en una dirección.
+            (r"\\?\C:\Users\Ana\juego.exe: no", "[...]/juego.exe: no"),
+            (r#""\\\\?\\C:\\Users\\Ana\\a.exe""#, r#""[...]/a.exe""#),
+            (r"\\?\UNC\casa\Ana\juego.exe", "[...]/juego.exe"),
+            ("file:///C:/Users/Ana/a.txt", "file:///[...]/a.txt"),
+            ("file:///home/Ana/juegos/a.sh", "file://[...]/a.sh"),
             // Lo que no es una ruta completa se queda igual.
             ("https://example.com/a/b", "https://example.com/a/b"),
             ("index 3/4: 1 / 2, y/o", "index 3/4: 1 / 2, y/o"),
