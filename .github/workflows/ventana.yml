@@ -1,37 +1,25 @@
-name: Repetir la ventana
+name: Repetir la segunda partida
 on: { push: { branches: ['nube/ventana'] } }
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 jobs:
   repetir:
     runs-on: windows-latest
-    timeout-minutes: 45
-    strategy: { fail-fast: false, matrix: { turnos: ['si'] } }
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { espera: ['no', 'si'], parte: [1, 2, 3] } }
+    env: { ESPERA: '${{ matrix.espera }}', GH_TOKEN: '${{ github.token }}' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with: { toolchain: stable }
       - shell: pwsh
         run: |
-          if ('${{ matrix.turnos }}' -eq 'si') { $env:SUAVE = '1' }
-          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);'
-          $json = cargo test --locked -p tessel-win32-ffi --lib --no-run --message-format=json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }
-          $exe = ($json | Where-Object { $_.executable }).executable | Select-Object -Last 1
-          Write-Host $exe
-          function Repeat($name, $times, $filter) {
-            $bad = 0
-            for ($i = 0; $i -lt $times; $i++) {
-              [void][W.U]::ShowWindow([W.U]::GetForegroundWindow(), 6)
-              $out = & $exe @filter 2>&1 | Out-String
-              if ($LASTEXITCODE -ne 0) {
-                $bad++
-                if ($bad -le 12) {
-                  Write-Host "FALLO $name $i"
-                  ($out -split "`n") | Where-Object { $_ -match 'FAILED|panicked|visible|no pas|max |assert|left|right|DELANTE' } | ForEach-Object { Write-Host "  $_" }
-                }
-              }
-            }
-            Write-Host "RESUMEN $name $bad de $times"
+          gh run download 52179665401 -R $env:GITHUB_REPOSITORY -n TesselGG -D "$env:RUNNER_TEMP/base"
+          $bad = 0
+          foreach ($i in 1..15) {
+            $dir = "$env:RUNNER_TEMP/r$i"
+            Copy-Item "$env:RUNNER_TEMP/base" $dir -Recurse
+            Write-Host "VUELTA $i"
+            try { ./scripts/release/recorrido.ps1 -Folder $dir } catch { $bad++; Write-Host "FALLO $i $_" }
+            Start-Sleep -Seconds 2
           }
-          if ($env:SUAVE) { Repeat 'ventanas' 3000 @('window') } else { Repeat 'todas' 500 @() }
+          Write-Host "TOTAL espera=$env:ESPERA $bad de 15"
           exit 0

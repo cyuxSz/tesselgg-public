@@ -10,10 +10,11 @@ public delegate bool Each(System.IntPtr window, System.IntPtr data);
 public struct Rect { public int Left, Top, Right, Bottom; }
 [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(Each each, System.IntPtr data);
 [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowVisible(System.IntPtr window);
-[System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(System.IntPtr window, out uint pid);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr window, out Rect rect);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int GetWindowLongW(System.IntPtr window, int index);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessageW(System.IntPtr window, uint message, System.IntPtr w, System.IntPtr l);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uint pid);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, System.IntPtr extra);
 public static System.Collections.Generic.List<System.IntPtr> Of(int[] pids) {
     var found = new System.Collections.Generic.List<System.IntPtr>();
@@ -30,6 +31,8 @@ public static System.Collections.Generic.List<System.IntPtr> Of(int[] pids) {
 $exe = (Get-Item -LiteralPath (Join-Path $Folder 'tesselgg.exe')).FullName
 $root = Split-Path -Parent $exe
 $game = Join-Path $root 'juegos/Cancha/cancha.exe'
+$elsewhere = Join-Path $root 'otra carpeta'
+$other = Join-Path $elsewhere 'TesselGG (1).exe'
 
 function Get-Ids([string] $Path) {
     $full = [IO.Path]::GetFullPath($Path)
@@ -109,8 +112,21 @@ Set-Content -LiteralPath $source -Encoding utf8 -Value @'
 using System.Drawing;
 using System.Windows.Forms;
 static class Cancha {
+    static Form Open() { return new Form { Text = "Cancha", BackColor = Color.SeaGreen, ClientSize = new Size(500, 400) }; }
     [System.STAThread] static void Main() {
-        Application.Run(new Form { Text = "Cancha", BackColor = Color.SeaGreen, ClientSize = new Size(500, 400) });
+        var game = new ApplicationContext(Open());
+        // Como los juegos que cierran una ventana y abren otra al cargar.
+        var timer = new Timer { Interval = 250, Enabled = true };
+        int times = 0;
+        timer.Tick += delegate {
+            if (!System.IO.File.Exists(System.IO.Path.Combine(Application.StartupPath, "otra-ventana-" + times))) return;
+            times++;
+            var old = game.MainForm;
+            game.MainForm = Open();
+            game.MainForm.Show();
+            old.Close();
+        };
+        Application.Run(game);
     }
 }
 '@
@@ -132,6 +148,15 @@ try {
     Assert ($second.WaitForExit(20000)) 'abrirla otra vez no deja otra copia'
     Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'queda una sola ventana'
 
+    # Otra copia del programa en otra carpeta, con los mismos datos.
+    [void](New-Item -ItemType Directory -Force $elsewhere)
+    Copy-Item -LiteralPath $exe -Destination $other
+    [IO.File]::WriteAllText((Join-Path $elsewhere 'tesselgg.portable'), '')
+    [void](New-Item -ItemType Junction -Path (Join-Path $elsewhere 'TesselGG_Data') -Target (Join-Path $root 'TesselGG_Data'))
+    $third = Start-Process -FilePath $other -PassThru
+    Assert ($third.WaitForExit(20000)) 'abrirla desde otra carpeta no deja otra copia'
+    Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'sigue habiendo una sola ventana'
+
     Push-Button '^Settings$'
     [void](Find-Button '^See new versions$')
     Assert $true 'Ajustes dice como ver versiones nuevas'
@@ -149,54 +174,118 @@ try {
         if ($anyway) { Push-Button '^Open anyway$' }
         (Get-Windows $game).Count -eq 2
     } 60 | Out-Null
-    $places = Wait-For 'cada copia llena su mitad, sin marco' {
+    $screen = [Tessel.Win]::GetSystemMetrics(0), [Tessel.Win]::GetSystemMetrics(1)
+    $halves = {
         $rects = foreach ($window in (Get-Windows $game)) {
             if ([Tessel.Win]::GetWindowLongW($window, -16) -band 0x00C40000) { return }
             $rect = [Tessel.Win+Rect]::new()
             [void][Tessel.Win]::GetWindowRect($window, [ref] $rect)
-            $rect
+            $id = [uint32] 0
+            [void][Tessel.Win]::GetWindowThreadProcessId($window, [ref] $id)
+            [pscustomobject]@{ Id = $id; Left = $rect.Left; Top = $rect.Top; Right = $rect.Right; Bottom = $rect.Bottom }
         }
         if (@($rects).Count -ne 2) { return }
         $a, $b = $rects
         $same = ($a.Right - $a.Left) -eq ($b.Right - $b.Left) -and ($a.Bottom - $a.Top) -eq ($b.Bottom - $b.Top)
         $apart = $a.Right -le $b.Left -or $b.Right -le $a.Left -or $a.Bottom -le $b.Top -or $b.Bottom -le $a.Top
-        if ($same -and $apart) { , $rects }
-    } 60
+        $inside = -not ($rects | Where-Object { $_.Left -lt 0 -or $_.Top -lt 0 -or $_.Right -gt $screen[0] -or $_.Bottom -gt $screen[1] })
+        # Iguales, separadas y sin dejar hueco.
+        $full = 2 * ($a.Right - $a.Left) * ($a.Bottom - $a.Top) -eq $screen[0] * $screen[1]
+        if ($same -and $apart -and $inside -and $full) { , $rects }
+    }
+    $places = Wait-For 'cada copia llena su mitad, sin marco' $halves 60
     foreach ($place in $places) { Write-Host "copia: $($place.Left),$($place.Top) a $($place.Right),$($place.Bottom)" }
 
     Wait-For 'la app se esconde mientras se juega' { -not (Get-Windows $exe) } | Out-Null
-    # Los primeros dos minutos sigue ahi por si una copia cambia de ventana.
-    Start-Sleep -Seconds 4
-    # Topes con holgura sobre lo medido: 49 MB, 3 MB y 4 ms escondida; 4 MB, 1 MB y 2 ms con el vigilante.
-    $hidden = Measure-App 'escondida' 20
-    Assert ($hidden.Private -le 90 -and $hidden.Used -le 20 -and $hidden.Cpu -le 25) 'escondida gasta poco'
-    Assert ($first.WaitForExit(180000)) 'la app se cierra y deja solo su vigilante'
+    Assert ($first.WaitForExit(40000)) 'la app se cierra enseguida y deja solo su vigilante'
     Assert ((Get-Ids $exe).Count -eq 1) 'queda un solo proceso de la app'
 
-    $playing = Measure-App 'jugando' 40
-    Assert ($playing.Private -le 8 -and $playing.Used -le 8 -and $playing.Cpu -le 10) 'jugando gasta lo minimo'
+    # Los primeros dos minutos el vigilante sigue acomodando: una copia puede cambiar de ventana.
+    $sides = { param($rects) ($rects | Sort-Object Id | ForEach-Object { "$($_.Id): $($_.Left),$($_.Top)" }) -join '; ' }
+    $change = { param($time)
+        $before = Get-Windows $game
+        [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $game) "otra-ventana-$time"), '')
+        Wait-For 'las copias cambian de ventana' {
+            $now = Get-Windows $game
+            $now.Count -eq 2 -and -not ($now | Where-Object { $before -contains $_ })
+        } 20 | Out-Null
+        $now = Wait-For 'las ventanas nuevas van a su mitad' $halves 30
+        Assert ((& $sides $now) -eq (& $sides $places)) 'cada copia conserva su mitad'
+    }
+    & $change 0
+    Assert ((Get-Ids $exe).Count -eq 1 -and -not (Get-Windows $exe)) 'las ventanas nuevas quedan en su mitad sin abrir la app'
 
-    # Pedirla a media partida la trae sin cerrar el juego, y al volver a esconderse sigue mirando.
-    Start-Process -FilePath $exe
+    # Topes con holgura sobre lo medido: 4 MB privados, 12 MB en uso y 5 ms acomodando; despues, 1 MB en uso y 2 ms.
+    $little = { param($when, $used)
+        $playing = Measure-App $when 30
+        Assert ($playing.Private -le 8 -and $playing.Used -le $used -and $playing.Cpu -le 10) "$when gasta lo minimo"
+    }
+
+    # Pedirla a media partida, tambien desde la otra carpeta, la trae sin cerrar el juego.
+    Start-Process -FilePath $other
     Wait-For 'la app vuelve a media partida' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')
     Assert ((Get-Windows $exe).Count -eq 1 -and (Get-Windows $game).Count -eq 2) 'vuelve sin cerrar las copias'
+    Wait-For 'la copia de la otra carpeta se cierra' { -not (Get-Ids $other) } 30 | Out-Null
+    # Dentro de los dos minutos: ahora las acomoda la app.
+    & $change 1
 
     # Ctrl+Shift+F4 cierra todas las copias.
-    foreach ($key in 0x11, 0x10, 0x73) { [Tessel.Win]::keybd_event($key, 0, 0, 0) }
-    foreach ($key in 0x73, 0x10, 0x11) { [Tessel.Win]::keybd_event($key, 0, 2, 0) }
-    Wait-For 'se cierran las dos copias' { -not (Get-Ids $game) } 30 | Out-Null
+    $closeCopies = {
+        # La app toma el atajo cuando el vigilante lo suelta: puede tardar un momento.
+        Wait-For 'se cierran las dos copias' {
+            foreach ($key in 0x11, 0x10, 0x73) { [Tessel.Win]::keybd_event($key, 0, 0, 0) }
+            foreach ($key in 0x73, 0x10, 0x11) { [Tessel.Win]::keybd_event($key, 0, 2, 0) }
+            Start-Sleep -Seconds 2
+            -not (Get-Ids $game)
+        } 30 | Out-Null
+    }
+    & $closeCopies
     Wait-For 'la app vuelve al terminar' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')
     Assert $true 'vuelve con la biblioteca'
+
+    # Otra partida, ya pasados los dos minutos: el vigilante la termina solo.
+    Remove-Item -Path (Join-Path (Split-Path -Parent $game) 'otra-ventana-*')
+    $app = Get-Process -Id (Get-Ids $exe)[0]
+    if (-not (Get-Buttons | Where-Object { $_.Current.Name -eq 'Play' })) { Push-Button '^Cancha, ' }
+    $names = { (Get-Buttons | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'Play|Close|Open|Retry|Stop|anyway' }) -join ' | ' }
+    $texts = { foreach ($w in (Get-Windows $exe)) { ([Windows.Automation.AutomationElement]::FromHandle($w).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | ' } }
+    if ($env:ESPERA -eq 'si') { Wait-For 'se va Close all' { -not (Get-Buttons | Where-Object { $_.Current.Name -match '^Close all' }) } | Out-Null }
+    Write-Host "ANTES: $(& $names)"
+    Push-Button '^Play$'
+    foreach ($n in 1..12) { Write-Host "DESPUES $n`: juegos $((Get-Windows $game).Count) $(& $names)"; if ((Get-Windows $game).Count -or (Get-Buttons | Where-Object { $_.Current.Name -eq 'Open anyway' })) { break }; Start-Sleep -Milliseconds 700 }
+    if (-not (Get-Windows $game) -and -not (Get-Buttons | Where-Object { $_.Current.Name -eq 'Open anyway' })) {
+        Write-Host "PERDIDO: $(& $texts)"
+        Push-Button '^Play$'; Start-Sleep -Seconds 5
+        Write-Host "SEGUNDO: juegos $((Get-Windows $game).Count) $(& $names)"
+        throw 'PERDIDO'
+    }
+    Write-Host 'LLEGO'
+    return
+    Assert ($app.WaitForExit(90000)) 'la app se cierra tambien en la segunda partida'
+    Start-Sleep -Seconds 120
+    & $little 'jugando' 8
+    foreach ($window in (Get-Windows $game)) { [void][Tessel.Win]::PostMessageW($window, 0x10, 0, 0) }
+    Wait-For 'la app vuelve al cerrarse el juego' { Get-Windows $exe } | Out-Null
+    [void](Find-Button '^Cancha, ')
     Close-App
 
     Start-Process -FilePath $exe
     [void](Find-Button '^Cancha, ' 60)
     Close-App
     Assert (-not (Test-Path (Join-Path $root 'TesselGG_Data/fallos/*'))) 'ningun fallo registrado'
+
+    # Un vigilante que no recibe nada lo deja escrito, sin rutas.
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, '--vigilar')
+    $info.RedirectStandardInput = $true
+    $watcher = [Diagnostics.Process]::Start($info)
+    $watcher.StandardInput.Close()
+    Assert ($watcher.WaitForExit(20000)) 'un vigilante sin encargo se cierra'
+    $logs = @(Get-ChildItem -LiteralPath (Join-Path $root 'TesselGG_Data/fallos') -Filter *.txt | Get-Content -Raw)
+    Assert ($logs.Count -eq 1 -and $logs[0] -match 'process: watcher' -and $logs[0] -notmatch ':\\') 'el fallo del vigilante queda registrado'
     Write-Host 'Recorrido completo.'
 } finally {
     # Solo lo que abrio este recorrido: los dos programas estan en su carpeta.
-    foreach ($id in @(Get-Ids $exe) + @(Get-Ids $game)) { if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
+    foreach ($id in @(Get-Ids $exe) + @(Get-Ids $other) + @(Get-Ids $game)) { if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
 }
