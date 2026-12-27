@@ -9679,9 +9679,11 @@ dependencies = [
  "anyhow",
  "rhai",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tessel-core",
+ "tessel-win32-ffi",
  "toml 1.2.3+spec-1.1.0",
 ]
 
@@ -9710,6 +9712,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "tessel-core",
  "tessel-win32-ffi",
  "tokio",
@@ -9784,7 +9787,9 @@ dependencies = [
  "anyhow",
  "libloading 0.9.1",
  "tempfile",
+ "vigem-client",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -10549,6 +10554,15 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vigem-client"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b857e6f99efe1e1eb1e4dfb035de8ae7ec8ec56bd1928edcbd7c6e4427634d52"
+dependencies = [
+ "winapi",
+]
 
 [[package]]
 name = "vswhom"

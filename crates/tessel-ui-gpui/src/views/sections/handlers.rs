@@ -11,6 +11,8 @@ use tessel_handlers::{
     moved::{Candidate, FileState, Known, Leftover, forget, look, reconnect, store_id},
 };
 
+mod crear;
+
 use super::{SectionsView, shape};
 use crate::{
     handlers::{Carpetas, Diferencia, Fallo, Lejos, Lista, compatibles, diferencia, legible, nombre_de_carpeta, tamano},
@@ -71,14 +73,23 @@ pub(in crate::views) struct Handlers {
     ocupado: bool,
     elegido: Option<Elegido>,
     nota: Option<Nota>,
-    /// Lo que no se devolvió al deshacer, porque cambió después.
-    cambiados: Option<(PathBuf, Vec<String>)>,
+    /// La última lectura falló. Aparte de la nota: lo que se pidió antes sí pudo salir bien.
+    sin_leer: Option<Fallo>,
+    /// Lo que no se devolvió al deshacer, porque cambió después, y de qué respaldo es.
+    cambiados: Option<(PathBuf, Vec<String>, String)>,
     /// La carpeta que se eligió a mano para un respaldo sin su juego, ya comprobada.
     a_mano: Option<(PathBuf, Candidate)>,
     /// El respaldo que se pidió quitar y lo que se enseñó que se borraría. Falta confirmarlo.
     por_borrar: Option<(Away, Leftover)>,
     /// Las carpetas de la biblioteca en la última lectura.
     conocidas: Vec<Known>,
+    asistente: Option<crear::Asistente>,
+    /// De dónde se baja el catálogo, si lo hay.
+    web: Option<std::sync::Arc<dyn tessel_handlers::catalog::Fetch + Send + Sync>>,
+    /// La lista, con los de sus juegos delante, y cuántos son.
+    del_catalogo: Option<(Vec<tessel_handlers::catalog::Listed>, usize)>,
+    teclados: Option<tessel_win32_ffi::keyboards::Keyboards>,
+    sin_teclados: Option<String>,
     scroll: ScrollHandle,
 }
 
@@ -102,16 +113,25 @@ fn cambios(plan: &Plan) -> Vec<Cambio> {
 
 impl Handlers {
     pub(in crate::views) fn new(datos: Option<&Path>, catalogo: Entity<CatalogStore>) -> Self {
-        Self { carpetas: datos.map(Carpetas::en), catalogo: Some(catalogo), ..Self::default() }
+        Self { carpetas: datos.map(Carpetas::en), catalogo: Some(catalogo), web: crear::web(), ..Self::default() }
     }
 
     /// Al volver a la pantalla se lee otra vez.
     pub(super) fn stale(&mut self) {
         self.leido = false;
         self.nota = None;
+        self.sin_leer = None;
         self.elegido = None;
+        self.asistente = None;
         self.a_mano = None;
         self.por_borrar = None;
+    }
+
+    fn abierto(&self) -> bool {
+        matches!(self.asistente, Some(crear::Asistente::Mirado(_)))
+            || self.elegido.as_ref().is_some_and(|elegido| {
+                self.lista.handlers.iter().any(|handler| handler.id() == elegido.handler.id())
+            })
     }
 
     fn poner(&mut self, lista: Result<Lista, Fallo>) {
@@ -119,8 +139,8 @@ impl Handlers {
             Ok(lista) => {
                 // Lo que ya no está aplicado tampoco tiene nada pendiente.
                 // Y si ya es otro respaldo, sus archivos no son los que se enseñaron.
-                self.cambiados.take_if(|(root, paths)| {
-                    !lista.aplicados.iter().any(|(dir, aplicado)| dir == root && aplicado.paths == *paths)
+                self.cambiados.take_if(|(root, _, mark)| {
+                    !lista.aplicados.iter().any(|(dir, aplicado)| dir == root && aplicado.mark == *mark)
                 });
                 self.a_mano.take_if(|(backup, _)| !lista.lejos.iter().any(|lejos| lejos.respaldo.backup == *backup));
                 // Si ya no es lo que se enseñó, se vuelve a preguntar.
@@ -130,8 +150,9 @@ impl Handlers {
                     })
                 });
                 self.lista = lista;
+                self.sin_leer = None;
             }
-            Err(fallo) => self.nota = Some(Nota::Fallo(fallo)),
+            Err(fallo) => self.sin_leer = Some(fallo),
         }
     }
 }
@@ -159,10 +180,20 @@ impl SectionsView {
 
     /// La biblioteca terminó de leerse o cambió: un juego que se movió puede salir ahora.
     pub fn biblioteca_cambio(&mut self, cx: &mut Context<Self>) {
-        if !self.handlers.lista.lejos.is_empty() && self.conocidas(cx) != self.handlers.conocidas {
+        self.biblioteca_de_mods_cambio(cx);
+        // Si se está leyendo, se lee con las de antes: hay que repetirlo.
+        let importa = self.handlers.ocupado || !self.handlers.lista.lejos.is_empty();
+        if importa && self.conocidas(cx) != self.handlers.conocidas {
             self.handlers.leido = false;
             cx.notify();
         }
+    }
+
+    /// Se vuelve a la pantalla desde otra: mientras, un juego pudo moverse. Lo que se estaba escribiendo
+    /// sigue.
+    pub(in crate::views) fn releer_handlers(&mut self, cx: &mut Context<Self>) {
+        self.handlers.leido = false;
+        cx.notify();
     }
 
     /// Hace algo con el disco fuera de la ventana y luego lo cuenta.
@@ -180,7 +211,8 @@ impl SectionsView {
                 this.handlers.ocupado = false;
                 luego(this, resultado, cx);
                 // Sin un handler abierto, el aviso sale arriba.
-                if this.handlers.nota.is_some() && this.handlers.elegido.is_none() {
+                let aviso = this.handlers.nota.is_some() || this.handlers.sin_leer.is_some();
+                if aviso && this.handlers.elegido.is_none() {
                     this.handlers.scroll.set_offset(Point::default());
                 }
                 cx.notify();
@@ -232,6 +264,7 @@ impl SectionsView {
     fn agregar_handler(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
+        self.handlers.asistente = None;
         let tarea = move || carpetas.agregar(&file).map(|handler| (handler, carpetas.leer()));
         self.en_fondo(cx, tarea, |this, hecho, _| {
             this.handlers.nota = Some(match hecho {
@@ -248,8 +281,11 @@ impl SectionsView {
         let Some(carpetas) = self.carpetas(cx) else { return };
         self.handlers.elegido = None;
         self.handlers.nota = None;
-        let tarea = move || carpetas.quitar(&id).and_then(|()| carpetas.leer());
-        self.en_fondo(cx, tarea, |this, lista, _| this.handlers.poner(lista));
+        let tarea = move || (carpetas.quitar(&id), carpetas.leer());
+        self.en_fondo(cx, tarea, |this, (hecho, lista), _| {
+            this.handlers.poner(lista);
+            this.handlers.nota = hecho.err().map(Nota::Fallo);
+        });
     }
 
     fn elegir_handler(&mut self, handler: Handler, cx: &mut Context<Self>) {
@@ -357,7 +393,11 @@ impl SectionsView {
             this.handlers.poner(lista);
             match hecho {
                 Ok(paths) if paths.is_empty() => this.handlers.nota = Some(Nota::Deshecho),
-                Ok(paths) => this.handlers.cambiados = Some((root, paths)),
+                Ok(paths) => {
+                    let mut aplicados = this.handlers.lista.aplicados.iter();
+                    let suyo = aplicados.find(|(dir, _)| *dir == root).map(|(_, aplicado)| aplicado.mark.clone());
+                    this.handlers.cambiados = suyo.map(|mark| (root, paths, mark));
+                }
                 Err(error) => this.handlers.nota = Some(Nota::Fallo(Fallo::Juego(error))),
             }
         });
@@ -485,10 +525,13 @@ impl SectionsView {
                 i18n::SUBTITULO.get(idioma),
             ))
             .when(disponible, |el| {
-                el.child(self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
+                let crear = crate::idioma::crear::BOTON.get(idioma);
+                let crear = self.boton("handlers-create", crear, false, cx, Self::abrir_asistente);
+                let agregar = self.boton("handlers-add", i18n::AGREGAR.get(idioma), true, cx, |this, cx| {
                     let texto = i18n::SELECTOR.get(this.idioma);
                     this.preguntar(false, texto, cx, Self::agregar_handler);
-                }))
+                });
+                el.child(div().flex().gap(px(10.)).child(crear).child(agregar))
             });
         let page = div().flex().flex_col().w_full().max_w(px(900.)).gap(px(14.)).child(cabecera);
         if !disponible {
@@ -496,7 +539,10 @@ impl SectionsView {
             return self.page("handlers-page").child(page.child(aviso));
         }
 
-        let abierto = self.handlers.elegido.is_some();
+        let asistente = self.handlers.asistente.as_ref().map(|asistente| self.render_asistente(asistente, cx));
+        let catalogo = self.render_catalogo(cx);
+        let teclados = self.render_teclados(cx);
+        let abierto = self.handlers.abierto();
         let nota = self.render_nota().filter(|_| !abierto).map(|nota| self.tarjeta().child(nota));
         let aplicados: Vec<_> = (self.handlers.lista.aplicados.iter().enumerate())
             .map(|(i, (dir, aplicado))| self.render_aplicado(i, dir, aplicado, cx))
@@ -519,6 +565,7 @@ impl SectionsView {
         });
         self.page("handlers-page").track_scroll(&self.handlers.scroll).child(
             page.children(nota)
+                .children(asistente)
                 .when(!aplicados.is_empty(), |el| {
                     el.child(self.titulo(i18n::APLICADOS.get(idioma), 17.)).children(aplicados)
                 })
@@ -528,20 +575,25 @@ impl SectionsView {
                 .child(self.titulo(i18n::TUS_HANDLERS.get(idioma), 17.))
                 .children(vacio)
                 .children(handlers)
+                .children(catalogo)
+                .child(teclados)
                 .children(rotos),
         )
     }
 
     fn render_nota(&self) -> Option<Div> {
         let p = self.palette;
-        self.handlers.nota.as_ref().map(|nota| {
+        let nota = self.handlers.nota.as_ref().map(|nota| {
             let color = match nota {
                 Nota::Fallo(_) => p.danger,
                 Nota::SinCambios => p.ink,
                 _ => p.ok,
             };
             self.texto(nota.texto(self.idioma), color)
-        })
+        });
+        let sin_leer = self.handlers.sin_leer.as_ref().map(|error| self.texto(i18n::fallo(self.idioma, error), p.danger));
+        let hay = nota.is_some() || sin_leer.is_some();
+        hay.then(|| div().flex().flex_col().gap(px(6.)).children(nota).children(sin_leer))
     }
 
     /// El nombre y la versión de lo aplicado. Si ese handler ya se quitó, solo queda su id.
@@ -553,7 +605,7 @@ impl SectionsView {
 
     fn render_aplicado(&self, i: usize, dir: &Path, aplicado: &Applied, cx: &mut Context<Self>) -> Div {
         let (idioma, p) = (self.idioma, self.palette);
-        let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, _)| root == dir);
+        let pendientes = (self.handlers.cambiados.as_ref()).filter(|(root, ..)| root == dir);
         let todo = pendientes.is_some();
         let texto = match (todo, aplicado.undoing) {
             (true, _) => i18n::DESHACER_TODO,
@@ -572,7 +624,7 @@ impl SectionsView {
                 el.child(self.texto(i18n::opciones_aplicadas(idioma, launch.players, &launch.options), p.ink))
             })
             .when(aplicado.replaced, |el| el.child(self.texto(i18n::OTRA_INSTALACION.get(idioma), p.warn)))
-            .when_some(pendientes.filter(|_| !aplicado.replaced), |el, (_, paths)| {
+            .when_some(pendientes.filter(|_| !aplicado.replaced), |el, (_, paths, _)| {
                 el.child(self.texto(i18n::cambiaron_despues(idioma, paths), p.warn))
             })
             .child(div().flex().child(self.boton(
@@ -906,6 +958,20 @@ mod tests {
     use super::super::Palette;
     use ::core::prelude::v1::test;
     use std::fs;
+
+    #[test]
+    fn a_saved_handler_missing_from_the_list_leaves_the_notice_at_the_top() {
+        let raw = include_str!("../../../../tessel-handlers/ejemplos/configuracion-local.toml");
+        let handler = Handler::parse(raw).unwrap();
+        let mut handlers = Handlers::default();
+        handlers.elegido = Some(Elegido {
+            handler: handler.clone(), juegos: Vec::new(), juego: None, jugadores: 2, plan: None,
+        });
+        handlers.poner(Err(Fallo::Disco("falló".into())));
+        assert!(handlers.sin_leer.is_some() && !handlers.abierto());
+        handlers.lista.handlers.push(handler);
+        assert!(handlers.abierto());
+    }
 
     /// De principio a fin con un juego propio en una carpeta temporal.
     #[gpui_kit::test]

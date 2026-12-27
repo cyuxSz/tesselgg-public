@@ -24,7 +24,7 @@ use crate::views::filters::{FiltersEvent, FiltersPopoverView};
 use crate::views::library::{CardChosen, DraggedGame, LibraryView};
 use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
-use crate::views::sections::{bezier, handlers::Handlers, sala::Sala, Section, SectionsView};
+use crate::views::sections::{bezier, handlers::Handlers, mods::Mods, sala::Sala, Section, SectionsView};
 use crate::views::session_dock::{
     cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
 };
@@ -430,7 +430,9 @@ impl MainWindow {
             }
             view.handlers = Handlers::new(stores.split_dir.as_deref(), stores.catalog.clone());
             cx.observe(&stores.catalog, |view: &mut SectionsView, _, cx| view.biblioteca_cambio(cx)).detach();
-            view.sala = Sala::new(stores.perfiles.clone(), cx);
+            view.mods = Mods::new(stores.catalog.clone());
+            view.sala = Sala::new(stores.perfiles.clone(), stores.split_dir.as_deref(), cx);
+            view.amigos_al_abrir(cx);
             view.track_code_field(demo && startup == StartupView::AmigosAgregar, cx);
             view.friends_loading = startup == StartupView::AmigosCargando;
             view
@@ -650,10 +652,15 @@ impl MainWindow {
             .aria_label(label)
             .tooltip(move |_, cx| super::theme::hint(label, cx))
             .on_click(cx.listener(move |this, _event, _window, cx| {
+                let vuelve = this.section != section;
                 this.section = section;
                 if let Some(page) = Self::secondary_section(section) {
-                    this.sections
-                        .update(cx, |view, cx| view.set_section(page, cx));
+                    this.sections.update(cx, |view, cx| {
+                        view.set_section(page, cx);
+                        if vuelve {
+                            view.releer_handlers(cx);
+                        }
+                    });
                 }
                 if section == NavSection::Mandos {
                     // El icono siempre lleva a la portada.
@@ -864,7 +871,7 @@ impl MainWindow {
         let mut search_box = div()
             .id("topbar-search")
             // Con el mando no se escribe: aquí solo se llega con Tab.
-            .tab_index(0)
+            .sofa_tab()
             .focus_visible(move |s| s.bg(super::color_alpha(palette.warn, 90)))
             .relative()
             .w(px(cur_w))

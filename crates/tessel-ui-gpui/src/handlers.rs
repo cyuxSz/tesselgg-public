@@ -9,6 +9,7 @@ use std::{
 
 use tessel_core::safe_store::write_atomic_with;
 use tessel_handlers::{
+    catalog::CatalogError,
     apply::{Applied, ApplyError, Away, all_applied, away_backups, damaged_backups},
     format::{Handler, MAX_BYTES, Rejected},
     moved::{Candidate, Known, Leftover, candidates, leftover},
@@ -32,6 +33,9 @@ pub enum Fallo {
     Rechazado(Rejected),
     Juego(ApplyError),
     Disco(String),
+    /// Ya hay tantos guardados como se leen.
+    Lleno(usize),
+    Catalogo(CatalogError),
 }
 
 impl From<std::io::Error> for Fallo {
@@ -69,6 +73,12 @@ fn leer_uno(file: &Path) -> Result<(Vec<u8>, Handler), Fallo> {
     Ok((raw, handler))
 }
 
+fn solo_toml(entradas: fs::ReadDir) -> impl Iterator<Item = PathBuf> {
+    entradas
+        .filter_map(|entrada| Some(entrada.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+}
+
 impl Carpetas {
     pub fn en(datos: &Path) -> Self {
         Self { guardados: datos.join("handlers"), respaldos: datos.join("respaldos-handlers"), conocidas: Vec::new() }
@@ -103,10 +113,7 @@ impl Carpetas {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(lista),
             Err(error) => return Err(error.into()),
         };
-        let mut archivos: Vec<PathBuf> = entradas
-            .filter_map(|entrada| Some(entrada.ok()?.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
-            .collect();
+        let mut archivos: Vec<PathBuf> = solo_toml(entradas).collect();
         archivos.sort();
         for path in archivos.into_iter().take(MAX_HANDLERS) {
             match leer_uno(&path) {
@@ -125,8 +132,18 @@ impl Carpetas {
     /// Comprueba un archivo y guarda una copia. Uno con el mismo id se reemplaza.
     pub fn agregar(&self, file: &Path) -> Result<Handler, Fallo> {
         let (raw, handler) = leer_uno(file)?;
+        self.guardar(&raw, handler)
+    }
+
+    /// Lo mismo con uno ya comprobado, tal como está escrito.
+    pub fn guardar(&self, raw: &[u8], handler: Handler) -> Result<Handler, Fallo> {
         fs::create_dir_all(&self.guardados)?;
-        write_atomic_with(&self.archivo(handler.id()), |out| Ok(out.write_all(&raw)?))
+        let archivo = self.archivo(handler.id());
+        // Uno de más se guardaría sin salir nunca en la lista.
+        if !archivo.exists() && solo_toml(fs::read_dir(&self.guardados)?).count() >= MAX_HANDLERS {
+            return Err(Fallo::Lleno(MAX_HANDLERS));
+        }
+        write_atomic_with(&archivo, |out| Ok(out.write_all(raw)?))
             .map_err(|error| Fallo::Disco(error.root_cause().to_string()))?;
         Ok(handler)
     }
@@ -171,9 +188,19 @@ pub struct Diferencia {
     pub mas: usize,
 }
 
+/// La marca del salto se añade al mostrar la línea: el archivo puede traer una flecha escrita.
+fn lineas(texto: &str, marcar: bool) -> Vec<(&str, bool)> {
+    let mut lineas: Vec<_> = texto.lines().map(|linea| (linea, false)).collect();
+    if marcar && texto.ends_with('\n') && let Some(ultima) = lineas.last_mut() {
+        ultima.1 = true;
+    }
+    lineas
+}
+
 pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
-    let (a, b): (Vec<&str>, Vec<&str>) = (antes.lines().collect(), despues.lines().collect());
-    let (a, b): (Vec<&str>, Vec<&str>) = if a.len() == b.len() {
+    let marcar = !antes.is_empty() && !despues.is_empty() && antes.ends_with('\n') != despues.ends_with('\n');
+    let (a, b) = (lineas(antes, marcar), lineas(despues, marcar));
+    let (a, b): (Vec<_>, Vec<_>) = if a.len() == b.len() {
         a.into_iter().zip(b).filter(|(a, b)| a != b).unzip()
     } else {
         let inicio = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
@@ -182,7 +209,11 @@ pub fn diferencia(antes: &str, despues: &str) -> Diferencia {
         (a[..a.len() - fin].to_vec(), b[..b.len() - fin].to_vec())
     };
     let mas = a.len().saturating_sub(MAX_LINES) + b.len().saturating_sub(MAX_LINES);
-    let corta = |lineas: Vec<&str>| lineas.into_iter().take(MAX_LINES).map(str::to_owned).collect();
+    let corta = |lineas: Vec<(&str, bool)>| {
+        lineas.into_iter().take(MAX_LINES)
+            .map(|(texto, salto)| if salto { format!("{texto}↵") } else { texto.to_owned() })
+            .collect()
+    };
     Diferencia { antes: corta(a), despues: corta(b), mas }
 }
 
@@ -281,6 +312,32 @@ mod tests {
         let largo = "x\n".repeat(MAX_LINES + 3);
         let d = diferencia("", &largo);
         assert_eq!((d.despues.len(), d.mas), (MAX_LINES, 3));
+    }
+
+    #[test]
+    fn a_change_in_the_last_line_break_is_seen() {
+        let d = diferencia("a\n", "a↵");
+        assert_eq!(d.antes, ["a↵"]);
+        assert_eq!(d.despues, ["a↵"]);
+        let d = diferencia("a\nb\r\n", "a\nb");
+        assert_eq!((d.antes, d.despues), (vec!["b↵".to_owned()], vec!["b".to_owned()]));
+    }
+
+    #[test]
+    fn one_handler_too_many_is_refused_but_replacing_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let carpetas = Carpetas::en(dir.path());
+        let file = dir.path().join("de fuera.toml");
+        fs::write(&file, EJEMPLO).unwrap();
+        fs::create_dir_all(&carpetas.guardados).unwrap();
+        for i in 1..MAX_HANDLERS {
+            fs::write(carpetas.guardados.join(format!("a{i}.toml")), "").unwrap();
+        }
+        carpetas.agregar(&file).unwrap();
+        carpetas.agregar(&file).unwrap();
+        let id = Handler::parse(EJEMPLO).unwrap().id().to_owned();
+        fs::write(&file, EJEMPLO.replace(&id, "uno-mas")).unwrap();
+        assert_eq!(carpetas.agregar(&file).unwrap_err(), Fallo::Lleno(MAX_HANDLERS));
     }
 
     #[test]

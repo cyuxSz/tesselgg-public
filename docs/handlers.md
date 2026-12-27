@@ -4,12 +4,30 @@ Un handler explica cómo preparar un juego para jugar varios en la misma PC. Es 
 
 ## Usar uno
 
-1. En **Handlers**, pulsa **Agregar handler…** y elige su archivo `.toml`. La aplicación no descarga handlers.
+1. En **Handlers**, pulsa **Agregar handler…** y elige su archivo `.toml`. También puedes [crearlo desde la aplicación](#crear-uno-sin-escribirlo).
 2. Lee qué permisos pide y pulsa **Usar en un juego**.
 3. Elige el juego y cuántos van a jugar, y pulsa **Ver los cambios**: se enseña cada archivo antes de tocarlo y las opciones que recibirá cada copia.
 4. Pulsa **Aplicar**. Los originales se guardan antes, y **Deshacer** los devuelve.
 
 Si un archivo cambió después de aplicar el handler, deshacer no lo pisa sin preguntar. Los juegos con antitrampas no se tocan. Si deshacer se corta a la mitad, la pantalla lo dice y **Terminar de deshacer** devuelve lo que falta. Dos handlers no pueden cambiar el mismo archivo: primero se deshace el que ya está.
+
+### Crear uno sin escribirlo
+
+En **Handlers**, **Crear uno…** reconoce el motor del juego que elijas y propone lo que suele servir con él. El resultado es un `.toml` como los de esta guía, que queda en tu lista y puedes cambiar a mano.
+
+Son sugerencias por motor, no una receta comprobada para cada juego: pruébalo antes de compartirlo.
+
+### Partidas separadas
+
+Con `partidas = "separadas"`, cada copia desde la segunda guarda sus partidas en una carpeta propia dentro de los datos de TesselGG. El jugador 1 usa las de siempre.
+
+Funciona con los juegos que preguntan a Windows por la carpeta del usuario con las variables `USERPROFILE`, `APPDATA` y `LOCALAPPDATA`. Los que la buscan de otra forma, o guardan junto al juego, siguen compartiéndolas.
+
+### Un teclado y un ratón por jugador
+
+En **Handlers**, **Repartir teclados** abre una ventana pequeña. Cada quien pulsa Espacio en su teclado para entrar y luego hace clic con su ratón para sumarlo. TesselGG los convierte en mandos virtuales, así que hace falta el controlador ViGEmBus.
+
+Solo se leen mientras esa ventana está delante: el juego tiene que aceptar mandos aunque no lo esté.
 
 ### Si mueves el juego
 
@@ -49,10 +67,13 @@ Una sola copia se abre siempre como si no hubiera handler. Los archivos que camb
 | `opciones` | Pasar opciones al abrir cada copia del juego en pantalla dividida. |
 | `cambiar-archivos` | Cambiar archivos de configuración que ya existen. |
 | `crear-archivos` | Crear archivos de configuración nuevos. |
+| `separar-partidas` | Dar a cada copia su carpeta de partidas. |
 
 Hay que declarar justo los permisos que se usan: si falta uno o sobra, el handler se rechaza.
 
-No puede tocar nada fuera de la carpeta del juego, ni programas, bibliotecas `.dll`, partidas o el registro de Windows. Tampoco usar la red.
+No puede tocar nada fuera de la carpeta del juego, ni programas, bibliotecas `.dll` o el registro de Windows. Tampoco usar la red.
+
+Sí puede cambiar cualquier archivo de texto de esa carpeta. Si el juego guarda ahí una partida en uno, también. Usa solo handlers de quien confíes y mira qué archivos toca antes de aplicarlo.
 
 ## Ejemplo
 
@@ -117,6 +138,18 @@ Hay más en [`crates/tessel-handlers/ejemplos`](../crates/tessel-handlers/ejempl
 | `{ancho}`, `{alto}`, `{x}`, `{y}`: su ventana | Sí | No |
 
 Los archivos los comparten todas las copias, por eso no pueden depender del jugador.
+
+## Publicar un catálogo
+
+Una versión compilada con la variable `TESSELGG_CATALOGO` ofrece los handlers de esa dirección, que tiene que ser `https`. Sin ella no hay catálogo ni se baja nada.
+
+Para prepararlo, con los `.toml` en una carpeta:
+
+```
+cargo run -p tessel-handlers --example catalogo -- carpeta-de-handlers carpeta-para-subir
+```
+
+Revisa cada handler y crea una carpeta con los archivos y su lista, `catalogo.json`. Basta con subirla a cualquier sitio que sirva archivos. La lista lleva el tamaño y la huella de cada uno, y la aplicación rechaza el que no coincida. Quien lo baja ve sus permisos antes de usarlo, igual que con uno propio.
 
 ## Límites
 

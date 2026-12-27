@@ -20,11 +20,15 @@ macro_rules! pares {
 
 pub mod ajustes;
 pub mod biblioteca;
+pub mod crear;
 pub mod dividida;
 pub mod errores;
 pub mod general;
 pub mod handlers;
 pub mod mandos;
+pub mod mods;
+pub mod partida;
+pub mod amigos;
 pub mod sala;
 pub mod secciones;
 pub mod tablero;

@@ -10,14 +10,18 @@ pares! {
     pub const MODO_PANTALLA_DIVIDIDA = ("Split screen", "Pantalla dividida");
     pub const MODO_STREAMING_P2P = ("P2P co-op streaming", "Streaming cooperativo P2P");
     pub const MODO_INDIVIDUAL = ("Local single-player", "Individual local");
+    pub const NOTA_STREAMING = (
+        "First open a room in Friends. Then open the game and share its window there: the others play from their computers.",
+        "Primero abre una sala en Amigos. Luego abre el juego y comparte ahí su ventana: los demás juegan desde su equipo."
+    );
     pub const MULTIJUGADOR_NO_DISPONIBLE = (
         if cfg!(windows) {
-            "That launch mode is not available yet. Choose \"Split screen\" or play solo."
+            "That launch mode is not available yet. Choose \"Split screen\", \"P2P co-op streaming\" or play solo."
         } else {
             "Multiplayer launch is not available yet. Turn it off to play solo."
         },
         if cfg!(windows) {
-            "Ese tipo de lanzamiento aún no está disponible. Elige «Pantalla dividida» o juega en individual."
+            "Ese tipo de lanzamiento aún no está disponible. Elige «Pantalla dividida», «Streaming cooperativo P2P» o juega en individual."
         } else {
             "Jugar en multijugador aún no está disponible. Cierra ese modo para jugar en individual."
         }

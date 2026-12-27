@@ -5,17 +5,17 @@ use tessel_net::room::{End, RoomError};
 use super::Idioma;
 
 pares! {
-    pub const TITULO = ("Play on the same network", "Jugar en la misma red");
+    pub const TITULO = ("Friends", "Amigos");
     pub const SUBTITULO = (
-        "Open a room, share its code and see who is in. Everyone has to be on the same home network.",
-        "Abre una sala, comparte su código y mira quién está. Todos tienen que estar en la misma red de casa."
+        "Play with your friends over the internet, or with whoever is on your same home network.",
+        "Juega con tus amigos por internet, o con quien esté en tu misma red de casa."
     );
     pub const NOMBRE = ("Your name in the room", "Tu nombre en la sala");
     pub const JUGADOR = ("Player", "Jugador");
-    pub const CREAR_TITULO = ("Invite others", "Invitar a otros");
+    pub const CREAR_TITULO = ("Play on the same network", "Jugar en la misma red");
     pub const CREAR_TEXTO = (
-        "You get a new code. Whoever has it can come in while your room is open.",
-        "Recibes un código nuevo. Quien lo tenga puede entrar mientras tu sala siga abierta."
+        "You get a new code. Whoever has it and is on your home network can come in while your room is open.",
+        "Recibes un código nuevo. Quien lo tenga y esté en tu red de casa puede entrar mientras tu sala siga abierta."
     );
     pub const CREAR = ("Open a room", "Abrir una sala");
     pub const ENTRAR_TITULO = ("Join with a code", "Entrar con un código");
@@ -31,8 +31,8 @@ pares! {
     pub const CANCELAR = ("Cancel", "Cancelar");
     pub const TU_SALA = ("Your room is open", "Tu sala está abierta");
     pub const COMPARTE = (
-        "Send this code to whoever is going to play. If Windows asks, allow TesselGG on private networks.",
-        "Pásale este código a quien vaya a jugar. Si Windows pregunta, permite TesselGG en redes privadas."
+        "Send this code to whoever is on your home network. If Windows asks, allow TesselGG on private networks.",
+        "Pásale este código a quien esté en tu red de casa. Si Windows pregunta, permite TesselGG en redes privadas."
     );
     pub const COPIAR = ("Copy code", "Copiar código");
     pub const COPIADO = ("Copied", "Copiado");
@@ -41,10 +41,6 @@ pares! {
     pub const QUIEN_ESTA = ("Who is in", "Quién está");
     pub const ANFITRION = ("Host", "Anfitrión");
     pub const TU = ("You", "Tú");
-    pub const SIN_JUEGO = (
-        "For now the room only brings you together: it does not share the game's screen.",
-        "Por ahora la sala solo los reúne: no comparte la pantalla del juego."
-    );
     pub const SIN_RED = (
         "This computer is not connected to a home network.",
         "Este equipo no está conectado a una red de casa."

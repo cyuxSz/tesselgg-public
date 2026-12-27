@@ -236,7 +236,7 @@ impl SplitEditorView {
         let places = self.places.clone();
         el.sofa_focus(&focus).child(
             canvas(
-                move |bounds, _, _| places.borrow_mut().push((focus, bounds)),
+                move |bounds, _, _| places.borrow_mut().push((focus, bounds, sofa::scrolling())),
                 |_, _, _, _| {},
             )
             .absolute()

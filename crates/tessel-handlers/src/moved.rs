@@ -15,7 +15,7 @@ use tessel_core::store_paths::folder_id;
 
 use crate::apply::{
     Applied, ApplyError, Away, Entry, Journal, Result, applied, backup_dir, discard, game_root, hash, load, lock,
-    originals, read, refuse_files_of_others, save, write,
+    lock_owners, originals, read, refuse_files_of_others, save, write,
 };
 
 /// Una carpeta de juego de la biblioteca.
@@ -186,6 +186,7 @@ fn reconnect_with(away: &Away, candidate: &Candidate, store: &Path, before_disca
     }
     // Siempre en el mismo orden, para que dos ventanas no se esperen una a otra.
     let (first, second) = if dir < away.backup { (&dir, &away.backup) } else { (&away.backup, &dir) };
+    let owners = lock_owners(store)?;
     let _locks = (lock(store, first)?, lock(store, second)?);
 
     let known = Known { id: candidate.id.clone(), dir: candidate.root.clone() };
@@ -215,6 +216,7 @@ fn reconnect_with(away: &Away, candidate: &Candidate, store: &Path, before_disca
         moved.game = candidate.id.clone();
     }
     save(&dir, &moved)?;
+    drop(owners);
     before_discard();
     discard(&away.backup, &journal)?;
     moved.moved_from = None;
@@ -241,7 +243,13 @@ pub fn leftover(away: &Away, known: &[Known], store: &Path) -> Result<Option<Lef
             && known.id == journal.game
             && !full(&known.dir).is_some_and(|dir| is_gone(&dir))
     };
-    if !is_gone(&away.root) || known.iter().any(same_game) || !candidates(away, known, store).is_empty() {
+    // La carpeta puede ser la misma aunque sus archivos no se puedan mirar. Y si no se pueden, no se sabe.
+    let may_be_here = |known: &Known| {
+        let Ok(root) = game_root(&known.dir) else { return false };
+        (journal.folder.is_some() && folder_id(&root) == journal.folder)
+            || matches!(compare(away, known, store), Err(ApplyError::UnsafePath(_) | ApplyError::Failed { .. }))
+    };
+    if !is_gone(&away.root) || known.iter().any(|known| same_game(known) || may_be_here(known)) || !candidates(away, known, store).is_empty() {
         return Ok(None);
     }
     let kept = journal.files.iter().filter(|entry| entry.before.is_some());
@@ -428,6 +436,24 @@ mod tests {
         assert_eq!(undo(&table.dir("movido"), &table.store(), false).unwrap().len(), 3);
         assert_eq!(undo(&table.dir("movido"), &table.store(), true), Ok(vec![]));
         table.is_original("movido");
+    }
+
+    /// La configuración se llevó a otro sitio y en su lugar hay un enlace: sus archivos no se miran.
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_game_that_cannot_be_compared_keeps_its_backup() {
+        let table = Table::new(None);
+        table.rename("juego", "movido");
+        table.rename("movido/config", "configuración aparte");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([table.dir("movido").join("config"), table.dir("configuración aparte")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let known = [table.known("movido", None)];
+        assert!(table.find(&known).is_empty());
+        assert_eq!(leftover(&table.away(), &known, &table.store()), Ok(None));
     }
 
     #[test]

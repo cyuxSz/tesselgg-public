@@ -13,7 +13,7 @@ use tessel_core::{
 };
 
 use super::{
-    Idioma, Par, ajustes, biblioteca, dividida, errores, general, handlers, mandos, sala, secciones, tablero, teso,
+    Idioma, Par, ajustes, amigos, biblioteca, crear, dividida, errores, general, handlers, mandos, mods, partida, sala, secciones, tablero, teso,
 };
 
 fn comprobar_ambos(nombre: &str, f: impl Fn(Idioma) -> String, parametros: &[&str]) {
@@ -38,10 +38,14 @@ fn catalogo_estatico_no_tiene_textos_vacios() {
     let grupos: &[(&str, &[(&str, Par)])] = &[
         ("general", general::TODOS_PARES),
         ("ajustes", ajustes::TODOS_PARES),
+        ("amigos", amigos::TODOS_PARES),
         ("biblioteca", biblioteca::TODOS_PARES),
         ("dividida", dividida::TODOS_PARES),
+        ("crear", crear::TODOS_PARES),
         ("handlers", handlers::TODOS_PARES),
         ("mandos", mandos::TODOS_PARES),
+        ("mods", mods::TODOS_PARES),
+        ("partida", partida::TODOS_PARES),
         ("sala", sala::TODOS_PARES),
         ("secciones", secciones::TODOS_PARES),
         ("tablero", tablero::TODOS_PARES),
@@ -979,6 +983,7 @@ fn split_screen_launches_are_told_in_both_languages() {
         let problemas = [(estado, vec![0, 1, 3])];
         cada("ventanas", &|i| dividida::ventanas_con_problema(i, &problemas), &["1, 2", "4"]);
     }
+    cada("partidas", &|i| dividida::sin_carpeta_de_partidas(i, "abc"), &["abc"]);
     cada("no lanzó", &|i| dividida::no_se_lanzo_dividida(i, "Uno", "abc"), &["Uno", "abc"]);
     cada("tienda", &|i| dividida::solo_desde_tienda(i, "Steam"), &["Steam"]);
     cada("copias", &|i| dividida::copias_abiertas(i, 2, 5, "abc"), &["2", "5", "abc"]);
@@ -1242,7 +1247,7 @@ fn handler_messages_are_told_in_both_languages() {
     };
 
     let a = "__PARAM_A__";
-    for permission in [Permission::Options, Permission::ChangeFiles, Permission::CreateFiles] {
+    for permission in [Permission::Options, Permission::ChangeFiles, Permission::CreateFiles, Permission::SeparateSaves] {
         comprobar_ambos("handlers::permiso", |i| handlers::permiso(i, permission).to_owned(), &[]);
     }
     comprobar_ambos("handlers::ficha", |i| handlers::ficha(i, "1.2.3", a, "CC0", [2, 8]), &["1.2.3", a, "CC0", "2–8"]);
@@ -1261,6 +1266,7 @@ fn handler_messages_are_told_in_both_languages() {
     }
     comprobar_ambos("handlers::lejos", |i| handlers::lejos(i, a, "__PARAM_B__"), &[a, "__PARAM_B__"]);
     let otros = Fallo::Juego(ApplyError::OtherPlayers { accepted: 4, now: 2 });
+    comprobar_ambos("handlers::sin_separar", |i| handlers::sin_separar(i, &otros), &["4", "2"]);
     comprobar_ambos("handlers::sin_opciones", |i| handlers::sin_opciones(i, &otros), &["4", "2"]);
     let failed = || ApplyError::Failed { path: a.into(), error: "disk".into() };
     for error in [
@@ -1276,10 +1282,68 @@ fn handler_messages_are_told_in_both_languages() {
     }
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Juego(ApplyError::NotThisGame)), &[]);
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Disco(a.into())), &[a]);
+    comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Lleno(200)), &["200"]);
     let ejemplo = include_str!("../../../tessel-handlers/ejemplos/configuracion-local.toml");
     let roto = ejemplo.replace("1.0.0", "uno").replace("config/red.cfg", "../red.cfg");
     let rejected = Handler::parse(&roto).unwrap_err();
     comprobar_ambos("handlers::fallo", |i| handlers::fallo(i, &Fallo::Rechazado(rejected.clone())), &["version: ", "\n"]);
+}
+
+#[test]
+fn los_textos_de_crear_un_handler_estan_en_los_dos_idiomas() {
+    let [a, b, c, d] = ["__UNO__", "__DOS__", "__TRES__", "__CUATRO__"];
+    comprobar_ambos("crear::motor", |i| crear::motor(i, a), &[a]);
+    comprobar_ambos("crear::ajuste", |i| crear::ajuste(i, a, b, c, d), &[a, b, c, d]);
+    comprobar_ambos("crear::del_catalogo", |i| crear::del_catalogo(i, a, b, c), &[a, b, c]);
+    comprobar_ambos("crear::cuantos", |i| crear::cuantos(i, 3, 41), &["3", "41"]);
+    comprobar_ambos("crear::TECLADOS_GUIA", |i| crear::TECLADOS_GUIA.get(i).to_owned(), &["Alt+Tab"]);
+    comprobar_ambos("crear::sin_teclados", |i| crear::sin_teclados(i, a), &[a]);
+    use tessel_handlers::catalog::CatalogError;
+    for error in [CatalogError::Network(a.into()), CatalogError::BadIndex, CatalogError::Changed] {
+        comprobar_ambos("handlers::catalogo", |i| handlers::fallo(i, &crate::handlers::Fallo::Catalogo(error.clone())), &[]);
+    }
+}
+
+#[test]
+fn los_textos_de_los_mods_estan_en_los_dos_idiomas() {
+    for activo in [true, false] {
+        comprobar_ambos("mods::cambiar", |i| mods::cambiar(i, "Zelda 42", activo), &["Zelda 42"]);
+    }
+}
+
+#[test]
+fn los_textos_de_la_partida_estan_en_los_dos_idiomas() {
+    use tessel_net::streaming::StreamError;
+    let a = "Zelda 42";
+    comprobar_ambos("partida::mando", |i| partida::mando(i, 3), &["3"]);
+    comprobar_ambos("partida::partida_de", |i| partida::partida_de(i, a), &[a]);
+    comprobar_ambos("partida::miran", |i| partida::miran(i, &[]), &[]);
+    comprobar_ambos("partida::miran", |i| partida::miran(i, &[a, "Beto"]), &[a, "Beto"]);
+    for error in [
+        StreamError::NotSupported,
+        StreamError::AntiCheat(None),
+        StreamError::NoWindow,
+        StreamError::AlreadySharing,
+    ] {
+        comprobar_ambos("partida::fallo", |i| partida::fallo(i, &error), &[]);
+    }
+    let error = StreamError::AntiCheat(Some("BattlEye"));
+    comprobar_ambos("partida::fallo", |i| partida::fallo(i, &error), &["BattlEye"]);
+    comprobar_ambos("partida::fallo", |i| partida::fallo(i, &StreamError::Failed(a.into())), &[a]);
+}
+
+#[test]
+fn los_textos_de_amigos_estan_en_los_dos_idiomas() {
+    use tessel_net::online::OnlineError;
+    let a = "__PARAM_A__";
+    for error in [OnlineError::BadCode, OnlineError::Yourself, OnlineError::TooMany, OnlineError::InUse] {
+        comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &error), &[]);
+        assert_ne!(amigos::fallo(Idioma::En, &error), amigos::fallo(Idioma::Es, &error));
+    }
+    comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &OnlineError::Failed(a.into())), &[a]);
+    comprobar_ambos("amigos::fallo", |i| amigos::fallo(i, &OnlineError::Damaged(a.into())), &[a]);
+    comprobar_ambos("amigos::sin_nombre", |i| amigos::sin_nombre(i, a), &[a]);
+    comprobar_ambos("amigos::cuantos", |i| amigos::cuantos(i, 3, 8), &["3", "8"]);
 }
 
 #[test]

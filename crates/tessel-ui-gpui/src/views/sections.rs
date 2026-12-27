@@ -8,6 +8,7 @@ use crate::teso::Teso;
 
 mod doctor;
 pub(super) mod handlers;
+pub(super) mod mods;
 pub(super) mod sala;
 
 use super::sofa::{self, SofaTarget};
@@ -103,6 +104,7 @@ pub struct SectionsView {
     added: Option<String>,
     pub(super) static_mode: bool,
     pub(super) handlers: handlers::Handlers,
+    pub(super) mods: mods::Mods,
     pub(super) sala: sala::Sala,
     switches: Vec<Option<Instant>>,
 }
@@ -137,6 +139,7 @@ impl SectionsView {
             added: None,
             static_mode: false,
             handlers: handlers::Handlers::default(),
+            mods: mods::Mods::default(),
             sala: sala::Sala::default(),
             switches: Vec::new(),
             examples: Examples::default(),
@@ -336,6 +339,7 @@ impl SectionsView {
             self.section = section;
             self.copied = false;
             self.handlers.stale();
+            self.mods.stale();
             cx.notify();
         }
     }
@@ -1326,7 +1330,7 @@ impl Render for SectionsView {
             Section::Handlers if self.demo => self.render_handlers(cx).into_any_element(),
             Section::Handlers => self.render_own_handlers(cx).into_any_element(),
             Section::Mods if self.demo => self.render_mods(cx).into_any_element(),
-            Section::Mods => div().into_any_element(),
+            Section::Mods => self.render_own_mods(cx).into_any_element(),
             Section::Friends if self.demo => self.render_friends(window, cx).into_any_element(),
             Section::Friends => self.render_sala(window, cx).into_any_element(),
             Section::Doctor if self.demo => self.render_doctor(cx).into_any_element(),

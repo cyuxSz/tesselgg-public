@@ -195,7 +195,8 @@ pub fn duplicar(
     // Los ids se miran ahora en la carpeta: el catálogo puede ser de antes de que llegara un archivo.
     let mut actual = Catalogo::de_fabrica();
     sumar(&mut actual, &carpeta, &ocupados, idioma);
-    for numero in 1..=MAX_ARCHIVOS + 1 {
+    // Puede haber tantos ids ocupados en la carpeta de ahora como en el catálogo de antes.
+    for numero in 1..=2 * MAX_ARCHIVOS + 1 {
         let cola = if numero == 1 {
             "-copia".to_owned()
         } else {

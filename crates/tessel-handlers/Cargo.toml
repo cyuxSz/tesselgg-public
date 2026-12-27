@@ -8,8 +8,10 @@ license = "MIT OR Apache-2.0"
 anyhow.workspace = true
 rhai.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tessel-core = { path = "../tessel-core" }
+tessel-win32-ffi = { path = "../tessel-win32-ffi" }
 toml.workspace = true
 
 [dev-dependencies]

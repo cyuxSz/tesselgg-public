@@ -424,15 +424,26 @@ fn battlenet_games(entries: Vec<UninstallEntry>) -> Vec<DiscoveredGame> {
 }
 
 pub fn scan_custom_folder(folder: &Path) -> Vec<DiscoveredGame> {
-    try_scan_custom_folder(folder).unwrap_or_default()
+    scan_entries(fs::read_dir(folder).into_iter().flatten(), false).unwrap_or_default()
 }
 
 /// Como [`scan_custom_folder`], pero falla si la carpeta no se puede leer: no es lo mismo que no tener
 /// juegos.
 pub fn try_scan_custom_folder(folder: &Path) -> std::io::Result<Vec<DiscoveredGame>> {
+    scan_entries(fs::read_dir(folder)?, true)
+}
+
+fn scan_entries(
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+    strict: bool,
+) -> std::io::Result<Vec<DiscoveredGame>> {
     let mut out = Vec::new();
-    for e in fs::read_dir(folder)?.flatten() {
-        let sub = e.path();
+    for entry in entries {
+        let sub = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) if strict => return Err(error),
+            Err(_) => continue,
+        };
         if sub.is_dir() {
             if let Some(exe) = guess_exe(&sub) {
                 let title = sub.file_name().and_then(|n| n.to_str()).unwrap_or("Local").replace('_', " ");
@@ -596,6 +607,22 @@ mod tests {
 
         let merged = unify_discovered_games(vec![local_game("a", "上海 2"), local_game("b", "上海:2")]);
         assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_entry_only_stops_a_strict_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Uno", "Dos"] {
+            let game = dir.path().join(name);
+            fs::create_dir(&game).unwrap();
+            fs::write(game.join("juego.exe"), "x").unwrap();
+        }
+        let entries = || {
+            let mut games = fs::read_dir(dir.path()).unwrap();
+            [games.next().unwrap(), Err(std::io::Error::other("falló")), games.next().unwrap()]
+        };
+        assert_eq!(scan_entries(entries(), false).unwrap().len(), 2);
+        assert!(scan_entries(entries(), true).is_err());
     }
 
     #[test]

@@ -44,6 +44,11 @@ pub fn dock_actions_need_compact(right_col_width: f32, multi: bool) -> bool {
 }
 
 impl LaunchMode {
+    /// Al compartir se abre una sola copia, y los demás la juegan desde su equipo.
+    fn for_several(self) -> bool {
+        matches!(self, Self::SplitScreen | Self::CoopStream)
+    }
+
     fn label(self, idioma: Idioma) -> &'static str {
         match self {
             Self::MultiInstance => i18n::MODO_MULTI_INSTANCIA.get(idioma),
@@ -145,9 +150,10 @@ pub(super) enum PlayAction {
 pub(super) type PlaySubject = (String, PlayAction);
 
 /// `split`: el tipo de lanzamiento elegido es «Pantalla dividida».
-fn play_action(installed: bool, multi: bool, split: bool) -> PlayAction {
-    // Mover ventanas de otro programa solo se puede en Windows.
-    match (installed, multi && !(split && cfg!(windows))) {
+/// `ready`: ese tipo de lanzamiento sirve para varios.
+fn play_action(installed: bool, multi: bool, ready: bool) -> PlayAction {
+    // Mover ventanas de otro programa, y compartirlas, solo se puede en Windows.
+    match (installed, multi && !(ready && cfg!(windows))) {
         (false, _) => PlayAction::Install,
         (true, true) => PlayAction::Unavailable,
         (true, false) => PlayAction::Play,
@@ -475,11 +481,15 @@ impl SessionDockView {
     pub(super) fn play_subject(&self, cx: &App) -> Option<PlaySubject> {
         let game = self.stores.selected_game(cx)?;
         let multi = self.stores.session.read(cx).group(game.max_players());
-        Some((game.canonical_id.clone(), play_action(game.installed, multi, self.is_split())))
+        Some((game.canonical_id.clone(), play_action(game.installed, multi, self.is_for_several())))
     }
 
     fn is_split(&self) -> bool {
         self.launch_mode == LaunchMode::SplitScreen
+    }
+
+    fn is_for_several(&self) -> bool {
+        self.launch_mode.for_several()
     }
 
     /// Una copia por jugador, si se juega en grupo en pantalla dividida.
@@ -523,6 +533,16 @@ impl SessionDockView {
         }
     }
 
+    /// «Abrir igual» o «Reintentar». El aviso acaba de salir al pulsar «Jugar»: sin esto, pasaría por un
+    /// doble clic.
+    fn confirm_play(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
+        let launch = self.stores.session.read(cx).last_launch.as_ref();
+        if launch.is_some_and(|launch| launch.state == LaunchState::Warned && launch.game_id == game.canonical_id) {
+            self.pressed = None;
+        }
+        self.run_play_action(game, cx);
+    }
+
     /// Instala o lanza el juego; también lo usa «Reintentar».
     fn run_play_action(&mut self, game: &GameCardModel, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -534,7 +554,7 @@ impl SessionDockView {
         }
         self.pressed = Some((game.canonical_id.clone(), now));
         let multi = self.stores.session.read(cx).group(game.max_players());
-        match play_action(game.installed, multi, self.is_split()) {
+        match play_action(game.installed, multi, self.is_for_several()) {
             PlayAction::Install => self.install_game(game, cx),
             PlayAction::Play if self.warn_of_missing_pads(game, cx) => {}
             PlayAction::Play => self.launch_game(game, cx),
@@ -1256,6 +1276,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn multiplayer_never_pretends_to_launch() {
+        for (mode, several, copies) in [
+            (LaunchMode::MultiInstance, false, false),
+            (LaunchMode::SplitScreen, true, true),
+            (LaunchMode::CoopStream, true, false),
+        ] {
+            assert_eq!((mode.for_several(), mode == LaunchMode::SplitScreen), (several, copies));
+        }
         for split in [false, true] {
             assert_eq!(play_action(true, false, split), PlayAction::Play);
             assert_eq!(play_action(false, false, split), PlayAction::Install);

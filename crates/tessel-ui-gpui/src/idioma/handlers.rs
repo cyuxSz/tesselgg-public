@@ -2,6 +2,7 @@
 
 use tessel_handlers::{
     apply::ApplyError,
+    catalog::CatalogError,
     format::{Permission, Reason, Rejected},
     moved::FileState,
 };
@@ -22,8 +23,8 @@ pares! {
     );
     pub const LEYENDO = ("Loading…", "Cargando…");
     pub const VACIO = (
-        "You have no handlers yet. Add a .toml file you trust; nothing is downloaded.",
-        "Todavía no tienes handlers. Agrega un archivo .toml en el que confíes; no se descarga nada."
+        "You have no handlers yet. Add a .toml file you trust, or create one.",
+        "Todavía no tienes handlers. Agrega un archivo .toml en el que confíes o crea uno."
     );
     pub const TUS_HANDLERS = ("Your handlers", "Tus handlers");
     pub const APLICADOS = ("Applied to your games", "Aplicados en tus juegos");
@@ -106,6 +107,17 @@ pares! {
     pub const DESHECHO = ("The game is back as it was.", "El juego volvió a como estaba.");
 }
 
+fn catalogo(idioma: Idioma, error: &CatalogError) -> &'static str {
+    match (idioma, error) {
+        (Idioma::En, CatalogError::Network(_)) => "The catalog could not be reached. Check your connection and try again.",
+        (Idioma::Es, CatalogError::Network(_)) => "No se pudo llegar al catálogo. Revisa tu conexión e inténtalo otra vez.",
+        (Idioma::En, CatalogError::BadIndex) => "The catalog is not understood. It may need a newer version of TesselGG.",
+        (Idioma::Es, CatalogError::BadIndex) => "El catálogo no se entiende. Puede necesitar una versión más nueva de TesselGG.",
+        (Idioma::En, CatalogError::Changed | CatalogError::Rejected(_)) => "What was downloaded is not what the catalog promised. It was not saved.",
+        (Idioma::Es, CatalogError::Changed | CatalogError::Rejected(_)) => "Lo que se bajó no es lo que prometía el catálogo. No se guardó.",
+    }
+}
+
 pub fn permiso(idioma: Idioma, permission: Permission) -> &'static str {
     match (idioma, permission) {
         (Idioma::En, Permission::Options) => "Pass options when opening the game",
@@ -114,6 +126,8 @@ pub fn permiso(idioma: Idioma, permission: Permission) -> &'static str {
         (Idioma::Es, Permission::ChangeFiles) => "Cambiar archivos de configuración del juego",
         (Idioma::En, Permission::CreateFiles) => "Create settings files in the game folder",
         (Idioma::Es, Permission::CreateFiles) => "Crear archivos de configuración en la carpeta del juego",
+        (Idioma::En, Permission::SeparateSaves) => "Give each player except the first their own save folder",
+        (Idioma::Es, Permission::SeparateSaves) => "Dar a cada jugador, menos al primero, su propia carpeta de partidas",
     }
 }
 
@@ -210,6 +224,14 @@ pub fn opciones_aplicadas(idioma: Idioma, players: u8, options: &[String]) -> St
     }
 }
 
+pub fn sin_separar(idioma: Idioma, fallo: &Fallo) -> String {
+    let motivo = self::fallo(idioma, fallo);
+    match idioma {
+        Idioma::En => format!("No copies opened because saves might be shared. {motivo}. Apply the handler again for these players or undo it."),
+        Idioma::Es => format!("No se abrió ninguna copia para evitar que se mezclen las partidas. {motivo}. Vuelve a aplicar el handler para estos jugadores o deshazlo."),
+    }
+}
+
 /// El juego se abrió, pero sin las opciones de su handler.
 pub fn sin_opciones(idioma: Idioma, fallo: &Fallo) -> String {
     let motivo = self::fallo(idioma, fallo);
@@ -240,6 +262,11 @@ pub fn fallo(idioma: Idioma, fallo: &Fallo) -> String {
             Idioma::En => format!("Could not read or save: {error}"),
             Idioma::Es => format!("No se pudo leer o guardar: {error}"),
         },
+        Fallo::Lleno(max) => match idioma {
+            Idioma::En => format!("There are already {max} handlers. Remove one to add another"),
+            Idioma::Es => format!("Ya hay {max} handlers. Quita uno para agregar otro"),
+        },
+        Fallo::Catalogo(error) => catalogo(idioma, error).to_owned(),
     }
 }
 

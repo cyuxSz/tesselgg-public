@@ -8,7 +8,8 @@ use std::{
     fmt, fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -20,12 +21,14 @@ use tessel_core::{
     store_paths::{folder_id, is_network_path},
 };
 
-use crate::format::{FileChange, Handler, Seat, shared_text};
+use crate::format::{FileChange, Handler, Saves, Seat, shared_text};
 
 /// Lo que puede medir un archivo de configuración que se cambia.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const JOURNAL: &str = "respaldo.toml";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Mientras otra ventana copia los originales de otro juego.
+const OWNERS_WAIT: Duration = Duration::from_secs(15);
 
 /// Un archivo antes y después.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub struct Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     root: PathBuf,
+    /// Junto a él también se buscan antitrampas.
+    program: PathBuf,
     /// El id del juego en su tienda.
     game: Option<String>,
     handler: String,
@@ -60,12 +65,46 @@ pub struct Launch {
     pub players: u8,
     /// Sin rellenar.
     pub options: Vec<String>,
+    /// El nombre de la carpeta donde guardan las copias que no son la primera. Ausente si guardan todas
+    /// donde siempre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saves: Option<String>,
 }
+
+/// Las carpetas donde un juego de Windows suele guardar, desde la del usuario, y cómo se le dicen.
+const SAVE_FOLDERS: [(Option<&str>, &str); 6] = [
+    (Some("USERPROFILE"), ""),
+    (Some("APPDATA"), "AppData/Roaming"),
+    (Some("LOCALAPPDATA"), "AppData/Local"),
+    (None, "AppData/LocalLow"),
+    (None, "Documents"),
+    (None, "Saved Games"),
+];
 
 impl Launch {
     /// Las de una copia.
     pub fn arguments(&self, seat: &Seat) -> Vec<String> {
         seat.fill(&self.options)
+    }
+
+    /// Dónde guarda la copia de un jugador, como variables para abrirla. Vacío para la primera, que usa las
+    /// partidas de siempre. Crea sus carpetas dentro de `store`; al deshacer el handler no se borran.
+    ///
+    /// Un juego que le pregunta su carpeta a Windows sin mirar estas variables guardará donde siempre.
+    pub fn save_folders(&self, store: &Path, player: u8) -> std::io::Result<Vec<(&'static str, PathBuf)>> {
+        let Some(game) = self.saves.as_ref().filter(|_| player > 1) else { return Ok(Vec::new()) };
+        // El respaldo es un archivo que otro programa pudo cambiar.
+        if game.contains(['/', '\\']) || !crate::format::is_portable_path(game) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let home = store.join(game).join(format!("jugador-{player}"));
+        let mut said = Vec::new();
+        for (name, path) in SAVE_FOLDERS {
+            let folder = path.split('/').filter(|part| !part.is_empty()).fold(home.clone(), |to, part| to.join(part));
+            fs::create_dir_all(&folder)?;
+            said.extend(name.map(|name| (name, folder)));
+        }
+        Ok(said)
     }
 
     pub(crate) fn is_in(&self, root: &Path) -> bool {
@@ -193,7 +232,7 @@ impl std::error::Error for ApplyError {}
 
 pub(crate) type Result<T> = std::result::Result<T, ApplyError>;
 
-fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
+pub(crate) fn failed(path: &Path) -> impl Fn(std::io::Error) -> ApplyError {
     move |error| ApplyError::Failed { path: path.display().to_string(), error: error.to_string() }
 }
 
@@ -211,7 +250,7 @@ pub(crate) fn game_root(dir: &Path) -> Result<PathBuf> {
 }
 
 /// Un archivo dentro del juego, sin pasar por enlaces.
-fn inside(root: &Path, path: &str) -> Result<PathBuf> {
+pub(crate) fn inside(root: &Path, path: &str) -> Result<PathBuf> {
     resolve_confined_path(root, path).map_err(|_| ApplyError::UnsafePath(path.to_owned()))
 }
 
@@ -245,11 +284,14 @@ fn read_text(root: &Path, path: &str) -> Result<Option<String>> {
 }
 
 /// Los juegos con antitrampas no se tocan. Se mira toda la carpeta y la del programa.
-fn refuse_anticheat(root: &Path, program: &Path) -> Result<()> {
-    for near in [root.join("juego"), program.to_path_buf()] {
-        if let Some(found) = inspect_game_dir_for_anticheat(&near).map_err(not_saved(root))? {
-            return Err(ApplyError::AntiCheat(found.system_name));
-        }
+pub(crate) fn refuse_anticheat(root: &Path, program: &Path) -> Result<()> {
+    refuse_near(&root.join("juego"))?;
+    refuse_near(program)
+}
+
+pub(crate) fn refuse_near(program: &Path) -> Result<()> {
+    if let Some(found) = inspect_game_dir_for_anticheat(program).map_err(not_saved(program.parent().unwrap_or(program)))? {
+        return Err(ApplyError::AntiCheat(found.system_name));
     }
     Ok(())
 }
@@ -306,14 +348,16 @@ pub fn plan(handler: &Handler, game_dir: &Path, players: u8) -> Result<Plan> {
     }
     Ok(Plan {
         root,
+        program,
         game: None,
         handler: handler.id().to_owned(),
         version: handler.version().to_owned(),
         steps,
-        launch: (!handler.options().is_empty()).then(|| Launch {
+        launch: (!handler.options().is_empty() || handler.saves() == Saves::Separate).then(|| Launch {
             program: handler.program().to_owned(),
             players,
             options: handler.options().to_vec(),
+            saves: (handler.saves() == Saves::Separate).then(|| handler.id().to_lowercase()),
         }),
     })
 }
@@ -402,6 +446,9 @@ fn set(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
     pub(crate) root: String,
+    /// Distinta cada vez que se aplica, aunque los cambios sean los mismos. Ausente en los respaldos de
+    /// antes.
+    application: Option<String>,
     /// El id del juego en su tienda. Ausente en los juegos locales y en los respaldos de antes.
     pub(crate) game: Option<String>,
     /// La carpeta en su disco. Ausente si no se pudo saber y en los respaldos de antes.
@@ -445,10 +492,11 @@ impl Journal {
         Applied { replaced, ..self.into() }
     }
 
-    /// Cambia si cambian los archivos, sus originales o lo que se dejó en ellos.
+    /// Cambia si se aplicó otra vez o si cambian los archivos, sus originales o lo que se dejó en ellos.
     fn mark(&self) -> String {
         let one = |entry: &Entry| format!("{:?}\n", (&entry.path, &entry.before, &entry.after));
-        hash(self.files.iter().map(one).collect::<String>().as_bytes())
+        let files: String = self.files.iter().map(one).collect();
+        hash(format!("{}\n{files}", self.application.as_deref().unwrap_or_default()).as_bytes())
     }
 }
 
@@ -465,6 +513,22 @@ pub(crate) fn lock(store: &Path, dir: &Path) -> Result<fs::File> {
     let path = dir.with_extension("lock");
     fs::create_dir_all(store).map_err(failed(store))?;
     lock_file(&path, LOCK_WAIT).map_err(failed(&path))
+}
+
+/// Mientras se decide de quién es cada archivo, no decide nadie más: desde otra carpeta se puede llegar a
+/// los mismos. Va siempre antes que los candados de cada juego.
+pub(crate) fn lock_owners(store: &Path) -> Result<fs::File> {
+    fs::create_dir_all(store).map_err(failed(store))?;
+    let path = store.join("todos.lock");
+    lock_file(&path, OWNERS_WAIT).map_err(failed(&path))
+}
+
+fn new_application(root: &Path) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let text = format!("{}\n{now}\n{}\n{next}", root.display(), std::process::id());
+    hash(text.as_bytes())[..16].to_owned()
 }
 
 pub(crate) fn load(dir: &Path, root: &Path) -> Result<Option<Journal>> {
@@ -506,6 +570,13 @@ impl From<Journal> for Applied {
             undoing: journal.undoing,
         }
     }
+}
+
+/// Si abrir sin las opciones del respaldo juntaría las partidas.
+pub fn separates_saves(game_dir: &Path, store: &Path) -> Result<bool> {
+    let root = game_root(game_dir)?;
+    let launch = load(&backup_dir(store, &root), &root)?.and_then(|journal| journal.launch);
+    Ok(launch.is_some_and(|launch| launch.saves.is_some()))
 }
 
 /// Las opciones aceptadas para abrir `exe` con esos jugadores. `None` si el juego no tiene ninguna. Se
@@ -618,12 +689,13 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         return Ok(());
     }
     let dir = backup_dir(store, &plan.root);
+    let owners = lock_owners(store)?;
     let _lock = lock(store, &dir)?;
     if let Some(journal) = load(&dir, &plan.root)? {
         return Err(ApplyError::AlreadyApplied(journal.handler));
     }
     refuse_files_of_others(&plan.root, plan.steps.iter().map(|step| step.path.as_str()), store, &[])?;
-    refuse_anticheat(&plan.root, &plan.root.join("juego"))?;
+    refuse_anticheat(&plan.root, &plan.program)?;
     for step in &plan.steps {
         still_as_shown(plan, step)?;
     }
@@ -643,6 +715,7 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
     }
     let mut journal = Journal {
         root: plan.root.to_string_lossy().into_owned(),
+        application: Some(new_application(&plan.root)),
         game: plan.game.clone(),
         folder: folder_id(&plan.root),
         moved_from: None,
@@ -655,6 +728,8 @@ fn apply_with(plan: &Plan, store: &Path, mut before: impl FnMut(&Step)) -> Resul
         files,
     };
     save(&dir, &journal)?;
+    // Ya consta qué archivos son suyos.
+    drop(owners);
 
     // Desde aquí, lo que haya cambiado se puede deshacer aunque se corte la luz.
     let mut reached = 0;
@@ -891,6 +966,75 @@ mod tests {
             assert_eq!(self.get("config/video.ini").as_deref(), Some(VIDEO));
             assert_eq!(self.get("config/red.cfg").as_deref(), Some(NET));
             assert_eq!(self.get("config/tessel.txt"), None);
+        }
+    }
+
+    #[test]
+    fn applying_the_same_again_is_not_what_was_shown() {
+        let table = Table::new();
+        let (game, store) = (table.game(), table.store());
+        let shown = || applied(&game, &store).unwrap().unwrap();
+        apply(&table.plan().unwrap(), &store).unwrap();
+        let before = shown();
+        assert_eq!(undo(&game, &store, false), Ok(vec![]));
+        apply(&table.plan().unwrap(), &store).unwrap();
+        assert_eq!(shown().paths, before.paths);
+        assert!(matches!(undo_shown(&game, &store, &before), Err(ApplyError::ChangedMeanwhile(_))));
+        assert_eq!(undo_shown(&game, &store, &shown()), Ok(vec![]));
+        table.is_original();
+    }
+
+    #[test]
+    fn an_anticheat_that_arrives_beside_the_program_stops_it() {
+        let mut table = Table::new();
+        table.handler = Handler::parse(&SETUP.replace("bin/juego.exe", "Juego/Binaries/Win64/juego.exe")).unwrap();
+        let near = table.game().join("Juego/Binaries/Win64");
+        fs::create_dir_all(&near).unwrap();
+        fs::write(near.join("juego.exe"), b"exe").unwrap();
+        let plan = table.plan().unwrap();
+        fs::create_dir_all(near.join("EasyAntiCheat")).unwrap();
+        assert!(matches!(apply(&plan, &table.store()), Err(ApplyError::AntiCheat(_))));
+        table.is_original();
+    }
+
+    #[test]
+    fn two_folders_cannot_take_the_same_file_at_once() {
+        let table = Table::new();
+        let outer = table.dir.path().to_path_buf();
+        let text = SETUP
+            .replace("bin/juego.exe", "juego/bin/juego.exe")
+            .replace("config/", "juego/config/");
+        let from_outside = plan(&Handler::parse(&text).unwrap(), &outer, 4).unwrap();
+        let inside = table.plan().unwrap();
+        // Fuera de las dos carpetas.
+        let folder = tempfile::tempdir().unwrap();
+        let store = folder.path();
+        let results = std::thread::scope(|scope| {
+            let tasks = [&inside, &from_outside].map(|plan| scope.spawn(move || apply(plan, store)));
+            tasks.map(|task| task.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
+    }
+
+    #[test]
+    fn each_player_but_the_first_gets_its_own_folder() {
+        let table = Table::new();
+        let text = include_str!("../ejemplos/configuracion-local.toml")
+            .replace("permisos = [", "partidas = \"separadas\"\npermisos = [\"separar-partidas\", ");
+        let handler = Handler::parse(&text).unwrap();
+        assert!(Handler::parse(&text.replace("\"separar-partidas\", ", "")).is_err());
+        let launch = plan(&handler, &table.game(), 2).unwrap().launch.unwrap();
+        let (dir, written) = (tempfile::tempdir().unwrap(), toml::to_string(&launch).unwrap());
+        assert_eq!(toml::from_str::<Launch>(&written).unwrap(), launch);
+        assert!(launch.save_folders(dir.path(), 1).unwrap().is_empty());
+        let own = |player| launch.save_folders(dir.path(), player).unwrap();
+        assert!(own(2).iter().all(|(_, folder)| folder.is_dir()));
+        assert!(own(2).iter().zip(own(3)).all(|(a, b)| a.0 == b.0 && a.1 != b.1));
+        assert_eq!(own(2).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
+        // Un respaldo manipulado no saca las partidas de su sitio.
+        for bad in ["../fuera", "a/b", "..", "C:"] {
+            let bad = Launch { saves: Some(bad.to_owned()), ..launch.clone() };
+            assert!(bad.save_folders(dir.path(), 2).is_err());
         }
     }
 

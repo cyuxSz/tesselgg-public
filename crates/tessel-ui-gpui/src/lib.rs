@@ -1010,7 +1010,7 @@ mod tests {
     fn startup_views_work_with_and_without_demo() {
         let mods = StartupView::from_name("mods");
         assert_eq!(mods.nav_section(true), NavSection::Mods);
-        assert_eq!(mods.nav_section(false), NavSection::Bibliotecas);
+        assert_eq!(mods.nav_section(false), NavSection::Mods);
         for demo in [false, true] {
             assert_eq!(StartupView::from_name("doctor").nav_section(demo), NavSection::Doctor);
             assert_eq!(StartupView::from_name("amigos").nav_section(demo), NavSection::Amigos);

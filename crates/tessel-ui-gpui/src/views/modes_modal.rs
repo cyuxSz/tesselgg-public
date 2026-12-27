@@ -585,10 +585,12 @@ impl ModeGame {
     fn display_players_label(&self, idioma: Idioma) -> &'static str {
         if let Some(label) = self.sample_players_label {
             label
-        } else if self.multiplayer == Some(true) {
-            general::MULTIJUGADOR.get(idioma)
         } else {
-            general::SIN_VERIFICAR.get(idioma)
+            match self.multiplayer {
+                Some(true) => general::MULTIJUGADOR.get(idioma),
+                Some(false) => "1P",
+                None => general::SIN_VERIFICAR.get(idioma),
+            }
         }
     }
 

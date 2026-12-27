@@ -371,7 +371,7 @@ impl PerfilesStore {
             }
             if self.asientos[0].as_ref() == Some(&id) {
                 // Si mientras tanto se sentó en otro lugar, ahí se queda.
-                self.asientos[0] = primero.filter(|suyo| self.asiento_de(suyo).is_none());
+                self.asientos[0] = primero.filter(|suyo| self.asiento_de(suyo).is_none_or(|otro| otro == 0));
             }
         }
         if let Some(asiento) = dejo.filter(|&asiento| self.asientos[asiento].is_none())

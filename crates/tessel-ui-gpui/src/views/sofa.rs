@@ -39,6 +39,12 @@ struct Registry {
     in_use: bool,
     spare: Vec<FocusHandle>,
     focus: HashMap<ElementId, FocusHandle>,
+    /// Los focos que ya existían. Aparte: si se guardaran como propios de un control, al pasar el foco a
+    /// otro los dos se quedarían con el mismo.
+    given: HashMap<ElementId, FocusHandle>,
+    /// Los controles a los que solo se llega con Tab, y cuáles se ven.
+    tab_only: HashMap<ElementId, FocusHandle>,
+    tab_seen: Vec<ElementId>,
     targets: Vec<Target>,
     scroll: Option<(ScrollHandle, Pixels)>,
     side: Option<ScrollHandle>,
@@ -60,6 +66,7 @@ impl Registry {
     /// Desde aquí se dibuja otra capa: lo de abajo no recibe el foco.
     fn layer(&mut self) {
         self.targets.clear();
+        self.tab_seen.clear();
         self.scroll = None;
         self.side = None;
         self.leaving = false;
@@ -174,11 +181,15 @@ pub(super) fn tab(
     }
     let before = window.focused(cx);
     let covered: Vec<FocusHandle> = with(|r| {
-        let seen = |id: &ElementId| r.targets.iter().any(|target| target.id == *id);
-        r.focus.iter().filter(|(id, _)| !seen(id)).map(|(_, focus)| focus.clone()).collect()
+        let seen = |(id, focus): &(&ElementId, &FocusHandle)| {
+            r.targets.iter().any(|target| target.id == **id || target.focus == **focus)
+        };
+        let own = r.focus.iter().chain(&r.given).filter(|control| !seen(control));
+        let only = r.tab_only.iter().filter(|(id, _)| !r.tab_seen.contains(id));
+        own.chain(only).map(|(_, focus)| focus.clone()).collect()
     });
     // Como mucho una vuelta entera: lo tapado y lo que se ve.
-    let mut tries = covered.len() + with(|r| r.targets.len()) + 1;
+    let mut tries = covered.len() + with(|r| r.targets.len() + r.tab_seen.len()) + 1;
     loop {
         if back {
             window.focus_prev(cx);
@@ -249,6 +260,8 @@ pub(super) trait SofaTarget: Sized {
     fn sofa(self) -> Self;
     /// Igual, con un foco que ya existe.
     fn sofa_focus(self, focus: &FocusHandle) -> Self;
+    /// Solo se llega con Tab, y no mientras lo tape un panel.
+    fn sofa_tab(self) -> Self;
 }
 
 impl SofaTarget for Stateful<Div> {
@@ -278,10 +291,32 @@ impl SofaTarget for Stateful<Div> {
         let el = self.track_focus(focus);
         match id {
             Some(id) if with(|r| r.on) => {
-                with(|r| r.focus.insert(id.clone(), focus.clone()));
+                with(|r| r.given.insert(id.clone(), focus.clone()));
                 el.child(mark(id, focus.clone()))
             }
             _ => el,
+        }
+    }
+
+    fn sofa_tab(self) -> Self {
+        let el = self.tab_index(0);
+        let Some(id) = Element::id(&el) else {
+            return el;
+        };
+        let focus = with(|r| {
+            if !r.on {
+                return None;
+            }
+            if let Some(focus) = r.tab_only.get(&id) {
+                return Some(focus.clone());
+            }
+            let focus = r.spare.pop()?;
+            r.tab_only.insert(id.clone(), focus.clone());
+            Some(focus)
+        });
+        match focus {
+            Some(focus) => el.track_focus(&focus).child(marker(move |r| r.tab_seen.push(id))),
+            None => el,
         }
     }
 }
@@ -469,6 +504,20 @@ fn scrolled(offset: Pixels, max: Pixels, item: (f32, f32), view: (f32, f32)) -> 
     (offset + px(reveal_offset(item, view))).clamp(-max, px(0.))
 }
 
+/// Si lo que se dibuja ahora se desplaza con su lista.
+pub(super) fn scrolling() -> bool {
+    with(|r| r.scroll.is_some())
+}
+
+/// Desplaza una lista lo justo para que se vea algo suyo. `covered` es lo que se tapa abajo.
+pub(super) fn bring(scroll: &ScrollHandle, covered: Pixels, bounds: &Bounds<Pixels>) {
+    let (item, view) = (rect(bounds), rect(&scroll.bounds()));
+    let offset = scroll.offset();
+    let view = (view.1, view.3 - f32::from(covered));
+    let y = scrolled(offset.y, scroll.max_offset().y, (item.1, item.3), view);
+    scroll.set_offset(point(offset.x, y));
+}
+
 fn reveal(target: &Target, window: &mut Window, cx: &mut App) {
     let item = rect(&target.bounds);
     if let Some(side) = &target.side {
@@ -478,11 +527,7 @@ fn reveal(target: &Target, window: &mut Window, cx: &mut App) {
         side.set_offset(point(x, offset.y));
     }
     if let Some((scroll, covered)) = &target.scroll {
-        let view = rect(&scroll.bounds());
-        let view = (view.1, view.3 - f32::from(*covered));
-        let offset = scroll.offset();
-        let y = scrolled(offset.y, scroll.max_offset().y, (item.1, item.3), view);
-        scroll.set_offset(point(offset.x, y));
+        bring(scroll, *covered, &target.bounds);
         return;
     }
     let view = rect(&target.mask);
