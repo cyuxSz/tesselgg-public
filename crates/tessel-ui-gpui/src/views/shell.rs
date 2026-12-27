@@ -2040,20 +2040,6 @@ mod tests {
         use gpui_kit::base::Root;
         use serde_json::Value;
 
-        // El árbol solo se arma si alguien lo pide, y eso se decide al empezar el programa.
-        if std::env::var("GPUI_A11Y_ACTIVE").as_deref() != Ok("1") {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "views::shell::tests::a_screen_reader_finds_every_button_of_the_board",
-                    "--nocapture",
-                ])
-                .env("GPUI_A11Y_ACTIVE", "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "{status}");
-            return;
-        }
         cx.update(|cx| {
             gpui_kit::base::init(cx);
             bind_keys(cx);
@@ -2082,6 +2068,8 @@ mod tests {
                     let view = cx.new(|cx| MainWindow::new_with_startup(stores, tx, startup, cx));
                     Root::new(view, window, cx)
                 });
+                // El árbol solo se arma si alguien lo lee.
+                VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
                 cx.run_until_parked();
                 let tree = cx
                     .update_window(handle.into(), |_, window, cx| {
