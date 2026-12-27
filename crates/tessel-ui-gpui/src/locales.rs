@@ -148,7 +148,12 @@ mod tests {
     }
 
     #[test]
-    fn el_texto_es_el_mismo_en_el_readme() {
-        assert!(include_str!("../../../README.md").contains(responsabilidad(Idioma::Es)));
+    fn el_readme_avisa_lo_mismo() {
+        // Está en inglés y más corto. Sin esto, el aviso se podría perder al reescribirlo.
+        let readme = include_str!("../../../README.md");
+        for parte in ["does not include, download", "You choose", "the right to use"] {
+            assert!(readme.contains(parte), "README: {parte}");
+            assert!(responsabilidad(Idioma::En).contains(parte), "aplicación: {parte}");
+        }
     }
 }
