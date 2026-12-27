@@ -364,11 +364,11 @@ mod sin_hilo {
         let (trabajo, rx) = sin_hilo(cedido);
         let anterior = trabajo.seguir().unwrap_err();
         trabajo.parar();
-        anterior.en_fondo(cx.background_executor());
+        anterior.en_fondo(&cx.background_executor);
         cx.run_until_parked();
         assert!(!trabajo.cedido().acabado && rx.try_recv().is_err());
 
-        trabajo.seguir().unwrap_err().en_fondo(cx.background_executor());
+        trabajo.seguir().unwrap_err().en_fondo(&cx.background_executor);
         cx.run_until_parked();
         let fin = trabajo.cedido();
         assert!(fin.acabado && fin.desde >= LIMIT);
