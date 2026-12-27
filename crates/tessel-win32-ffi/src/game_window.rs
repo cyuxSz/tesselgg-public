@@ -270,6 +270,7 @@ mod native {
         /// Todo en una prueba: las ventanas de las demás también son de este proceso.
         #[test]
         fn only_the_main_window_of_that_process_is_moved() {
+            let _turn = crate::foreground_turn();
             let own = [std::process::id()];
             let normal = WS_OVERLAPPEDWINDOW;
             let main = window(normal, WINDOW_EX_STYLE(0), None, 1500);

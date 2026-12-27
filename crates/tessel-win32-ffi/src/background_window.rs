@@ -195,6 +195,7 @@ mod native {
 
         #[test]
         fn a_window_comes_back_to_its_place_without_taking_the_focus() {
+            let _turn = crate::foreground_turn();
             unsafe {
                 let window = window();
                 let id = window.0 as isize;
@@ -224,6 +225,7 @@ mod native {
 
         #[test]
         fn a_minimized_window_keeps_its_state() {
+            let _turn = crate::foreground_turn();
             unsafe {
                 let (window, other) = (window(), window());
                 let id = window.0 as isize;
@@ -239,7 +241,14 @@ mod native {
                     let _ = ShowWindow(other, SW_SHOW);
                     let _ = SetForegroundWindow(other);
                     let front = GetForegroundWindow();
-                    assert!(front == other || std::env::var_os("CI").is_none(), "{front:?}");
+                    let who = {
+                        let (mut pid, mut class) = (0, [0u16; 64]);
+                        GetWindowThreadProcessId(front, Some(&mut pid));
+                        let len = GetClassNameW(front, &mut class).max(0) as usize;
+                        let mine = pid == std::process::id();
+                        format!("DELANTE {front:?} mine={mine} pid={pid} {} window={window:?} other={other:?} max={maximized}", String::from_utf16_lossy(&class[..len]))
+                    };
+                    assert!(front == other || std::env::var_os("CI").is_none(), "{who}");
                     assert!(show(id, None, false, true));
                     assert_eq!(is_minimized(id), maximized);
                     if front == other {

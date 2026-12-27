@@ -5,6 +5,7 @@ jobs:
   repetir:
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy: { fail-fast: false, matrix: { turnos: ['no', 'si'] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -12,6 +13,7 @@ jobs:
         with: { toolchain: stable }
       - shell: pwsh
         run: |
+          if ('${{ matrix.turnos }}' -eq 'si') { $env:TURNOS = '1' }
           $json = cargo test --locked -p tessel-win32-ffi --lib --no-run --message-format=json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }
           $exe = ($json | Where-Object { $_.executable }).executable | Select-Object -Last 1
           Write-Host $exe
@@ -21,15 +23,13 @@ jobs:
               $out = & $exe @filter 2>&1 | Out-String
               if ($LASTEXITCODE -ne 0) {
                 $bad++
-                if ($bad -le 6) {
+                if ($bad -le 12) {
                   Write-Host "FALLO $name $i"
-                  ($out -split "`n") | Where-Object { $_ -match 'FAILED|panicked|visible|max |assert|left|right' } | ForEach-Object { Write-Host "  $_" }
+                  ($out -split "`n") | Where-Object { $_ -match 'FAILED|panicked|visible|max |assert|left|right|DELANTE' } | ForEach-Object { Write-Host "  $_" }
                 }
               }
             }
             Write-Host "RESUMEN $name $bad de $times"
           }
-          Repeat 'sola' 400 @('a_minimized_window')
-          Repeat 'fondo' 400 @('background_window')
-          Repeat 'todas' 150 @()
+          Repeat 'todas' 400 @()
           exit 0

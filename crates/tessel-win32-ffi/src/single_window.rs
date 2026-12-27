@@ -114,6 +114,7 @@ mod native {
 
         #[test]
         fn a_marked_window_is_found_and_restored() {
+            let _turn = crate::foreground_turn();
             let key = format!("prueba-ventana-{}", std::process::id());
             assert_eq!(raise(&key), Raised::Missing);
             let (tx, rx) = mpsc::channel();
