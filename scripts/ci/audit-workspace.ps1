@@ -30,6 +30,12 @@ $unmaintained = @(
     'RUSTSEC-2025-0134' # rustls-pemfile: gpui-pre-reqwest, not built on Windows
     'RUSTSEC-2026-0192' # ttf-parser: gpui-pre and fontdb
 )
-$ignore = $unmaintained | ForEach-Object { '--ignore', $_ }
+# Known vulnerability with no compatible fix (checked 2026-12-27). Linux only: a local user can cut the app
+# off from D-Bus. Needs zbus 6.9, and accesskit_unix 0.24.2 still requires zbus 5. Remove it once
+# `cargo update -p zbus` or a newer gpui-kit and eframe leave no zbus below 6.9 in Cargo.lock.
+$waiting = @(
+    'RUSTSEC-2026-0724' # zbus 5.19.0: gpui-kit 0.13.0 and eframe 0.38.1
+)
+$ignore = $unmaintained + $waiting | ForEach-Object { '--ignore', $_ }
 & cargo audit --db $db --deny warnings @ignore
 exit $LASTEXITCODE
