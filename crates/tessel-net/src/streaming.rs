@@ -75,6 +75,8 @@ pub struct Rate {
     bits: u32,
     changed: Instant,
     late: Option<Instant>,
+    /// Cuándo empezó la última pausa: una sola puede traer varios atrasos.
+    paused: Option<Instant>,
     /// Con esto no pudo la última vez.
     ceiling: u32,
     /// Lo que iba bien antes de la última subida.
@@ -90,10 +92,10 @@ impl Rate {
     const MIN: u32 = 2_000_000;
     /// Un atraso suelto es una pausa de la red, no falta de sitio.
     const AGAIN: Duration = Duration::from_secs(5);
-    /// Lo que tarda en notarse un cambio.
+    /// Lo que tarda en notarse un cambio, y lo que separa una pausa de otra.
     const SETTLE: Duration = Duration::from_secs(1);
     /// Un atraso tan seguido a una subida es por ella: si se pasa por poco, tarda en notarse.
-    const FRESH: Duration = Duration::from_secs(10);
+    const FRESH: Duration = Duration::from_secs(15);
     /// Sin atrasos en este tiempo, se puede subir.
     const CALM: Duration = Duration::from_secs(4);
     /// Entre una subida y otra, lejos de donde falló.
@@ -102,7 +104,7 @@ impl Rate {
     const MAX_HOLD: Duration = Duration::from_secs(20);
 
     pub fn new(max: u32, now: Instant) -> Self {
-        Self { max, bits: max, changed: now, late: None, ceiling: max, before: None, failed: 0, hold: Self::HOLD }
+        Self { max, bits: max, changed: now, late: None, paused: None, ceiling: max, before: None, failed: 0, hold: Self::HOLD }
     }
 
     pub fn bits(&self) -> u32 {
@@ -122,8 +124,13 @@ impl Rate {
     }
 
     fn lower(&mut self, since: Duration, now: Instant) -> Option<u32> {
-        let again = self.late.replace(now).is_some_and(|last| now.saturating_duration_since(last) < Self::AGAIN);
-        if !again {
+        self.late = Some(now);
+        let apart = self.paused.map(|last| now.saturating_duration_since(last));
+        if apart.is_some_and(|apart| apart < Self::SETTLE) {
+            return None;
+        }
+        self.paused = Some(now);
+        if apart.is_none_or(|apart| apart >= Self::AGAIN) {
             return None;
         }
         let least = Self::MIN.min(self.max);
