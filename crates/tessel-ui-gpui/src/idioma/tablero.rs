@@ -95,6 +95,10 @@ pares! {
     pub const REINTENTAR = ("Retry", "Reintentar");
     pub const ABRIR_IGUAL = ("Open anyway", "Abrir de todos modos");
     pub const JUGADORES = ("Players", "Jugadores");
+    pub const UN_JUGADOR_MENOS = ("One player fewer", "Un jugador menos");
+    pub const UN_JUGADOR_MAS = ("One player more", "Un jugador más");
+    pub const VOLUMEN = ("Volume", "Volumen");
+    pub const SALIDA_AUDIO = ("Audio output", "Salida de audio");
     pub const PERFILES = ("Profiles", "Perfiles");
     pub const SESION_SIN_PERFILES = (
         "This session does not save profiles.",

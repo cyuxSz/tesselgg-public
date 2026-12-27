@@ -345,12 +345,15 @@ pub fn turno(cx: &mut App) -> u64 {
     cx.default_global::<SegundoPlano>().control.turno()
 }
 
-/// Atiende un cambio del juego lanzado en `turno`.
-pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &mut App) {
+/// Atiende un cambio del juego lanzado en `turno`. Verdadero si es el último y ya terminó, o si se cerró la última
+/// de sus copias.
+pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &mut App) -> bool {
+    let mut acabo = false;
     let plano = cx.default_global::<SegundoPlano>();
     if turno == plano.control.turno() {
         let habia = plano.varias;
         plano.seguir((!estado.es_final()).then_some(rastro));
+        acabo = estado.es_final() || habia && !plano.varias;
         if plano.varias != habia {
             cx.refresh_windows();
         }
@@ -362,6 +365,7 @@ pub fn aviso(turno: u64, estado: Estado, rastro: Rastro, ajuste: OnLaunch, cx: &
         Orden::Minimizar => minimizar(cx),
         Orden::Volver => volver(false, cx),
     }
+    acabo
 }
 
 /// Dice algo mientras se juega sin quitarle el foco al juego. A la vista no hace falta: ya se lee en el

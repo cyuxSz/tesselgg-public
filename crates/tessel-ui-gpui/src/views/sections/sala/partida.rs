@@ -34,6 +34,7 @@ pub(super) struct Partida {
     /// Quien invita está compartiendo.
     pub(super) hay: bool,
     ventanas: fn() -> Vec<Shareable>,
+    sigue: fn(&Shareable) -> bool,
 }
 
 impl Default for Partida {
@@ -45,6 +46,7 @@ impl Default for Partida {
             control: Control::default(),
             hay: false,
             ventanas: tessel_win32_ffi::capture::windows,
+            sigue: tessel_win32_ffi::capture::is_open,
         }
     }
 }
@@ -61,6 +63,13 @@ impl Partida {
                 como_va.end.clone().map(Nota::Fallo)
             }
             Estado::Viendo(vista) => vista.ended().then_some(Nota::Termino),
+            Estado::Eligiendo(ventanas) => {
+                // Solo se quitan: si salieran nuevas, las demás cambiarían de sitio justo al ir a pulsar.
+                let antes = ventanas.len();
+                ventanas.retain(self.sigue);
+                cambio |= ventanas.len() != antes;
+                None
+            }
             _ => None,
         };
         let Some(fin) = fin else { return (cambio, None) };
@@ -80,10 +89,22 @@ impl Partida {
     }
 }
 
-/// El juego que abrió la app va primero, y las ventanas de TesselGG no salen. Las demás, como estaban.
-fn ordenar(mut ventanas: Vec<Shareable>, de_tesselgg: impl Fn(u32) -> bool, del_juego: &[u32]) -> Vec<Shareable> {
+/// El juego que abrió la app va primero, por jugador si hay varias copias, y las ventanas de TesselGG no salen. Las
+/// demás, como estaban.
+fn ordenar(
+    mut ventanas: Vec<Shareable>,
+    de_tesselgg: impl Fn(u32) -> bool,
+    del_juego: &[(u32, Option<u8>)],
+) -> Vec<Shareable> {
     ventanas.retain(|ventana| !de_tesselgg(ventana.pid));
-    ventanas.sort_by_key(|ventana| !del_juego.contains(&ventana.pid));
+    let suya = |pid| del_juego.iter().find(|(suyo, _)| *suyo == pid).map(|(_, jugador)| *jugador);
+    ventanas.sort_by_key(|ventana| suya(ventana.pid).map_or((2, 0), |de| de.map_or((1, 0), |jugador| (0, jugador))));
+    for ventana in &mut ventanas {
+        // Las copias se llaman igual.
+        if let Some(Some(jugador)) = suya(ventana.pid) {
+            ventana.title = format!("P{} · {}", jugador + 1, ventana.title);
+        }
+    }
     ventanas
 }
 
@@ -244,14 +265,14 @@ impl SectionsView {
                 ))
                 .child(fila().child(self.boton_si(true, "partida-elegir", i18n::ELEGIR.get(idioma), true, cx, Self::elegir_ventana))),
             Estado::Eligiendo(ventanas) => {
-                let filas = ventanas.iter().enumerate().map(|(n, ventana)| {
+                let filas = ventanas.iter().map(|ventana| {
                     let elegida = ventana.clone();
                     fila()
                         .flex_nowrap()
                         .justify_between()
                         .min_h(px(38.))
                         .child(div().min_w(px(0.)).truncate().text_size(px(14.)).child(ventana.title.clone()))
-                        .child(self.boton_si(true, ("partida-ventana", n), i18n::COMPARTIR.get(idioma), true, cx, move |this, cx| {
+                        .child(self.boton_si(true, ("partida-ventana", ventana.id as usize), i18n::COMPARTIR.get(idioma), true, cx, move |this, cx| {
                             this.compartir(elegida.clone(), cx);
                         }))
                 });
@@ -326,11 +347,16 @@ mod tests {
     fn the_game_goes_first_and_tesselgg_is_not_offered() {
         let ventana = |pid, title: &str| Shareable { id: pid as isize, pid, title: title.into() };
         let todas = vec![ventana(1, "Navegador"), ventana(2, "TesselGG"), ventana(3, "Juego"), ventana(4, "Notas"), ventana(3, "Juego 2")];
-        let titulos = |del_juego: &[u32]| {
+        let titulos = |del_juego: &[(u32, Option<u8>)]| {
             let lista = ordenar(todas.clone(), |pid| pid == 2, del_juego);
             lista.into_iter().map(|ventana| ventana.title).collect::<Vec<_>>()
         };
-        assert_eq!(titulos(&[3]), ["Juego", "Juego 2", "Navegador", "Notas"]);
+        assert_eq!(titulos(&[(3, None)]), ["Juego", "Juego 2", "Navegador", "Notas"]);
+        // Con una copia por jugador, cada una dice de quién es.
+        assert_eq!(
+            titulos(&[(4, Some(0)), (3, Some(1))]),
+            ["P1 · Notas", "P2 · Juego", "P2 · Juego 2", "Navegador"]
+        );
         assert_eq!(titulos(&[]), ["Navegador", "Juego", "Notas", "Juego 2"]);
         assert_eq!(de_tesselgg(std::process::id()), cfg!(windows));
         assert!(!de_tesselgg(0));
@@ -360,11 +386,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_window_that_closes_leaves_the_list_and_none_is_added() {
+        let ventana = |id| Shareable { id, pid: 1, title: "Juego".into() };
+        let mut partida = Partida {
+            estado: Estado::Eligiendo(vec![ventana(1), ventana(2), ventana(3)]),
+            sigue: |ventana| ventana.id != 2,
+            ventanas: || panic!("no se vuelve a buscar"),
+            ..Partida::default()
+        };
+        assert!(partida.mirar(false).0);
+        assert!(matches!(&partida.estado, Estado::Eligiendo(quedan) if *quedan == [ventana(1), ventana(3)]));
+        // Sin cambios no se dibuja otra vez.
+        assert!(!partida.mirar(false).0);
+    }
+
     #[gpui_kit::test]
     fn a_window_that_closed_before_sharing_is_explained(cx: &mut TestAppContext) {
         let ana = pantalla(cx, "Ana");
         ana.update(cx, |view, cx| {
             view.sala.partida.ventanas = || vec![Shareable { id: 0, pid: 0, title: "Juego".into() }];
+            view.sala.partida.sigue = |_| true;
             view.abrir_sala(cx);
         });
         hasta(cx, "Ana abre", |cx| nombres(&ana, cx) == ["Ana"]);

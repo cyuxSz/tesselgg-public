@@ -726,8 +726,7 @@ pub fn run_app() {
                                 cx.notify();
                             });
                             let on_launch = theme_for_games.read(app).on_launch;
-                            segundo_plano::aviso(turno, estado, rastro, on_launch, app);
-                            let termino = estado.es_final() && turno == segundo_plano::turno(app);
+                            let termino = segundo_plano::aviso(turno, estado, rastro, on_launch, app);
                             session.update(app, |session, cx| {
                                 if termino {
                                     session.game_ended();

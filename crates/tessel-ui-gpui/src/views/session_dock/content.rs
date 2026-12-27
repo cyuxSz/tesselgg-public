@@ -146,7 +146,7 @@ fn action(
     label: &'static str,
     active: bool,
 ) -> Stateful<Div> {
-    control(p, id)
+    control(p, id, label)
         .px(px(8.))
         .bg(rgb(p.surface))
         .font_weight(FontWeight::SEMIBOLD)
@@ -345,7 +345,7 @@ impl SessionDockView {
             Some(_) => None,
         };
         let game = scene.game.clone();
-        base_control(p, "dock-play")
+        base_control(p, "dock-play", label)
             .sofa_focus(&self.play_focus)
             .flex_shrink_0()
             .h(px(sofa::zona(40.)))
@@ -362,6 +362,7 @@ impl SessionDockView {
             .when_some(blocked, |el, why| {
                 el.opacity(0.45)
                     .cursor_not_allowed()
+                    .aria_description(why)
                     .tooltip(dock_tooltip(why, p))
             })
             .when(blocked.is_none(), |el| {
@@ -397,7 +398,8 @@ impl SessionDockView {
         } else {
             i18n::JUGAR_CON_AMIGOS.get(idioma)
         };
-        control(p, "dock-multi")
+        control(p, "dock-multi", tip)
+            .aria_toggled(multi.into())
             .flex_shrink_0()
             .h(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
@@ -483,7 +485,7 @@ impl SessionDockView {
                         .child(note.clone()),
                 )
         };
-        let raise = control(p, "dock-raise")
+        let raise = control(p, "dock-raise", i18n::TODAS_LAS_OPCIONES.get(idioma))
             .flex_shrink_0()
             .size(px(sofa::zona(40.)))
             .bg(rgb(p.surface))
@@ -496,7 +498,7 @@ impl SessionDockView {
             .on_click(cx.listener(|this, _, _, cx| this.set_state(DockState::Completo, cx)));
         // La barra superior ya no muestra la partida con el tablero abierto: se cierra desde aquí.
         let close = |size: f32, cx: &mut Context<Self>| {
-            control(p, "dock-small-close")
+            control(p, "dock-small-close", i18n::CERRAR_TABLERO.get(idioma))
                 .flex_shrink_0()
                 .size(px(sofa::zona(size)))
                 .bg(rgb(p.surface))
@@ -830,7 +832,7 @@ impl SessionDockView {
                     .when(tall, |el| el.justify_center())
                     .child(self.friends_button(scene, false, cx).px(px(14.)))
                     .child(
-                        control(p, "dock-lower")
+                        control(p, "dock-lower", i18n::REDUCIR.get(scene.idioma))
                             .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
@@ -845,7 +847,7 @@ impl SessionDockView {
                             })),
                     )
                     .child(
-                        control(p, "dock-close")
+                        control(p, "dock-close", i18n::CERRAR.get(scene.idioma))
                             .h(px(sofa::zona(40.)))
                             .px(px(14.))
                             .bg(rgb(p.surface))
@@ -947,7 +949,7 @@ impl SessionDockView {
             .as_ref()
             .filter(|game| game.sample().is_none())
             .map(|game| game.canonical_id.clone());
-        let edit_cover = control(p, "dock-edit-art")
+        let edit_cover = control(p, "dock-edit-art", i18n::CAMBIAR_CARATULA.get(idioma))
             .flex_shrink_0()
             .size(px(sofa::zona(30.)))
             .bg(rgb(p.surface_2))
@@ -1001,7 +1003,7 @@ impl SessionDockView {
                 .child(info)
         };
         let step = |id: &'static str, icon: &'static str, label: &'static str, to: DockState| {
-            control(p, id)
+            control(p, id, label)
                 .flex_1()
                 .h(px(sofa::zona(32.)))
                 .bg(rgb(p.surface))
@@ -1106,7 +1108,7 @@ impl SessionDockView {
             status_row(p, false)
                 .child(div().flex_1().min_w(px(0.)).child(dividida::COPIAS_ABIERTAS.get(idioma)))
                 .child(
-                    control(p, "close-copies")
+                    control(p, "close-copies", dividida::CERRAR_COPIAS.get(idioma))
                         .flex_shrink_0()
                         .px(px(12.))
                         .bg(rgb(p.surface))
@@ -1139,7 +1141,7 @@ impl SessionDockView {
                 )
                 .when(status.retry || warned, |el| {
                     el.child(
-                        control(p, "launch-retry")
+                        control(p, "launch-retry", again.get(idioma))
                             .flex_shrink_0()
                             .px(px(12.))
                             .bg(rgb(p.surface))
@@ -1159,8 +1161,8 @@ impl SessionDockView {
         let idioma = scene.idioma;
         let max = usize::from(scene.max_players().unwrap_or(8));
         let count_button =
-            |id: &'static str, label: &'static str, delta: i8, enabled: bool| {
-                control(p, id)
+            |id: &'static str, label: &'static str, name: &'static str, delta: i8, enabled: bool| {
+                control(p, id, name)
                     .size(px(sofa::zona(28.)))
                     .bg(rgb(p.surface))
                     .child(label)
@@ -1171,8 +1173,8 @@ impl SessionDockView {
                         }))
                     })
             };
-        let fewer = count_button("players-dec", "−", -1, scene.players > 1);
-        let more = count_button("players-inc", "+", 1, scene.players < max);
+        let fewer = count_button("players-dec", "−", i18n::UN_JUGADOR_MENOS.get(idioma), -1, scene.players > 1);
+        let more = count_button("players-inc", "+", i18n::UN_JUGADOR_MAS.get(idioma), 1, scene.players < max);
         let pads = scene.session.connected_pads();
         let header = row()
             .justify_between()
@@ -1248,6 +1250,7 @@ impl SessionDockView {
             i18n::PERFILES.get(idioma),
             self.show_profiles,
         )
+        .aria_expanded(self.show_profiles)
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_profiles = !this.show_profiles;
             this.choosing_seat = None;
@@ -1286,12 +1289,12 @@ impl SessionDockView {
                 .clone()
                 .unwrap_or_else(|| i18n::SIN_PERFIL.get(idioma).to_owned());
             panel = panel.child(
-                control(p, ("seat-profile", seat))
+                control(p, ("seat-profile", seat), i18n::perfil_de_asiento(idioma, seat + 1, &name))
+                    .aria_expanded(open)
                     .px(px(8.))
                     .justify_between()
                     .bg(rgb(p.surface))
                     .when(open, |el| el.border_color(rgb(p.accent)))
-                    .aria_label(i18n::perfil_de_asiento(idioma, seat + 1, &name))
                     .child(div().min_w(px(0.)).truncate().child(format!("P{} · {name}", seat + 1)))
                     .child(line_icon(if open { UP } else { DOWN }, p.ink_muted, 12))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1314,7 +1317,8 @@ impl SessionDockView {
                     Some(at) => i18n::perfil_en_asiento(idioma, &name, at + 1),
                     None => name,
                 };
-                control(p, SharedString::from(format!("seat-{seat}-profile-{i}")))
+                control(p, SharedString::from(format!("seat-{seat}-profile-{i}")), label.clone())
+                    .aria_toggled(chosen.into())
                     .h(px(sofa::zona(28.)))
                     .max_w_full()
                     .px(px(8.))
@@ -1355,7 +1359,7 @@ impl SessionDockView {
         let teso = asiento(seat, look.avatar, &scene.tesos[seat], Some(device.kind.mando()));
         let color = PLAYER_COLORS[seat];
         let device_label = device.kind.label(idioma);
-        let unlink = control(p, ("seat-device", seat))
+        let unlink = control(p, ("seat-device", seat), i18n::desvincular_dispositivo(idioma, device_label))
             .w_full()
             .min_w(px(0.))
             .h(px(sofa::zona(28.)))
@@ -1363,7 +1367,6 @@ impl SessionDockView {
             .gap(px(4.))
             .bg(rgb(p.surface))
             .text_size(px(if compact { 11. } else { 12. }))
-            .aria_label(i18n::desvincular_dispositivo(idioma, device_label))
             .tooltip(dock_tooltip(
                 i18n::clic_para_desvincular(idioma, device_label),
                 p,
@@ -1428,7 +1431,7 @@ impl SessionDockView {
         let idioma = scene.idioma;
         let compact = scene.players > 4;
         div().flex().min_w(px(0.)).child(
-            control(p, ("seat-free", seat))
+            control(p, ("seat-free", seat), i18n::asiento_pista_vincular(idioma, seat + 1))
                 .size_full()
                 .min_h(px(if compact { 92. } else { 78. }))
                 .flex_col()
@@ -1440,7 +1443,6 @@ impl SessionDockView {
                 .bg(rgb(p.surface_2))
                 .text_color(rgb(p.ink_muted))
                 .text_center()
-                .aria_label(i18n::asiento_pista_vincular(idioma, seat + 1))
                 .tooltip(dock_tooltip(i18n::PISTA_VINCULAR.get(idioma), p))
                 .child(
                     div()
@@ -1466,7 +1468,7 @@ impl SessionDockView {
         let p = scene.p;
         let idioma = scene.idioma;
         let Some(device) = scene.session.device(0) else {
-            return control(p, "dock-link")
+            return control(p, "dock-link", i18n::PISTA_VINCULAR.get(idioma))
                 .w_full()
                 .h(px(74.))
                 .px(px(4.))
@@ -1546,7 +1548,12 @@ impl SessionDockView {
             .gap(px(5.))
             .child(field(p, i18n::TIPO_LANZAMIENTO.get(idioma)))
             .child(
-                control(p, "launch-mode")
+                control(
+                    p,
+                    "launch-mode",
+                    format!("{}: {}", i18n::TIPO_LANZAMIENTO.get(idioma), self.launch_mode.label(idioma)),
+                )
+                    .aria_expanded(self.menu)
                     .sofa_focus(&self.menu_focus)
                     .justify_between()
                     .px(px(10.))
@@ -1573,7 +1580,7 @@ impl SessionDockView {
             .enumerate()
             {
                 launch_type = launch_type.child(
-                    control(p, ("launch-option", i))
+                    control(p, ("launch-option", i), mode.label(idioma))
                         .bg(rgb(p.surface))
                         .child(mode.label(idioma))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1602,6 +1609,7 @@ impl SessionDockView {
                     .when(!ready, |el| {
                         el.opacity(0.45)
                             .cursor_not_allowed()
+                            .aria_description(i18n::ELIGE_JUEGO_PRIMERO.get(idioma))
                             .tooltip(dock_tooltip(i18n::ELIGE_JUEGO_PRIMERO.get(idioma), p))
                     })
                     .when(ready, |el| {
@@ -1654,7 +1662,7 @@ impl SessionDockView {
                     .child(field(p, label))
                     .child(cifras(&format!("{value} {unit}"), 12.).text_size(px(12.))),
             )
-            .child(track(p, id, value, min, max, 2, move |v, cx| {
+            .child(track(p, id, label, value, min, max, 2, move |v, cx| {
                 entity.update(cx, |this, cx| {
                     if ram {
                         this.ram_gb = v;
@@ -1719,6 +1727,7 @@ impl SessionDockView {
         .when(!can_repeat, |el| {
             el.opacity(0.45)
                 .cursor_not_allowed()
+                .aria_description(i18n::SIN_SESION_QUE_REPETIR.get(idioma))
                 .tooltip(dock_tooltip(i18n::SIN_SESION_QUE_REPETIR.get(idioma), p))
         })
         .when(can_repeat, |el| {
@@ -1744,6 +1753,7 @@ impl SessionDockView {
             i18n::QUE_CAMBIO.get(idioma),
             self.show_changes,
         )
+        .aria_expanded(self.show_changes)
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_changes = !this.show_changes;
             cx.notify();
@@ -1781,7 +1791,7 @@ impl SessionDockView {
             .px(px(pad))
             .py(px(6.))
             .child(
-                control(p, "dock-output")
+                control(p, "dock-output", format!("{}: {selected}", i18n::SALIDA_AUDIO.get(idioma)))
                     .flex_1()
                     .min_w(px(0.))
                     .child(div().truncate().child(selected))
@@ -1799,6 +1809,7 @@ impl SessionDockView {
             .child(div().w(px(160.)).child(track(
                 p,
                 "audio-level",
+                i18n::VOLUMEN.get(idioma),
                 audio.volume_pct,
                 0,
                 100,
