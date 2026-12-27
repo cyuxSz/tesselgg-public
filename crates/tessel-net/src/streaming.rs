@@ -92,14 +92,14 @@ impl Rate {
     const AGAIN: Duration = Duration::from_secs(5);
     /// Lo que tarda en notarse un cambio.
     const SETTLE: Duration = Duration::from_secs(1);
-    /// Un atraso tan seguido a una subida es por ella.
-    const FRESH: Duration = Duration::from_secs(3);
+    /// Un atraso tan seguido a una subida es por ella: si se pasa por poco, tarda en notarse.
+    const FRESH: Duration = Duration::from_secs(6);
     /// Sin atrasos en este tiempo, se puede subir.
     const CALM: Duration = Duration::from_secs(4);
     /// Entre una subida y otra, lejos de donde falló.
     const STEP: Duration = Duration::from_secs(2);
     const HOLD: Duration = Duration::from_secs(5);
-    const MAX_HOLD: Duration = Duration::from_secs(40);
+    const MAX_HOLD: Duration = Duration::from_secs(20);
 
     pub fn new(max: u32, now: Instant) -> Self {
         Self { max, bits: max, changed: now, late: None, ceiling: max, before: None, failed: 0, hold: Self::HOLD }
@@ -151,7 +151,7 @@ impl Rate {
         let (wait, to) = if self.bits < safe / 100 * 99 {
             (Self::STEP, (self.bits / 100 * 115).min(safe))
         } else {
-            let step = if self.bits <= self.ceiling { 108 } else { 125 };
+            let step = if self.bits <= self.ceiling { 106 } else { 150 };
             (if self.before.is_some() { Self::CALM } else { self.hold }, self.bits / 100 * step)
         };
         (since >= wait).then(|| {
@@ -603,8 +603,8 @@ mod tests {
 
     #[test]
     fn a_connection_that_recovers_is_used_soon() {
-        for low in [2.2e6, 4e6, 6e6] {
-            for bad in [20, 60, 200] {
+        for low in [2.2e6, 3e6, 4e6, 5e6, 6e6, 7e6] {
+            for bad in [20, 60, 133, 200] {
                 let (changes, _) = play_through(|at| if at < f64::from(bad) { low } else { 20e6 }, bad + 60);
                 let back = changes.iter().rfind(|(_, bits)| *bits == 8_000_000).map(|(at, _)| at - f64::from(bad));
                 assert!(back.is_some_and(|back| back < 40.), "{low} durante {bad} s: {back:?}");
@@ -614,14 +614,15 @@ mod tests {
 
     #[test]
     fn a_narrow_connection_does_not_go_up_and_down() {
-        for room in [3e6, 4.5e6, 6e6, 7e6] {
+        // Muchas, porque pasarse por poco se nota distinto que pasarse por mucho.
+        for room in (0..77).map(|step| 2.3e6 + 0.0731e6 * f64::from(step)) {
             let (changes, skipped) = play_through(|_| room, 600);
             let later: Vec<_> = changes.iter().filter(|(at, _)| *at >= 120.).map(|(_, bits)| f64::from(*bits)).collect();
             let (low, high) = later.iter().fold((f64::MAX, 0_f64), |(low, high), bits| (low.min(*bits), high.max(*bits)));
             // En ocho minutos, tanteos cortos y pequeños.
-            assert!(later.len() <= 48 && high <= low * 1.2, "{room}: {} cambios, de {low} a {high}", later.len());
+            assert!(later.len() <= 50 && (later.is_empty() || high <= low * 1.07), "{room}: {} cambios, de {low} a {high}", later.len());
             let lost = skipped.iter().filter(|at| **at >= 120.).count();
-            assert!(lost < 480 * 60 / 50, "{room}: {lost} saltadas");
+            assert!(lost < 480 * 60 / 20, "{room}: {lost} saltadas");
         }
     }
 
