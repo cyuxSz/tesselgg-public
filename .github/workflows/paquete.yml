@@ -17,7 +17,10 @@ concurrency:
 jobs:
   windows:
     name: Windows x64
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'paquete' }}
+    # Solo ramas de este repositorio: así nadie de fuera deja aquí un programa suyo con nuestro nombre.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' || (github.event.label.name == 'paquete'
+      && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -36,6 +39,9 @@ jobs:
       - name: Compilar la app
         shell: pwsh
         run: |
+          # El empaquetado lee sin red todas las dependencias, también las que no son de Windows.
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p tessel-ui-gpui --bin tesselgg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

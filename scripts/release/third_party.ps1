@@ -72,6 +72,8 @@ function Get-LicenseFiles($Package) {
                     ($Package.name -eq 'sdl3-src' -and $item.Name -match '^SDL')) {
                     $dirs.Push($item.FullName)
                 }
+            } elseif ($item.Extension -in '.c', '.h', '.py', '.rs', '.sh') {
+                continue
             } elseif ($item.Name -match '(^|[-_. ])(unlicen[sc]e|licen[sc]es?|copying|copyright|notice|ofl)([-_. ]|$)' -or
                       ([IO.Path]::GetFileName($dir) -match '^licen[sc]es?$' -and $item.Extension -in '', '.md', '.txt')) {
                 [void]$paths.Add($item.FullName)

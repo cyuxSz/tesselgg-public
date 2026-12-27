@@ -69,6 +69,7 @@ fn host() {
     // Vuelve a entrar en la misma sala, mira y juega.
     beto.signal("volver");
     assert_eq!(inputs.recv_timeout(Duration::from_secs(30)), Ok((2, Some(TAP))));
+    beto.signal("salir");
     beto.wait(end);
     println!("la partida siguió por {address} con retraso, pausas y un corte");
 }
@@ -157,8 +158,8 @@ fn guest(bad: &str, good: &str) {
     let mut watching = guest.watch().unwrap();
     assert!(first_picture(&mut watching).key);
     assert!(watching.pads().send(&TAP));
-    // Sigue mirando un momento para no cerrar con el mando todavía en camino.
-    for _ in 0..20 {
+    // No cierra hasta que el mando llegó.
+    while !signaled("salir") {
         first_picture(&mut watching);
     }
 }
