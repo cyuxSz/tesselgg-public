@@ -1,0 +1,28 @@
+name: Prueba de licencias
+on: push
+permissions:
+  contents: read
+jobs:
+  lic:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSVersionTable.PSVersion.ToString()
+          cargo fetch --locked
+          $t = 'x86_64-pc-windows-msvc'
+          $m = (cargo metadata --locked --offline --format-version 1 --filter-platform $t) -join "`n" | ConvertFrom-Json -AsHashtable
+          $app = $m.packages | Where-Object { $_.name -ceq 'tessel-ui-gpui' }
+          $n = ./scripts/release/third_party.ps1 -Metadata $m -App $app -Target $t
+          $text = (($n -join "`n`n") -replace "`r`n", "`n") + "`n"
+          [IO.File]::WriteAllText("$PWD/THIRD-PARTY.txt", $text)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lic
+          path: THIRD-PARTY.txt
+          retention-days: 1
