@@ -247,7 +247,20 @@ mod native {
                     }
                     // Sin ícono, una escondida pasa a estar minimizada y nunca se pierde.
                     hide(id);
-                    assert!(show_minimized(id) && is_minimized(id));
+                    let look = |when: &str| {
+                        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                        let _ = GetWindowPlacement(window, &mut p);
+                        format!("{when}: visible {} iconic {} style {:x} show {:?} flags {:?} front {:?} rect {:?}", IsWindowVisible(window).as_bool(), IsIconic(window).as_bool(), GetWindowLongW(window, GWL_STYLE), p.showCmd, p.flags, GetForegroundWindow(), place(window))
+                    };
+                    let hidden = look("escondida");
+                    let shown = show_minimized(id);
+                    let now = look("minimizada");
+                    if !(shown && is_minimized(id)) {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let later = look("luego");
+                        let again = show_minimized(id);
+                        panic!("max {maximized} shown {shown} window {window:?} other {other:?}\n{hidden}\n{now}\n{later}\n{again} {}", look("otra vez"));
+                    }
                     assert!(show(id, None, true, false) && !is_minimized(id));
                     assert_eq!(IsZoomed(window).as_bool(), maximized);
                 }
