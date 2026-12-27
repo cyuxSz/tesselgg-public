@@ -11,7 +11,7 @@ jobs:
         with: { persist-credentials: false }
       - shell: bash
         run: |
-          gh run download 52162026404 -R "$GITHUB_REPOSITORY" -n TesselGG -D app
+          gh run download 52165070761 -R "$GITHUB_REPOSITORY" -n TesselGG -D app
           pip install -q pillow
           python extremos.py app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
