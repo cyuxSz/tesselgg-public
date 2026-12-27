@@ -99,6 +99,7 @@ fn without_folders(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let at = |i: usize| chars.get(i).copied().unwrap_or('\n');
     let drive = |i: usize| at(i).is_ascii_alphabetic() && at(i + 1) == ':' && SEPARATORS.contains(&at(i + 2));
+    let user = std::env::home_dir().and_then(|home| Some(home.file_name()?.to_string_lossy().to_lowercase()));
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
@@ -125,9 +126,14 @@ fn without_folders(text: &str) -> String {
         let mut parts = chars[start..end].split(|c| SEPARATORS.contains(c)).filter(|part| !part.is_empty());
         let name: String = parts.next_back().into_iter().flatten().collect();
         let folder: String = parts.next_back().into_iter().flatten().collect();
+        // Su carpeta puede estar en otro sitio. Detrás de la ruta puede venir más texto.
+        let personal = user.as_ref().is_some_and(|user| {
+            let rest = name.to_lowercase().strip_prefix(user.as_str()).map(|rest| rest.starts_with(char::is_alphanumeric));
+            rest == Some(false)
+        });
         out.push_str("[...]");
         // `C:\Users\Ana`: ahí el nombre final es el del usuario.
-        if !["users", "home"].contains(&folder.to_lowercase().as_str()) {
+        if !personal && !["users", "home"].contains(&folder.to_lowercase().as_str()) {
             out.push('/');
             out.push_str(&name);
         }
@@ -294,6 +300,9 @@ mod tests {
         ] {
             assert_eq!(without_folders(text), clean, "{text}");
         }
+        let user = std::env::home_dir().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(without_folders(&format!(r"D:\Perfiles\{user}: no")), "[...]: no");
+        assert_eq!(without_folders(&format!(r"no abre D:\Perfiles\{}", user.to_uppercase())), "no abre [...]");
         let place = r"C:\Users\ci\.cargo\registry\src\index.crates.io-1949cf8c6b5b\gpui-0.3.16\src\app.rs:10:5";
         let text = report("x", place, "main", Parte::App);
         assert!(text.contains("at: gpui-0.3.16\\src\\app.rs:10:5\n"), "{text}");

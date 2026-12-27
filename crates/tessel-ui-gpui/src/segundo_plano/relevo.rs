@@ -11,7 +11,6 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -213,41 +212,18 @@ pub fn vigilar_si_toca(datos: impl FnOnce() -> Option<PathBuf>) -> bool {
     true
 }
 
-/// Las ventanas de las copias, mientras las acomoda el vigilante.
-struct Ventanas {
-    parar: Arc<AtomicBool>,
-    icono: Notifier,
-}
-
-impl Ventanas {
-    fn seguir(cedido: acomodo::Cedido, icono: Notifier) -> Self {
-        let parar = Arc::<AtomicBool>::default();
-        let parado = parar.clone();
-        acomodar(
-            cedido,
-            move || !parado.load(Ordering::SeqCst),
-            move |bien, texto| {
-                if !bien {
-                    icono.notify(NOMBRE, &texto);
-                }
-                true
-            },
-        );
-        Self { parar, icono }
-    }
-
-    /// Las suelta y devuelve cómo quedaron, para la app que vuelve.
-    fn soltar(&self) -> Option<acomodo::Cedido> {
-        self.parar.store(true, Ordering::SeqCst);
-        acomodo::ultimo()
-    }
-
-    /// La app no volvió: siguen a su cargo.
-    fn retomar(&mut self, cedido: Option<acomodo::Cedido>) {
-        if let Some(cedido) = cedido.filter(|cedido| !cedido.acabado) {
-            *self = Self::seguir(cedido, self.icono);
-        }
-    }
+/// Lleva las ventanas de las copias y avisa por el ícono si alguna da problemas.
+fn llevar(cedido: acomodo::Cedido, icono: Notifier) -> Arc<acomodo::Trabajo> {
+    acomodar(
+        cedido,
+        || true,
+        move |bien, texto| {
+            if !bien {
+                icono.notify(NOMBRE, &texto);
+            }
+            true
+        },
+    )
 }
 
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
@@ -279,7 +255,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             let _ = tx.send((TrayEvent::CloseCopies, Instant::now()));
         })
     });
-    let mut ventanas = ventanas.map(|cedido| Ventanas::seguir(cedido, icono.notifier()));
+    let ventanas = ventanas.map(|cedido| llevar(cedido, icono.notifier()));
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
     let mut esperando = false;
@@ -333,15 +309,19 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                 // Si el juego sigue, la app necesita saber cuál es.
                 let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder()));
                 let sigue = sigue.and_then(|sigue| serde_json::to_string(&sigue).ok()).unwrap_or_default();
-                let cedido = ventanas.as_ref().and_then(Ventanas::soltar);
-                let como = cedido.as_ref().and_then(|cedido| serde_json::to_string(cedido).ok()).unwrap_or_default();
+                // Desde aquí las mueve la app.
+                let cedido = ventanas.as_ref().map(|ventanas| {
+                    ventanas.parar();
+                    ventanas.cedido()
+                });
+                let como = cedido.and_then(|cedido| serde_json::to_string(&cedido).ok()).unwrap_or_default();
                 match reabrir(motivo, &format!("{lugar}\n{sigue}\n{como}")) {
                     Ok(true) => break,
                     Ok(false) => fallos::anotar("the app did not come back: it closed or took too long"),
                     Err(error) => fallos::anotar(&format!("the app could not be opened again: {error}")),
                 }
-                if let Some(ventanas) = &mut ventanas {
-                    ventanas.retomar(cedido);
+                if let Some(ventanas) = &ventanas {
+                    ventanas.seguir();
                 }
                 // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
                 if motivo != Motivo::Pedida {

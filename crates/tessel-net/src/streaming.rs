@@ -93,7 +93,7 @@ impl Rate {
     /// Lo que tarda en notarse un cambio.
     const SETTLE: Duration = Duration::from_secs(1);
     /// Un atraso tan seguido a una subida es por ella: si se pasa por poco, tarda en notarse.
-    const FRESH: Duration = Duration::from_secs(6);
+    const FRESH: Duration = Duration::from_secs(10);
     /// Sin atrasos en este tiempo, se puede subir.
     const CALM: Duration = Duration::from_secs(4);
     /// Entre una subida y otra, lejos de donde falló.
@@ -123,23 +123,20 @@ impl Rate {
 
     fn lower(&mut self, since: Duration, now: Instant) -> Option<u32> {
         let again = self.late.replace(now).is_some_and(|last| now.saturating_duration_since(last) < Self::AGAIN);
-        if since < Self::FRESH
-            && let Some(before) = self.before.take()
-        {
-            // Falló donde mismo: insistir solo se notaría. Más arriba es un fallo nuevo.
-            let same = self.bits <= self.failed + self.failed / 50;
-            self.hold = if same { (self.hold * 2).min(Self::MAX_HOLD) } else { Self::HOLD };
-            (self.failed, self.ceiling) = (self.bits, self.bits);
-            return Some(before);
-        }
-        let least = Self::MIN.min(self.max);
-        if !again || since < Self::SETTLE || self.bits <= least {
+        if !again {
             return None;
         }
-        self.ceiling = self.bits;
-        self.before = None;
-        self.hold = Self::HOLD;
-        Some((self.bits / 10 * 7).max(least))
+        let least = Self::MIN.min(self.max);
+        let to = match self.before.take_if(|_| since < Self::FRESH) {
+            Some(before) => before,
+            None if since < Self::SETTLE || self.bits <= least => return None,
+            None => (self.bits / 10 * 7).max(least),
+        };
+        // Falló cerca de donde mismo: insistir solo se notaría. Bastante más arriba es un fallo nuevo.
+        let same = self.bits <= self.failed / 100 * 115;
+        self.hold = if same { (self.hold * 2).min(Self::MAX_HOLD) } else { Self::HOLD };
+        (self.failed, self.ceiling, self.before) = (self.bits, self.bits, None);
+        Some(to)
     }
 
     fn raise(&mut self, since: Duration, now: Instant) -> Option<u32> {
@@ -615,12 +612,12 @@ mod tests {
     #[test]
     fn a_narrow_connection_does_not_go_up_and_down() {
         // Muchas, porque pasarse por poco se nota distinto que pasarse por mucho.
-        for room in (0..77).map(|step| 2.3e6 + 0.0731e6 * f64::from(step)) {
+        for room in (0..100).map(|step| 2.01e6 + 0.0593e6 * f64::from(step)) {
             let (changes, skipped) = play_through(|_| room, 600);
             let later: Vec<_> = changes.iter().filter(|(at, _)| *at >= 120.).map(|(_, bits)| f64::from(*bits)).collect();
             let (low, high) = later.iter().fold((f64::MAX, 0_f64), |(low, high), bits| (low.min(*bits), high.max(*bits)));
             // En ocho minutos, tanteos cortos y pequeños.
-            assert!(later.len() <= 50 && (later.is_empty() || high <= low * 1.07), "{room}: {} cambios, de {low} a {high}", later.len());
+            assert!(later.len() <= 70 && (later.is_empty() || high <= low * 1.13), "{room}: {} cambios, de {low} a {high}", later.len());
             let lost = skipped.iter().filter(|at| **at >= 120.).count();
             assert!(lost < 480 * 60 / 20, "{room}: {lost} saltadas");
         }
@@ -629,15 +626,18 @@ mod tests {
     /// Pausas de un tercio de segundo cada pocos segundos, con sitio de sobra: no se queda abajo.
     #[test]
     fn short_pauses_do_not_keep_it_low() {
-        let pause = |at: f64| at > 60. && (at * 10.) as u32 % 97 < 4;
-        let room = |at: f64| if (20. ..50.).contains(&at) { 2.2e6 } else if pause(at) { 1e5 } else { 20e6 };
-        let (changes, _) = play_through(room, 600);
-        let (mut last, mut total) = ((0., 8_000_000), 0.);
-        for next in changes.iter().copied().chain([(600., 0)]) {
-            total += (next.0.max(100.) - f64::max(last.0, 100.)) * f64::from(last.1);
-            last = next;
+        // A distintos ritmos: ninguno debe coincidir con los tanteos.
+        for every in [61, 70, 83, 97, 107, 120, 131, 150, 170, 200, 300] {
+            let pause = |at: f64| at > 60. && (at * 10.) as u32 % every < 4;
+            let room = |at: f64| if (20. ..50.).contains(&at) { 2.2e6 } else if pause(at) { 1e5 } else { 20e6 };
+            let (changes, _) = play_through(room, 600);
+            let (mut last, mut total) = ((0., 8_000_000), 0.);
+            for next in changes.iter().copied().chain([(600., 0)]) {
+                total += (next.0.max(100.) - f64::max(last.0, 100.)) * f64::from(last.1);
+                last = next;
+            }
+            assert!(total / 500. > 7_000_000., "cada {every}: {}", total / 500.);
         }
-        assert!(total / 500. > 6_000_000., "{}", total / 500.);
     }
 
     #[test]

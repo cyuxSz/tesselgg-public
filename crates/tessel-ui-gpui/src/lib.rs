@@ -773,6 +773,7 @@ pub fn run_app() {
                 .filter(|vuelta| !vuelta.activar)
                 .map(|vuelta| (vuelta.motivo, vuelta.ventana()));
             let vuelve = vuelta.is_some();
+            let termino = vuelta.as_ref().is_some_and(|vuelta| vuelta.motivo == segundo_plano::relevo::Motivo::Termino);
             let (lugar, partida, ventanas) =
                 vuelta.map_or((None, None, None), |vuelta| (vuelta.lugar, vuelta.partida, vuelta.ventanas));
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -808,6 +809,9 @@ pub fn run_app() {
                     view.update(cx, |view, cx| view.volver_a(lugar, cx));
                 }
                 // Después de `volver_a`, que repone lo que decía el tablero.
+                if termino {
+                    stores.session.update(cx, |session, _| session.game_ended());
+                }
                 if let Some(ventanas) = ventanas {
                     let (session, catalog) = (stores.session.clone(), stores.catalog.clone());
                     let decir = move |juego: &str, bien, texto, cx: &mut App| {

@@ -186,10 +186,16 @@ pub fn retomar_ventanas(
     let sigue = Arc::new(AtomicBool::new(true));
     cx.default_global::<SegundoPlano>().acomodando = sigue.clone();
     let (tx, avisos) = flume::unbounded();
+    let vigente = sigue.clone();
     acomodo::acomodar(cedido, move || sigue.load(Ordering::SeqCst), move |bien, texto| tx.send((bien, texto)).is_ok());
     cx.spawn(async move |cx| {
         while let Ok((bien, texto)) = avisos.recv_async().await {
-            cx.update(|app| decir(&juego, bien, texto, app));
+            // Uno que quedó en la cola no habla del juego que se acaba de lanzar.
+            cx.update(|app| {
+                if vigente.load(Ordering::SeqCst) {
+                    decir(&juego, bien, texto, app);
+                }
+            });
         }
     })
     .detach();
@@ -333,21 +339,35 @@ fn relevar(turno: u64, cx: &mut App) {
             }
             let Some((clave, rastro, lugar)) = cx.update(despedirse) else { continue };
             let vigilante = cx.background_executor().spawn(async move {
-                let ventanas = acomodo::ultimo().filter(|cedido| !cedido.acabado);
-                Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), ventanas, lugar)
+                // Parado desde ya: nunca hay dos moviendo la misma ventana.
+                let trabajo = acomodo::tomar_el_ultimo();
+                let ventanas = trabajo.as_ref().map(|trabajo| trabajo.cedido()).filter(|cedido| !cedido.acabado);
+                (Vigilante::abrir(clave, crate::idioma::actual(), rastro.ceder(), ventanas, lugar), trabajo)
             });
-            let vigilante = match vigilante.await {
+            let (vigilante, trabajo) = vigilante.await;
+            let seguir = move || {
+                if let Some(trabajo) = &trabajo {
+                    trabajo.seguir();
+                }
+            };
+            let vigilante = match vigilante {
                 Ok(vigilante) => vigilante,
                 // Sin vigilante la app sigue haciendo su trabajo: no se insiste.
-                Err(error) => return crate::fallos::anotar(&format!("the watcher did not start: {error}")),
+                Err(error) => {
+                    seguir();
+                    return crate::fallos::anotar(&format!("the watcher did not start: {error}"));
+                }
             };
             let sobra = cx.update(|app| {
                 // Mientras tanto terminó el juego, o alguien pidió ver la ventana.
                 if !app.default_global::<SegundoPlano>().control.con_icono(turno) {
+                    seguir();
                     return Some(vigilante);
                 }
                 if vigilante.adelante() {
                     app.quit();
+                } else {
+                    seguir();
                 }
                 None
             });
