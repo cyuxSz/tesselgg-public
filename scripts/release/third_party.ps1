@@ -91,6 +91,22 @@ function Get-LicenseFiles($Package) {
     }
 }
 
+# Estos paquetes no traen su texto: es el que publica cada proyecto en su repositorio.
+$texts = @{
+    'accesskit' = 'accesskit'; 'accesskit_consumer' = 'accesskit'; 'accesskit_windows' = 'accesskit'
+    'gpui-kit' = 'gpui-kit'
+    'iroh-base' = 'iroh'; 'iroh-dns' = 'iroh'
+    'lyon_geom' = 'lyon'; 'lyon_path' = 'lyon'
+    'mac' = 'mac'
+    'netwatch' = 'net-tools'; 'portmapper' = 'net-tools'
+    'profiling' = 'profiling'
+    'rust-i18n-support' = 'rust-i18n'
+    'seahash' = 'seahash'
+    'svg_fmt' = 'svg_fmt'
+    'taffy' = 'taffy'
+    'zune-inflate' = 'zune-image'
+}
+
 $fonts = Join-Path ([IO.Path]::GetDirectoryName($App.manifest_path)) 'assets/fonts'
 $ofl = [IO.File]::ReadAllText((Join-Path $fonts 'ChakraPetch-OFL.txt'))
 if ([string]::IsNullOrWhiteSpace($ofl)) { throw 'Falta la licencia de Chakra Petch.' }
@@ -108,6 +124,10 @@ foreach ($entry in $included.GetEnumerator()) {
     $files = @(Get-LicenseFiles $package)
     if ($files.Count) {
         $files
+    } elseif ($texts.ContainsKey($package.name)) {
+        $text = [IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot, 'licencias', "$($texts[$package.name]).txt"))
+        if ([string]::IsNullOrWhiteSpace($text)) { throw "Licencia vacia: $title" }
+        "--- from the project's repository ---`n$text"
     } else {
         $repo = $package.repository
         if (-not $repo) { $repo = "https://crates.io/crates/$($package.name)/$($package.version)" }

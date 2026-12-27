@@ -51,11 +51,11 @@ TesselGG wants to put that in one place: pick a game, sit everyone down and play
 This is what the version under review does today. It is not in `main` yet.
 
 - **One library.** Finds your installed games from Steam, GOG, Epic and Battle.net, plus the folders you choose.
-- **Split screen.** Opens one copy of the game per player and moves each window to its place. You arrange the screens by dragging. Some games do not allow more than one copy.
+- **Split screen.** Opens one copy of the game per player and moves each window to its place, without its title bar. You arrange the screens by dragging, and Ctrl+Shift+F4 closes every copy. Some games do not allow more than one copy.
 - **Controllers per seat.** Press a button to take a seat. Made for Xbox, PlayStation and Nintendo controllers.
 - **Handlers.** A wizard helps you create a settings file for a game and choose the player count. You can review the changes before applying them and undo them later.
 - **Mods.** See installed mods the app recognizes and turn them off or back on. Changes take effect the next time you open the game.
-- **Shared game room.** Share the game window and its sound. Guests can watch or play with a controller or keyboard. For guests to play, the host PC needs ViGEmBus.
+- **Shared game room.** Share the game window and its sound. Guests can watch or play with a controller or keyboard. If a connection is slow, the picture quality drops and comes back by itself. For guests to play, the host PC needs ViGEmBus.
 - **Friends over the internet.** Add friends by code, see who's online and invite them to the room. On the same home network you can also join with a room code.
 - **Make it yours.** Player profiles, a cat avatar for each player, and 14 visual themes that you can copy and edit.
 
@@ -89,6 +89,8 @@ TesselGG does not include, download or check games. You choose what to add, and 
 
 **Your data.** Profiles stay on your PC, in `%APPDATA%\TesselGG` on Windows. In portable mode they live in `TesselGG_Data`, next to the app; turn it on with a `tesselgg.portable` file or the `--portable` option. On Unix, profiles left in the temporary folder by older versions are copied once, if only your account could change them. On Windows the app tells you where they are. The originals are always kept.
 
+**If it crashes.** The app writes what happened in the `fallos` folder, next to your profiles, and tells you the next time you open it. It keeps the last ten, takes out the folders of your PC and sends nothing. It does not look for new versions by itself either: Settings › About has a button that opens the releases page.
+
 ## Try it
 
 There is no installer yet. To build the version in development on Windows you need Git, stable Rust, the MSVC Build Tools and CMake. Use a short folder path, because CMake can fail with very long ones.
@@ -96,7 +98,7 @@ There is no installer yet. To build the version in development on Windows you ne
 ```powershell
 git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
 cd C:\tesselgg
-git fetch origin pull/76/head
+git fetch origin pull/82/head
 git switch --detach FETCH_HEAD
 cargo run --release --locked
 ```

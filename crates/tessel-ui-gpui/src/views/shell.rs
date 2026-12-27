@@ -2022,10 +2022,21 @@ mod tests {
                 !inside.iter().any(|id| id.starts_with("fan-") || id.starts_with("navrail-")),
                 "{inside:?}"
             );
+            // La página de versiones solo se abre si se pulsa.
+            assert!(inside.iter().any(|id| id == "ver-versiones"), "{inside:?}");
+            while sofa::chosen(window).is_none_or(|id| id.to_string() != "ver-versiones") {
+                window.press("tab", cx);
+            }
+        })
+        .unwrap();
+        assert_eq!(cx.opened_url(), None);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
             // Con el ratón todo vuelve a como estaba.
             assert!(sofa::rest() && !sofa::in_use());
         })
         .unwrap();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/cyuxSz/tesselgg-public/releases"));
     }
 
     /// Los botones del tablero tienen que estar en lo que lee un lector de pantalla, con nombre y pulsables.

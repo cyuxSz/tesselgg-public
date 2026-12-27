@@ -161,6 +161,27 @@ class LocalTools(unittest.TestCase):
         for other in ("only-tests", "only-build", "only-unix", "private-canary", str(self.root)):
             self.assertNotIn(other, notices)
 
+    def test_a_known_text_fills_the_gap(self):
+        self.vendor("seahash", 'license="MIT"\n')
+        self.manifest.write_text(self.manifest.read_text(encoding="utf-8").replace(
+            'no-text={', 'seahash={path="vendor/seahash"}\nno-text={'), encoding="utf-8")
+        subprocess.run([CARGO, "generate-lockfile", "--offline"], cwd=self.root,
+                       env=self.env, check=True, capture_output=True)
+        result = self.pack()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(result.stdout.strip()) as z:
+            notices = z.read("THIRD-PARTY.txt").decode("utf-8")
+        own = notices.split("=== seahash 0.1.0 ===")[1].split("===")[0]
+        self.assertIn("Permission is hereby granted", own)
+        self.assertNotIn("seahash", result.stderr)
+
+    def test_every_kept_text_is_used(self):
+        folder = SCRIPTS / "release/licencias"
+        script = (SCRIPTS / "release/third_party.ps1").read_text(encoding="utf-8")
+        for text in folder.iterdir():
+            self.assertIn(f"= '{text.stem}'", script)
+            self.assertGreater(text.stat().st_size, 500, text.name)
+
     def test_dependency_without_licence_fails_before_output(self):
         self.vendor("no-text", "")
         self.assertNotEqual(self.pack().returncode, 0)
