@@ -1,6 +1,6 @@
 [package]
 name = "tessel-ui-gpui"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 
@@ -8,7 +8,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [[bin]]
-name = "tesselgg-gpui"
+name = "tesselgg"
 path = "src/main.rs"
 
 [dependencies]

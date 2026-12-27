@@ -53,8 +53,10 @@ Esto es lo que ya hace la versión en revisión. Todavía no está en `main`.
 - **Una sola biblioteca.** Encuentra tus juegos instalados de Steam, GOG, Epic y Battle.net, y los de las carpetas que elijas.
 - **Pantalla dividida.** Abre una copia del juego por jugador y lleva cada ventana a su lugar. Las pantallas se acomodan arrastrando. Algunos juegos no permiten más de una copia.
 - **Un mando por asiento.** Pulsa un botón para sentarte. Hecho para mandos de Xbox, PlayStation y Nintendo.
-- **Handlers.** Archivos de texto que preparan un juego para varios jugadores. Ves cada cambio antes y puedes deshacerlo.
-- **Sala en la misma red.** Comparte un código y mira quién está. Por ahora solo los reúne: aún no comparte el juego.
+- **Handlers.** El asistente te ayuda a crear un archivo de configuración para un juego y elegir cuántas personas van a jugar. Puedes revisar los cambios antes de aplicarlos y deshacerlos después.
+- **Mods.** Puedes ver los mods instalados que reconoce la app, apagarlos y volver a encenderlos. El cambio se aplica al abrir de nuevo el juego.
+- **Sala.** Comparte la ventana del juego y su sonido. Los invitados pueden mirar o jugar con mando o teclado. Para que puedan jugar, la PC que comparte necesita ViGEmBus.
+- **Amigos por internet.** Agrega amigos por código, mira quién está en línea e invítalos a la sala. En la misma red de casa también puedes entrar con un código de sala.
 - **A tu gusto.** Perfiles de jugador, un gato para cada quien y 14 ambientes que puedes copiar y editar.
 
 <div align="center">
@@ -66,7 +68,7 @@ Esto es lo que ya hace la versión en revisión. Todavía no está en `main`.
   <sub>La biblioteca, el acomodo de la pantalla, un handler con sus cambios a la vista y una sala con dos personas. Capturas reales de la versión en desarrollo, con la app en inglés.</sub>
 </div>
 
-**Falta:** probar con mandos físicos y con juegos reales en pantalla dividida.
+**Falta probar** la pantalla dividida con juegos reales y mandos físicos, y comprobar el sonido y los controles de una partida compartida entre dos PC en redes distintas.
 
 ## Cómo funciona
 
@@ -94,10 +96,12 @@ Todavía no hay instalador. Para compilar la versión en desarrollo en Windows n
 ```powershell
 git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
 cd C:\tesselgg
-git fetch origin pull/62/head
+git fetch origin pull/75/head
 git switch --detach FETCH_HEAD
-cargo run --release -p tessel-ui-gpui
+cargo run --release --locked
 ```
+
+`cargo run` abre la app nueva (`tesselgg.exe`). Para abrir la anterior usa `cargo run -p tessel-cli --bin tesselgg-cli`.
 
 La primera compilación puede tardar cerca de media hora.
 

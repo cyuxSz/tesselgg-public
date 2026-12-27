@@ -12,7 +12,7 @@ members = [
     "crates/tessel-ui-gpui",
     "crates/tessel-cli",
 ]
-default-members = ["crates/tessel-cli"]
+default-members = ["crates/tessel-ui-gpui"]
 
 [workspace.package]
 edition = "2024"

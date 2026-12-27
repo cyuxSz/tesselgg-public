@@ -83,6 +83,12 @@ try {
     Set-Status $dll Valid $pin
     'PASS: Valid status alone does not permit absent, malformed or different publisher'
 
+    $cli = Join-Path $stage 'tesselgg-cli.exe'
+    [IO.File]::Move($main, $cli)
+    Expect-Error 'Falta tesselgg.exe' { Invoke-Check }
+    [IO.File]::Move($cli, $main)
+    'PASS: la app antigua no sustituye al ejecutable principal'
+
     $moved = Join-Path $nested 'tesselgg.exe'
     [IO.File]::Move($main, $moved)
     $seen.Clear()
