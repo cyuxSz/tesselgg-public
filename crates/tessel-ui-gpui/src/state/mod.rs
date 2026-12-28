@@ -1,4 +1,5 @@
 mod mandos;
+mod recientes;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -141,6 +142,7 @@ impl From<UnifiedGameEntry> for GameCardModel {
 pub struct CatalogStore {
     /// Cada dibujado reparte esta lista: compartir el juego evita copiarlo.
     pub games: Vec<Rc<GameCardModel>>,
+    pub(crate) historial: crate::historial::Historial,
     pub active_store_filter: Option<GameSource>,
     pub search_query: String,
     pub filter_most_hours: bool,
@@ -162,6 +164,7 @@ impl Default for CatalogStore {
     fn default() -> Self {
         Self {
             games: Vec::new(),
+            historial: Default::default(),
             active_store_filter: None,
             search_query: String::new(),
             filter_most_hours: false,
@@ -252,6 +255,7 @@ impl CatalogStore {
             self.games.extend(games);
         } else {
             self.games = games.collect();
+            self.aplicar_historial();
         }
         // Sigue en marcha mientras falten los que se pidieron detrás.
         if self.scans_queued > 0 {

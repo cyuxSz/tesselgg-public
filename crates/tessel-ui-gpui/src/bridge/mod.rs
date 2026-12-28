@@ -153,7 +153,9 @@ pub enum BackendEvent {
     /// Cambió lo que se sabe del juego lanzado en ese turno.
     Partida {
         turno: u64,
+        game_id: String,
         estado: Estado,
+        fecha: u64,
         /// Para que otro proceso pueda seguir mirándolo.
         rastro: Rastro,
     },
@@ -486,6 +488,7 @@ fn run_launch_command(
     if let Some((turno, seguimiento)) = partida {
         if let Some((ventanas, aviso)) = ventanas {
             let (avisos, vigente) = (evt_tx.clone(), Arc::clone(vigente));
+            let game_id = game_id.clone();
             let sigue = move || vigente.load(Ordering::SeqCst) == turno;
             let resultado = acomodo::acomodar(ventanas.para(game_id.clone(), aviso), sigue, move |bien, mensaje| {
                 let game_id = game_id.clone();
@@ -497,7 +500,13 @@ fn run_launch_command(
         }
         let evt_tx = evt_tx.clone();
         vigia::vigilar(seguimiento, turno, Arc::clone(vigente), move |estado, rastro| {
-            evt_tx.send(BackendEvent::Partida { turno, estado, rastro: rastro.clone() }).is_ok()
+            evt_tx.send(BackendEvent::Partida {
+                turno,
+                game_id: game_id.clone(),
+                estado,
+                fecha: crate::historial::ahora(),
+                rastro: rastro.clone(),
+            }).is_ok()
         });
     }
     None

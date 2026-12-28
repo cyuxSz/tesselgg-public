@@ -6,6 +6,7 @@ pub mod collections;
 pub mod fonts;
 pub mod fallos;
 mod handlers;
+mod historial;
 pub mod idioma;
 pub mod locales;
 mod mandos;
@@ -511,6 +512,7 @@ pub fn run_app() {
 
             let catalog = cx.new(|_| {
                 let mut catalog = catalog_for_startup(demo, initial_idioma);
+                catalog.historial = historial::Historial::abrir(collections_dir.as_deref(), demo);
                 catalog.capture_only = startup_view.needs_samples() && !explicit_demo;
                 catalog
             });
@@ -726,7 +728,15 @@ pub fn run_app() {
                                 cx.notify();
                             });
                         }
-                        bridge::BackendEvent::Partida { turno, estado, rastro } => {
+                        bridge::BackendEvent::Partida { turno, game_id, estado, fecha, rastro } => {
+                            if turno == segundo_plano::turno(app) {
+                                catalog.update(app, |catalog, cx| {
+                                    if catalog.historial.aviso(turno, &game_id, estado, fecha) {
+                                        catalog.aplicar_historial();
+                                        cx.notify();
+                                    }
+                                });
+                            }
                             controller.update(app, |controller, cx| {
                                 controller.game_changed(turno, estado);
                                 cx.notify();
