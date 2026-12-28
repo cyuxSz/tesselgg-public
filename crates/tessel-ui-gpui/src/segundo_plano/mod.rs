@@ -37,7 +37,7 @@ use tessel_win32_ffi::{
 
 use crate::state::OnLaunch;
 use control::{Control, Orden};
-use relevo::Vigilante;
+use relevo::{Regreso, Vigilante};
 use vigia::Rastro;
 pub(crate) use partida::Estado;
 
@@ -66,7 +66,7 @@ const APARECIENDO: Duration = Duration::from_secs(2);
 
 /// Guarda lo pendiente y devuelve lo que hace falta para volver, ya en texto. `None` si ahora no se
 /// puede cerrar la app sin perder algo.
-type Despedida = Box<dyn Fn(Option<Place>, &mut App) -> Option<String>>;
+type Despedida = Box<dyn Fn(Option<Place>, &mut App) -> Option<Regreso>>;
 
 #[derive(Default)]
 struct SegundoPlano {
@@ -123,7 +123,8 @@ pub fn cerrar_copias(cx: &mut App) {
 
 /// La app volvió con el juego todavía abierto: se sigue mirando para poder cerrar sus copias. No vuelve a
 /// esconder la ventana.
-pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
+pub fn retomar(cedido: relevo::Partidas, terminar: impl FnOnce(u64, u64, &mut App) + 'static, cx: &mut App) {
+    let historial = cedido.1;
     let rastro = Rastro::retomar(cedido.0);
     let plano = cx.default_global::<SegundoPlano>();
     let turno = plano.control.turno();
@@ -134,16 +135,19 @@ pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
     let _ = thread::Builder::new().name("tessel-partida".to_owned()).spawn(move || {
         loop {
             mira.esperar(vigia::CADA_JUGANDO);
-            if tx.send(mira.mirar()).is_err() {
+            if tx.send((mira.mirar(), Instant::now(), crate::historial::ahora())).is_err() {
                 return;
             }
         }
     });
     cx.spawn(async move |cx| {
-        let mut nada = 0;
-        while nada < 2 {
-            let Ok(vista) = vistas.recv_async().await else { break };
-            nada = if vista == partida::Vista::NoCorre { nada + 1 } else { 0 };
+        let mut partida = partida::Partida::en_marcha(Instant::now());
+        let mut fin = None;
+        while let Ok((vista, ahora, fecha)) = vistas.recv_async().await {
+            if partida.ver(vista, ahora) == Some(Estado::Terminado) {
+                fin = Some(fecha);
+                break;
+            }
             let sigue = cx.update(|app| {
                 let plano = app.default_global::<SegundoPlano>();
                 if plano.control.turno() != turno {
@@ -160,7 +164,14 @@ pub fn retomar(cedido: relevo::Partidas, cx: &mut App) {
             }
         }
         cx.update(|app| {
-            app.default_global::<SegundoPlano>().seguir(None);
+            let plano = app.default_global::<SegundoPlano>();
+            if plano.control.turno() != turno {
+                return;
+            }
+            plano.seguir(None);
+            if let Some((clave, fecha)) = historial.zip(fin) {
+                terminar(clave, fecha, app);
+            }
             app.refresh_windows();
         });
     })
@@ -322,7 +333,7 @@ pub fn conectar(datos: Option<&Path>, window: &mut Window, cx: &mut App) {
 
 /// Deja que la app se cierre mientras se juega. `despedida` prepara la vuelta.
 pub fn permitir_relevo(
-    despedida: impl Fn(Option<Place>, &mut App) -> Option<String> + 'static,
+    despedida: impl Fn(Option<Place>, &mut App) -> Option<Regreso> + 'static,
     cx: &mut App,
 ) {
     cx.default_global::<SegundoPlano>().despedida = Some(Box::new(despedida));
@@ -389,7 +400,7 @@ fn relevar(turno: u64, cx: &mut App) {
     .detach();
 }
 
-fn despedirse(cx: &mut App) -> Option<(String, Rastro, String)> {
+fn despedirse(cx: &mut App) -> Option<(String, Rastro, Regreso)> {
     let plano = cx.default_global::<SegundoPlano>();
     let (clave, rastro, lugar) = (plano.clave.clone(), plano.rastro.clone()?, plano.lugar);
     // Fuera del estado global: guardar puede necesitarlo.

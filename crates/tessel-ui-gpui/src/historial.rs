@@ -113,6 +113,20 @@ impl Historial {
         self.datos.juegos.get(juego)
     }
 
+    pub fn clave(&self) -> Option<u64> {
+        self.turno.map(|(_, clave)| clave)
+    }
+
+    pub fn terminar_relevo(&mut self, clave: u64, fin: u64) -> bool {
+        self.actualizar(|datos| datos.terminar(clave, fin))
+    }
+
+    /// El vigilante guarda el fin aunque la ventana tarde o no se pueda abrir.
+    pub fn desde_vigilante(carpeta: &Path, clave: u64, fin: u64) {
+        let mut h = Self { ruta: Some(carpeta.join(ARCHIVO)), ..Self::default() };
+        h.terminar_relevo(clave, fin);
+    }
+
     /// Jugando puede repetirse al cerrar una copia o al recuperar la pista del juego.
     pub fn aviso(&mut self, turno: u64, juego: &str, estado: Estado, fecha: u64) -> bool {
         if self.demo {
@@ -129,7 +143,7 @@ impl Historial {
             }
             Estado::Terminado => {
                 let Some((_, clave)) = self.turno.take_if(|(actual, _)| *actual == turno) else { return false };
-                self.actualizar(|datos| datos.terminar(clave, fecha))
+                self.terminar_relevo(clave, fecha)
             }
             _ => false,
         }
@@ -185,6 +199,28 @@ mod pruebas {
         let h = abrir();
         let dato = h.registro("uno").unwrap();
         assert_eq!((dato.ultima, dato.segundos), (390, 150));
+    }
+
+    #[test]
+    fn el_relevo_conserva_el_inicio_y_solo_un_proceso_suma_el_fin() {
+        let carpeta = tempfile::tempdir().unwrap();
+        let abrir = || Historial::abrir(Some(carpeta.path()), false);
+        let mut h = abrir();
+        h.aviso(1, "uno", Jugando, 100);
+        let clave = h.clave().unwrap();
+        let mut ventana = abrir();
+        Historial::desde_vigilante(carpeta.path(), clave, 200);
+        assert!(!ventana.terminar_relevo(clave, 300));
+        assert_eq!(ventana.registro("uno").unwrap().segundos, 100);
+
+        // Esta vez se pide la ventana a media partida.
+        ventana.aviso(1, "uno", Jugando, 400);
+        let otra = ventana.clave().unwrap();
+        Historial::desde_vigilante(carpeta.path(), clave, 410);
+        assert!(abrir().terminar_relevo(otra, 460));
+        let h = abrir();
+        let dato = h.registro("uno").unwrap();
+        assert_eq!((dato.ultima, dato.segundos), (460, 160));
     }
 
     #[test]

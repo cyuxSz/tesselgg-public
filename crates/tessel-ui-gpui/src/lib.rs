@@ -437,14 +437,17 @@ fn preparar_relevo(
     ventana: AnyWindowHandle,
     place: Option<tessel_win32_ffi::background_window::Place>,
     cx: &mut App,
-) -> Option<String> {
+) -> Option<segundo_plano::relevo::Regreso> {
     let mut lugar = view.read(cx).lugar(cx)?;
     let bounds = ventana.update(cx, |_, window, _| window.window_bounds()).ok()?;
     let pixeles = place.map(|place| [place.left, place.top, place.right, place.bottom]);
     lugar.ventana = Some(LugarVentana::de(bounds, pixeles));
     writer.flush(stores.theme_atmosphere.read(cx).clone()).ok()?;
     stores.perfiles.read(cx).terminar().ok()?;
-    serde_json::to_string(&lugar).ok()
+    Some(segundo_plano::relevo::Regreso {
+        lugar: serde_json::to_string(&lugar).ok()?,
+        historial: stores.catalog.read(cx).historial.clave(),
+    })
 }
 
 /// Abierta sin pedir nada especial. Una vista de captura o de prueba siempre abre su propia ventana.
@@ -799,7 +802,15 @@ pub fn run_app() {
                 }
                 let jugando = partida.is_some();
                 if let Some(partida) = partida {
-                    segundo_plano::retomar(partida, cx);
+                    let catalog = stores.catalog.clone();
+                    segundo_plano::retomar(partida, move |clave, fin, app| {
+                        catalog.update(app, |catalog, cx| {
+                            if catalog.historial.terminar_relevo(clave, fin) {
+                                catalog.aplicar_historial();
+                                cx.notify();
+                            }
+                        });
+                    }, cx);
                 }
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 if let Some(hwnd) = window_hwnd(window) {
