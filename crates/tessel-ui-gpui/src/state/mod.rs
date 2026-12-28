@@ -30,6 +30,8 @@ pub struct GameCardModel {
     pub thumbnail_path: Option<PathBuf>,
     /// `None` si no hay registro de horas.
     pub hours_played: Option<f32>,
+    /// La última partida abierta desde aquí, en segundos desde 1970.
+    pub last_played: Option<u64>,
     pub installed: bool,
     /// `None` si nadie lo ha verificado.
     pub multiplayer: Option<bool>,
@@ -61,8 +63,11 @@ impl GameCardModel {
         }
     }
 
-    pub fn last_played_label(&self, idioma: Idioma) -> &'static str {
-        match self.sample().map(|game| game.last_played_order) {
+    pub fn last_played_label(&self, idioma: Idioma) -> String {
+        if let Some(last) = self.last_played {
+            return recientes::hace(idioma, last);
+        }
+        let label = match self.sample().map(|game| game.last_played_order) {
             None => idioma::general::SIN_REGISTRO.get(idioma),
             Some(1 | 2) => idioma::general::HACE_5_DIAS.get(idioma),
             Some(3 | 4) => idioma::general::HACE_1_SEM.get(idioma),
@@ -70,7 +75,8 @@ impl GameCardModel {
             Some(7) => idioma::general::HACE_3_SEM.get(idioma),
             Some(8) => idioma::general::HACE_4_SEM.get(idioma),
             Some(_) => idioma::general::HACE_1_MES.get(idioma),
-        }
+        };
+        label.to_owned()
     }
 
     pub fn hours_label(&self, idioma: Idioma) -> String {
@@ -132,6 +138,7 @@ impl From<UnifiedGameEntry> for GameCardModel {
             preferred_cover: entry.preferred_cover.clone(),
             thumbnail_path: entry.preferred_cover,
             hours_played: None,
+            last_played: None,
             installed,
             multiplayer: None,
         }
@@ -278,6 +285,7 @@ impl CatalogStore {
                 preferred_cover: None,
                 thumbnail_path: None,
                 hours_played: Some(game.hours as f32),
+                last_played: None,
                 installed: game.installed,
                 multiplayer: Some(game.max_players > 1),
             })
@@ -358,6 +366,7 @@ impl CatalogStore {
                 preferred_cover: None,
                 thumbnail_path: None,
                 hours_played: None,
+                last_played: None,
                 installed,
                 multiplayer: Some(multiplayer),
             })

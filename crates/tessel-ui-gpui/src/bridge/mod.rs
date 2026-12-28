@@ -884,6 +884,7 @@ fn game_card_from_entry(entry: &UnifiedGameEntry) -> Option<GameCardModel> {
         },
         multiplayer: None,
         hours_played: None,
+        last_played: None,
     })
 }
 

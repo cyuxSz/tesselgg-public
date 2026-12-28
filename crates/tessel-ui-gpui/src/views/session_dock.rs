@@ -1071,6 +1071,7 @@ mod tests {
             installed: true,
             multiplayer: None,
             hours_played: None,
+            last_played: None,
         };
         let sources = |game: &GameCardModel| match (launch_command(game, 1, None), install_command(game)) {
             (
@@ -1116,6 +1117,7 @@ mod tests {
             installed: true,
             multiplayer: None,
             hours_played: None,
+            last_played: None,
         }
     }
 
@@ -1383,6 +1385,7 @@ mod tests {
             installed: true,
             multiplayer: None,
             hours_played: None,
+            last_played: None,
         };
         assert_eq!(needs_program(&game(GameSource::BattleNet, None)), Some(PathBuf::from("carpeta")));
         assert_eq!(needs_program(&game(GameSource::BattleNet, Some("carpeta/a.exe"))), None);

@@ -931,7 +931,7 @@ impl SessionDockView {
                     game.source.label(),
                     game.hours_label(idioma)
                 );
-                if game.sample().is_some() {
+                if game.sample().is_some() || game.last_played.is_some() {
                     text.push_str(&format!(" · {}", game.last_played_label(idioma)));
                 }
                 if game.multiplayer.is_none() {
