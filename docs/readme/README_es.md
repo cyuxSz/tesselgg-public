@@ -98,7 +98,7 @@ Todavía no hay instalador. Para compilar la versión en desarrollo en Windows n
 ```powershell
 git clone https://github.com/cyuxSz/tesselgg-public C:\tesselgg
 cd C:\tesselgg
-git fetch origin pull/83/head
+git fetch origin pull/84/head
 git switch --detach FETCH_HEAD
 cargo run --release --locked
 ```

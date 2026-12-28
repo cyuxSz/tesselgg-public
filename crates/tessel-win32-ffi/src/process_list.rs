@@ -100,6 +100,48 @@ pub fn path(pid: u32) -> Option<std::path::PathBuf> {
     details(pid).1
 }
 
+/// Si ese proceso es otra copia de este programa, aunque esté en otra carpeta o tenga otro nombre. Dice quién dice ser
+/// el archivo, no quién lo hizo: sirve para no confundirse, no para confiarle nada.
+#[cfg(windows)]
+pub fn is_same_program(pid: u32) -> bool {
+    let (Some(own), Some(other)) = (path(std::process::id()), path(pid)) else { return false };
+    own == other || product_name(&own).is_some_and(|own| product_name(&other) == Some(own))
+}
+
+/// El nombre del producto que lleva escrito un programa.
+#[cfg(windows)]
+fn product_name(file: &std::path::Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    use windows::core::HSTRING;
+    let file = HSTRING::from(file);
+    // SAFETY: `info` mide lo que Windows pidió. Lo que da `VerQueryValueW` apunta dentro de `info`, que vive hasta el
+    // final, y nunca se lee más de lo que dice medir.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&file, None);
+        if size == 0 {
+            return None;
+        }
+        // De dos en dos bytes: dentro van textos de 16 bits.
+        let mut info = vec![0_u16; size.div_ceil(2) as usize];
+        GetFileVersionInfoW(&file, None, size, info.as_mut_ptr().cast()).ok()?;
+        let read = |block: &str| {
+            let (mut start, mut len) = (std::ptr::null_mut(), 0);
+            let found = VerQueryValueW(info.as_ptr().cast(), &HSTRING::from(block), &mut start, &mut len).as_bool();
+            (found && !start.is_null() && len > 0).then_some((start.cast::<u16>().cast_const(), len as usize))
+        };
+        // El idioma se mide en bytes; el texto, en letras.
+        let (language, bytes) = read(r"\VarFileInfo\Translation")?;
+        if bytes < 4 {
+            return None;
+        }
+        let (language, page) = (language.read_unaligned(), language.add(1).read_unaligned());
+        let (name, letters) = read(&format!(r"\StringFileInfo\{language:04x}{page:04x}\ProductName"))?;
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(name, letters));
+        let name = name.trim_end_matches('\0');
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+}
+
 /// Cuándo se abrió ese proceso. `None` si no se puede saber.
 #[cfg(windows)]
 pub fn started(pid: u32) -> Option<FileTime> {
@@ -210,6 +252,20 @@ mod tests {
         let data = vec![7_u8; 1 << 20];
         assert!(release_memory());
         assert!(data.iter().all(|&byte| byte == 7));
+    }
+
+    /// Dos copias de este programa se reconocen por el nombre del producto; un programa cualquiera no.
+    #[test]
+    fn a_program_is_told_apart_by_its_product() {
+        assert!(is_same_program(std::process::id()));
+        assert!(!is_same_program(0));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let product = |name: &str| product_name(&system.join(name));
+        assert!(product("cmd.exe").is_some_and(|name| name.contains("Windows")), "{:?}", product("cmd.exe"));
+        assert_eq!(product("cmd.exe"), product("where.exe"));
+        assert_eq!(product("no-existe.exe"), None);
+        let text = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(product_name(text.path()), None);
     }
 
     #[test]

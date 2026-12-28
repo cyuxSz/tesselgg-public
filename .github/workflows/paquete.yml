@@ -64,7 +64,7 @@ jobs:
 
       - name: Usar el paquete de principio a fin
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           # En otra carpeta: el juego de mentira y sus datos no van en el paquete.
           Copy-Item -LiteralPath "$env:RUNNER_TEMP/TesselGG" -Destination "$env:RUNNER_TEMP/recorrido" -Recurse

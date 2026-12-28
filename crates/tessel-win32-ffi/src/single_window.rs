@@ -78,8 +78,7 @@ mod native {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             // Cualquier programa puede poner esa marca: solo vale otra copia de este.
-            let own = process_list::path(std::process::id());
-            if own.is_none() || process_list::path(pid) != own || IsHungAppWindow(window).as_bool() {
+            if !process_list::is_same_program(pid) || IsHungAppWindow(window).as_bool() {
                 return Raised::Unusable;
             }
             if !IsWindowVisible(window).as_bool() {
@@ -149,6 +148,8 @@ mod native {
                 }
             };
             assert_eq!(raise(&key), Raised::Hidden);
+            // A la vista antes de minimizarla: a una escondida Windows a veces la minimiza sin mostrarla.
+            show(SW_SHOWNOACTIVATE);
             show(SW_SHOWMINNOACTIVE);
             until("se minimiza", &|| unsafe { IsWindowVisible(window).as_bool() && IsIconic(window).as_bool() });
             assert_eq!(raise(&format!("{key}-otra")), Raised::Missing);

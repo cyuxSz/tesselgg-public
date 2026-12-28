@@ -65,13 +65,26 @@ impl Quality {
     }
 }
 
-/// Cuánto pesa la imagen: baja si alguien no puede con ella y vuelve poco a poco. Es una sola imagen para todos,
+/// Cuánto pesa la imagen: baja si alguien no puede con ella y vuelve en cuanto cabe. Es una sola imagen para todos,
 /// así que manda la conexión más lenta.
+///
+/// Recuerda con qué peso falló: hasta cerca de ahí sube rápido, y desde ahí tantea de a poco. Si un tanteo falla,
+/// vuelve a lo que ya iba bien y espera cada vez más, para que la imagen no suba y baje.
 pub struct Rate {
     max: u32,
     bits: u32,
     changed: Instant,
     late: Option<Instant>,
+    /// Cuándo empezó la última pausa: una sola puede traer varios atrasos.
+    paused: Option<Instant>,
+    /// Con esto no pudo la última vez.
+    ceiling: u32,
+    /// Lo que iba bien antes de la última subida.
+    before: Option<u32>,
+    /// Con esto falló el último tanteo.
+    failed: u32,
+    /// Lo que se espera después de fallar.
+    hold: Duration,
 }
 
 impl Rate {
@@ -79,12 +92,19 @@ impl Rate {
     const MIN: u32 = 2_000_000;
     /// Un atraso suelto es una pausa de la red, no falta de sitio.
     const AGAIN: Duration = Duration::from_secs(5);
-    /// Lo que tarda en notarse un cambio.
+    /// Lo que tarda en notarse un cambio, y lo que separa una pausa de otra.
     const SETTLE: Duration = Duration::from_secs(1);
-    const CALM: Duration = Duration::from_secs(10);
+    /// Un atraso tan seguido a una subida es por ella: si se pasa por poco, tarda en notarse.
+    const FRESH: Duration = Duration::from_secs(15);
+    /// Sin atrasos en este tiempo, se puede subir.
+    const CALM: Duration = Duration::from_secs(4);
+    /// Entre una subida y otra, lejos de donde falló.
+    const STEP: Duration = Duration::from_secs(2);
+    const HOLD: Duration = Duration::from_secs(5);
+    const MAX_HOLD: Duration = Duration::from_secs(20);
 
     pub fn new(max: u32, now: Instant) -> Self {
-        Self { max, bits: max, changed: now, late: None }
+        Self { max, bits: max, changed: now, late: None, paused: None, ceiling: max, before: None, failed: 0, hold: Self::HOLD }
     }
 
     pub fn bits(&self) -> u32 {
@@ -93,21 +113,60 @@ impl Rate {
 
     /// `late` son los atrasos desde la vez anterior. Verdadero si el peso cambió.
     pub fn update(&mut self, late: u32, now: Instant) -> bool {
-        let before = self.bits;
-        if late > 0 {
-            let again = self.late.replace(now).is_some_and(|last| now.saturating_duration_since(last) < Self::AGAIN);
-            if again && now.saturating_duration_since(self.changed) >= Self::SETTLE {
-                self.bits = (self.bits / 10 * 7).max(Self::MIN.min(self.max));
-                self.changed = now;
-            }
-        } else {
-            let since = self.late.map_or(self.changed, |late| late.max(self.changed));
-            if self.bits < self.max && now.saturating_duration_since(since) >= Self::CALM {
-                self.bits = (self.bits + self.max / 20).min(self.max);
-                self.changed = now;
-            }
+        let was = self.bits;
+        let since = now.saturating_duration_since(self.changed);
+        let bits = if late > 0 { self.lower(since, now) } else { self.raise(since, now) };
+        if let Some(bits) = bits {
+            self.bits = bits;
+            self.changed = now;
         }
-        self.bits != before
+        self.bits != was
+    }
+
+    /// Alguien sigue atrasado: todavía no hay calma.
+    pub fn still_behind(&mut self, now: Instant) {
+        self.late = Some(now);
+    }
+
+    fn lower(&mut self, since: Duration, now: Instant) -> Option<u32> {
+        self.late = Some(now);
+        let apart = self.paused.map(|last| now.saturating_duration_since(last));
+        if apart.is_some_and(|apart| apart < Self::SETTLE) {
+            return None;
+        }
+        self.paused = Some(now);
+        if apart.is_none_or(|apart| apart >= Self::AGAIN) {
+            return None;
+        }
+        let least = Self::MIN.min(self.max);
+        let to = match self.before.take_if(|_| since < Self::FRESH) {
+            Some(before) => before,
+            None if since < Self::SETTLE || self.bits <= least => return None,
+            None => (self.bits / 10 * 7).max(least),
+        };
+        // Falló cerca de donde mismo: insistir solo se notaría. Bastante más arriba es un fallo nuevo.
+        let same = self.bits <= self.failed / 100 * 115;
+        self.hold = if same { (self.hold * 2).min(Self::MAX_HOLD) } else { Self::HOLD };
+        (self.failed, self.ceiling, self.before) = (self.bits, self.bits, None);
+        Some(to)
+    }
+
+    fn raise(&mut self, since: Duration, now: Instant) -> Option<u32> {
+        let calm = self.late.is_none_or(|last| now.saturating_duration_since(last) >= Self::CALM);
+        if self.bits >= self.max || !calm {
+            return None;
+        }
+        let safe = self.ceiling / 5 * 4;
+        let (wait, to) = if self.bits < safe / 100 * 99 {
+            (Self::STEP, (self.bits / 100 * 115).min(safe))
+        } else {
+            let step = if self.bits <= self.ceiling { 106 } else { 150 };
+            (if self.before.is_some() { Self::CALM } else { self.hold }, self.bits / 100 * step)
+        };
+        (since >= wait).then(|| {
+            self.before = Some(self.bits);
+            to.min(self.max)
+        })
     }
 }
 
@@ -254,6 +313,11 @@ fn send_video(
         let new = window.grab(quality.max(), &mut image)?;
         if image.data.is_empty() || sharing.viewers().is_empty() {
             continue;
+        }
+        // Dormir y capturar pudieron tardar.
+        let now = Instant::now();
+        if sharing.behind() {
+            rate.still_behind(now);
         }
         if rate.update(sharing.take_late(), now)
             && let Some((encoder, ..)) = &mut encoder
@@ -512,18 +576,103 @@ mod tests {
             rate.update(1, at(secs));
         }
         assert_eq!(rate.bits(), Rate::MIN);
-        // Con calma vuelve, despacio y sin pasarse.
-        assert!(!rate.update(0, at(48)));
-        assert!(rate.update(0, at(49)) && !rate.update(0, at(50)));
-        assert_eq!(rate.bits(), 2_400_000);
-        for secs in 50..400 {
+        // Con calma vuelve entera, sin pasarse.
+        assert!(!rate.update(0, at(42)) && rate.update(0, at(43)));
+        for secs in 44..90 {
             rate.update(0, at(secs));
+            assert!(rate.bits() <= 8_000_000);
         }
         assert_eq!(rate.bits(), 8_000_000);
         // Una que ya empieza por debajo del mínimo no sube al bajar.
         let mut small = Rate::new(1_000_000, start);
         small.update(1, at(2));
         assert!(!small.update(1, at(3)));
+    }
+
+    /// Una conexión donde lo que no cabe espera. Devuelve cada cambio de peso con su segundo, y en qué segundo se
+    /// saltó cada imagen.
+    fn play_through(room: impl Fn(f64) -> f64, seconds: u32) -> (Vec<(f64, u32)>, Vec<f64>) {
+        let start = Instant::now();
+        let mut rate = Rate::new(8_000_000, start);
+        let (mut queued, mut behind) = (0_f64, false);
+        let (mut changes, mut skipped) = (Vec::new(), Vec::new());
+        for frame in 0..seconds * 60 {
+            let at = f64::from(frame) / 60.;
+            let room = room(at);
+            queued = (queued - room / 60.).max(0.);
+            behind &= queued / room >= 0.05;
+            let late = !behind && queued / room > 0.25;
+            behind |= late;
+            if behind {
+                skipped.push(at);
+            } else {
+                queued += f64::from(rate.bits()) / 60.;
+            }
+            let now = start + Duration::from_secs_f64(at);
+            if behind {
+                rate.still_behind(now);
+            }
+            if rate.update(late.into(), now) {
+                changes.push((at, rate.bits()));
+            }
+        }
+        (changes, skipped)
+    }
+
+    #[test]
+    fn nothing_goes_up_while_someone_is_behind() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut rate = Rate::new(8_000_000, start);
+        assert!(!rate.update(1, at(2)) && rate.update(1, at(4)));
+        let low = rate.bits();
+        for second in 5..60 {
+            rate.still_behind(at(second));
+            assert!(!rate.update(0, at(second)));
+        }
+        assert!(!rate.update(0, at(62)) && rate.update(0, at(64)) && rate.bits() > low);
+    }
+
+    #[test]
+    fn a_connection_that_recovers_is_used_soon() {
+        for low in [2.2e6, 3e6, 4e6, 5e6, 6e6, 7e6] {
+            for bad in [20, 60, 133, 200] {
+                let (changes, _) = play_through(|at| if at < f64::from(bad) { low } else { 20e6 }, bad + 60);
+                let back = changes.iter().rfind(|(_, bits)| *bits == 8_000_000).map(|(at, _)| at - f64::from(bad));
+                assert!(back.is_some_and(|back| back < 40.), "{low} durante {bad} s: {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_connection_does_not_go_up_and_down() {
+        // Muchas, porque pasarse por poco se nota distinto que pasarse por mucho.
+        for room in (0..100).map(|step| 2.01e6 + 0.0593e6 * f64::from(step)) {
+            let (changes, skipped) = play_through(|_| room, 600);
+            let later: Vec<_> = changes.iter().filter(|(at, _)| *at >= 120.).map(|(_, bits)| f64::from(*bits)).collect();
+            let (low, high) = later.iter().fold((f64::MAX, 0_f64), |(low, high), bits| (low.min(*bits), high.max(*bits)));
+            // En ocho minutos, tanteos cortos y pequeños.
+            assert!(later.len() <= 70 && (later.is_empty() || high <= low * 1.13), "{room}: {} cambios, de {low} a {high}", later.len());
+            let lost = skipped.iter().filter(|at| **at >= 120.).count();
+            assert!(lost < 480 * 60 / 20, "{room}: {lost} saltadas");
+        }
+    }
+
+    /// Pausas de un tercio de segundo cada pocos segundos, con sitio de sobra: no se queda abajo.
+    #[test]
+    fn short_pauses_do_not_keep_it_low() {
+        // A distintos ritmos: ninguno debe coincidir con los tanteos.
+        for every in [61, 70, 83, 97, 107, 120, 131, 150, 170, 200, 300] {
+            let pause = |at: f64| at > 60. && (at * 10.) as u32 % every < 4;
+            let room = |at: f64| if (20. ..50.).contains(&at) { 2.2e6 } else if pause(at) { 1e5 } else { 20e6 };
+            let (changes, _) = play_through(room, 600);
+            let (mut last, mut total) = ((0., 8_000_000), 0.);
+            for next in changes.iter().copied().chain([(600., 0)]) {
+                total += (next.0.max(100.) - f64::max(last.0, 100.)) * f64::from(last.1);
+                last = next;
+            }
+            assert!(total / 500. > 7_000_000., "cada {every}: {}", total / 500.);
+        }
     }
 
     #[test]

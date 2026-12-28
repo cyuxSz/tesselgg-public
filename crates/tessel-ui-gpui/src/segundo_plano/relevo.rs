@@ -3,29 +3,37 @@
 //! la pide, el vigilante la vuelve a abrir donde estaba.
 //!
 //! Lo que hay que recordar pasa de uno a otro por su entrada, nunca por un archivo. La app solo se
-//! cierra cuando el vigilante ya puso su ícono; si algo falla, todo sigue como si no existiera.
+//! cierra cuando el vigilante ya puso su ícono y tiene con qué acomodar las ventanas.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
+    path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tessel_win32_ffi::{
-    background_window,
+    background_window, dpi_geometry,
     hotkeys::Hotkey,
     process_list,
-    tray::{Tray, TrayEvent, WAKE_WAIT},
+    tray::{Notifier, Tray, TrayEvent, WAKE_WAIT},
 };
 
-use crate::idioma::Idioma;
+use crate::{
+    fallos::{self, Parte},
+    idioma::{self, Idioma},
+};
 
 use super::{
+    acomodo,
     partida::Partida,
-    textos,
+    NOMBRE, textos,
     vigia::{CADA_JUGANDO, Cedido, Seguimiento},
 };
 
@@ -37,6 +45,8 @@ const ADELANTE: &str = "adelante";
 const MAXIMO: u64 = 64 * 1024 * 1024;
 /// Lo que se espera a que la app que vuelve tenga su ventana. Menos de lo que otra copia espera al ícono.
 const ESPERA_APP: Duration = Duration::from_secs(20);
+/// Y el vigilante, que mientras tanto tiene paradas las ventanas.
+const ESPERA_VIGILANTE: Duration = Duration::from_secs(10);
 /// Otra copia que pide abrir esta espera 25 segundos y luego se abre ella. Con más retraso que este ya no
 /// da tiempo, y quedarían dos.
 const AVISO_VIGENTE: Duration = Duration::from_secs(4);
@@ -77,6 +87,8 @@ struct Encargo {
     clave: String,
     idioma: Idioma,
     partida: Cedido,
+    /// Si todavía se acomodan las ventanas de las copias.
+    ventanas: Option<acomodo::Cedido>,
     lugar: String,
 }
 
@@ -117,19 +129,20 @@ pub struct Vigilante {
 
 impl Vigilante {
     /// Lo abre y espera a que esté listo. Bloquea: hay que llamarla fuera del hilo de la interfaz.
-    pub fn abrir(clave: String, idioma: Idioma, partida: Cedido, lugar: String) -> io::Result<Self> {
-        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, lugar })?;
+    pub fn abrir(
+        clave: String,
+        idioma: Idioma,
+        partida: Cedido,
+        ventanas: Option<acomodo::Cedido>,
+        lugar: String,
+    ) -> io::Result<Self> {
+        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, ventanas, lugar })?;
         let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
         let preparar = |hijo: &mut Child| {
             let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
-            let mut entrada = hijo.stdin.take().ok_or_else(sin_tuberia)?;
+            let entrada = hijo.stdin.take().ok_or_else(sin_tuberia)?;
             let salida = hijo.stdout.take().ok_or_else(sin_tuberia)?;
-            writeln!(entrada, "{encargo}")?;
-            entrada.flush()?;
-            match leer_linea(&mut BufReader::new(salida)).as_deref() {
-                Some(LISTO) => Ok(entrada),
-                _ => Err(io::Error::other("el vigilante no pudo empezar")),
-            }
+            encargar(entrada, salida, encargo, ESPERA_VIGILANTE)
         };
         match preparar(&mut hijo) {
             Ok(entrada) => Ok(Self { hijo, entrada }),
@@ -143,8 +156,9 @@ impl Vigilante {
 
     /// Desde aquí manda él: la app debe cerrarse. Falso si ya no está.
     pub fn adelante(mut self) -> bool {
-        let mandado = writeln!(self.entrada, "{ADELANTE}").and_then(|()| self.entrada.flush());
-        mandado.is_ok() && matches!(self.hijo.try_wait(), Ok(None))
+        // Después del «adelante» ya podría estar moviendo las ventanas.
+        matches!(self.hijo.try_wait(), Ok(None))
+            && writeln!(self.entrada, "{ADELANTE}").and_then(|()| self.entrada.flush()).is_ok()
     }
 
     /// Ya no hace falta. Al quedarse sin entrada quita su ícono y termina solo.
@@ -179,27 +193,60 @@ fn del_icono(evento: TrayEvent, hace: Duration) -> Paso {
 
 /// Si a esta copia la abrieron para vigilar, lo hace hasta el final y devuelve verdadero. No toca la
 /// interfaz ni el motor gráfico: hay que llamarla antes que a nada.
-pub fn vigilar_si_toca() -> bool {
+pub fn vigilar_si_toca(datos: impl FnOnce() -> Option<PathBuf>) -> bool {
     if std::env::args().nth(1).as_deref() != Some(VIGILAR) {
         return false;
     }
+    if let Some(datos) = datos() {
+        fallos::vigilar(&datos, Parte::Vigilante);
+    }
     let mut entrada = BufReader::new(io::stdin().lock());
-    if let Some(encargo) = leer_linea(&mut entrada).and_then(|linea| serde_json::from_str(&linea).ok()) {
-        vigilar(encargo, entrada);
+    match leer_linea(&mut entrada).map(|linea| serde_json::from_str(&linea)) {
+        Some(Ok(encargo)) => vigilar(encargo, entrada),
+        // Lo recibido dice a qué se juega: no se escribe.
+        Some(Err(_)) => fallos::anotar("the watcher did not understand what to watch"),
+        None => fallos::anotar("the watcher was not told what to watch"),
     }
     true
 }
 
+/// El vigilante no tiene los hilos de la interfaz para suplir al de acomodo.
+fn reservar(cedido: acomodo::Cedido, icono: Notifier) -> io::Result<Arc<acomodo::Trabajo>> {
+    acomodo::Trabajo::reservar(cedido, move |bien, texto| {
+        if !bien {
+            icono.notify(NOMBRE, &texto);
+        }
+        true
+    })
+}
+
+fn seguir(ventanas: &Option<Arc<acomodo::Trabajo>>) {
+    if let Some(ventanas) = ventanas
+        && let Err(pendiente) = ventanas.seguir()
+    {
+        pendiente.avisar();
+    }
+}
+
 fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
-    let Encargo { clave, idioma, partida, lugar } = encargo;
+    let Encargo { clave, idioma, partida, ventanas, lugar } = encargo;
+    idioma::fijar_actual(idioma);
+    // Como la app: si no, Windows le daría las medidas de las pantallas ya escaladas. Antes de la primera ventana.
+    dpi_geometry::enable_per_monitor_v2_dpi_awareness();
     let mut seguimiento = Seguimiento::retomar(partida);
     let varias = seguimiento.varias();
     let (tx, eventos) = mpsc::channel();
     let del_atajo = varias.then(|| tx.clone());
-    let Ok(icono) = Tray::show(&clave, textos(idioma, varias), move |evento| {
+    let icono = Tray::show(&clave, textos(idioma, varias), move |evento| {
         let _ = tx.send((evento, Instant::now()));
-    }) else {
-        return;
+    });
+    let icono = match icono {
+        Ok(icono) => icono,
+        Err(error) => return fallos::anotar(&format!("the watcher could not show its icon: {error}")),
+    };
+    let ventanas = match ventanas.map(|cedido| reservar(cedido, icono.notifier())).transpose() {
+        Ok(ventanas) => ventanas,
+        Err(error) => return fallos::anotar(&format!("the watcher could not start window placement: {error}")),
     };
     let mut salida = io::stdout();
     if writeln!(salida, "{LISTO}").and_then(|()| salida.flush()).is_err()
@@ -214,6 +261,8 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             let _ = tx.send((TrayEvent::CloseCopies, Instant::now()));
         })
     });
+    seguir(&ventanas);
+    let mut acomodando = ventanas.is_some();
     let mut partida = Partida::en_marcha(Instant::now());
     let mut vuelta: Option<Vuelta> = None;
     let mut esperando = false;
@@ -250,6 +299,11 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                // Lo que hizo falta para acomodar ya no se usa en el resto de la partida.
+                if acomodando && ventanas.as_ref().is_some_and(|ventanas| ventanas.cedido().acabado) {
+                    acomodando = false;
+                    process_list::release_memory();
+                }
                 let estado = partida.ver(seguimiento.mirar(), Instant::now());
                 if estado.is_some_and(|estado| estado.es_final()) {
                     Paso::Abrir(Motivo::Termino)
@@ -267,9 +321,18 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                 // Si el juego sigue, la app necesita saber cuál es.
                 let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder()));
                 let sigue = sigue.and_then(|sigue| serde_json::to_string(&sigue).ok()).unwrap_or_default();
-                if reabrir(motivo, &format!("{lugar}\n{sigue}")).unwrap_or(false) {
-                    break;
+                // Desde aquí las mueve la app.
+                let cedido = ventanas.as_ref().map(|ventanas| {
+                    ventanas.parar();
+                    ventanas.cedido()
+                });
+                let como = cedido.and_then(|cedido| serde_json::to_string(&cedido).ok()).unwrap_or_default();
+                match reabrir(motivo, &format!("{lugar}\n{sigue}\n{como}")) {
+                    Ok(true) => break,
+                    Ok(false) => fallos::anotar("the app did not come back: it closed or took too long"),
+                    Err(error) => fallos::anotar(&format!("the app could not be opened again: {error}")),
                 }
+                seguir(&ventanas);
                 // El ícono sigue: se puede volver a pedir. Lo que nadie pidió se intenta otra vez.
                 if motivo != Motivo::Pedida {
                     vuelta.get_or_insert(Vuelta { motivo, fallos: 0, desde: Instant::now() }).fallo(motivo);
@@ -320,6 +383,26 @@ fn reabrir(motivo: Motivo, lugar: &str) -> io::Result<bool> {
         let _ = app.wait();
     }
     Ok(volvio)
+}
+
+/// Entrega el encargo y espera a que esté listo. Si se cuelga no se espera más: al cerrarlo, su hilo termina.
+fn encargar<E: Write + Send + 'static>(
+    mut entrada: E,
+    salida: impl Read + Send + 'static,
+    encargo: String,
+    espera: Duration,
+) -> io::Result<E> {
+    let (tx, respuesta) = mpsc::channel();
+    thread::Builder::new().name("tessel-encargo".to_owned()).spawn(move || {
+        let entregado = writeln!(entrada, "{encargo}").and_then(|()| entrada.flush());
+        let listo = entregado.is_ok() && leer_linea(&mut BufReader::new(salida)).as_deref() == Some(LISTO);
+        let _ = tx.send(listo.then_some(entrada));
+    })?;
+    match respuesta.recv_timeout(espera) {
+        Ok(Some(entrada)) => Ok(entrada),
+        Ok(None) => Err(io::Error::other("the watcher could not begin")),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the watcher did not answer")),
+    }
 }
 
 /// Entrega `lugar` y espera la respuesta en otro hilo: una app colgada no detiene al vigilante.
@@ -388,7 +471,11 @@ mod tests {
         }
         let antes = Instant::now();
         assert!(!confirmar(Some(io::sink()), Some(Colgada), String::new(), Duration::from_millis(50)));
+        let sin_respuesta = encargar(io::sink(), Colgada, String::new(), Duration::from_millis(50));
+        assert_eq!(sin_respuesta.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(antes.elapsed() < Duration::from_secs(4));
+        assert!(encargar(io::sink(), &b"listo\n"[..], String::new(), Duration::from_secs(5)).is_ok());
+        assert!(encargar(io::sink(), &b""[..], String::new(), Duration::from_secs(5)).is_err());
     }
 
     #[test]

@@ -367,8 +367,9 @@ pub fn closing_notice(
     idioma: Idioma,
 ) -> Option<String> {
     let notice = idioma::ajustes::ajustes_aviso_cierre(idioma, &flushed.err()?);
-    let tail = idioma::ajustes::CIERRA_OTRA_VEZ.get(idioma);
-    let insists = shown.is_some_and(|shown| shown.ends_with(tail));
+    // El idioma pudo cambiar con el aviso a la vista.
+    let tail = idioma::ajustes::CIERRA_OTRA_VEZ;
+    let insists = shown.is_some_and(|shown| shown.ends_with(tail.en) || shown.ends_with(tail.es));
     (!insists).then_some(notice)
 }
 
@@ -888,6 +889,7 @@ mod tests {
         assert!(notice.contains("Falló"));
         // Con el aviso a la vista, cerrar otra vez cierra. Si ya lo quitó, se avisa de nuevo.
         assert_eq!(closing_notice(Err("Falló".into()), Some(&notice), Idioma::Es), None);
+        assert_eq!(closing_notice(Err("Falló".into()), Some(&notice), Idioma::En), None);
         assert!(closing_notice(Err("Falló".into()), None, Idioma::Es).is_some());
     }
 

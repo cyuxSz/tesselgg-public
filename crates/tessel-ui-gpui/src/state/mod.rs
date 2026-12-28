@@ -533,7 +533,8 @@ impl SessionStore {
         }
     }
 
-    /// Cómo quedaron las ventanas. El juego ya está abierto: reintentar abriría más copias.
+    /// Cómo quedaron las ventanas. El juego ya está abierto: reintentar abriría más copias. Una pregunta es de un
+    /// lanzamiento más nuevo: si se tapara, «Jugar» parecería no hacer nada.
     pub fn finish_arranging(
         &mut self,
         selected: Option<&str>,
@@ -541,7 +542,8 @@ impl SessionStore {
         ok: bool,
         message: String,
     ) {
-        if selected == Some(game_id) {
+        let asking = self.last_launch.as_ref().is_some_and(|launch| launch.state == LaunchState::Warned);
+        if selected == Some(game_id) && !asking {
             let state = if ok { LaunchState::Done } else { LaunchState::Failed };
             self.set_launch(game_id, state, message, false);
         }
@@ -1323,6 +1325,21 @@ mod tests {
         // La última fue de una persona: el modo grupo de ahora no se queda.
         session.restore_table(1, false);
         assert!(!session.multi_mode && session.players(None) == 1);
+    }
+
+    #[test]
+    fn a_late_word_about_the_windows_does_not_hide_a_question() {
+        let mut session = SessionStore::default();
+        session.set_launch("a", LaunchState::Warned, "¿Abrir?".into(), false);
+        for ok in [false, true] {
+            session.finish_arranging(Some("a"), "a", ok, "tarde".into());
+            session.game_ended();
+            assert_eq!(session.last_launch.as_ref().map(|launch| launch.message.as_str()), Some("¿Abrir?"));
+        }
+        // Al decir que sí ya es otro lanzamiento, y sus ventanas sí cuentan.
+        session.set_launch("a", LaunchState::Pending, "Abriendo".into(), false);
+        session.finish_arranging(Some("a"), "a", true, "listo".into());
+        assert_eq!(session.last_launch.unwrap().state, LaunchState::Done);
     }
 
     #[test]
