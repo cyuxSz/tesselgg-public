@@ -1,6 +1,7 @@
 mod mandos;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::{App, Entity};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -93,6 +94,16 @@ pub fn fold_text(text: &str) -> String {
         .collect()
 }
 
+/// Si el título contiene lo buscado, que ya pasó por [`fold_text`].
+fn folded_contains(title: &str, query: &str) -> bool {
+    if !title.is_ascii() {
+        return fold_text(title).contains(query);
+    }
+    // Sin crear otro texto por cada juego.
+    let query = query.as_bytes();
+    query.is_empty() || title.as_bytes().windows(query.len()).any(|part| part.eq_ignore_ascii_case(query))
+}
+
 impl From<UnifiedGameEntry> for GameCardModel {
     fn from(entry: UnifiedGameEntry) -> Self {
         let installed = !entry.editions.is_empty();
@@ -117,7 +128,8 @@ impl From<UnifiedGameEntry> for GameCardModel {
 
 #[derive(Clone, Debug)]
 pub struct CatalogStore {
-    pub games: Vec<GameCardModel>,
+    /// Cada dibujado reparte esta lista: compartir el juego evita copiarlo.
+    pub games: Vec<Rc<GameCardModel>>,
     pub active_store_filter: Option<GameSource>,
     pub search_query: String,
     pub filter_most_hours: bool,
@@ -160,10 +172,10 @@ impl CatalogStore {
         self.demo && !self.capture_only
     }
 
-    pub fn filtered_games(&self) -> Vec<&GameCardModel> {
+    pub fn filtered_games(&self) -> Vec<&Rc<GameCardModel>> {
         let query = fold_text(self.search_query.trim());
 
-        let mut games: Vec<&GameCardModel> = self
+        let mut games: Vec<&Rc<GameCardModel>> = self
             .games
             .iter()
             .filter(|game| {
@@ -172,7 +184,7 @@ impl CatalogStore {
                     .as_ref()
                     .is_none_or(|source| &game.source == source);
                 let matches_query =
-                    query.is_empty() || fold_text(&game.title).contains(&query);
+                    query.is_empty() || folded_contains(&game.title, &query);
                 let matches_installed = !self.filter_uninstalled || !game.installed;
                 let matches_multiplayer = !self.filter_multiplayer || game.multiplayer == Some(true);
 
@@ -193,7 +205,7 @@ impl CatalogStore {
     }
 
     /// Lo que se ve en la biblioteca: búsqueda más todos los filtros.
-    pub fn visible_games(&self, connected_pads: usize) -> Vec<&GameCardModel> {
+    pub fn visible_games(&self, connected_pads: usize) -> Vec<&Rc<GameCardModel>> {
         let mut games = self.filtered_games();
         games.retain(|game| self.criteria.matches_game(game, connected_pads, self.show_examples()));
         if self.criteria.order == crate::views::filters::QuickOrder::All {
@@ -223,11 +235,12 @@ impl CatalogStore {
     }
 
     pub fn finish_scan(&mut self, games: Vec<GameCardModel>, status: String) {
+        let games = games.into_iter().map(Rc::new);
         if self.demo {
             self.games.retain(|game| game.sample().is_some());
             self.games.extend(games);
         } else {
-            self.games = games;
+            self.games = games.collect();
         }
         // Sigue en marcha mientras falten los que se pidieron detrás.
         if self.scans_queued > 0 {
@@ -253,6 +266,7 @@ impl CatalogStore {
                 installed: game.installed,
                 multiplayer: Some(game.max_players > 1),
             })
+            .map(Rc::new)
             .collect();
         Self {
             games,
@@ -283,7 +297,7 @@ impl CatalogStore {
     }
 
     pub fn recent_games(&self, limit: usize) -> Vec<&GameCardModel> {
-        self.games.iter().rev().take(limit).collect()
+        self.games.iter().rev().take(limit).map(|game| &**game).collect()
     }
 
     pub fn demo_seed() -> Self {
@@ -332,6 +346,7 @@ impl CatalogStore {
                 installed,
                 multiplayer: Some(multiplayer),
             })
+            .map(Rc::new)
             .collect();
 
         Self {
@@ -1045,7 +1060,7 @@ impl AppStores {
     pub fn selected_game<'a>(&self, cx: &'a App) -> Option<&'a GameCardModel> {
         let catalog = self.catalog.read(cx);
         let id = catalog.selected_game_id.as_deref()?;
-        catalog.games.iter().find(|game| game.canonical_id == id)
+        catalog.games.iter().find(|game| game.canonical_id == id).map(|game| &**game)
     }
 
     /// Jugadores que se muestran en el tablero y en la barra superior.
@@ -1288,10 +1303,10 @@ mod tests {
     fn search_ignores_case_and_accents() {
         let mut catalog = CatalogStore::default();
         catalog.games = vec![
-            real_game("Pokémon Édition", GameSource::Steam),
-            real_game("Ōkami HD", GameSource::GogGalaxy),
+            real_game("Pokémon Édition", GameSource::Steam).into(),
+            real_game("Ōkami HD", GameSource::GogGalaxy).into(),
         ];
-        for (query, found) in [("POKEMON", 1), ("  édi ", 1), ("okami", 1), ("zelda", 0), ("", 2)] {
+        for (query, found) in [("POKEMON", 1), ("  édi ", 1), ("okami", 1), ("I h", 1), ("HD", 1), ("hdx", 0), ("ñ", 1), ("zelda", 0), ("", 2)] {
             catalog.search_query = query.into();
             assert_eq!(catalog.visible_games(0).len(), found, "{query}");
         }

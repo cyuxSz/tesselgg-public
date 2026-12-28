@@ -659,7 +659,7 @@ pub fn run_app() {
                                     .iter_mut()
                                     .find(|game| game.canonical_id == game_id)
                                 {
-                                    game.thumbnail_path = Some(thumbnail_path);
+                                    std::rc::Rc::make_mut(game).thumbnail_path = Some(thumbnail_path);
                                 }
                                 cx.notify();
                             });

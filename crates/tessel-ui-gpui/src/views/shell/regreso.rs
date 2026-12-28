@@ -89,7 +89,7 @@ struct LugarCatalogo {
 impl LugarCatalogo {
     fn de(catalogo: &CatalogStore) -> Self {
         Self {
-            juegos: catalogo.games.clone(),
+            juegos: catalogo.games.iter().map(|juego| (**juego).clone()).collect(),
             elegido: catalogo.selected_game_id.clone(),
             busqueda: catalogo.search_query.clone(),
             tienda: catalogo.active_store_filter,
@@ -101,7 +101,7 @@ impl LugarCatalogo {
     }
 
     fn poner(self, catalogo: &mut CatalogStore) {
-        catalogo.games = self.juegos;
+        catalogo.games = self.juegos.into_iter().map(Into::into).collect();
         catalogo.selected_game_id = self.elegido;
         catalogo.search_query = self.busqueda;
         catalogo.active_store_filter = self.tienda;

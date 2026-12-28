@@ -179,11 +179,11 @@ impl CollectionKind {
     fn matches(self, game: &GameCardModel) -> bool {
         match self {
             Self::All => true,
-            Self::Steam => source_label(&game.source) == "Steam",
-            Self::Gog => source_label(&game.source) == "GOG",
-            Self::Epic => source_label(&game.source) == "Epic",
-            Self::BattleNet => source_label(&game.source) == "Battle.net",
-            Self::Local => source_label(&game.source) == "Local",
+            Self::Steam => game.source == GameSource::Steam,
+            Self::Gog => game.source == GameSource::GogGalaxy,
+            Self::Epic => game.source == GameSource::EpicGames,
+            Self::BattleNet => game.source == GameSource::BattleNet,
+            Self::Local => game.source == GameSource::LocalCustom,
         }
     }
 }
@@ -194,44 +194,18 @@ enum LibraryViewMode {
     All,
 }
 
-#[derive(Clone)]
-struct CollectionEntry {
-    id: String,
-    title: String,
-    store_label: &'static str,
-    installed: bool,
-    reference: &'static super::u7_data::Game,
-    game: Rc<GameCardModel>,
-}
-
-impl CollectionEntry {
-    fn new(game: &Rc<GameCardModel>) -> Self {
-        Self {
-            id: game.canonical_id.clone(),
-            title: game.title.clone(),
-            store_label: source_label(&game.source),
-            installed: game.installed,
-            reference: super::u7_data::art_for(&game.canonical_id),
-            game: Rc::clone(game),
-        }
-    }
-
-    fn cover_path(&self) -> Option<&Path> {
-        let game = &self.game;
-        game.thumbnail_path
-            .as_deref()
-            .or(game.preferred_cover.as_deref())
-    }
+fn cover_path(game: &GameCardModel) -> Option<&Path> {
+    game.thumbnail_path.as_deref().or(game.preferred_cover.as_deref())
 }
 
 fn collection_entries(
     games: &[Rc<GameCardModel>],
     collection: CollectionKind,
-) -> Vec<CollectionEntry> {
+) -> Vec<Rc<GameCardModel>> {
     games
         .iter()
         .filter(|game| collection.matches(game))
-        .map(CollectionEntry::new)
+        .cloned()
         .collect()
 }
 
@@ -269,8 +243,8 @@ fn envelope_widths(available: f32, columns: usize) -> impl Iterator<Item = f32> 
 }
 
 /// Suma de horas conocidas, o «Sin registro» si no se conoce ninguna.
-fn total_hours_label(entries: &[CollectionEntry], idioma: Idioma) -> String {
-    let hours: Vec<f32> = entries.iter().filter_map(|e| e.game.hours_played).collect();
+fn total_hours_label(entries: &[Rc<GameCardModel>], idioma: Idioma) -> String {
+    let hours: Vec<f32> = entries.iter().filter_map(|e| e.hours_played).collect();
     if hours.is_empty() {
         general::SIN_REGISTRO.get(idioma).to_owned()
     } else {
@@ -825,7 +799,7 @@ impl LibraryView {
         scanning: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let recent: Vec<_> = games.iter().take(5).map(CollectionEntry::new).collect();
+        let recent: Vec<_> = games.iter().take(5).cloned().collect();
         let n = recent.len();
         let vw = f32::from(viewport.width);
         let avail = cards::available(vw, dock.side);
@@ -843,15 +817,15 @@ impl LibraryView {
             .into_iter()
             .enumerate()
             .map(|(i, entry)| {
-                let active = selected.as_deref() == Some(entry.id.as_str()) && dock.open;
-                let hover = self.hovered.as_deref() == Some(&format!("recent-{}", entry.id));
+                let active = selected.as_deref() == Some(entry.canonical_id.as_str()) && dock.open;
+                let hover = self.hovered.as_deref() == Some(&format!("recent-{}", entry.canonical_id));
                 (i, entry, active, hover)
             })
             .collect();
         order.sort_by_key(|(_, _, active, hover)| (*hover, *active));
         let mut shift = vec![0.; n];
         for (i, e, _, _) in &order {
-            let lift = self.motion_for(&format!("recent-{}", e.id))[0];
+            let lift = self.motion_for(&format!("recent-{}", e.canonical_id))[0];
             if *i > 0 {
                 shift[i - 1] -= 4. * lift;
             }
@@ -1066,8 +1040,7 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> Div {
         let idioma = self.stores.idioma(cx);
-        let entries = collection_entries(games, CollectionKind::All);
-        let count = entries.len();
+        let count = games.len();
         div()
             .w_full()
             .flex()
@@ -1082,7 +1055,7 @@ impl LibraryView {
                     .child(i18n::conteo_resultados(idioma, count)),
             )
             .child(self.render_games_grid(
-                &entries,
+                games,
                 selected_id,
                 viewport,
                 dock,
@@ -1246,7 +1219,7 @@ impl LibraryView {
 
     fn render_fan_stage(
         &self,
-        entries: &[CollectionEntry],
+        entries: &[Rc<GameCardModel>],
         selected_id: Option<&str>,
         viewport: Size<Pixels>,
         dock: DockSpace,
@@ -1255,10 +1228,10 @@ impl LibraryView {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let visible: Vec<&CollectionEntry> = entries.iter().take(7).collect();
+        let visible: Vec<&Rc<GameCardModel>> = entries.iter().take(7).collect();
         let n = visible.len();
         self.fan_ids
-            .replace(visible.iter().map(|entry| format!("fan-{}", entry.id)).collect());
+            .replace(visible.iter().map(|entry| format!("fan-{}", entry.canonical_id)).collect());
         if n == 0 {
             let idioma = self.stores.idioma(cx);
             return div()
@@ -1298,14 +1271,14 @@ impl LibraryView {
             .h(px(h + 72.));
         let mut order: Vec<_> = (0..n).collect();
         order.sort_by_key(|&i| {
-            let hover = self.hovered.as_deref() == Some(&format!("fan-{}", visible[i].id));
+            let hover = self.hovered.as_deref() == Some(&format!("fan-{}", visible[i].canonical_id));
             (
                 hover,
-                selected_id == Some(visible[i].id.as_str()),
+                selected_id == Some(visible[i].canonical_id.as_str()),
                 cards::pose(i, n, Some(focused)).2,
             )
         });
-        let lift = |i: usize| self.motion_for(&format!("fan-{}", visible[i].id))[0];
+        let lift = |i: usize| self.motion_for(&format!("fan-{}", visible[i].canonical_id))[0];
         for i in order {
             let entry = visible[i];
             let (angle, y, _) = if decks {
@@ -1316,7 +1289,7 @@ impl LibraryView {
             let left = if i > 0 { lift(i - 1) } else { 0. };
             let right = if i + 1 < n { lift(i + 1) } else { 0. };
             let x = 18. + i as f32 * step + if decks { 6. * (left - right) } else { 0. };
-            let selected = selected_id == Some(entry.id.as_str())
+            let selected = selected_id == Some(entry.canonical_id.as_str())
                 || (selected_id.is_none() && decks && i == focused && entry.installed);
             let target = 32. + y;
             let card = self
@@ -1337,7 +1310,7 @@ impl LibraryView {
             } else {
                 canvas = canvas.child(
                     card.with_animation(
-                        SharedString::from(format!("deal-{}", entry.id)),
+                        SharedString::from(format!("deal-{}", entry.canonical_id)),
                         Animation::new(Duration::from_millis(300 + 26 * i as u64))
                             .with_easing(move |t| cards::deal_progress(i, t)),
                         move |el, t| el.opacity(t).top(px(target + 20. * (1. - t))),
@@ -1376,7 +1349,7 @@ impl LibraryView {
 
     fn render_games_grid(
         &self,
-        entries: &[CollectionEntry],
+        entries: &[Rc<GameCardModel>],
         selected_id: Option<&str>,
         viewport: Size<Pixels>,
         dock: DockSpace,
@@ -1417,7 +1390,7 @@ impl LibraryView {
         for chunk in entries.chunks(cols).skip(drawn.start).take(drawn.len()) {
             let mut row = div().w_full().flex().gap(px(gap));
             for entry in chunk {
-                let selected = selected_id == Some(entry.id.as_str());
+                let selected = selected_id == Some(entry.canonical_id.as_str());
                 row = row.child(self.card(
                     entry,
                     "grid",
@@ -1437,7 +1410,7 @@ impl LibraryView {
 
     fn render_details_table(
         &self,
-        entries: &[CollectionEntry],
+        entries: &[Rc<GameCardModel>],
         viewport: Size<Pixels>,
         is_loading_list: bool,
         static_mode: bool,
@@ -1451,7 +1424,7 @@ impl LibraryView {
         let total_hours = total_hours_label(entries, idioma);
         let max_players = entries
             .iter()
-            .filter_map(|e| e.game.max_players())
+            .filter_map(|e| e.max_players())
             .max()
             .map_or_else(|| general::SIN_VERIFICAR.get(idioma).to_owned(), |max| max.to_string());
 
@@ -1679,12 +1652,12 @@ impl LibraryView {
             .pb(px((entries.len() - drawn.end) as f32 * ROW))
             .child(long.watch(drawn.clone()));
         for (idx, entry) in entries.iter().enumerate().skip(drawn.start).take(drawn.len()) {
-            let id = entry.id.clone();
-            let id_btn = entry.id.clone();
+            let id = entry.canonical_id.clone();
+            let id_btn = entry.canonical_id.clone();
             let title = entry.title.clone();
-            let store = entry.store_label;
-            let hours = entry.game.hours_label(idioma);
-            let players = entry.game.players_label(idioma);
+            let store = entry.source.label();
+            let hours = entry.hours_label(idioma);
+            let players = entry.players_label(idioma);
             let status_badge: Div = if entry.installed {
                 div()
                     .px(px(8.0))
@@ -1700,12 +1673,12 @@ impl LibraryView {
             } else {
                 super::artwork::cloud_chip(idioma)
             };
-            let cover_path = entry.cover_path();
+            let cover_path = cover_path(entry);
             let row_group = SharedString::from(format!("details-row-hover-{id}"));
             let thumb = super::artwork::cover_for_spec(
                 super::artwork::CoverSpec {
-                    game_id: &entry.id,
-                    reference: entry.reference,
+                    game_id: &entry.canonical_id,
+                    reference: crate::views::u7_data::art_for(&entry.canonical_id),
                     title: None,
                     thumbnail_path: cover_path,
                     installed: entry.installed,
@@ -2020,7 +1993,7 @@ impl LibraryView {
     /// Estilo A — ORIGINAL: fiel 1:1 al prototipo U7 (abanico + Ver todos con pestañas de tienda y Juegos/Detalles).
     fn render_collection_original(
         &mut self,
-        entries: &[CollectionEntry],
+        entries: &[Rc<GameCardModel>],
         collection: CollectionKind,
         viewport: Size<Pixels>,
         dock: DockSpace,
@@ -2169,7 +2142,7 @@ impl LibraryView {
     /// abanico, Juegos/Detalles con tabla completa, estado "Falta algo" y acciones rápidas.
     fn render_collection_tarjeta(
         &mut self,
-        entries: &[CollectionEntry],
+        entries: &[Rc<GameCardModel>],
         collection: CollectionKind,
         viewport: Size<Pixels>,
         dock: DockSpace,
@@ -2547,7 +2520,7 @@ impl Render for LibraryView {
         let (games, total, searching, demo, selected_id, is_scanning) = {
             let catalog = self.stores.catalog.read(cx);
             let games: Vec<Rc<GameCardModel>> =
-                catalog.visible_games(pads).into_iter().cloned().map(Rc::new).collect();
+                catalog.visible_games(pads).into_iter().cloned().collect();
             (
                 games,
                 catalog.games.len(),
@@ -2747,22 +2720,6 @@ impl Render for LibraryView {
     }
 }
 
-fn source_label(source: &GameSource) -> &'static str {
-    let value = format!("{source:?}").to_ascii_lowercase();
-
-    if value.contains("steam") {
-        "Steam"
-    } else if value.contains("epic") {
-        "Epic"
-    } else if value.contains("gog") {
-        "GOG"
-    } else if value.contains("battle") || value.contains("net") {
-        "Battle.net"
-    } else {
-        "Local"
-    }
-}
-
 #[cfg(test)]
 fn rows_for_games(game_count: usize) -> usize {
     game_count.div_ceil(5)
@@ -2855,11 +2812,10 @@ mod tests {
     fn collections_only_contain_catalog_games() {
         assert!(collection_entries(&[], CollectionKind::All).is_empty());
 
-        let games = crate::state::CatalogStore::with_samples(Idioma::Es).games;
-        let mut games: Vec<_> = games.into_iter().map(Rc::new).collect();
+        let mut games = crate::state::CatalogStore::with_samples(Idioma::Es).games;
         let titles: Vec<_> = collection_entries(&games, CollectionKind::Gog)
             .into_iter()
-            .map(|entry| entry.title)
+            .map(|entry| entry.title.clone())
             .collect();
         assert_eq!(titles, ["Cyberpunk 2077", "The Witcher 3"]);
 

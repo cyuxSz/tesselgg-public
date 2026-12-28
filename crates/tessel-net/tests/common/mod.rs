@@ -3,6 +3,7 @@
 
 use std::{
     env, fs,
+    io::ErrorKind,
     net::Ipv4Addr,
     path::Path,
     process::{Child, Command, Stdio},
@@ -104,5 +105,9 @@ impl Drop for Other {
 }
 
 pub fn signaled(name: &str) -> bool {
-    Path::new(name).try_exists().unwrap()
+    match Path::new(name).try_exists() {
+        // Así contesta Windows mientras otro proceso termina de borrarlo.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => false,
+        found => found.unwrap(),
+    }
 }

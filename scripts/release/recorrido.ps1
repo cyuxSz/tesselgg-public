@@ -26,6 +26,39 @@ public static System.Collections.Generic.List<System.IntPtr> Of(int[] pids) {
     }, System.IntPtr.Zero);
     return found;
 }
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern System.IntPtr GetCurrentProcess();
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool CloseHandle(System.IntPtr handle);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern System.IntPtr LocalFree(System.IntPtr memory);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(System.IntPtr process, uint access, out System.IntPtr token);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(System.IntPtr token, uint flags, uint disabled, System.IntPtr disable, uint deleted, System.IntPtr delete, uint restricted, System.IntPtr restrict, out System.IntPtr result);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern bool ConvertStringSidToSidW(string text, out System.IntPtr sid);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+struct Label { public System.IntPtr Sid; public uint Attributes; }
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(System.IntPtr token, int kind, ref Label label, int size);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+struct Startup { public int Size; public System.IntPtr A, Desktop, Title; public int X, Y, W, H, CX, CY, Fill, Flags; public short Show, More; public System.IntPtr B, In, Out, Error; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+struct Started { public System.IntPtr Process, Thread; public int Pid, Tid; }
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern bool CreateProcessAsUserW(System.IntPtr token, string program, System.IntPtr line, System.IntPtr a, System.IntPtr b, bool inherit, uint flags, System.IntPtr environment, string folder, ref Startup startup, out Started started);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern uint WaitForSingleObject(System.IntPtr handle, uint milliseconds);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(System.IntPtr process, out uint code);
+static void Check(bool ok) { if (!ok) throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()); }
+// Abre el programa sin los permisos de administrador de quien llama y espera a que termine: su codigo, o -1 si sigue abierto.
+public static long RunAsNormalUser(string program, uint milliseconds) {
+    System.IntPtr mine, normal, sid; Started started;
+    Check(OpenProcessToken(GetCurrentProcess(), 0x02000000, out mine));
+    // LUA_TOKEN: lo mismo que quita Windows a quien no elige "Ejecutar como administrador".
+    Check(CreateRestrictedToken(mine, 4, 0, System.IntPtr.Zero, 0, System.IntPtr.Zero, 0, System.IntPtr.Zero, out normal));
+    Check(ConvertStringSidToSidW("S-1-16-8192", out sid));
+    var label = new Label { Sid = sid, Attributes = 0x20 };
+    Check(SetTokenInformation(normal, 25, ref label, System.Runtime.InteropServices.Marshal.SizeOf<Label>() + 12));
+    var startup = new Startup { Size = System.Runtime.InteropServices.Marshal.SizeOf<Startup>() };
+    Check(CreateProcessAsUserW(normal, program, System.IntPtr.Zero, System.IntPtr.Zero, System.IntPtr.Zero, false, 0, System.IntPtr.Zero, System.IO.Path.GetDirectoryName(program), ref startup, out started));
+    uint code = 0;
+    bool done = WaitForSingleObject(started.Process, milliseconds) == 0 && GetExitCodeProcess(started.Process, out code);
+    CloseHandle(started.Thread); CloseHandle(started.Process); CloseHandle(normal); CloseHandle(mine); LocalFree(sid);
+    return done ? code : -1;
+}
 '@
 
 $exe = (Get-Item -LiteralPath (Join-Path $Folder 'tesselgg.exe')).FullName
@@ -159,6 +192,11 @@ try {
     Assert ($third.WaitForExit(20000) -and $third.ExitCode -eq 0) 'abrirla desde otra carpeta no deja otra copia'
     Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'sigue habiendo una sola ventana'
 
+    # La app abierta como administrador y otra copia abierta como siempre: Windows no deja que esta le mande casi nada.
+    Assert ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'el recorrido corre como administrador'
+    Assert ([Tessel.Win]::RunAsNormalUser($exe, 20000) -eq 0) 'sin permisos de administrador tampoco deja otra copia'
+    Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'la abierta como administrador sigue sola'
+
     Push-Button '^Settings$'
     [void](Find-Button '^See new versions$')
     Assert $true 'Ajustes dice como ver versiones nuevas'
@@ -226,11 +264,11 @@ try {
 
     # Pedirla a media partida, tambien desde la otra carpeta, la trae sin cerrar el juego.
     $watching = Get-Process -Id (Get-Ids $exe)[0]
-    Start-Process -FilePath $other
+    Assert ([Tessel.Win]::RunAsNormalUser($other, 30000) -eq 0) 'una copia sin permisos de administrador la despierta y se cierra'
     Wait-For 'la app vuelve a media partida' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')
     Assert ((Get-Windows $exe).Count -eq 1 -and (Get-Windows $game).Count -eq 2) 'vuelve sin cerrar las copias'
-    Wait-For 'la copia de la otra carpeta se cierra' { -not (Get-Ids $other) } 30 | Out-Null
+    Assert (-not (Get-Ids $other)) 'no queda abierta la copia de la otra carpeta'
     # Dentro de los dos minutos: ahora las acomoda la app, sin el vigilante.
     Assert ($watching.WaitForExit(20000)) 'el vigilante se va al volver la app'
     & $change 1

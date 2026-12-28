@@ -1622,12 +1622,12 @@ mod tests {
     #[::core::prelude::v1::test]
     fn counter_matches_the_library_and_unknown_is_not_solo() {
         let mut catalog = CatalogStore::with_samples(Idioma::Es);
-        let mut real = catalog.games[0].clone();
+        let mut real = GameCardModel::clone(&catalog.games[0]);
         real.canonical_id = "real".into();
         real.title = "Juego real".into();
         real.multiplayer = None;
         real.hours_played = None;
-        catalog.games.push(real.clone());
+        catalog.games.push(real.clone().into());
 
         for c in [
             FilterCriteria { store: StoreFilter::Gog, ..Default::default() },
@@ -1665,12 +1665,13 @@ mod tests {
         let mut games = CatalogStore::with_samples(Idioma::Es).games;
         for multiplayer in [None, Some(true), Some(false)] {
             // Un juego real: instalado, pero sin nadie que lo haya comprobado.
-            games.push(GameCardModel {
+            let real = GameCardModel {
                 canonical_id: "real".into(),
                 installed: true,
                 multiplayer,
-                ..games[0].clone()
-            });
+                ..GameCardModel::clone(&games[0])
+            };
+            games.push(real.into());
         }
         for pads in [0, 2] {
             for game in &games {

@@ -7,7 +7,7 @@ mod layout;
 mod motion;
 mod widgets;
 
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
@@ -757,7 +757,7 @@ impl SessionDockView {
                                 this.stores.catalog.update(cx, |catalog, _| {
                                     let known = catalog.games.iter_mut().find(|known| known.canonical_id == id);
                                     if let Some(known) = known {
-                                        known.editions.clone_from(&game.editions);
+                                        Rc::make_mut(known).editions.clone_from(&game.editions);
                                     }
                                 });
                                 this.launch_game(&game, cx);
@@ -1159,7 +1159,7 @@ mod tests {
             dock.launch_mode = LaunchMode::SplitScreen;
             dock.stores.controller.update(cx, |controller, _| controller.set_window_active(true));
             dock.stores.catalog.update(cx, |catalog, _| {
-                catalog.games = vec![local_game("uno")];
+                catalog.games = vec![local_game("uno").into()];
                 catalog.selected_game_id = Some("uno".into());
             });
             dock.check_memory(cx, || Memory { ram: Some((8 << 30, 1 << 30)), dedicated_vram: None });
@@ -1252,7 +1252,7 @@ mod tests {
         dock.update(cx, |dock, cx| {
             dock.launch_mode = LaunchMode::SplitScreen;
             dock.stores.catalog.update(cx, |catalog, _| {
-                catalog.games = vec![local_game("uno")];
+                catalog.games = vec![local_game("uno").into()];
                 catalog.selected_game_id = Some("uno".to_owned());
             });
         });
