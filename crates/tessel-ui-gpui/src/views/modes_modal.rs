@@ -596,7 +596,7 @@ impl ModeGame {
 
     fn display_hours(&self, idioma: Idioma) -> String {
         match self.hours_played {
-            Some(hours) => format!("{hours:.0} h"),
+            Some(hours) => crate::state::tiempo_jugado(hours),
             None => general::SIN_REGISTRO.get(idioma).to_owned(),
         }
     }

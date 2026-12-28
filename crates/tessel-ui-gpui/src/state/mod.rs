@@ -75,8 +75,19 @@ impl GameCardModel {
     pub fn hours_label(&self, idioma: Idioma) -> String {
         self.hours_played.map_or_else(
             || idioma::general::SIN_REGISTRO.get(idioma).to_owned(),
-            |hours| format!("{hours:.0} h"),
+            tiempo_jugado,
         )
+    }
+}
+
+pub(crate) fn tiempo_jugado(horas: f32) -> String {
+    if horas < 1. / 60. {
+        "<1 min".to_owned()
+    } else if horas < 1. {
+        let minutos = (horas * 60.).round().clamp(1., 59.);
+        format!("{minutos:.0} min")
+    } else {
+        format!("{horas:.0} h")
     }
 }
 
@@ -1257,6 +1268,17 @@ mod tests {
             cover_url: None,
         }]);
         entry.into_iter().next().unwrap().into()
+    }
+
+    #[test]
+    fn partidas_cortas_en_minutos() {
+        let mut juego = real_game("Uno", GameSource::LocalCustom);
+        for (segundos, texto) in [(5, "<1 min"), (900, "15 min"), (3599, "59 min"), (3600, "1 h")] {
+            juego.hours_played = Some(segundos as f32 / 3600.);
+            for idioma in Idioma::ALL {
+                assert_eq!(juego.hours_label(idioma), texto);
+            }
+        }
     }
 
     #[test]

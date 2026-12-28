@@ -244,12 +244,10 @@ fn envelope_widths(available: f32, columns: usize) -> impl Iterator<Item = f32> 
 
 /// Suma de horas conocidas, o «Sin registro» si no se conoce ninguna.
 fn total_hours_label(entries: &[Rc<GameCardModel>], idioma: Idioma) -> String {
-    let hours: Vec<f32> = entries.iter().filter_map(|e| e.hours_played).collect();
-    if hours.is_empty() {
-        general::SIN_REGISTRO.get(idioma).to_owned()
-    } else {
-        format!("{:.0} h", hours.iter().sum::<f32>())
-    }
+    entries.iter().filter_map(|e| e.hours_played).reduce(|a, b| a + b).map_or_else(
+        || general::SIN_REGISTRO.get(idioma).to_owned(),
+        crate::state::tiempo_jugado,
+    )
 }
 
 #[derive(Clone, Copy)]
