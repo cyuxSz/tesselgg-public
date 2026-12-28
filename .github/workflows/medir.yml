@@ -1,0 +1,27 @@
+name: Medir la busqueda
+on: { push: { branches: ['nube/busqueda'] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: '${{ github.token }}', PYTHONUTF8: '1' }
+jobs:
+  busqueda:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - shell: bash
+        run: |
+          apps=""
+          while read -r nombre corrida; do gh run download "$corrida" -R "$GITHUB_REPOSITORY" -n TesselGG -D "$nombre"; apps="$apps $nombre"; done < apps.txt
+          python medir.py $apps
+  administrador:
+    strategy: { fail-fast: false, matrix: { corrida: ['52186341591', '52194458317'] } }
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - shell: pwsh
+        run: |
+          gh run download ${{ matrix.corrida }} -R $env:GITHUB_REPOSITORY -n TesselGG -D "$env:RUNNER_TEMP/app"
+          ./recorrido.ps1 -Folder "$env:RUNNER_TEMP/app"
