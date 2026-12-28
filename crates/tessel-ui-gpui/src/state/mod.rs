@@ -1,4 +1,5 @@
 mod mandos;
+mod recientes;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -29,6 +30,8 @@ pub struct GameCardModel {
     pub thumbnail_path: Option<PathBuf>,
     /// `None` si no hay registro de horas.
     pub hours_played: Option<f32>,
+    /// La última partida abierta desde aquí, en segundos desde 1970.
+    pub last_played: Option<u64>,
     pub installed: bool,
     /// `None` si nadie lo ha verificado.
     pub multiplayer: Option<bool>,
@@ -60,8 +63,11 @@ impl GameCardModel {
         }
     }
 
-    pub fn last_played_label(&self, idioma: Idioma) -> &'static str {
-        match self.sample().map(|game| game.last_played_order) {
+    pub fn last_played_label(&self, idioma: Idioma) -> String {
+        if let Some(last) = self.last_played {
+            return recientes::hace(idioma, last);
+        }
+        let label = match self.sample().map(|game| game.last_played_order) {
             None => idioma::general::SIN_REGISTRO.get(idioma),
             Some(1 | 2) => idioma::general::HACE_5_DIAS.get(idioma),
             Some(3 | 4) => idioma::general::HACE_1_SEM.get(idioma),
@@ -69,14 +75,26 @@ impl GameCardModel {
             Some(7) => idioma::general::HACE_3_SEM.get(idioma),
             Some(8) => idioma::general::HACE_4_SEM.get(idioma),
             Some(_) => idioma::general::HACE_1_MES.get(idioma),
-        }
+        };
+        label.to_owned()
     }
 
     pub fn hours_label(&self, idioma: Idioma) -> String {
         self.hours_played.map_or_else(
             || idioma::general::SIN_REGISTRO.get(idioma).to_owned(),
-            |hours| format!("{hours:.0} h"),
+            tiempo_jugado,
         )
+    }
+}
+
+pub(crate) fn tiempo_jugado(horas: f32) -> String {
+    if horas < 1. / 60. {
+        "<1 min".to_owned()
+    } else if horas < 1. {
+        let minutos = (horas * 60.).round().clamp(1., 59.);
+        format!("{minutos:.0} min")
+    } else {
+        format!("{horas:.0} h")
     }
 }
 
@@ -120,6 +138,7 @@ impl From<UnifiedGameEntry> for GameCardModel {
             preferred_cover: entry.preferred_cover.clone(),
             thumbnail_path: entry.preferred_cover,
             hours_played: None,
+            last_played: None,
             installed,
             multiplayer: None,
         }
@@ -130,6 +149,7 @@ impl From<UnifiedGameEntry> for GameCardModel {
 pub struct CatalogStore {
     /// Cada dibujado reparte esta lista: compartir el juego evita copiarlo.
     pub games: Vec<Rc<GameCardModel>>,
+    pub(crate) historial: crate::historial::Historial,
     pub active_store_filter: Option<GameSource>,
     pub search_query: String,
     pub filter_most_hours: bool,
@@ -151,6 +171,7 @@ impl Default for CatalogStore {
     fn default() -> Self {
         Self {
             games: Vec::new(),
+            historial: Default::default(),
             active_store_filter: None,
             search_query: String::new(),
             filter_most_hours: false,
@@ -241,6 +262,7 @@ impl CatalogStore {
             self.games.extend(games);
         } else {
             self.games = games.collect();
+            self.aplicar_historial();
         }
         // Sigue en marcha mientras falten los que se pidieron detrás.
         if self.scans_queued > 0 {
@@ -263,6 +285,7 @@ impl CatalogStore {
                 preferred_cover: None,
                 thumbnail_path: None,
                 hours_played: Some(game.hours as f32),
+                last_played: None,
                 installed: game.installed,
                 multiplayer: Some(game.max_players > 1),
             })
@@ -343,6 +366,7 @@ impl CatalogStore {
                 preferred_cover: None,
                 thumbnail_path: None,
                 hours_played: None,
+                last_played: None,
                 installed,
                 multiplayer: Some(multiplayer),
             })
@@ -1257,6 +1281,17 @@ mod tests {
             cover_url: None,
         }]);
         entry.into_iter().next().unwrap().into()
+    }
+
+    #[test]
+    fn partidas_cortas_en_minutos() {
+        let mut juego = real_game("Uno", GameSource::LocalCustom);
+        for (segundos, texto) in [(5, "<1 min"), (900, "15 min"), (3599, "59 min"), (3600, "1 h")] {
+            juego.hours_played = Some(segundos as f32 / 3600.);
+            for idioma in Idioma::ALL {
+                assert_eq!(juego.hours_label(idioma), texto);
+            }
+        }
     }
 
     #[test]

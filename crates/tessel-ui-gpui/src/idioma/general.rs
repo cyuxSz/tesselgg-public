@@ -28,6 +28,8 @@ pares! {
     pub const SIN_REGISTRO = ("No record", "Sin registro");
     pub const MULTIJUGADOR = ("Multiplayer", "Multijugador");
     pub const SIN_VERIFICAR = ("Unverified", "Sin verificar");
+    pub const HOY = ("today", "hoy");
+    pub const AYER = ("yesterday", "ayer");
     pub const HACE_5_DIAS = ("5 days ago", "hace 5 días");
     pub const HACE_1_SEM = ("1 wk ago", "hace 1 sem.");
     pub const HACE_2_SEM = ("2 wks ago", "hace 2 sem.");
@@ -94,5 +96,21 @@ pub fn no_se_pudieron_leer_mandos(idioma: Idioma, error: &str) -> String {
     match idioma {
         Idioma::En => format!("Could not read controllers: {error}"),
         Idioma::Es => format!("No se pudieron leer los mandos: {error}"),
+    }
+}
+
+/// Cuánto hace de una partida, en días del calendario.
+pub fn hace_dias(idioma: Idioma, dias: u64) -> String {
+    match (dias, idioma) {
+        (0, _) => HOY.get(idioma).to_owned(),
+        (1, _) => AYER.get(idioma).to_owned(),
+        (2..7, Idioma::En) => format!("{dias} days ago"),
+        (2..7, Idioma::Es) => format!("hace {dias} días"),
+        (7..14, _) => HACE_1_SEM.get(idioma).to_owned(),
+        (14..30, Idioma::En) => format!("{} wks ago", dias / 7),
+        (14..30, Idioma::Es) => format!("hace {} sem.", dias / 7),
+        (30..60, _) => HACE_1_MES.get(idioma).to_owned(),
+        (_, Idioma::En) => format!("{} mos ago", dias / 30),
+        (_, Idioma::Es) => format!("hace {} meses", dias / 30),
     }
 }

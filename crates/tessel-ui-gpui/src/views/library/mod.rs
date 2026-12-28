@@ -244,12 +244,10 @@ fn envelope_widths(available: f32, columns: usize) -> impl Iterator<Item = f32> 
 
 /// Suma de horas conocidas, o «Sin registro» si no se conoce ninguna.
 fn total_hours_label(entries: &[Rc<GameCardModel>], idioma: Idioma) -> String {
-    let hours: Vec<f32> = entries.iter().filter_map(|e| e.hours_played).collect();
-    if hours.is_empty() {
-        general::SIN_REGISTRO.get(idioma).to_owned()
-    } else {
-        format!("{:.0} h", hours.iter().sum::<f32>())
-    }
+    entries.iter().filter_map(|e| e.hours_played).reduce(|a, b| a + b).map_or_else(
+        || general::SIN_REGISTRO.get(idioma).to_owned(),
+        crate::state::tiempo_jugado,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -876,6 +874,10 @@ impl LibraryView {
             envelopes = envelopes.child(row);
         }
         let idioma = self.stores.idioma(cx);
+        // Con otro orden, los primeros no son los últimos jugados.
+        let by_date = self.stores.catalog.read(cx).criteria.order == super::filters::QuickOrder::Recent;
+        let recorded = games.iter().any(|game| game.last_played.is_some());
+        let latest = demo || (by_date && recorded);
         let heading = |s: &'static str| {
             div()
                 .text_size(px(17.))
@@ -939,16 +941,16 @@ impl LibraryView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading(if demo {
+                    .child(heading(if latest {
                         i18n::RECIENTES.get(idioma)
                     } else {
                         i18n::TUS_JUEGOS.get(idioma)
                     }))
-                    .child(note(if demo {
+                    .when(latest || !recorded, |el| el.child(note(if latest {
                         i18n::ULTIMA_SESION_UN_CLIC.get(idioma)
                     } else {
                         i18n::SIN_REGISTRO_RECIENTES.get(idioma)
-                    })),
+                    }))),
             )
             .child(row)
             .child(

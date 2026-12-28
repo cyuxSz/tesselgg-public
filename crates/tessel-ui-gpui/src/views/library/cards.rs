@@ -387,7 +387,7 @@ impl LibraryView {
         let meta = if !recent {
             format!("{} · {last_played}", entry.players_label(idioma))
         } else if entry.hours_played.is_none() {
-            last_played.to_owned()
+            last_played
         } else {
             format!("{last_played} · {}", entry.hours_label(idioma))
         };

@@ -1111,6 +1111,7 @@ mod tests {
                 preferred_cover: None,
                 thumbnail_path: None,
                 hours_played: None,
+                last_played: None,
                 installed: true,
                 multiplayer: None,
             })];

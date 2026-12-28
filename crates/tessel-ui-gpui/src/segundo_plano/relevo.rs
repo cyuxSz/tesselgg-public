@@ -81,6 +81,12 @@ impl Motivo {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Regreso {
+    pub lugar: String,
+    pub historial: Option<u64>,
+}
+
 /// Lo que recibe el vigilante. `lugar` no lo mira: se lo devuelve a la app.
 #[derive(Serialize, Deserialize)]
 struct Encargo {
@@ -89,7 +95,7 @@ struct Encargo {
     partida: Cedido,
     /// Si todavía se acomodan las ventanas de las copias.
     ventanas: Option<acomodo::Cedido>,
-    lugar: String,
+    regreso: Regreso,
 }
 
 /// Una línea, sin el salto. El JSON no lleva saltos dentro.
@@ -106,7 +112,7 @@ pub fn recibir<T: DeserializeOwned>() -> Option<T> {
 
 /// El juego que sigue abierto.
 #[derive(Serialize, Deserialize)]
-pub struct Partidas(pub(super) Cedido);
+pub struct Partidas(pub(super) Cedido, pub(super) Option<u64>);
 
 /// Le dice al vigilante que la app ya está en su sitio: hasta entonces él no se va.
 pub fn ya_volvi() {
@@ -134,9 +140,9 @@ impl Vigilante {
         idioma: Idioma,
         partida: Cedido,
         ventanas: Option<acomodo::Cedido>,
-        lugar: String,
+        regreso: Regreso,
     ) -> io::Result<Self> {
-        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, ventanas, lugar })?;
+        let encargo = serde_json::to_string(&Encargo { clave, idioma, partida, ventanas, regreso })?;
         let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
         let preparar = |hijo: &mut Child| {
             let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
@@ -197,12 +203,13 @@ pub fn vigilar_si_toca(datos: impl FnOnce() -> Option<PathBuf>) -> bool {
     if std::env::args().nth(1).as_deref() != Some(VIGILAR) {
         return false;
     }
-    if let Some(datos) = datos() {
-        fallos::vigilar(&datos, Parte::Vigilante);
+    let datos = datos();
+    if let Some(datos) = &datos {
+        fallos::vigilar(datos, Parte::Vigilante);
     }
     let mut entrada = BufReader::new(io::stdin().lock());
     match leer_linea(&mut entrada).map(|linea| serde_json::from_str(&linea)) {
-        Some(Ok(encargo)) => vigilar(encargo, entrada),
+        Some(Ok(encargo)) => vigilar(encargo, entrada, datos),
         // Lo recibido dice a qué se juega: no se escribe.
         Some(Err(_)) => fallos::anotar("the watcher did not understand what to watch"),
         None => fallos::anotar("the watcher was not told what to watch"),
@@ -228,8 +235,9 @@ fn seguir(ventanas: &Option<Arc<acomodo::Trabajo>>) {
     }
 }
 
-fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
-    let Encargo { clave, idioma, partida, ventanas, lugar } = encargo;
+fn vigilar(encargo: Encargo, mut entrada: impl BufRead, datos: Option<PathBuf>) {
+    let Encargo { clave, idioma, partida, ventanas, regreso } = encargo;
+    let Regreso { lugar, historial } = regreso;
     idioma::fijar_actual(idioma);
     // Como la app: si no, Windows le daría las medidas de las pantallas ya escaladas. Antes de la primera ventana.
     dpi_geometry::enable_per_monitor_v2_dpi_awareness();
@@ -305,7 +313,10 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
                     process_list::release_memory();
                 }
                 let estado = partida.ver(seguimiento.mirar(), Instant::now());
-                if estado.is_some_and(|estado| estado.es_final()) {
+                if estado == Some(super::Estado::Terminado) {
+                    if let (Some(dir), Some(clave)) = (&datos, historial) {
+                        crate::historial::Historial::desde_vigilante(dir, clave, crate::historial::ahora());
+                    }
                     Paso::Abrir(Motivo::Termino)
                 } else {
                     Paso::Seguir
@@ -319,7 +330,7 @@ fn vigilar(encargo: Encargo, mut entrada: impl BufRead) {
             Paso::Salir => return,
             Paso::Abrir(motivo) => {
                 // Si el juego sigue, la app necesita saber cuál es.
-                let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder()));
+                let sigue = (motivo != Motivo::Termino).then(|| Partidas(seguimiento.ceder(), historial));
                 let sigue = sigue.and_then(|sigue| serde_json::to_string(&sigue).ok()).unwrap_or_default();
                 // Desde aquí las mueve la app.
                 let cedido = ventanas.as_ref().map(|ventanas| {

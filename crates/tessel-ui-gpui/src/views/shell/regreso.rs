@@ -102,6 +102,7 @@ impl LugarCatalogo {
 
     fn poner(self, catalogo: &mut CatalogStore) {
         catalogo.games = self.juegos.into_iter().map(Into::into).collect();
+        catalogo.aplicar_historial();
         catalogo.selected_game_id = self.elegido;
         catalogo.search_query = self.busqueda;
         catalogo.active_store_filter = self.tienda;
