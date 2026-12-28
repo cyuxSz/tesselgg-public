@@ -521,7 +521,12 @@ fn del_icono(evento: TrayEvent, cx: &mut App) {
             let ya_minimizada = hwnd.is_some_and(background_window::is_minimized);
             plano.minimizada_por_la_app = !ya_minimizada;
             cx.spawn(async move |cx| {
-                hwnd.map(background_window::show_minimized);
+                if let Some(hwnd) = hwnd
+                    && !background_window::show_minimized(hwnd)
+                {
+                    // Sin el ícono no habría cómo llegar a ella.
+                    background_window::show(hwnd, None, false, true);
+                }
                 soltar_icono(icono, cx);
             })
             .detach();

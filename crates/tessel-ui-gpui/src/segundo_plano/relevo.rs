@@ -45,6 +45,8 @@ const ADELANTE: &str = "adelante";
 const MAXIMO: u64 = 64 * 1024 * 1024;
 /// Lo que se espera a que la app que vuelve tenga su ventana. Menos de lo que otra copia espera al ícono.
 const ESPERA_APP: Duration = Duration::from_secs(20);
+/// Y el vigilante, que mientras tanto tiene paradas las ventanas.
+const ESPERA_VIGILANTE: Duration = Duration::from_secs(10);
 /// Otra copia que pide abrir esta espera 25 segundos y luego se abre ella. Con más retraso que este ya no
 /// da tiempo, y quedarían dos.
 const AVISO_VIGENTE: Duration = Duration::from_secs(4);
@@ -138,14 +140,9 @@ impl Vigilante {
         let mut hijo = otra_copia(VIGILAR)?.stdout(Stdio::piped()).spawn()?;
         let preparar = |hijo: &mut Child| {
             let sin_tuberia = || io::Error::other("el vigilante no tiene entrada o salida");
-            let mut entrada = hijo.stdin.take().ok_or_else(sin_tuberia)?;
+            let entrada = hijo.stdin.take().ok_or_else(sin_tuberia)?;
             let salida = hijo.stdout.take().ok_or_else(sin_tuberia)?;
-            writeln!(entrada, "{encargo}")?;
-            entrada.flush()?;
-            match leer_linea(&mut BufReader::new(salida)).as_deref() {
-                Some(LISTO) => Ok(entrada),
-                _ => Err(io::Error::other("el vigilante no pudo empezar")),
-            }
+            encargar(entrada, salida, encargo, ESPERA_VIGILANTE)
         };
         match preparar(&mut hijo) {
             Ok(entrada) => Ok(Self { hijo, entrada }),
@@ -388,6 +385,26 @@ fn reabrir(motivo: Motivo, lugar: &str) -> io::Result<bool> {
     Ok(volvio)
 }
 
+/// Entrega el encargo y espera a que esté listo. Si se cuelga no se espera más: al cerrarlo, su hilo termina.
+fn encargar<E: Write + Send + 'static>(
+    mut entrada: E,
+    salida: impl Read + Send + 'static,
+    encargo: String,
+    espera: Duration,
+) -> io::Result<E> {
+    let (tx, respuesta) = mpsc::channel();
+    thread::Builder::new().name("tessel-encargo".to_owned()).spawn(move || {
+        let entregado = writeln!(entrada, "{encargo}").and_then(|()| entrada.flush());
+        let listo = entregado.is_ok() && leer_linea(&mut BufReader::new(salida)).as_deref() == Some(LISTO);
+        let _ = tx.send(listo.then_some(entrada));
+    })?;
+    match respuesta.recv_timeout(espera) {
+        Ok(Some(entrada)) => Ok(entrada),
+        Ok(None) => Err(io::Error::other("the watcher could not begin")),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the watcher did not answer")),
+    }
+}
+
 /// Entrega `lugar` y espera la respuesta en otro hilo: una app colgada no detiene al vigilante.
 fn confirmar(
     entrada: Option<impl Write + Send + 'static>,
@@ -454,7 +471,11 @@ mod tests {
         }
         let antes = Instant::now();
         assert!(!confirmar(Some(io::sink()), Some(Colgada), String::new(), Duration::from_millis(50)));
+        let sin_respuesta = encargar(io::sink(), Colgada, String::new(), Duration::from_millis(50));
+        assert_eq!(sin_respuesta.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(antes.elapsed() < Duration::from_secs(4));
+        assert!(encargar(io::sink(), &b"listo\n"[..], String::new(), Duration::from_secs(5)).is_ok());
+        assert!(encargar(io::sink(), &b""[..], String::new(), Duration::from_secs(5)).is_err());
     }
 
     #[test]

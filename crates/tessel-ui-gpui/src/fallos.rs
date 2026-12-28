@@ -74,7 +74,9 @@ impl Registro {
 }
 
 fn report(message: &str, place: &str, thread: &str, parte: Parte) -> String {
-    let message: String = without_folders(message).chars().take(MAX_MESSAGE).collect();
+    // Uno enorme no se copia entero: puede estar faltando memoria.
+    let start: String = message.chars().take(2 * MAX_MESSAGE).collect();
+    let message: String = without_folders(&start).chars().take(MAX_MESSAGE).collect();
     // De una dependencia sí interesa cuál es; su carpeta es la del equipo que compiló.
     let place = place
         .split_once("index.crates.io-")
@@ -106,10 +108,12 @@ fn without_folders(text: &str) -> String {
         let before = if i == 0 { ' ' } else { chars[i - 1] };
         let apart = !(before.is_alphanumeric() || matches!(before, '/' | '\\' | ':' | '.'));
         let share = at(i) == '\\' && at(i + 1) == '\\';
+        // Sin unidad: `\Users\Ana`. Otra barra suelta puede no ser una ruta.
+        let rooted = chars[i..].iter().take(7).collect::<String>().eq_ignore_ascii_case(r"\users\");
         let unix = at(i) == '/' && at(i + 1).is_alphanumeric() && !drive(i + 1);
         let url = chars[..i].ends_with(&['f', 'i', 'l', 'e', ':', '/', '/']);
         // La unidad va detrás de una barra en `\\?\C:\` y en `file:///C:/`.
-        if !(drive(i) && !before.is_alphanumeric() || apart && (share || unix) || url && unix) {
+        if !(drive(i) && !before.is_alphanumeric() || apart && (share || unix || rooted) || before == ':' && share || url && unix) {
             out.push(chars[i]);
             i += 1;
             continue;
@@ -128,8 +132,10 @@ fn without_folders(text: &str) -> String {
         let folder: String = parts.next_back().into_iter().flatten().collect();
         // Su carpeta puede estar en otro sitio. Detrás de la ruta puede venir más texto.
         let personal = user.as_ref().is_some_and(|user| {
-            let rest = name.to_lowercase().strip_prefix(user.as_str()).map(|rest| rest.starts_with(char::is_alphanumeric));
-            rest == Some(false)
+            let name = name.to_lowercase();
+            name.match_indices(user.as_str()).any(|(at, found)| {
+                !name[..at].ends_with(char::is_alphanumeric) && !name[at + found.len()..].starts_with(char::is_alphanumeric)
+            })
         });
         out.push_str("[...]");
         // `C:\Users\Ana`: ahí el nombre final es el del usuario.
@@ -175,7 +181,8 @@ fn forget_old(dir: &Path) -> io::Result<()> {
         fs::read_dir(dir)?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| is_ours(name)).collect();
     names.sort_unstable();
     for old in &names[..names.len().saturating_sub(KEEP)] {
-        fs::remove_file(dir.join(old))?;
+        // Uno que no se deja borrar no salva a los demás.
+        let _ = fs::remove_file(dir.join(old));
     }
     Ok(())
 }
@@ -285,6 +292,8 @@ mod tests {
             (r"c:/users/Ana/: no", "[...]: no"),
             (r"de D:\Ana\a.txt a E:\Ana\b.txt", "de [...]/a.txt a [...]/b.txt"),
             (r"\\casa\Ana\juego.exe: no", "[...]/juego.exe: no"),
+            (r"ruta:\\casa\Ana\juego.exe", "ruta:[...]/juego.exe"),
+            (r"no abre \Users\Ana\juego.exe", "no abre [...]/juego.exe"),
             ("(/home/Ana/juegos/a.sh)", "([...]/a.sh)"),
             ("no abre /home/Ana", "no abre [...]"),
             // Así las da Windows al resolver un enlace, y así van en una dirección.
@@ -303,6 +312,8 @@ mod tests {
         let user = std::env::home_dir().unwrap().file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(without_folders(&format!(r"D:\Perfiles\{user}: no")), "[...]: no");
         assert_eq!(without_folders(&format!(r"no abre D:\Perfiles\{}", user.to_uppercase())), "no abre [...]");
+        assert_eq!(without_folders(&format!(r"D:\Perfiles\perfil-{user}.json")), "[...]");
+        assert_eq!(without_folders(&format!(r"D:\Perfiles\x{user}x.json")), format!("[...]/x{user}x.json"));
         let place = r"C:\Users\ci\.cargo\registry\src\index.crates.io-1949cf8c6b5b\gpui-0.3.16\src\app.rs:10:5";
         let text = report("x", place, "main", Parte::App);
         assert!(text.contains("at: gpui-0.3.16\\src\\app.rs:10:5\n"), "{text}");

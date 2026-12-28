@@ -301,6 +301,11 @@ impl Sharing {
         std::mem::take(&mut guard(&self.0.hub.0).late)
     }
 
+    /// Si a alguien se le siguen saltando cuadros.
+    pub fn behind(&self) -> bool {
+        guard(&self.0.hub.0).viewers.values().any(|viewer| viewer.behind)
+    }
+
     /// No espera a nadie.
     pub fn video(&self, video: &Video) {
         let packed: Arc<[u8]> = pack(video).into();

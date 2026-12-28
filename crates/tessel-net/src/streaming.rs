@@ -123,6 +123,11 @@ impl Rate {
         self.bits != was
     }
 
+    /// Alguien sigue atrasado: todavía no hay calma.
+    pub fn still_behind(&mut self, now: Instant) {
+        self.late = Some(now);
+    }
+
     fn lower(&mut self, since: Duration, now: Instant) -> Option<u32> {
         self.late = Some(now);
         let apart = self.paused.map(|last| now.saturating_duration_since(last));
@@ -308,6 +313,11 @@ fn send_video(
         let new = window.grab(quality.max(), &mut image)?;
         if image.data.is_empty() || sharing.viewers().is_empty() {
             continue;
+        }
+        // Dormir y capturar pudieron tardar.
+        let now = Instant::now();
+        if sharing.behind() {
+            rate.still_behind(now);
         }
         if rate.update(sharing.take_late(), now)
             && let Some((encoder, ..)) = &mut encoder
@@ -598,11 +608,29 @@ mod tests {
             } else {
                 queued += f64::from(rate.bits()) / 60.;
             }
-            if rate.update(late.into(), start + Duration::from_secs_f64(at)) {
+            let now = start + Duration::from_secs_f64(at);
+            if behind {
+                rate.still_behind(now);
+            }
+            if rate.update(late.into(), now) {
                 changes.push((at, rate.bits()));
             }
         }
         (changes, skipped)
+    }
+
+    #[test]
+    fn nothing_goes_up_while_someone_is_behind() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut rate = Rate::new(8_000_000, start);
+        assert!(!rate.update(1, at(2)) && rate.update(1, at(4)));
+        let low = rate.bits();
+        for second in 5..60 {
+            rate.still_behind(at(second));
+            assert!(!rate.update(0, at(second)));
+        }
+        assert!(!rate.update(0, at(62)) && rate.update(0, at(64)) && rate.bits() > low);
     }
 
     #[test]

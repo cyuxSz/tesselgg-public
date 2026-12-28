@@ -145,7 +145,8 @@ try {
     Assert $true 'la biblioteca encuentra el juego de la carpeta'
 
     $second = Start-Process -FilePath $exe -PassThru
-    Assert ($second.WaitForExit(20000)) 'abrirla otra vez no deja otra copia'
+    [void]$second.Handle
+    Assert ($second.WaitForExit(20000) -and $second.ExitCode -eq 0) 'abrirla otra vez no deja otra copia'
     Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'queda una sola ventana'
 
     # Otra copia del programa en otra carpeta, con los mismos datos.
@@ -154,7 +155,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $elsewhere 'tesselgg.portable'), '')
     [void](New-Item -ItemType Junction -Path (Join-Path $elsewhere 'TesselGG_Data') -Target (Join-Path $root 'TesselGG_Data'))
     $third = Start-Process -FilePath $other -PassThru
-    Assert ($third.WaitForExit(20000)) 'abrirla desde otra carpeta no deja otra copia'
+    [void]$third.Handle
+    Assert ($third.WaitForExit(20000) -and $third.ExitCode -eq 0) 'abrirla desde otra carpeta no deja otra copia'
     Assert (-not $first.HasExited -and (Get-Windows $exe).Count -eq 1) 'sigue habiendo una sola ventana'
 
     Push-Button '^Settings$'
@@ -223,12 +225,14 @@ try {
     & $little 'acomodando' 16
 
     # Pedirla a media partida, tambien desde la otra carpeta, la trae sin cerrar el juego.
+    $watching = Get-Process -Id (Get-Ids $exe)[0]
     Start-Process -FilePath $other
     Wait-For 'la app vuelve a media partida' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')
     Assert ((Get-Windows $exe).Count -eq 1 -and (Get-Windows $game).Count -eq 2) 'vuelve sin cerrar las copias'
     Wait-For 'la copia de la otra carpeta se cierra' { -not (Get-Ids $other) } 30 | Out-Null
-    # Dentro de los dos minutos: ahora las acomoda la app.
+    # Dentro de los dos minutos: ahora las acomoda la app, sin el vigilante.
+    Assert ($watching.WaitForExit(20000)) 'el vigilante se va al volver la app'
     & $change 1
 
     # Ctrl+Shift+F4 cierra todas las copias.
@@ -253,12 +257,14 @@ try {
     Push-Button '^Play$'
     Wait-For 'se abre otra partida' {
         if (Get-Buttons | Where-Object { $_.Current.Name -eq 'Open anyway' }) { Push-Button '^Open anyway$' }
-        Get-Windows $game
+        (Get-Windows $game).Count -eq 2
     } 60 | Out-Null
+    Wait-For 'cada copia llena su mitad otra vez' $halves 60 | Out-Null
     Assert ($app.WaitForExit(90000)) 'la app se cierra tambien en la segunda partida'
     Start-Sleep -Seconds 120
     & $little 'jugando' 8
     foreach ($window in (Get-Windows $game)) { [void][Tessel.Win]::PostMessageW($window, 0x10, 0, 0) }
+    Wait-For 'se cierran las dos copias de la segunda partida' { -not (Get-Ids $game) } 30 | Out-Null
     Wait-For 'la app vuelve al cerrarse el juego' { Get-Windows $exe } | Out-Null
     [void](Find-Button '^Cancha, ')
     Close-App
@@ -275,7 +281,7 @@ try {
     $watcher.StandardInput.Close()
     Assert ($watcher.WaitForExit(20000)) 'un vigilante sin encargo se cierra'
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $root 'TesselGG_Data/fallos') -Filter *.txt | Get-Content -Raw)
-    Assert ($logs.Count -eq 1 -and $logs[0] -match 'process: watcher' -and $logs[0] -notmatch ':\\') 'el fallo del vigilante queda registrado'
+    Assert ($logs.Count -eq 1 -and $logs[0] -match 'process: watcher' -and $logs[0] -match 'was not told what to watch' -and $logs[0] -notmatch ':\\') 'el fallo del vigilante queda registrado'
     Write-Host 'Recorrido completo.'
 } finally {
     # Solo lo que abrio este recorrido: los dos programas estan en su carpeta.

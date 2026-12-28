@@ -451,6 +451,8 @@ mod native {
                     return;
                 }
             };
+            // Abierta como administrador, Windows no dejaría que otra copia normal le pidiera volver.
+            let _ = ChangeWindowMessageFilterEx(window, WM_WAKE, MSGFLT_ALLOW, None);
             let (icon, own_icon) = load_icon(module);
             let state = Box::new(State {
                 texts,
