@@ -955,6 +955,8 @@ impl LibraryView {
                 div()
                     .mt(px(cards::collections_gap(recents, dock.room)))
                     .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
                     .justify_between()
                     .items_center()
                     .child(heading(i18n::COLECCIONES.get(idioma)))
@@ -1412,6 +1414,7 @@ impl LibraryView {
         &self,
         entries: &[Rc<GameCardModel>],
         viewport: Size<Pixels>,
+        side: f32,
         is_loading_list: bool,
         static_mode: bool,
         palette: &ThemePalette,
@@ -1419,6 +1422,8 @@ impl LibraryView {
     ) -> Div {
         let idioma = self.stores.idioma(cx);
         let skel_color = super::artwork::skeleton_color_for_palette(palette);
+        let table_w = cards::table_columns(cards::available(f32::from(viewport.width), side));
+        let cards::TableColumns { game, store: store_w, status, hours: hours_w, players: players_w, action, gap } = table_w;
         let total = entries.len();
         let installed = entries.iter().filter(|e| e.installed).count();
         let total_hours = total_hours_label(entries, idioma);
@@ -1507,19 +1512,19 @@ impl LibraryView {
                 .py(px(10.0))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(gap))
                 .bg(rgb(palette.surface_2))
                 .border_b_1()
                 .border_color(rgb(palette.border))
                 .text_color(rgb(palette.ink_muted))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(div().flex_1().min_w(px(180.0)).child(i18n::COL_JUEGO.get(idioma)))
-                .child(div().w(px(110.0)).child(i18n::COL_TIENDA.get(idioma)))
-                .child(div().w(px(110.0)).child(i18n::COL_ESTADO.get(idioma)))
-                .child(div().w(px(80.0)).child(i18n::COL_HORAS.get(idioma)))
-                .child(div().w(px(90.0)).child(i18n::COL_JUGADORES.get(idioma)))
-                .child(div().w(px(106.0)).child(i18n::COL_ACCION.get(idioma))),
+                .child(div().flex_1().min_w(px(game)).child(i18n::COL_JUEGO.get(idioma)))
+                .child(div().w(px(store_w)).child(i18n::COL_TIENDA.get(idioma)))
+                .child(div().w(px(status)).child(i18n::COL_ESTADO.get(idioma)))
+                .child(div().w(px(hours_w)).child(i18n::COL_HORAS.get(idioma)))
+                .child(div().w(px(players_w)).child(i18n::COL_JUGADORES.get(idioma)))
+                .child(div().w(px(action)).child(i18n::COL_ACCION.get(idioma))),
         );
 
         if is_loading_list {
@@ -1536,12 +1541,12 @@ impl LibraryView {
                     .py(px(9.0))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(gap))
                     .bg(rgb(palette.surface))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(180.0))
+                            .min_w(px(game))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
@@ -1575,7 +1580,7 @@ impl LibraryView {
                                     )),
                             ),
                     )
-                    .child(div().w(px(110.0)).child(super::artwork::skeleton_block(
+                    .child(div().w(px(store_w)).child(super::artwork::skeleton_block(
                         format!("details-store-skel-{idx}"),
                         62.0,
                         10.0,
@@ -1583,7 +1588,7 @@ impl LibraryView {
                         skel_color,
                         static_mode,
                     )))
-                    .child(div().w(px(110.0)).child(super::artwork::skeleton_block(
+                    .child(div().w(px(status)).child(super::artwork::skeleton_block(
                         format!("details-status-skel-{idx}"),
                         72.0,
                         20.0,
@@ -1591,7 +1596,7 @@ impl LibraryView {
                         skel_color,
                         static_mode,
                     )))
-                    .child(div().w(px(80.0)).child(super::artwork::skeleton_block(
+                    .child(div().w(px(hours_w)).child(super::artwork::skeleton_block(
                         format!("details-hours-skel-{idx}"),
                         40.0,
                         10.0,
@@ -1599,7 +1604,7 @@ impl LibraryView {
                         skel_color,
                         static_mode,
                     )))
-                    .child(div().w(px(90.0)).child(super::artwork::skeleton_block(
+                    .child(div().w(px(players_w)).child(super::artwork::skeleton_block(
                         format!("details-players-skel-{idx}"),
                         46.0,
                         10.0,
@@ -1609,7 +1614,7 @@ impl LibraryView {
                     )))
                     .child(super::artwork::skeleton_block(
                         format!("details-act-skel-{idx}"),
-                        106.0,
+                        action,
                         30.0,
                         6.0,
                         skel_color,
@@ -1633,7 +1638,7 @@ impl LibraryView {
                         .id("loading-details")
                         .overflow_x_scroll()
                         .w_full()
-                        .child(table.min_w(px(760.))),
+                        .child(table.min_w(px(table_w.least()))),
                 );
         }
 
@@ -1701,7 +1706,7 @@ impl LibraryView {
                 .py(px(8.0))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(gap))
                 .bg(rgb(palette.surface))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(hover_bg)))
@@ -1711,7 +1716,7 @@ impl LibraryView {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(game))
                         .flex()
                         .items_center()
                         .gap(px(10.0))
@@ -1728,22 +1733,22 @@ impl LibraryView {
                 )
                 .child(
                     div()
-                        .w(px(110.0))
+                        .w(px(store_w))
                         .text_color(rgb(palette.ink_muted))
                         .text_size(px(12.0))
                         .child(store),
                 )
-                .child(div().w(px(110.0)).flex().items_center().child(status_badge))
+                .child(div().w(px(status)).flex().items_center().child(status_badge))
                 .child(
                     div()
-                        .w(px(80.0))
+                        .w(px(hours_w))
                         .text_color(rgb(palette.ink_muted))
                         .text_size(px(12.0))
                         .child(hours),
                 )
                 .child(
                     div()
-                        .w(px(90.0))
+                        .w(px(players_w))
                         .text_color(rgb(palette.ink_muted))
                         .text_size(px(12.0))
                         .child(players),
@@ -1752,7 +1757,7 @@ impl LibraryView {
                     div()
                         .id(SharedString::from(format!("collection-row-pick-{id_btn}")))
                         .sofa()
-                        .w(px(106.0))
+                        .w(px(action))
                         .h(px(sofa::zona(32.0)))
                         .px(px(10.0))
                         .rounded(px(palette.radio(shape::CHIP)))
@@ -1795,7 +1800,7 @@ impl LibraryView {
                     .track_scroll(&self.details_scroll)
                     .w_full()
                     .child(sofa::side_area(Some(self.details_scroll.clone())))
-                    .child(table.min_w(px(760.)))
+                    .child(table.min_w(px(table_w.least())))
                     .child(sofa::side_area(None)),
             )
     }
@@ -2102,6 +2107,7 @@ impl LibraryView {
                 self.render_details_table(
                     entries,
                     viewport,
+                    dock.side,
                     is_loading_list,
                     static_mode,
                     palette,
@@ -2333,6 +2339,7 @@ impl LibraryView {
                 .child(self.render_details_table(
                     entries,
                     viewport,
+                    dock.side,
                     is_loading_list,
                     static_mode,
                     palette,

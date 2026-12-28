@@ -851,18 +851,19 @@ impl MainWindow {
             Some((pill, width)) => (Some(pill), width),
             None => (None, 0.),
         };
-        let cur_w = SearchBarMotion::width_px(progress).min(
-            (bar_w
-                - if compact {
-                    245.
-                } else if hints {
-                    520.
-                } else {
-                    380.
-                }
-                - pill_w)
-            .max(SEARCH_COLLAPSED_WIDTH),
-        );
+        let search_room = (bar_w
+            - if compact {
+                245.
+            } else if hints {
+                520.
+            } else {
+                380.
+            }
+            - pill_w)
+            .max(SEARCH_COLLAPSED_WIDTH);
+        let cur_w = SearchBarMotion::width_px(progress).min(search_room);
+        // Con poco sitio, el atajo cortaría lo que se escribe.
+        let shows_shortcut = search_room >= 210.;
         let sofa = self
             .sofa
             .sample(sofa_mode as u8 as f32, 140., ease, immediate, window);
@@ -875,7 +876,12 @@ impl MainWindow {
         let box_alpha = (progress * 255.0).round() as u8;
         let query_empty = self.query.is_empty();
         let query_text = if query_empty {
-            SharedString::from(crate::idioma::general::BUSCAR_JUEGOS_PLACEHOLDER.get(idioma))
+            let text = if search_room < 160. {
+                crate::idioma::general::BUSCAR_CORTO
+            } else {
+                crate::idioma::general::BUSCAR_JUEGOS_PLACEHOLDER
+            };
+            SharedString::from(text.get(idioma))
         } else {
             SharedString::from(self.query.clone())
         };
@@ -972,7 +978,7 @@ impl MainWindow {
             let mut text_row = div()
                 .absolute()
                 .left(px(34.0))
-                .right(px(62.0))
+                .right(px(if shows_shortcut { 62. } else { 10. }))
                 .top_0()
                 .bottom_0()
                 .flex()
@@ -999,7 +1005,7 @@ impl MainWindow {
                 }
             }
 
-            search_box = search_box.child(text_row).child(
+            search_box = search_box.child(text_row).when(shows_shortcut, |el| el.child(
                 div()
                     .absolute()
                     .right(px(8.0))
@@ -1014,7 +1020,7 @@ impl MainWindow {
                     .text_size(px(10.0))
                     .text_color(palette.muted_color())
                     .child("Ctrl+K"),
-            );
+            ));
         }
 
         div()

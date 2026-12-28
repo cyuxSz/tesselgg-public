@@ -557,14 +557,11 @@ impl SessionDockView {
             DockStyle::Bandeja => {
                 let narrow = panel.w < 760.;
                 let size = if many && narrow { 22. } else { 32. };
-                // En el modo sofá los botones son más altos: en la esquina se encimaría con el de al lado.
-                let in_corner = sofa::zona(0.) <= 32.;
+                // En dos filas, para que quepa el nombre del juego.
+                let across = if many && narrow { everyone.len().div_ceil(2) } else { everyone.len() };
                 column()
                     .size_full()
                     .child(grip.h(px(16.)))
-                    .when(in_corner, |el| {
-                        el.child(close(24., cx).absolute().top_0().right(px(14.)))
-                    })
                     .child(
                         row()
                             .flex_1()
@@ -574,14 +571,14 @@ impl SessionDockView {
                             .gap(px(if narrow { 8. } else { 12. }))
                             .child(self.cover(&scene, 52.))
                             .child(heading(1).flex_1())
-                            .child(group(&everyone, size, everyone.len() as f32))
+                            .child(group(&everyone, size, across as f32))
                             .child(self.friends_button(&scene, true, cx).w(px(44.)))
                             .child(
                                 self.play_button(&scene, narrow, cx)
                                     .w(px(if narrow { 44. } else { 130. })),
                             )
                             .child(raise)
-                            .when(!in_corner, |el| el.child(close(24., cx))),
+                            .child(close(24., cx)),
                     )
                     .into_any_element()
             }

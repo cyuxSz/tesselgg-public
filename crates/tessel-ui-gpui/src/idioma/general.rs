@@ -11,6 +11,7 @@ pares! {
     pub const LAN = ("LAN", "LAN");
     pub const AJUSTES = ("Settings", "Ajustes");
     pub const BUSCAR_JUEGOS_PLACEHOLDER = ("Search games...", "Buscar juegos...");
+    pub const BUSCAR_CORTO = ("Search...", "Buscar...");
     pub const BUSCAR_JUEGOS = ("Search games", "Buscar juegos");
     pub const MODO_SOFA = ("Couch mode", "Modo sofá");
     pub const SOFA_ELEGIR = ("Select", "Elegir");
