@@ -55,7 +55,8 @@ fn split_final_number(word: &str) -> String {
 fn from_dots(name: &str) -> Option<String> {
     let mut words: Vec<&str> = name.split('.').filter(|word| !word.is_empty()).collect();
     // Siglas como `F.E.A.R`, o solo un número de versión.
-    if words.len() < 2 || is_version(words[0], false) || words.iter().all(|word| word.chars().count() == 1) {
+    let short_or_number = |word: &&str| word.chars().count() == 1 || word.bytes().all(|b| b.is_ascii_digit());
+    if words.len() < 2 || is_version(words[0], false) || words.iter().all(short_or_number) {
         return None;
     }
     let extra = |word: &&str| {
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn a_name_that_was_already_good_stays_the_same() {
         for name in [
-            "Juego ñ 上海", "F.E.A.R", "S.T.A.L.K.E.R. 2", "Half-Life 2", "Portal2", "Vector v2", "1.5", "上海",
+            "Juego ñ 上海", "F.E.A.R", "S.T.A.L.K.E.R. 2", "Half-Life 2", "Portal2", "Vector v2", "1.5", "1.10.2", "上海",
             "Site.com", "[Prototipo]", "!!!", "v1.0", "Área 51 (2005)", "2048",
         ] {
             assert_eq!(clean(name), name);

@@ -123,7 +123,9 @@ pub fn ya_volvi() {
 /// Este mismo programa, sin compartir más que la entrada y la salida que se le piden.
 fn otra_copia(argumento: &str) -> io::Result<Command> {
     let mut copia = Command::new(std::env::current_exe()?);
-    copia.arg(argumento).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Si no, la copia usaría otra carpeta de datos.
+    copia.arg(argumento).args(crate::pidio_portable().then_some(crate::PORTABLE));
+    copia.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     Ok(copia)
 }
 
