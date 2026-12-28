@@ -1271,14 +1271,14 @@ impl LibraryView {
             .h(px(h + 72.));
         let mut order: Vec<_> = (0..n).collect();
         order.sort_by_key(|&i| {
-            let hover = self.hovered.as_deref() == Some(&format!("fan-{}", visible[i].id));
+            let hover = self.hovered.as_deref() == Some(&format!("fan-{}", visible[i].canonical_id));
             (
                 hover,
-                selected_id == Some(visible[i].id.as_str()),
+                selected_id == Some(visible[i].canonical_id.as_str()),
                 cards::pose(i, n, Some(focused)).2,
             )
         });
-        let lift = |i: usize| self.motion_for(&format!("fan-{}", visible[i].id))[0];
+        let lift = |i: usize| self.motion_for(&format!("fan-{}", visible[i].canonical_id))[0];
         for i in order {
             let entry = visible[i];
             let (angle, y, _) = if decks {
