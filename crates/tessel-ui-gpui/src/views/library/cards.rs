@@ -71,6 +71,34 @@ pub(super) fn available(vw: f32, side: f32) -> f32 {
     (vw - 64. - 48. - side).max(1.)
 }
 
+/// Anchos de las columnas de «Detalles»; el del juego es el mínimo, se queda con lo que sobre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TableColumns {
+    pub game: f32,
+    pub store: f32,
+    pub status: f32,
+    pub hours: f32,
+    pub players: f32,
+    pub action: f32,
+    pub gap: f32,
+}
+
+impl TableColumns {
+    /// Con menos ancho hay que desplazar la tabla de lado. Cuenta el relleno y el borde.
+    pub fn least(self) -> f32 {
+        self.game + self.store + self.status + self.hours + self.players + self.action + 5. * self.gap + 2. * 16.
+    }
+}
+
+/// En una ventana chica se juntan, para que «Al tablero» no quede fuera.
+pub(super) fn table_columns(room: f32) -> TableColumns {
+    let wide = TableColumns { game: 180., store: 110., status: 110., hours: 80., players: 90., action: 106., gap: 10. };
+    if room >= wide.least() {
+        return wide;
+    }
+    TableColumns { game: 120., store: 64., status: 76., hours: 74., players: 78., action: 96., gap: 6. }
+}
+
 /// Alto de una carta de «Todos».
 pub(super) fn grid_card_height(width: f32) -> f32 {
     card_height(width, GRID_PAD)
@@ -494,6 +522,14 @@ mod tests {
         assert_eq!(pose(2, 7, Some(3)), (-1.4, 6., 9));
         assert_eq!(pose(5, 7, Some(3)), (2.8, 12., 8));
         assert_eq!(pose(6, 7, Some(0)), (4.2, 18., 7));
+    }
+    #[::core::prelude::v1::test]
+    fn the_details_table_fits_in_a_small_window() {
+        for width in [800., 1024., 1280.] {
+            let room = available(width, 0.);
+            assert!(table_columns(room).least() <= room, "{width}");
+        }
+        assert_eq!(table_columns(available(1280., 0.)).store, 110.);
     }
     #[::core::prelude::v1::test]
     fn overlap_respects_css_limits_and_overlay_dock() {

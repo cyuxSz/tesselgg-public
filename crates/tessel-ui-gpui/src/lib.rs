@@ -765,6 +765,8 @@ pub fn run_app() {
                     ..Default::default()
                 }),
                 window_background: WindowBackgroundAppearance::Opaque,
+                // Más chica ya no cabe la barra de secciones entera.
+                window_min_size: Some(size(px(640.), px(480.))),
                 show: false,
                 ..Default::default()
             };
