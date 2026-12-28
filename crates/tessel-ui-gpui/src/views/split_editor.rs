@@ -26,6 +26,7 @@ use crate::{
     idioma::{dividida as i18n, errores},
     state::AppStores,
 };
+pub(super) use board::arrow;
 use board::{Board, Command, Drop};
 use screens::Screens;
 

@@ -1,4 +1,4 @@
-//! Qué controles puede recorrer el mando en el modo sofá, o Tab en cualquiera, y cuál queda en cada
+//! Qué controles pueden recorrer el mando en el modo sofá, o Tab y las flechas en cualquiera, y cuál queda en cada
 //! dirección.
 //!
 //! Cada control se apunta con [`SofaTarget::sofa`] mientras se dibuja, así el foco sigue a lo que
@@ -450,7 +450,7 @@ fn nearest_towards(from: Rect, all: &[Rect], direction: Direction) -> Option<usi
     best.map(|(_, i)| i)
 }
 
-/// Lo mismo para las flechas del teclado dentro de una capa, donde no hay barra lateral.
+/// Lo mismo para las flechas del editor de pantallas, dentro de una capa, donde no hay barra lateral.
 pub(super) fn towards(
     from: &Bounds<Pixels>,
     all: &[Bounds<Pixels>],
@@ -559,6 +559,11 @@ pub(super) fn step(direction: Direction, window: &mut Window, cx: &mut App) -> O
     let rects: Vec<_> = targets.iter().map(|t| rect(&t.bounds)).collect();
     let next = nearest_towards(rect(&from.bounds), &rects, direction)?;
     Some(choose(targets[next].clone(), window, cx))
+}
+
+/// Si las flechas pueden mover el foco: está en un control que se recorre, en la ventana o en ninguno.
+pub(super) fn can_walk(home: &FocusHandle, window: &Window, cx: &App) -> bool {
+    focused(window).is_some() || home.is_focused(window) || window.focused(cx).is_none()
 }
 
 /// Si nada tiene el foco, lo devuelve al control que abrió el panel recién cerrado, lo pone cerca de

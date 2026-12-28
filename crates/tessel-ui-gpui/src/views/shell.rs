@@ -27,7 +27,7 @@ use crate::views::modes_modal::ModesModalView;
 use crate::views::overlays::{SettingsPopoverLayer, notice_place};
 use crate::views::sections::{bezier, handlers::Handlers, mods::Mods, sala::Sala, Section, SectionsView};
 use crate::views::session_dock::{
-    cover_spot, dock_space, drop_panel, topbar_seats, LaunchMode, SessionDockView,
+    cover_spot, dock_space, drop_panel, topbar_seats, GoToFriends, LaunchMode, SessionDockView,
 };
 use crate::views::sofa::{self, SofaTarget};
 use crate::views::split_editor::{self, SplitEditorView};
@@ -350,6 +350,11 @@ impl MainWindow {
         });
         let session_dock =
             cx.new(|cx| SessionDockView::new(stores.clone(), command_tx.clone(), cx));
+        cx.subscribe(&session_dock, |this, _, _: &GoToFriends, cx| {
+            this.section = NavSection::Amigos;
+            cx.notify();
+        })
+        .detach();
         let split_editor = cx.new(|cx| SplitEditorView::new(stores.clone(), startup, cx));
         session_dock.update(cx, |dock, cx| {
             dock.set_split_editor(split_editor.clone(), cx);
@@ -1681,7 +1686,8 @@ impl Render for MainWindow {
                     cx.stop_propagation();
                     return;
                 }
-                if ks.key == "down" && !ks.modifiers.modified() && this.fan_to_all(cx) {
+                if let Some(direction) = split_editor::arrow(&ks.key).filter(|_| !ks.modifiers.modified()) {
+                    this.arrow(direction, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -1711,6 +1717,7 @@ impl Render for MainWindow {
                     }
                 }
             }))
+            .on_key_up(cx.listener(|this, _: &KeyUpEvent, window, cx| this.after_choosing(window, cx)))
             .child(ambiente::fondo(self.palette, intensity.round() as u8, still_background))
             .child(
                 div()
@@ -1949,10 +1956,10 @@ mod tests {
         assert_eq!(instant_close, 0.0);
     }
 
-    #[gpui_kit::test]
-    fn tab_reaches_every_card_and_stays_inside_an_open_panel(cx: &mut TestAppContext) {
+    /// La ventana con la Biblioteca de muestra.
+    fn library_window(cx: &mut TestAppContext) -> (Entity<MainWindow>, AnyWindowHandle) {
         use crate::{idioma::Idioma, perfiles::PerfilesStore, state::*, teso::Teso};
-        use gpui_kit::{base::Root, test::TestWindowExt};
+        use gpui_kit::base::Root;
 
         cx.update(|cx| {
             gpui_kit::base::init(cx);
@@ -1980,8 +1987,62 @@ mod tests {
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let shell = shell.unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
+        (shell.unwrap(), handle.into())
+    }
+
+    /// Con las flechas se va de una carta a la de al lado, e Intro la elige y deja listo «Jugar».
+    #[gpui_kit::test]
+    fn arrows_walk_the_cards_and_enter_leads_to_play(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        let (shell, handle) = library_window(cx);
+        cx.update_window(handle, |_, window, cx| {
+            shell.read(cx).focus_handle.clone().focus(window, cx);
+            let chosen = |window: &Window| sofa::chosen(window).map(|id| id.to_string()).unwrap_or_default();
+            let to_a_card = |window: &mut Window, cx: &mut App| {
+                let found = (0..200).any(|_| {
+                    window.press("tab", cx);
+                    chosen(window).starts_with("recent-")
+                });
+                assert!(found);
+            };
+            to_a_card(window, cx);
+            let first = chosen(window);
+            window.press("right", cx);
+            let second = chosen(window);
+            assert!(second.starts_with("recent-") && second != first, "{first} {second}");
+            window.press("left", cx);
+            assert_eq!(chosen(window), first);
+            // Con el ratón se deja de recorrer, y una flecha vuelve a empezar.
+            sofa::rest();
+            assert!((0..4).any(|_| {
+                window.press("right", cx);
+                sofa::in_use() && !chosen(window).is_empty()
+            }));
+            to_a_card(window, cx);
+            window.press("enter", cx);
+            assert!(shell.read(cx).stores.session.read(cx).dock.is_open());
+            assert_eq!(chosen(window), "dock-play");
+        })
+        .unwrap();
+    }
+
+    /// El botón del tablero lleva a donde se abre la sala o se entra en la de otro.
+    #[gpui_kit::test]
+    fn the_board_leads_to_friends(cx: &mut TestAppContext) {
+        let (shell, _) = library_window(cx);
+        let dock = shell.read_with(cx, |shell, _| shell.session_dock.clone());
+        dock.update(cx, |_, cx| cx.emit(GoToFriends));
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert_eq!(shell.section, NavSection::Amigos));
+    }
+
+    #[gpui_kit::test]
+    fn tab_reaches_every_card_and_stays_inside_an_open_panel(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        let (shell, handle) = library_window(cx);
+        cx.update_window(handle, |_, window, cx| {
             shell.read(cx).focus_handle.clone().focus(window, cx);
             // Con el primero se empieza a apuntar lo que se dibuja.
             window.press("tab", cx);
@@ -2042,7 +2103,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cx.opened_url(), None);
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             window.press("enter", cx);
             // Con el ratón todo vuelve a como estaba.
             assert!(sofa::rest() && !sofa::in_use());
@@ -2054,40 +2115,11 @@ mod tests {
     /// Lo encontrado se enseña desde el principio, aunque la portada estuviera desplazada.
     #[gpui_kit::test]
     fn a_search_starts_at_the_top(cx: &mut TestAppContext) {
-        use crate::{idioma::Idioma, perfiles::PerfilesStore, state::*, teso::Teso};
-        use gpui_kit::base::Root;
-
-        cx.update(|cx| {
-            gpui_kit::base::init(cx);
-            bind_keys(cx);
-        });
-        let theme = cx.new(|_| ThemeAtmosphereStore::default());
-        let stores = AppStores {
-            catalog: cx.new(|_| CatalogStore::with_samples(Idioma::En)),
-            session: cx.new(|_| SessionStore::default()),
-            audio_privacy: cx.new(|_| AudioPrivacyStore::with_defaults()),
-            controller: cx.new(|_| ControllerStore::default()),
-            theme_atmosphere: theme.clone(),
-            perfiles: cx.new(|_| PerfilesStore::de_muestra(&Teso::default(), Idioma::En)),
-            collections: std::rc::Rc::new(crate::collections::open(None, None, Idioma::En)),
-            split_dir: None,
-            nav_section: NavSection::Bibliotecas,
-        };
-        theme.update(cx, |theme, _| theme.reduce_motion = true);
-        let (tx, _rx) = flume::unbounded();
-        let mut shell = None;
-        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
-            let view = cx.new(|cx| {
-                MainWindow::new_with_startup(stores, tx, StartupView::Biblioteca, cx)
-            });
-            shell = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let shell = shell.unwrap();
+        let (shell, handle) = library_window(cx);
         let top = |shell: &MainWindow, cx: &App| {
             serde_json::to_value(shell.library_view.read(cx).lugar()).unwrap()["desplazados"][0][1].as_f64().unwrap()
         };
-        cx.update_window(handle.into(), |_, _, cx| {
+        cx.update_window(handle, |_, _, cx| {
             shell.update(cx, |shell, cx| {
                 shell.library_view.update(cx, |library, _| {
                     let mut place = serde_json::to_value(library.lugar()).unwrap();

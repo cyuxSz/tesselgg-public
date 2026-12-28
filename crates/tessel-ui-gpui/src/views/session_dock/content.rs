@@ -24,7 +24,6 @@ use crate::{
 use super::{
     LaunchMode, PlayAction, SessionDockView, dock_actions_need_compact,
     layout::{self, Arrangement, GAP, OPTIONS_WIDTH, Panel, SEAT_GAP},
-    play_action,
     widgets::*,
 };
 
@@ -332,7 +331,7 @@ impl SessionDockView {
         let action = scene
             .game
             .as_ref()
-            .map(|game| play_action(game.installed, scene.multi, self.is_for_several()));
+            .map(|game| self.action_for(game, scene.multi, scene.session.is_host));
         let install = action == Some(PlayAction::Install);
         let label = if install {
             i18n::INSTALAR.get(idioma)
@@ -341,7 +340,7 @@ impl SessionDockView {
         };
         let blocked = match action {
             None => Some(i18n::ELIGE_JUEGO_PRIMERO.get(idioma)),
-            Some(PlayAction::Unavailable) => Some(i18n::MULTIJUGADOR_NO_DISPONIBLE.get(idioma)),
+            Some(PlayAction::Unavailable) => Some(self.why_not(scene.session.is_host, idioma)),
             Some(_) => None,
         };
         let game = scene.game.clone();
@@ -1047,24 +1046,23 @@ impl SessionDockView {
         let p = scene.p;
         let idioma = scene.idioma;
         let game = scene.game.as_ref()?;
-        let (color, title, message) = if !game.installed {
-            (
+        let is_host = scene.session.is_host;
+        let (color, title, message) = match self.action_for(game, scene.multi, is_host) {
+            PlayAction::Install => (
                 p.danger,
                 i18n::FALTA_ALGO.get(idioma),
                 i18n::no_instalado_en(idioma, game.source.label()),
-            )
-        } else if play_action(game.installed, scene.multi, self.is_for_several()) == PlayAction::Unavailable {
-            (
+            ),
+            PlayAction::Unavailable => (
                 p.warn,
                 i18n::NO_DISPONIBLE.get(idioma),
-                i18n::MULTIJUGADOR_NO_DISPONIBLE.get(idioma).to_owned(),
-            )
-        } else {
-            (
+                self.why_not(is_host, idioma).to_owned(),
+            ),
+            PlayAction::Play => (
                 p.ok,
                 i18n::LISTO.get(idioma),
                 i18n::LISTO_PARA_JUGAR.get(idioma).to_owned(),
-            )
+            ),
         };
         Some(
             row()
@@ -1621,17 +1619,24 @@ impl SessionDockView {
             launch_type = launch_type.child(note(p, dividida::NOTA_ACOMODO.get(idioma).to_owned()));
         }
         if self.launch_mode == LaunchMode::CoopStream && !self.menu {
-            launch_type = launch_type.child(note(p, i18n::NOTA_STREAMING.get(idioma).to_owned()));
+            let text = if is_host { i18n::NOTA_STREAMING } else { i18n::NOTA_INVITADO };
+            let friends = action(p, "go-to-friends", PEOPLE, i18n::IR_A_AMIGOS.get(idioma), false)
+                .h(px(sofa::zona(36.)))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(super::GoToFriends)));
+            launch_type = launch_type.child(note(p, text.get(idioma).to_owned())).child(friends);
         }
         column()
             .gap(px(11.))
-            .child(
-                column()
-                    .gap(px(5.))
-                    .child(field(p, i18n::ROL_SESION.get(idioma)))
-                    .child(role),
-            )
             .child(launch_type)
+            // En la misma PC todos juegan aquí: el papel solo cambia algo al jugar por streaming.
+            .when(self.launch_mode == LaunchMode::CoopStream, |el| {
+                el.child(
+                    column()
+                        .gap(px(5.))
+                        .child(field(p, i18n::ROL_SESION.get(idioma)))
+                        .child(role),
+                )
+            })
             .when(scene.demo, |el| {
                 el.child(self.resource_slider(p, true, cx))
                     .child(self.resource_slider(p, false, cx))

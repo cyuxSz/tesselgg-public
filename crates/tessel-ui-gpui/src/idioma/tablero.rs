@@ -19,6 +19,15 @@ pares! {
         "First open a room in Friends. Then open the game and share its window there: the others play from their computers.",
         "Primero abre una sala en Amigos. Luego abre el juego y comparte ahí su ventana: los demás juegan desde su equipo."
     );
+    pub const NOTA_INVITADO = (
+        "The game opens on the host's computer. Join their room in Friends to see it and play from here.",
+        "El juego se abre en el equipo del anfitrión. Entra a su sala en Amigos para verlo y jugar desde aquí."
+    );
+    pub const INVITADO_NO_ABRE = (
+        "As a guest you do not open the game: join the host's room in Friends.",
+        "Como invitado no abres el juego: entra a la sala del anfitrión en Amigos."
+    );
+    pub const IR_A_AMIGOS = ("Go to Friends", "Ir a Amigos");
     pub const MULTIJUGADOR_NO_DISPONIBLE = (
         if cfg!(windows) {
             "Choose \"Split screen\", \"P2P co-op streaming\" or play solo."
