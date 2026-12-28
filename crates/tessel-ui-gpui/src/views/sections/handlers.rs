@@ -1103,7 +1103,7 @@ mod tests {
             cover_url: None,
         };
         catalogo.update(cx, |catalogo, _| {
-            catalogo.games = vec![crate::state::GameCardModel {
+            catalogo.games = vec![std::rc::Rc::new(crate::state::GameCardModel {
                 canonical_id: "otronombre".into(),
                 title: "Otro nombre".into(),
                 source: GameSource::LocalCustom,
@@ -1113,7 +1113,7 @@ mod tests {
                 hours_played: None,
                 installed: true,
                 multiplayer: None,
-            }];
+            })];
         });
         paso(cx, &|view, cx| {
             view.handlers.leido = true;

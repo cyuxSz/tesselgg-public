@@ -249,7 +249,7 @@ mod tests {
         });
         view.update(cx, |view, cx| view.leer_mods(cx));
         catalogo.update(cx, |catalogo, _| {
-            catalogo.games[0].editions = vec![DiscoveredGame {
+            std::rc::Rc::make_mut(&mut catalogo.games[0]).editions = vec![DiscoveredGame {
                 id: "local-cubos".into(), title: "Cubos".into(), source: GameSource::LocalCustom,
                 install_dir: dir.path().to_owned(), exe_path: None, steam_app_id: None, cover_path: None, cover_url: None,
             }];

@@ -3,6 +3,7 @@ mod regreso;
 
 pub(crate) use regreso::{EstadoVentana, Lugar, LugarVentana};
 
+use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -162,6 +163,8 @@ pub struct MainWindow {
     library_view: Entity<LibraryView>,
     sections: Entity<SectionsView>,
     modes_modal: Entity<ModesModalView>,
+    /// Lo que ya tiene el dado, y en qué idioma: rehacerlo con cada letra buscada costaría de más.
+    dice_games: Option<(crate::idioma::Idioma, Vec<Rc<crate::state::GameCardModel>>)>,
     session_dock: Entity<SessionDockView>,
     filters_popover: Entity<FiltersPopoverView>,
     settings_popover: SettingsPopoverLayer,
@@ -535,8 +538,15 @@ impl MainWindow {
         let catalog_store = stores.catalog.clone();
         cx.observe(&catalog_store, |this, _, cx| {
             let catalog = this.stores.catalog.read(cx);
-            if !catalog.demo {
-                let games: Vec<_> = catalog.games.iter().map(Into::into).collect();
+            let idioma = crate::idioma::actual();
+            let known = this.dice_games.as_ref().is_some_and(|(before, games)| {
+                *before == idioma
+                    && games.len() == catalog.games.len()
+                    && games.iter().zip(&catalog.games).all(|(a, b)| Rc::ptr_eq(a, b))
+            });
+            if !catalog.demo && !known {
+                let games: Vec<_> = catalog.games.iter().map(|game| (&**game).into()).collect();
+                this.dice_games = Some((idioma, catalog.games.clone()));
                 this.modes_modal.update(cx, |modal, cx| {
                     modal.set_games(games);
                     cx.notify();
@@ -563,6 +573,7 @@ impl MainWindow {
             library_view,
             sections,
             modes_modal,
+            dice_games: None,
             session_dock,
             filters_popover,
             settings_popover,

@@ -283,7 +283,7 @@ impl LibraryView {
 
     pub(super) fn card(
         &self,
-        entry: &CollectionEntry,
+        entry: &GameCardModel,
         mode: &'static str,
         index: usize,
         width: f32,
@@ -293,7 +293,7 @@ impl LibraryView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let key = format!("{mode}-{}", entry.id);
+        let key = format!("{mode}-{}", entry.canonical_id);
         let [lift, edge, shade, color, press] = self.motion_for(&key);
         let recent = mode == "recent";
         let scale = (1. + 0.02 * lift) * (1. - 0.03 * press);
@@ -305,23 +305,23 @@ impl LibraryView {
         let ah = aw * 1.25;
         let angle = (angle * (1. - lift) * 10.).round() / 10.;
         let (sin, cos) = angle.to_radians().sin_cos();
-        let id = entry.id.clone();
-        let cover_path = entry.cover_path().map(Path::to_path_buf);
+        let id = entry.canonical_id.clone();
+        let cover_path = cover_path(entry).map(Path::to_path_buf);
         let dragged = DraggedGame {
             id: id.clone(),
             canonical_id: id.clone(),
             title: entry.title.clone(),
-            source: entry.game.source,
-            source_label: entry.store_label.to_owned(),
+            source: entry.source,
+            source_label: entry.source.label().to_owned(),
             cover_path: cover_path.clone(),
-            sample: entry.game.sample().is_some(),
+            sample: entry.sample().is_some(),
         };
         let chosen = dragged.clone();
         let idioma = self.stores.idioma(cx);
         let label = crate::idioma::biblioteca::tarjeta_aria(
             idioma,
             &entry.title,
-            entry.store_label,
+            entry.source.label(),
             !entry.installed,
         );
         let muted = if entry.installed || selected {
@@ -338,8 +338,8 @@ impl LibraryView {
         let media = artwork::card_media(
             artwork::CoverSpec {
                 game_id: &id,
-                reference: entry.reference,
-                title: entry.game.sample().is_none().then_some(&entry.title),
+                reference: crate::views::u7_data::art_for(&entry.canonical_id),
+                title: entry.sample().is_none().then_some(&entry.title),
                 thumbnail_path: cover_path.as_deref(),
                 installed: entry.installed,
                 radius: optica::radio_interior(radius, pad),
@@ -355,13 +355,13 @@ impl LibraryView {
         );
         let dy = pad + ah / 2. - h / 2.;
         let origin = if recent { h / 2. } else { 0. };
-        let last_played = entry.game.last_played_label(idioma);
+        let last_played = entry.last_played_label(idioma);
         let meta = if !recent {
-            format!("{} · {last_played}", entry.game.players_label(idioma))
-        } else if entry.game.hours_played.is_none() {
+            format!("{} · {last_played}", entry.players_label(idioma))
+        } else if entry.hours_played.is_none() {
             last_played.to_owned()
         } else {
-            format!("{last_played} · {}", entry.game.hours_label(idioma))
+            format!("{last_played} · {}", entry.hours_label(idioma))
         };
         let (drop_x, drop_y) = drop_offset(shade);
         let (drop_color, drop_alpha) = p.drop_shade();
@@ -396,7 +396,7 @@ impl LibraryView {
                     .absolute()
                     .left(px(pad + 6. + (h / 2. - 20.) * sin))
                     .top(px(pad + 6. - aw * 0.4 * sin))
-                    .child(store_logo::store_badge(entry.store_label)),
+                    .child(store_logo::store_badge(entry.source.label())),
             )
             .child(
                 div()

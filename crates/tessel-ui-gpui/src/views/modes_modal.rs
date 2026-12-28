@@ -2392,9 +2392,8 @@ mod tests {
     #[test]
     fn the_die_uses_the_real_library() {
         crate::idioma::con_idioma_global(crate::idioma::Idioma::Es, || {
-            let mut real =
-                crate::state::CatalogStore::with_samples(crate::idioma::Idioma::Es).games[0]
-                    .clone();
+            let samples = crate::state::CatalogStore::with_samples(crate::idioma::Idioma::Es);
+            let mut real = GameCardModel::clone(&samples.games[0]);
             real.canonical_id = "celeste".into();
             real.title = "Celeste".into();
             real.multiplayer = None;
