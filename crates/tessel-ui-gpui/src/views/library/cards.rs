@@ -96,7 +96,7 @@ pub(super) fn table_columns(room: f32) -> TableColumns {
     if room >= wide.least() {
         return wide;
     }
-    TableColumns { game: 120., store: 64., status: 76., hours: 74., players: 78., action: 96., gap: 6. }
+    TableColumns { game: 112., store: 60., status: 70., hours: 68., players: 72., action: 86., gap: 4. }
 }
 
 /// Alto de una carta de «Todos».
@@ -525,7 +525,7 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn the_details_table_fits_in_a_small_window() {
-        for width in [800., 1024., 1280.] {
+        for width in [640., 800., 1024., 1280.] {
             let room = available(width, 0.);
             assert!(table_columns(room).least() <= room, "{width}");
         }

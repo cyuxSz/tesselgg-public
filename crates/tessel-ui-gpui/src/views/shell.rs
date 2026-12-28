@@ -876,7 +876,12 @@ impl MainWindow {
         let box_alpha = (progress * 255.0).round() as u8;
         let query_empty = self.query.is_empty();
         let query_text = if query_empty {
-            SharedString::from(crate::idioma::general::BUSCAR_JUEGOS_PLACEHOLDER.get(idioma))
+            let text = if search_room < 160. {
+                crate::idioma::general::BUSCAR_CORTO
+            } else {
+                crate::idioma::general::BUSCAR_JUEGOS_PLACEHOLDER
+            };
+            SharedString::from(text.get(idioma))
         } else {
             SharedString::from(self.query.clone())
         };
