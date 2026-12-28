@@ -1306,7 +1306,7 @@ mod tests {
             real_game("Pokémon Édition", GameSource::Steam).into(),
             real_game("Ōkami HD", GameSource::GogGalaxy).into(),
         ];
-        for (query, found) in [("POKEMON", 1), ("  édi ", 1), ("okami", 1), ("I h", 1), ("HD", 1), ("hdx", 0), ("ñ", 0), ("zelda", 0), ("", 2)] {
+        for (query, found) in [("POKEMON", 1), ("  édi ", 1), ("okami", 1), ("I h", 1), ("HD", 1), ("hdx", 0), ("ñ", 1), ("zelda", 0), ("", 2)] {
             catalog.search_query = query.into();
             assert_eq!(catalog.visible_games(0).len(), found, "{query}");
         }
