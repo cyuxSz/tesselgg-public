@@ -171,7 +171,7 @@ pub fn cover_spot(style: DockStyle, full: bool, panel: Panel, players: usize) ->
             _ => (s.game * 0.34).clamp(96.0, 176.0),
         };
         let x = left + if page { s.game / 2.0 } else { w / 2.0 };
-        (x, 28.0 + w * 0.625, w)
+        (x, GRIP_HEIGHT + top_padding(style, panel.w, s.inner) + w * 0.625, w)
     } else {
         match style {
             DockStyle::Mesa => (panel.w / 2.0, 81.0, 94.0),
@@ -464,6 +464,18 @@ mod tests {
                     assert!(x - w / 2.0 >= p.x && x + w / 2.0 <= p.x + p.w, "{what}");
                     assert!(y >= p.y && y <= p.y + p.h && w > 0.0, "{what}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_card_lands_where_the_full_board_draws_its_cover() {
+        for area in AREAS {
+            for style in DockStyle::ALL {
+                let p = panel(style, true, area, 1);
+                let (_, y, w) = cover_spot(style, true, p, 1);
+                let drawn = p.y + GRIP_HEIGHT + top_padding(style, p.w, sections(style, p.w).inner);
+                assert!((y - w * 0.625 - drawn).abs() < 0.01, "{style:?} {area:?}");
             }
         }
     }

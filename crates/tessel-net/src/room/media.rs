@@ -33,6 +33,8 @@ const LATE: Duration = Duration::from_millis(250);
 const CAUGHT_UP: Duration = Duration::from_millis(50);
 /// La ida y vuelta, hasta que llega la primera respuesta.
 const UNKNOWN_TRIP: Duration = Duration::from_millis(500);
+/// Cada cuánto se olvida la ida y vuelta más corta: la red puede cambiar a media partida.
+const TRIP_WINDOW: Duration = Duration::from_secs(10);
 /// Cuadros enviados que el invitado aún no enseña, por mucho que tarde su red.
 const MAX_FLYING: usize = 48;
 /// Cuadros y sonidos por escribir a cada invitado.
@@ -131,13 +133,22 @@ struct Flight {
     sent: VecDeque<Instant>,
     /// La ida y vuelta más corta: lo que tarda la red cuando nada se acumula.
     trip: Option<Duration>,
+    /// La más corta de las últimas respuestas y desde cuándo se junta.
+    recent: Option<(Instant, Duration)>,
 }
 
 impl Flight {
     fn seen(&mut self, now: Instant) {
         if let Some(sent) = self.sent.pop_front() {
             let took = now.saturating_duration_since(sent);
-            self.trip = Some(self.trip.map_or(took, |trip| trip.min(took)));
+            let (since, best) = self.recent.map_or((now, took), |(since, best)| (since, best.min(took)));
+            if now.saturating_duration_since(since) >= TRIP_WINDOW {
+                // Si en todo este rato ninguna fue más corta, así es la red ahora.
+                (self.trip, self.recent) = (Some(best), None);
+            } else {
+                self.trip = Some(self.trip.map_or(took, |trip| trip.min(took)));
+                self.recent = Some((since, best));
+            }
         }
     }
 
@@ -556,6 +567,30 @@ mod tests {
         assert!(flight.sent.front().is_none_or(|sent| stuck - *sent <= trip + CAUGHT_UP));
         // Lo que tardó atrasado no cuenta como lo normal.
         assert_eq!(flight.trip, Some(trip));
+    }
+
+    #[test]
+    fn a_connection_that_becomes_slower_stops_being_late() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut flight = Flight::default();
+        let mut late = Vec::new();
+        for ms in (0..40_000).step_by(100) {
+            // De 40 ms de ida y vuelta pasa a 400 y así se queda.
+            let trip = Duration::from_millis(if ms < 5_000 { 40 } else { 400 });
+            while flight.sent.front().is_some_and(|sent| *sent + trip <= at(ms)) {
+                let seen = *flight.sent.front().unwrap() + trip;
+                flight.seen(seen);
+            }
+            if flight.late(at(ms)) {
+                late.push(ms);
+            } else {
+                flight.sent.push_back(at(ms));
+            }
+        }
+        assert!(!late.is_empty());
+        assert!(late.iter().all(|ms| *ms < 26_000), "{late:?}");
+        assert_eq!(flight.trip, Some(Duration::from_millis(400)));
     }
 
     #[test]

@@ -33,8 +33,8 @@ use tessel_core::{
         CoverFetchRequest, ReqwestCoverFetcher,
     },
     scanners::{
-        legacy_epic_id, other_local_covers, scan_all_sources, unify_discovered_games, DiscoveredGame, GameSource,
-        UnifiedGameEntry,
+        legacy_epic_id, normalize_title_key, other_local_covers, scan_all_sources, unify_discovered_games,
+        DiscoveredGame, GameSource, UnifiedGameEntry,
     },
     store_paths::{self, Destination, EpicInstall},
 };
@@ -600,7 +600,8 @@ fn cloud_target(game: &GameCardModel) -> CloudCoverTarget {
 }
 
 /// Identificadores con los que pudo guardarse antes la portada de cada juego: el suyo, cuando la
-/// carpeta no llevaba huella, y los de Epic que salían del título. Si dos juegos compartían
+/// carpeta no llevaba huella, los de Epic que salían del título y los locales que llevaban el nombre
+/// entero de la carpeta. Si dos juegos compartían
 /// carpeta no se sabe de cuál es, y se deja donde está.
 fn legacy_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
     let mut found: Vec<(&str, String)> = Vec::new();
@@ -617,6 +618,14 @@ fn legacy_covers(games: &[GameCardModel]) -> HashMap<String, Vec<String>> {
             if legacy != edition.id {
                 found.push((&game.canonical_id, format!("id:{legacy}")));
                 found.push((&game.canonical_id, legacy));
+            }
+        }
+    }
+    for game in games {
+        for edition in game.editions.iter().filter(|e| e.source == GameSource::LocalCustom) {
+            let before = edition.id.strip_prefix("local-").map(normalize_title_key).unwrap_or_default();
+            if !before.is_empty() && before != game.canonical_id {
+                found.push((&game.canonical_id, cover_folder_name(&before)));
             }
         }
     }
@@ -2113,6 +2122,28 @@ mod tests {
         // Sin nadie más, se conserva.
         assert_eq!(scan(&dirs, vec![renamed]).1, ["上海"]);
         assert!(old.is_file());
+    }
+
+    #[test]
+    fn a_local_game_keeps_its_cover_when_its_title_is_cleaned() {
+        use tessel_core::cover_fetch::permanent_cover_dir;
+        for (id, before, title) in [
+            ("local-oceanbase2.v0.2.site.com", "oceanbase2v02sitecom", "OceanBase 2"),
+            ("local-上海.v1.0", "上海v10", "上海"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dirs = (dir.path().join("datos"), dir.path().join("cache"));
+            let old = picture(permanent_cover_dir(&dirs.0, before).join("cover.png"), 60, 90);
+            let game = found(id, title, GameSource::LocalCustom);
+            let key = normalize_title_key(title);
+            assert_eq!(scan(&dirs, vec![game.clone()]).1, [key.as_str()]);
+            assert!(permanent_cover_dir(&dirs.0, &key).join("cover.png").is_file() && old.is_file());
+
+            // Si esa carpeta hoy es de otro juego, no se toca.
+            fs::remove_dir_all(permanent_cover_dir(&dirs.0, &key)).unwrap();
+            let other = found("steam-1", before, GameSource::Steam);
+            assert_eq!(scan(&dirs, vec![game, other]).1, [before]);
+        }
     }
 
     #[test]

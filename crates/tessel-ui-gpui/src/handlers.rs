@@ -163,7 +163,11 @@ impl Carpetas {
 /// Los juegos que tienen el programa de un handler.
 pub fn compatibles(juegos: Vec<(String, PathBuf)>, program: &str) -> Vec<(String, PathBuf)> {
     juegos.into_iter()
-        .filter(|(_, dir)| resolve_confined_path(dir, program).is_ok_and(|file| file.is_file()))
+        .filter(|(_, dir)| {
+            // La carpeta del juego puede ser un enlace del usuario; lo que hay dentro, no.
+            let dir = fs::canonicalize(dir);
+            dir.is_ok_and(|dir| resolve_confined_path(&dir, program).is_ok_and(|file| file.is_file()))
+        })
         .collect()
 }
 
@@ -337,8 +341,11 @@ mod tests {
         fs::create_dir_all(&otro).unwrap();
         fs::write(bueno.join("bin/juego.exe"), "").unwrap();
         pruebas_rutas::unir(&bueno.join("bin"), &otro.join("bin"));
-        let juegos = vec![("Bueno".to_owned(), bueno.clone()), ("Otro".to_owned(), otro)];
-        assert_eq!(compatibles(juegos, "bin/juego.exe"), [("Bueno".to_owned(), bueno)]);
+        let enlace = dir.path().join("enlace");
+        pruebas_rutas::unir(&bueno, &enlace);
+        let bien = [("Bueno".to_owned(), bueno), ("Enlace".to_owned(), enlace)];
+        let juegos = bien.iter().cloned().chain([("Otro".to_owned(), otro)]).collect();
+        assert_eq!(compatibles(juegos, "bin/juego.exe"), bien);
     }
 
     #[test]

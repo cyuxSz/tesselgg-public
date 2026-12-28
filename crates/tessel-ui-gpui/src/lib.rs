@@ -234,10 +234,18 @@ type StorageDirs = (PathBuf, PathBuf, PathBuf);
 
 const TEMP_DIR_ATTEMPTS: usize = 16;
 
+pub(crate) const PORTABLE: &str = "--portable";
+
+/// Pide la carpeta de datos junto al programa sin tener que poner la marca.
+pub(crate) fn pidio_portable() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == PORTABLE)
+}
+
 fn resolve_user_storage_dirs() -> Option<StorageDirs> {
     let exe = std::env::current_exe().ok();
     storage_dirs(
         exe.as_deref().and_then(Path::parent),
+        pidio_portable(),
         tessel_platform::user_dirs(),
     )
 }
@@ -294,14 +302,15 @@ fn with_cache(data: PathBuf, cache: PathBuf) -> StorageDirs {
     (data, cache.join("cover-cache"), cache.join("raster"))
 }
 
-/// La carpeta portable si existe su marca o la del usuario. `None` si no hay ninguna.
+/// La carpeta portable si se pidió o existe su marca; si no, la del usuario. `None` si no hay ninguna.
 fn storage_dirs(
     exe_dir: Option<&Path>,
+    portable: bool,
     user: Option<tessel_platform::UserDirs>,
 ) -> Option<StorageDirs> {
     use tessel_core::portable_mode::{StoragePaths, PORTABLE_MARKER_FILE};
 
-    match exe_dir.filter(|dir| dir.join(PORTABLE_MARKER_FILE).is_file()) {
+    match exe_dir.filter(|dir| portable || dir.join(PORTABLE_MARKER_FILE).is_file()) {
         Some(dir) => {
             let portable = StoragePaths::resolve(dir, true, None).ok()?;
             Some(with_cache(portable.root_dir, portable.cache_dir))
@@ -1204,7 +1213,7 @@ mod tests {
         let exe = tempfile::tempdir().unwrap();
         let marker = tessel_core::portable_mode::PORTABLE_MARKER_FILE;
         std::fs::write(exe.path().join(marker), b"").unwrap();
-        let (data, ..) = storage_dirs(Some(exe.path()), None).unwrap();
+        let (data, ..) = storage_dirs(Some(exe.path()), false, None).unwrap();
         let older = tessel_core::portable_mode::StoragePaths::resolve(exe.path(), false, None).unwrap();
         assert_eq!(profile_dirs(&data, None).perfiles, older.profiles_dir);
     }
@@ -1216,13 +1225,16 @@ mod tests {
             data: dir.path().join("usuario"),
             cache: dir.path().join("cache"),
         };
-        let (data, covers, _) = storage_dirs(Some(dir.path()), Some(user.clone())).unwrap();
+        let (data, covers, _) = storage_dirs(Some(dir.path()), false, Some(user.clone())).unwrap();
         assert_eq!(data, user.data);
         assert_eq!(covers, user.cache.join("cover-cache"));
 
+        let asked = storage_dirs(Some(dir.path()), true, Some(user.clone())).unwrap();
         let marker = tessel_core::portable_mode::PORTABLE_MARKER_FILE;
         std::fs::write(dir.path().join(marker), b"").unwrap();
-        let (data, covers, _) = storage_dirs(Some(dir.path()), Some(user)).unwrap();
+        let found = storage_dirs(Some(dir.path()), false, Some(user)).unwrap();
+        assert_eq!(asked, found);
+        let (data, covers, _) = found;
         assert_eq!(data, dir.path().join("TesselGG_Data"));
         assert!(covers.starts_with(&data));
     }
@@ -1230,7 +1242,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn without_a_stable_folder_the_session_is_temporary() {
         let base = tempfile::tempdir().unwrap();
-        assert!(storage_dirs(Some(base.path()), None).is_none());
+        assert!(storage_dirs(Some(base.path()), false, None).is_none());
 
         let (first, settings) = open_storage(None, base.path());
         assert!(!settings.writable);
