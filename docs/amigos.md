@@ -10,6 +10,8 @@ Hay dos formas, y las dos están en **Amigos**.
 
 En las dos, quien invita comparte la ventana de su juego. Los demás la ven, la oyen y mandan su control.
 
+En el tablero, con **Streaming cooperativo P2P**, eliges si eres anfitrión o invitado, y **Ir a Amigos** lleva a esta pantalla. El invitado no abre el juego en su equipo.
+
 ## Por internet
 
 1. Los dos pulsan **Conectarme**.

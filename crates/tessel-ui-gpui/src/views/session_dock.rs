@@ -146,7 +146,7 @@ fn memory_warning(memory: Memory, copies: u8, idioma: Idioma) -> Option<String> 
 pub(super) enum PlayAction {
     Install,
     Play,
-    /// Ese tipo de lanzamiento multijugador todavía no existe.
+    /// Aquí no se abre: el tipo de lanzamiento no sirve en este sistema o el juego es de otro.
     Unavailable,
 }
 
@@ -205,6 +205,11 @@ pub enum LaunchMode {
 fn back_from(menu: bool, dock: DockState) -> (bool, DockState) {
     (false, if menu { dock } else { dock.lower() })
 }
+
+/// Pide la pantalla de Amigos: ahí se abre la sala o se entra en la de otro.
+pub(super) struct GoToFriends;
+
+impl EventEmitter<GoToFriends> for SessionDockView {}
 
 fn area_of(viewport: Size<Pixels>) -> (f32, f32) {
     layout::content_area(viewport.width.into(), viewport.height.into())
@@ -479,7 +484,7 @@ impl SessionDockView {
         }
     }
 
-    /// Tras elegir una carta con el mando, lo siguiente es jugar.
+    /// Tras elegir una carta con el mando o el teclado, lo siguiente es jugar.
     pub(super) fn focus_play(&self, window: &mut Window, cx: &mut App) {
         self.play_focus.focus(window, cx);
     }
@@ -555,8 +560,27 @@ impl SessionDockView {
 
     pub(super) fn play_subject(&self, cx: &App) -> Option<PlaySubject> {
         let game = self.stores.selected_game(cx)?;
-        let multi = self.stores.session.read(cx).group(game.max_players());
-        Some((game.canonical_id.clone(), play_action(game.installed, multi, self.is_for_several())))
+        let session = self.stores.session.read(cx);
+        let action = self.action_for(game, session.group(game.max_players()), session.is_host);
+        Some((game.canonical_id.clone(), action))
+    }
+
+    /// Al jugar por streaming, el invitado ve el juego que abre otro. En la misma PC no hay invitados.
+    fn is_guest(&self, is_host: bool) -> bool {
+        self.launch_mode == LaunchMode::CoopStream && !is_host
+    }
+
+    fn action_for(&self, game: &GameCardModel, multi: bool, is_host: bool) -> PlayAction {
+        if multi && self.is_guest(is_host) {
+            return PlayAction::Unavailable;
+        }
+        play_action(game.installed, multi, self.is_for_several())
+    }
+
+    /// Por qué no se puede abrir aquí.
+    fn why_not(&self, is_host: bool, idioma: Idioma) -> &'static str {
+        let why = if self.is_guest(is_host) { i18n::INVITADO_NO_ABRE } else { i18n::MULTIJUGADOR_NO_DISPONIBLE };
+        why.get(idioma)
     }
 
     fn is_split(&self) -> bool {
@@ -628,8 +652,8 @@ impl SessionDockView {
             return;
         }
         self.pressed = Some((game.canonical_id.clone(), now));
-        let multi = self.stores.session.read(cx).group(game.max_players());
-        match play_action(game.installed, multi, self.is_for_several()) {
+        let session = self.stores.session.read(cx);
+        match self.action_for(game, session.group(game.max_players()), session.is_host) {
             PlayAction::Install => self.install_game(game, cx),
             PlayAction::Play if self.warn_of_missing_pads(game, cx) => {}
             PlayAction::Play => self.launch_game(game, cx),
@@ -1282,6 +1306,40 @@ mod tests {
         // Sin pantalla dividida se abre una sola copia: no hay nada que avisar.
         dock.update(cx, |dock, _| dock.launch_mode = LaunchMode::MultiInstance);
         assert_eq!(shown(cx), None);
+    }
+
+    /// Quien entra a la sala de otro no abre su propia copia. En la misma PC, ese papel no cuenta.
+    #[gpui_kit::test]
+    fn a_guest_does_not_open_the_game_here(cx: &mut TestAppContext) {
+        let bench = bench(cx);
+        let (dock, session, _) = &bench;
+        session.update(cx, |session, _| {
+            session.multi_mode = true;
+            session.set_player_count(2);
+        });
+        dock.update(cx, |dock, cx| {
+            dock.launch_mode = LaunchMode::CoopStream;
+            dock.toggle_host(false, cx);
+            // Tampoco le hace falta tenerlo instalado.
+            let missing = GameCardModel { installed: false, ..local_game("uno") };
+            for (game, multi, action) in [
+                (&missing, true, PlayAction::Unavailable),
+                (&missing, false, PlayAction::Install),
+                (&local_game("uno"), true, PlayAction::Unavailable),
+                (&local_game("uno"), false, PlayAction::Play),
+            ] {
+                assert_eq!(dock.action_for(game, multi, false), action);
+            }
+            assert_eq!(dock.why_not(false, Idioma::Es), i18n::INVITADO_NO_ABRE.get(Idioma::Es));
+        });
+        assert_eq!(press_play(cx, &bench, "uno"), 0);
+        dock.update(cx, |dock, cx| dock.toggle_host(true, cx));
+        assert_eq!(press_play(cx, &bench, "dos"), usize::from(cfg!(windows)));
+        dock.update(cx, |dock, cx| {
+            dock.toggle_host(false, cx);
+            dock.launch_mode = LaunchMode::SplitScreen;
+            assert_eq!(dock.action_for(&local_game("tres"), true, false), play_action(true, true, true));
+        });
     }
 
     #[gpui_kit::test]

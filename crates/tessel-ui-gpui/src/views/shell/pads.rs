@@ -295,6 +295,36 @@ impl MainWindow {
         if self.split_editor.update(cx, |editor, cx| editor.pad_step(direction, cx)) {
             return;
         }
+        self.walk(direction, window, cx);
+    }
+
+    /// Una flecha del teclado. En un campo de texto, o en lo que no se recorre así, no mueve nada.
+    pub(super) fn arrow(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        // Sin nada elegido, abajo sigue saliendo del abanico.
+        if !sofa::in_use() && direction == Direction::Down && self.fan_to_all(cx) {
+            return;
+        }
+        let walk = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if sofa::can_walk(&this.focus_handle, window, cx) {
+                this.walk(direction, window, cx);
+            }
+        };
+        if sofa::start_tabbing() {
+            walk(self, window, cx);
+        } else {
+            // Todavía no se apuntó qué hay en pantalla.
+            after_draw(window, cx, walk);
+        }
+    }
+
+    /// Tras soltar Intro o Espacio en una carta, lo siguiente es jugar.
+    pub(super) fn after_choosing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library_view.update(cx, |view, _| std::mem::take(&mut view.chosen_by_key)) {
+            self.session_dock.update(cx, |dock, cx| dock.focus_play(window, cx));
+        }
+    }
+
+    fn walk(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
         match sofa::step(direction, window, cx) {
             Some(id) => self.library_view.update(cx, |view, cx| view.sofa_focus(&id, cx)),
             // Debajo del abanico está «Todos», igual que con la flecha abajo.
@@ -387,13 +417,7 @@ impl MainWindow {
                         return;
                     }
                     view.update(cx, |this, cx| {
-                        let chosen = this
-                            .library_view
-                            .update(cx, |view, _| std::mem::take(&mut view.chosen_by_key));
-                        if chosen {
-                            this.session_dock
-                                .update(cx, |dock, cx| dock.focus_play(window, cx));
-                        }
+                        this.after_choosing(window, cx);
                         this.settle_sofa_focus(window, cx);
                     });
                 }

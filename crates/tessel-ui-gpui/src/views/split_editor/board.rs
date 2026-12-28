@@ -267,6 +267,16 @@ pub(super) enum Command {
     Push { forward: bool, guide: bool },
 }
 
+pub(in crate::views) fn arrow(key: &str) -> Option<Direction> {
+    match key {
+        "left" => Some(Direction::Left),
+        "right" => Some(Direction::Right),
+        "up" => Some(Direction::Up),
+        "down" => Some(Direction::Down),
+        _ => None,
+    }
+}
+
 /// `held` es en qué dirección se mueve el borde tomado, si hay uno.
 pub(super) fn command(key: &Keystroke, held: Option<Axis>) -> Option<Command> {
     let keys = &key.modifiers;
@@ -282,14 +292,10 @@ pub(super) fn command(key: &Keystroke, held: Option<Axis>) -> Option<Command> {
             _ => None,
         };
     }
-    let direction = match key.key.as_str() {
-        "escape" => return Some(Command::Back),
-        "left" => Direction::Left,
-        "right" => Direction::Right,
-        "up" => Direction::Up,
-        "down" => Direction::Down,
-        _ => return None,
-    };
+    if key.key == "escape" {
+        return Some(Command::Back);
+    }
+    let direction = arrow(&key.key)?;
     match held {
         None => Some(Command::Walk(direction)),
         Some(axis) => push(direction, axis, keys.shift),
