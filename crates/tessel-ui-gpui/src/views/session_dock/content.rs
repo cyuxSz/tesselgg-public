@@ -24,7 +24,6 @@ use crate::{
 use super::{
     LaunchMode, PlayAction, SessionDockView, dock_actions_need_compact,
     layout::{self, Arrangement, GAP, OPTIONS_WIDTH, Panel, SEAT_GAP},
-    play_action,
     widgets::*,
 };
 
